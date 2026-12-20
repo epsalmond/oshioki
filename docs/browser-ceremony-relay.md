@@ -271,6 +271,23 @@ journalctl --user -u oshioki-browser-relay-nats.service -f
 Remove them with `oshioki-browser-service uninstall tunnel` on the Mac and
 `oshioki-browser-service uninstall broker` on the requester.
 
+On Ubuntu 24.04, `nats-server` 2.10.7-1ubuntu0.3 can exit with status 1
+during shutdown. If systemd still lists the removed broker as failed, check
+the unit, its journal and the listening ports on the requester.
+
+```sh
+unit=oshioki-browser-relay-nats.service
+systemctl --user show "$unit" -p LoadState -p ActiveState -p Result -p ExecMainStatus
+journalctl --user -u "$unit" -n 12 --no-pager
+ss -lnt
+```
+
+Check for `LoadState=not-found`, `ActiveState=failed`, `Result=exit-code` and
+`ExecMainStatus=1`. Confirm that the journal shows `Server Exiting` at shutdown
+with no other errors and that the configured listener (normally
+`127.0.0.1:4222`) is gone. Only then clear the stale failure with
+`systemctl --user reset-failed oshioki-browser-relay-nats.service`.
+
 After the Mac receiver is running, run `gcloud auth login` on the requester.
 The wrapper starts the remote flow. Keep both relay peers on the same release.
 After updating, restart any running `serve` process; see [update and restore](update.md).
