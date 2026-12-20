@@ -283,9 +283,10 @@ ss -lnt
 ```
 
 Check for `LoadState=not-found`, `ActiveState=failed`, `Result=exit-code` and
-`ExecMainStatus=1`. Confirm that the journal shows `Server Exiting` at shutdown
-with no other errors and that the configured listener (normally
-`127.0.0.1:4222`) is gone. Only then clear the stale failure with
+`ExecMainStatus=1`. Confirm that the configured listener (normally
+`127.0.0.1:4222`) is gone. In the shutdown log, expect `Server Exiting`
+followed by systemd's `status=1/FAILURE` and `exit-code`. If anything differs
+or you see other errors, stop and investigate. Otherwise, clear it with
 `systemctl --user reset-failed oshioki-browser-relay-nats.service`.
 
 After the Mac receiver is running, run `gcloud auth login` on the requester.
