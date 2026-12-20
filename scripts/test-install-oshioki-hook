@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 TEST_ROOT="$(mktemp -d -t oshioki-hook-install-test.XXXXXX)"
+# Match the installer's physical paths even when mktemp uses macOS /var.
+TEST_ROOT="$(cd "$TEST_ROOT" && pwd -P)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 fail() { echo "test-install-oshioki-hook: $*" >&2; exit 1; }
 assert_contextual_pam_noninteractive_note() {
@@ -256,6 +258,10 @@ SH
 chmod 0755 "$TEST_ROOT/fake-bin"/* "$TEST_ROOT/service/scripts/install-oshioki-hook"
 TEST_PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin"
 
+# Only individual fixtures may override the module directory. An inherited
+# path or an empty override could send the installer to the system PAM tree.
+unset PAM_SECURITY_DIR
+
 run_installer() {
   local sudo_user="" root
   if [ "${1:-}" = --sudo-user ]; then
@@ -297,7 +303,7 @@ run_installer() {
     SIGNAL_DURING_PAM_COMMIT="${SIGNAL_DURING_PAM_COMMIT:-0}" \
     SIGNAL_DURING_PAM_COMMIT_MARKER="$root/signal-during-pam-commit.marker" \
     INSTALL_TRACE="${INSTALL_TRACE:-}" \
-    PAM_D="$root/pam.d" PAM_SECURITY_DIR="${PAM_SECURITY_DIR-$root/security}" \
+    PAM_D="$root/pam.d" PAM_SECURITY_DIR="${PAM_SECURITY_DIR:-$root/security}" \
     PAM_MODULE_BIN="${PAM_MODULE_BIN-$TEST_ROOT/service/target/release/$PAM_MODULE_ARTIFACT}" \
     OSHIOKI_PAM_MULTIARCH="${OSHIOKI_PAM_MULTIARCH:-$root/absent-multiarch}" \
     OSHIOKI_INSTALL_FAULT_INJECTION="${OSHIOKI_INSTALL_FAULT_INJECTION:-1}" \
@@ -2274,9 +2280,8 @@ mac_unlink="$(grep -n '^pam:disable:module-removed:' "$MAC_DISABLE/trace" | head
 [ -n "$mac_unlink" ] || fail "macOS: the disable trace records no module removal"
 [ "$mac_edit" -lt "$mac_unlink" ] || fail "macOS: the module was unlinked before the PAM entry was removed"
 
-# The macOS auth line embeds an absolute path, so a disable that runs after
-# someone removed /usr/local/lib/pam must still find and remove the real
-# line rather than a line built from an empty directory.
+# The macOS auth line embeds an absolute path. Keep discovery pointed at
+# the missing fixture directory while testing removal of that line.
 MAC_GONE="$TEST_ROOT/pam-macos-dir-gone"
 setup_darwin_host "$MAC_GONE" macos-15-pam-tid
 run_darwin_installer --sudo-user testuser "$MAC_GONE" --contextual-pam >"$MAC_GONE/install.log" 2>&1 ||
@@ -2284,7 +2289,7 @@ run_darwin_installer --sudo-user testuser "$MAC_GONE" --contextual-pam >"$MAC_GO
 grep -Fxq "$(MAC_AUTH_LINE_FOR "$MAC_GONE/security")" "$MAC_GONE/pam.d/sudo_local" ||
   fail "macOS: dir-gone setup wrote no auth line"
 rm -rf "$MAC_GONE/security"
-PAM_SECURITY_DIR='' run_darwin_installer "$MAC_GONE" --disable-contextual-pam >"$MAC_GONE/log" 2>&1 ||
+PAM_SECURITY_DIR="$MAC_GONE/security" run_darwin_installer "$MAC_GONE" --disable-contextual-pam >"$MAC_GONE/log" 2>&1 ||
   { sed -n '1,20p' "$MAC_GONE/log" >&2; fail "macOS: disable failed with the security directory gone"; }
 if grep -Fq liboshioki_pam "$MAC_GONE/pam.d/sudo_local"; then
   fail "macOS: disable left sudo_local pointing at a deleted dylib"
