@@ -10,12 +10,24 @@ permission flow.
 ## Set up a user profile
 
 Run setup as the account that runs Codex or Claude Code. Do not use `sudo`.
+
+Choose the executable in each shell you use for setup, install, or uninstall.
+On Debian or Ubuntu, the package installs it outside `PATH`. Use the packaged
+binary directly without activating sudo approval.
+
+```sh
+OSHIOKI=/usr/share/oshioki/oshioki
+```
+
+For Homebrew, use `OSHIOKI=oshioki`. For a release build from source, run
+`OSHIOKI="$PWD/target/release/oshioki"` from the checkout root.
+
 Ask the server operator for a private NATS requester config containing only
 `NATS_URL`, `NATS_USER`, and `NATS_PASS`; it must be owned by your account and
 mode `0600`.
 
 ```sh
-oshioki approvals setup \
+"$OSHIOKI" approvals setup \
   --profile work \
   --server-url https://sudo.example.com \
   --nats-config ~/.config/oshioki/requester.env
@@ -48,8 +60,11 @@ into a user profile.
 
 ## Install or remove the hooks
 
+Use the executable you selected above even if setup prints a command
+starting with `oshioki`. The installer records its own path in both hooks.
+
 ```sh
-oshioki approvals install codex claude
+"$OSHIOKI" approvals install codex claude
 ```
 
 The installer adds an Oshioki-owned `PermissionRequest` command hook to each
@@ -61,7 +76,7 @@ not bypass that review. Restart each agent to load its settings.
 Remove the Oshioki-owned entries with:
 
 ```sh
-oshioki approvals uninstall codex claude
+"$OSHIOKI" approvals uninstall codex claude
 ```
 
 Uninstall leaves unrelated entries in both settings files intact.

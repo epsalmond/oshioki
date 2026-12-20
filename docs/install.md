@@ -42,6 +42,16 @@ helper, browser relay, and the opt-in `oshioki-google-login-setup` and
 dependency (3.9 or newer) for these commands. It does not include the Linux
 native agent or laptop setup helper; use a source build for those.
 
+The package installs `oshioki` outside `PATH`. To see the available commands
+before activating sudo approval, run this as your regular user.
+
+```sh
+/usr/share/oshioki/oshioki --help
+```
+
+You can set up [browser approvals for Codex or Claude Code](harness-approvals.md)
+with this executable without activating sudo approval.
+
 A fresh install does not activate sudo approval without host configuration
 and a pinned device. Continue with [remote sudo](remote-sudo.md) or
 [phone approval](phone-enrollment.md). For Google login on this host, follow
