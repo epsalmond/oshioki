@@ -2723,7 +2723,11 @@ fn enroll_needs_root(directory: &Path, effective_uid: u32) -> bool {
 /// Parses and checks the configured browser origin before creating any
 /// enrollment state. Local-only origins are useful for development, but a
 /// phone cannot use the Mac's loopback interface.
-fn enrollment_origin(config: &HookConfigV1, allow_localhost: bool) -> Result<Url> {
+fn enrollment_origin(
+    config: &HookConfigV1,
+    allow_localhost: bool,
+    browser_only: bool,
+) -> Result<Url> {
     let origin = Url::parse(&config.server_base_url)
         .map_err(|_| anyhow::anyhow!("invalid enrollment origin in hook configuration"))?;
     let valid_shape = origin.scheme() == "https"
@@ -2742,6 +2746,11 @@ fn enrollment_origin(config: &HookConfigV1, allow_localhost: bool) -> Result<Url
             .as_ref()
             .is_some_and(is_local_only_enrollment_host)
     {
+        if browser_only {
+            bail!(
+                "the enrollment origin is reachable only from this computer; choose a new `--profile` and set `--server-url` to an HTTPS origin reachable from your browser"
+            );
+        }
         bail!(
             "the enrollment origin is reachable only from this computer; run `oshioki-phone-setup` as your normal user to configure a phone-reachable HTTPS origin (Tailscale is preferred), or pass `--allow-localhost` for local development"
         );
@@ -2848,7 +2857,7 @@ async fn cmd_enroll_at(
 ) -> Result<()> {
     require_enroll_privileges(directory)?;
     let config = load_hook_config_from(directory)?;
-    let origin = enrollment_origin(&config, allow_localhost)?;
+    let origin = enrollment_origin(&config, allow_localhost, browser_only)?;
     preflight_enrollment_server(&config, &origin, CurlConfig::for_directory(directory)).await?;
     let state = if let Some(id) = resume {
         load_enrollment_state_at(directory, id)?
@@ -4531,21 +4540,32 @@ mod tests {
             "https://[::]",
             "https://[::ffff:127.0.0.1]",
         ] {
-            let error = enrollment_origin(&enrollment_config(origin), false).unwrap_err();
-            assert!(
-                error.to_string().contains("oshioki-phone-setup"),
-                "{origin}: {error:#}"
-            );
+            let config = enrollment_config(origin);
+            let enroll = enrollment_origin(&config, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(enroll.contains("oshioki-phone-setup"), "{origin}: {enroll}");
+            assert!(enroll.contains("--allow-localhost"), "{origin}: {enroll}");
+
+            let setup = enrollment_origin(&config, false, true)
+                .unwrap_err()
+                .to_string();
+            assert!(setup.contains("--server-url"), "{origin}: {setup}");
+            assert!(setup.contains("--profile"), "{origin}: {setup}");
+            assert!(!setup.contains("--allow-localhost"), "{origin}: {setup}");
         }
     }
 
     #[test]
     fn enrollment_origin_allows_a_phone_reachable_host_and_local_opt_in() {
         let config = enrollment_config("https://sudo.example.com:8443");
-        assert_eq!(enrollment_origin(&config, false).unwrap().scheme(), "https");
+        assert_eq!(
+            enrollment_origin(&config, false, false).unwrap().scheme(),
+            "https"
+        );
         let local = enrollment_config("https://127.0.0.1:8443");
         assert_eq!(
-            enrollment_origin(&local, true).unwrap().host_str(),
+            enrollment_origin(&local, true, false).unwrap().host_str(),
             Some("127.0.0.1")
         );
     }
@@ -4560,7 +4580,7 @@ mod tests {
             "https://sudo.example?query",
             "https://sudo.example#fragment",
         ] {
-            let error = enrollment_origin(&enrollment_config(origin), true).unwrap_err();
+            let error = enrollment_origin(&enrollment_config(origin), true, false).unwrap_err();
             assert!(
                 error
                     .to_string()
