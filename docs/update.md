@@ -73,10 +73,11 @@ These package actions preserve enrolled devices. A running
 upgrade.
 
 Phone setup's user services are separate from the packaged system service.
-Re-run `oshioki-phone-setup` for an owned Tailscale setup to refresh them. On
-Linux, then run `systemctl --user restart oshioki-phone-server.service` to load
-the updated binary; setup does not restart an already-running service when its
-unit is unchanged. See the [phone guide](phone-enrollment.md#keep-it-working)
+For a managed Tailscale setup, run `/usr/sbin/oshioki-phone-setup` as the
+hosting user to refresh them. Then run
+`systemctl --user restart oshioki-phone-server.service` to load
+the updated binary. Setup leaves a running service alone when its unit is
+unchanged. See the [phone guide](phone-enrollment.md#keep-it-working)
 for the status check. For external HTTPS, restart the server in its own
 deployment.
 

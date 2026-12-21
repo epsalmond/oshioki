@@ -23,13 +23,9 @@ brew install epsalmond/oshioki/oshioki
 oshioki-laptop-setup --local
 ```
 
-Debian or Ubuntu (amd64), configure the signed
-[apt repository](docs/apt-repository.md), then install:
-
-```sh
-sudo apt update
-sudo apt install oshioki
-```
+On Debian or Ubuntu (amd64), follow the [signed apt repository
+guide](docs/apt-repository.md) to install the prerequisites, verify the
+archive key, and install Oshioki.
 
 For a one-time install without configuring the repository, download the amd64
 `.deb` from the [latest release](https://github.com/epsalmond/oshioki/releases)
