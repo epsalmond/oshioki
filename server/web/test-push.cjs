@@ -458,6 +458,20 @@ async function testCompatibilityAndPermission() {
   assert.deepEqual(gesture.events, ["permission"]);
   await enabling;
   assert.deepEqual(gesture.events.slice(0, 2), ["permission", "lock"]);
+
+  const denied = pushHarness({ subscription: false });
+  denied.sandbox.Notification.permission = "default";
+  denied.sandbox.Notification.requestPermission = async () => "denied";
+  await assert.rejects(denied.push.enablePushForDevice(null), /Notifications are blocked/);
+  assert.equal(denied.calls.length, 0);
+
+  const failed = pushHarness({ subscription: false });
+  failed.sandbox.navigator.serviceWorker.register = async () => ({ pushManager: {
+    getSubscription: async () => null,
+    subscribe: async () => { throw new Error("User denied push permission"); },
+  } });
+  await assert.rejects(failed.push.enablePushForDevice(null), /could not create a notification subscription/);
+  assert.equal(failed.posts().length, 0);
 }
 async function testApprovalUsesAuthorizedEnrollment() {
   const sodium = require("libsodium-wrappers");
