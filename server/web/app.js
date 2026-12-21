@@ -342,7 +342,12 @@ async function enablePushForDevice(_device, { replace = false } = {}) {
       subscription = null;
     }
     if (!subscription) {
-      subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64UrlToBytes(config.vapid_public_key) });
+      const applicationServerKey = base64UrlToBytes(config.vapid_public_key);
+      try {
+        subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+      } catch {
+        throw new Error("The browser could not create a notification subscription. Check notification settings and try again.");
+      }
     }
     if (retiredEndpoint && subscription.endpoint === retiredEndpoint) {
       await subscription.unsubscribe();
@@ -498,12 +503,16 @@ async function enrollment() {
   await sodium.ready;
   if (!fragment) throw new Error("missing enrollment secret");
   const secret = unb64(fragment); if (secret.length !== 32) throw new Error("bad enrollment secret");
+  const registrationChallenge = await enrollmentMac(secret, REGISTRATION_DOMAIN, []);
   const button = document.getElementById("enroll"); button.hidden = false; text("status", "Touch ID or Face ID will create a credential for this browser profile.");
-  button.addEventListener("click", async () => {
+  // If the second prompt is cancelled, use the passkey already created on this page.
+  let credential;
+  button.addEventListener("click", async function continueEnrollment() {
     button.disabled = true;
+    text("status", "Complete the passkey prompts to enroll this browser.");
+    let proof;
     try {
-      const registrationChallenge = await enrollmentMac(secret, REGISTRATION_DOMAIN, []);
-      const credential = await navigator.credentials.create({ publicKey: {
+      credential ??= await navigator.credentials.create({ publicKey: {
         challenge: registrationChallenge, rp: { id: location.hostname, name: "Sudo approval" },
         user: { id: crypto.getRandomValues(new Uint8Array(32)), name: `sudo-${enrollmentId}`, displayName: "Sudo approval" },
         pubKeyCredParams: [{ type: "public-key", alg: -7 }], timeout: 120000,
@@ -515,7 +524,7 @@ async function enrollment() {
       const apiTokenHash = await sha256(enc.encode(apiToken));
       const label = `${navigator.platform || "browser"} ${new Date().toISOString().slice(0, 10)}`;
       const proofChallenge = await enrollmentMac(secret, PROOF_DOMAIN, [new Uint8Array(credential.rawId), box.publicKey, apiTokenHash, enc.encode(label)]);
-      const proof = await navigator.credentials.get({ publicKey: { challenge: proofChallenge, rpId: location.hostname,
+      proof = await navigator.credentials.get({ publicKey: { challenge: proofChallenge, rpId: location.hostname,
         allowCredentials: [{ type: "public-key", id: credential.rawId }], userVerification: "required", timeout: 120000 } });
       const fields = [enc.encode(enrollmentId), new Uint8Array(credential.response.clientDataJSON), new Uint8Array(credential.response.attestationObject),
         new Uint8Array(proof.response.authenticatorData), new Uint8Array(proof.response.clientDataJSON), new Uint8Array(proof.response.signature),
@@ -541,7 +550,14 @@ async function enrollment() {
       }
       throw new Error("activation timeout");
     } catch (error) {
-      button.disabled = false;
+      // Re-arm only before submission. A lost response may mean the host already enrolled this device.
+      if (!proof && (error?.name === "NotAllowedError" || error?.name === "AbortError")) {
+        text("status", "Passkey setup did not finish. Tap Continue to try again before the enrollment URL expires.");
+        button.addEventListener("click", continueEnrollment, { once: true });
+        button.disabled = false;
+        return;
+      }
+      button.hidden = true;
       if (String(error?.message || error).includes("enrollment expired")) {
         text("status", "This enrollment URL expired. Run sudo oshioki enroll again to get a fresh five-minute URL.");
       } else if (String(error?.message || error).includes("enrollment rejected")) {

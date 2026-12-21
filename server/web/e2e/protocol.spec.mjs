@@ -841,6 +841,74 @@ test("cancelling the tool passkey sends no decision", async ({ browser }) => {
   await profile.context.close();
 });
 
+test("enrollment retries cancelled passkey prompts without a duplicate credential or submission", async ({ browser }) => {
+  const consoleErrors = [];
+  const { page, context, cdp, authenticatorId } = await virtualProfile(browser, consoleErrors);
+  const operator = hook(["enroll"]);
+  let submissions = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith("/submission")) submissions++;
+  });
+  await navigate(page, `${origin}/setup`);
+  await page.locator("#enrollment-url").fill(await enrollmentUrl(operator));
+  await page.locator("#continue-enrollment").click();
+  const button = page.locator("#enroll");
+  await expect(button).toBeVisible();
+  await expect(page).not.toHaveURL(/#/);
+  await page.evaluate(() => {
+    window.prompts = { create: 0, get: 0 };
+    for (const method of ["create", "get"]) {
+      const original = navigator.credentials[method].bind(navigator.credentials);
+      navigator.credentials[method] = async options => {
+        if (++window.prompts[method] === 1) throw new DOMException("cancelled", "NotAllowedError");
+        return original(options);
+      };
+    }
+  });
+
+  for (const expected of [{ create: 1, get: 0 }, { create: 2, get: 1 }]) {
+    await button.click();
+    await expect(button).toBeEnabled();
+    expect(await page.evaluate(() => window.prompts)).toEqual(expected);
+    expect(submissions).toBe(0);
+    await expect(page).not.toHaveURL(/#/);
+  }
+  await expect(page.locator("#status")).toContainText("Continue");
+  // Deliver two events in one turn, even if the button has been disabled.
+  await button.evaluate(element => {
+    element.click();
+    element.dispatchEvent(new MouseEvent("click"));
+  });
+  await expect(page.locator("#status")).toContainText("Enrolled as");
+  await expect(button).toBeHidden();
+  expect((await operator.exited).code).toBe(0);
+  enrolledFingerprints.add((await enrolledDevice(page)).fingerprint);
+  expect(await page.evaluate(() => window.prompts)).toEqual({ create: 2, get: 2 });
+  expect((await cdp.send("WebAuthn.getCredentials", { authenticatorId })).credentials.length).toBe(1);
+  expect(submissions).toBe(1);
+  expect(consoleErrors).toEqual([]);
+  await context.close();
+});
+
+test("an aborted enrollment submission does not offer to enroll twice", async ({ browser }) => {
+  const { page, context } = await virtualProfile(browser, []);
+  await navigate(page, `${origin}/enroll/test-submission#${"A".repeat(43)}`);
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.submissions = 0;
+    window.fetch = async (url, options) => {
+      if (!url.endsWith("/submission")) return fetch(url, options);
+      window.submissions++;
+      throw new DOMException("response lost", "AbortError");
+    };
+  });
+  await page.locator("#enroll").click();
+  await expect(page.locator("#status")).toContainText("could not be verified");
+  await expect(page.locator("#enroll")).toBeHidden();
+  expect(await page.evaluate(() => window.submissions)).toBe(1);
+  await context.close();
+});
+
 test("enrollment resumes with the same secret and rejects expired local state", async ({ browser }) => {
   const consoleErrors = [];
   const profile = await virtualProfile(browser, consoleErrors);

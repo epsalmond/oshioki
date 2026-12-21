@@ -60,10 +60,14 @@ Keep that command running. The printed URL expires after five minutes.
 
 On iPhone or iPad:
 
-1. Open the Oshioki HTTPS origin and add it to the Home Screen.
-2. Open the installed app, go to `/setup`, and paste the **complete** enrollment
-   URL, including its `#secret` fragment.
-3. Tap Continue and complete the passkey prompt.
+1. In Safari, open `/setup` on your Oshioki HTTPS origin (for example,
+   `https://sudo.example.com/setup`). Choose **Add to Home Screen** and leave
+   **Open as Web App** enabled.
+2. Launch Oshioki from the Home Screen. Paste the **complete** enrollment URL,
+   including its `#secret` fragment, and tap **Continue**.
+3. On **Enroll this browser**, tap **Continue** again. Follow the prompts to
+   create and use a passkey. If you cancel, tap **Continue** to retry while
+   the URL is still valid.
 4. After activation, tap Enable notifications.
 
 Other supported browsers can open the enrollment URL directly. Enroll each
