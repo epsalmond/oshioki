@@ -7,7 +7,9 @@ For an upgrade, use [update and restore](docs/update.md).
 
 ## Inspect the installation
 
-Host commands read root-owned state under `/etc/oshioki`:
+Host commands read root-owned state under `/etc/oshioki`. Before activation
+on Debian or Ubuntu, use `/usr/share/oshioki/oshioki` in place of `oshioki`,
+for example `sudo /usr/share/oshioki/oshioki status`.
 
 ```sh
 sudo oshioki status

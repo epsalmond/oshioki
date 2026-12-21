@@ -12,13 +12,28 @@ The phone opens a URL; it does not run the `oshioki` command.
 | Tailscale (managed local server) | Python 3, `oshioki-server`, `nats-server`, Tailscale running on the host, and the phone on the same tailnet |
 | Existing HTTPS server | An Oshioki origin trusted and reachable by host and phone, plus this host's NATS credentials |
 
-For Tailscale, run as your normal user:
+Run the helper as your normal user. On Debian or Ubuntu, `/usr/sbin` may
+be missing from your `PATH`. Set the helper path in the shell you will use
+for either setup.
 
 ```sh
-# On macOS, if NATS is not installed:
-brew install nats-server
-oshioki-phone-setup --check
-oshioki-phone-setup
+PHONE_SETUP=/usr/sbin/oshioki-phone-setup
+```
+
+For Homebrew, use `PHONE_SETUP=oshioki-phone-setup`. From the root of a
+source checkout, use `PHONE_SETUP="$PWD/scripts/oshioki-phone-setup"`.
+
+For Tailscale, install NATS if needed (on macOS, `brew install nats-server`).
+Check the prerequisites and review the proposed configuration.
+
+```sh
+"$PHONE_SETUP" --check
+```
+
+If the check succeeds, run setup in the same shell.
+
+```sh
+"$PHONE_SETUP"
 ```
 
 Setup starts a local server and JetStream broker on loopback and publishes
@@ -37,7 +52,7 @@ For an existing server, put `NATS_URL`, `NATS_USER`, and `NATS_PASS` in a
 mode-600 file, then:
 
 ```sh
-oshioki-phone-setup --server-url https://sudo.example.com --nats-config /path/to/hook-nats.env
+"$PHONE_SETUP" --server-url https://sudo.example.com --nats-config /path/to/hook-nats.env
 ```
 
 That option configures the host without starting services. The server's
@@ -46,15 +61,13 @@ See [server requirements](requirements.md) if you operate that deployment.
 
 ## 2. Enroll
 
-On the host:
+On a fresh Debian or Ubuntu package install, run
+`sudo /usr/share/oshioki/oshioki enroll`. Once the hook is on `PATH`, or
+with Homebrew, run the following command.
 
 ```sh
 sudo oshioki enroll
 ```
-
-On a fresh Debian install, the hook may still be at
-`/usr/share/oshioki/oshioki`; use
-`sudo /usr/share/oshioki/oshioki enroll` until host activation installs it on PATH.
 
 Keep that command running. The printed URL expires after five minutes.
 

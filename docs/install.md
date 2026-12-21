@@ -21,13 +21,9 @@ unlocked login keychain.
 
 ## Debian or Ubuntu
 
-Configure the signed [apt repository](apt-repository.md), then install with
-apt:
-
-```sh
-sudo apt update
-sudo apt install oshioki
-```
+On amd64, follow the [signed apt repository guide](apt-repository.md) to
+install `ca-certificates`, `curl`, and `gpg`, verify the archive key, and
+install Oshioki.
 
 For a one-time install without configuring the repository, download the amd64
 `.deb` from a [release](https://github.com/epsalmond/oshioki/releases), then:

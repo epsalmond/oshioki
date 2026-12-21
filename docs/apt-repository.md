@@ -7,9 +7,17 @@ Published archive signing fingerprint: **AA93668ABF0040387C7EB51C1632F50E2226409
 
 ## Install
 
+On amd64, use an account with sudo access. Install the prerequisites from
+your distribution's repositories before downloading the Oshioki key.
+
+```sh
+sudo apt update
+sudo apt install ca-certificates curl gpg
+```
+
 Download and inspect the scoped archive key. The command stops before
 installing it unless the keyring has exactly one primary public key with the
-published fingerprint:
+published fingerprint. If it fails, stop here before adding the repository.
 
 ```sh
 (
