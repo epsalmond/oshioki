@@ -903,6 +903,8 @@ mod tests {
     };
     use std::os::unix::fs::PermissionsExt as _;
 
+    mod biometric_fixture;
+
     #[derive(Default)]
     struct RecordingStore {
         entries: std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>,
@@ -1022,8 +1024,8 @@ mod tests {
         assert!(verify_native_enrollment_v1(&submission, &[6; 32]).is_err());
     }
 
-    /// An identity whose on-disk record says Secure Enclave, backed here by
-    /// a software signer.
+    /// An in-memory identity with a simulated Secure Enclave label and fresh
+    /// software keys. Never persist the identity or enroll its public record.
     ///
     /// The enclave is a Mac facility, so the real backend cannot run in this
     /// test at all. The backend is not what this lane pins: the wire format,
@@ -1033,11 +1035,11 @@ mod tests {
     /// `SigningFileV1::Enclave` only ever comes from a Mac that made the key.
     fn enclave_labelled_identity() -> Identity {
         Identity {
-            signer: Box::new(SoftwareSigner(SigningKey::from_slice(&[0x55; 32]).unwrap())),
+            signer: Box::new(SoftwareSigner(SigningKey::generate())),
             signing: SigningFileV1::Enclave {
                 blob: encode_base64url(&[0x44; 32]),
             },
-            box_secret: StaticSecret::from([0x66; 32]),
+            box_secret: StaticSecret::random_from_rng(rand::thread_rng()),
             box_secret_ref: None,
             api_token_hash: [0x77; 32],
         }

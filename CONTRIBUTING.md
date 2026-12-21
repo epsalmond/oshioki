@@ -77,6 +77,26 @@ contacting Google or asking for Touch ID. The separate Homebrew tap installs
 the setup tools when the release archive contains them; its formula test
 requires their manifest entries and checks their hashes and CLI help.
 
+## Simulated biometric approval
+
+Run the agent fixture without a device, broker, or installed sudo integration.
+
+```sh
+cargo test --locked -p oshioki-agent --lib --bin oshioki-agent biometric_fixture
+```
+
+Expect six library tests and one socket test, plus a second socket test on
+macOS. The library scripts match, cancellation, signer refusal, screen lock,
+and a late signature at the native prompt callback. It seals a contextual
+sudo request, signs with a disposable in-memory key, and checks the assertion
+against a test-only pin. The software identity checks cover both contextual
+sudo and browser relay refusal.
+
+The socket tests use an unnamed Unix socket pair. On macOS they also drive the
+command approval prompt with a simulated screen and an explicitly software
+key. No commands run. The fixture uses no real Touch ID, Keychain, or PAM
+session. Keep physical acceptance separate.
+
 ## Supervised acceptance
 
 Automated provider/device substitutes do not prove physical Touch ID, Google
