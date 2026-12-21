@@ -72,6 +72,7 @@ cat > "$TEST_ROOT/fake-bin/install" <<'SH'
 #!/usr/bin/env bash
 args=(); while [ "$#" -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
 last_arg="${args[${#args[@]}-1]}"
+if [ "${FAIL_STAGE_PLUGIN:-0}" = 1 ] && [[ "$last_arg" == */plugin/oshioki.*.* ]]; then exit 1; fi
 [ -n "${FAIL_INSTALL_TARGET:-}" ] && [ "$(basename "$last_arg")" = "$FAIL_INSTALL_TARGET" ] && exit 1
 exec /usr/bin/install "${args[@]}"
 SH
@@ -171,6 +172,7 @@ cat > "$TEST_ROOT/fake-bin/mv" <<'SH'
 #!/usr/bin/env bash
 args=("$@")
 destination="${args[${#args[@]}-1]}"
+if [ -n "${FAIL_REFRESH_RENAME:-}" ] && [ "${destination##*/}" = "$FAIL_REFRESH_RENAME" ]; then exit 1; fi
 if [ "${FAIL_SUDO_CONF_MOVE:-0}" = 1 ] &&
    [ "$destination" = "${FAIL_SUDO_CONF_MOVE_DEST:-}" ] &&
    [ ! -e "${FAIL_SUDO_CONF_MOVE_MARKER:-}" ]; then
@@ -630,6 +632,143 @@ printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$ACTIV
 run_installer "$ACTIVE_REGISTRY" --prelaunch >"$ACTIVE_REGISTRY/log" 2>&1
 grep -Fq '# BEGIN oshioki' "$ACTIVE_REGISTRY/sudo.conf" || fail "active registry did not enable the plugin"
 
+# Package refresh must preserve the operator's activation choice, even
+# when a different account runs apt or a root service runs it unattended.
+REFRESH="$TEST_ROOT/package-refresh"; mkdir -p "$REFRESH/state"
+cp "$ACTIVE_REGISTRY/state/devices.json" "$REFRESH/state/devices.json"
+printf '@includedir %s\n' "$REFRESH/sudoers.d" > "$REFRESH/sudoers"
+refresh_hook() {
+  run_installer --sudo-user "$1" "$REFRESH" --prelaunch --refresh-only "${@:2}" >"$REFRESH/log" 2>&1 ||
+    { cat "$REFRESH/log" >&2; fail "refresh failed"; }
+}
+refresh_hook admin --dry-run
+grep -Fq 'keeping the approval plugin disabled' "$REFRESH/log" || fail "dry run predicted activation"
+refresh_hook admin
+[ ! -e "$REFRESH/sudo.conf" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "activated on enrollment alone"
+[ -x "$REFRESH/sbin/oshioki" ] && [ -s "$REFRESH/state/hook.json" ] || fail "did not refresh inactive artifacts"
+run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
+for maintenance_user in admin ''; do
+  refresh_hook "$maintenance_user"
+  grep -Fxq "Plugin approval_exec $REFRESH/plugin/$PLUGIN_NAME" "$REFRESH/sudo.conf" || fail "lost active plugin"
+  grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$REFRESH/sudoers.d/oshioki" || fail "changed the managed account"
+done
+pending="$REFRESH/state/prelaunch-refresh.pending"
+[ ! -e "$pending" ] || fail "successful refresh left recovery pending"
+# An edited or unmarked directive is not evidence of operator intent.
+# Reject it before modifying the hook, grant, config or recovery record.
+cp "$REFRESH/sudo.conf" "$REFRESH/original"
+cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/rule"
+for edit in alternate commented marker extra unmarked duplicate; do
+  case "$edit" in
+    alternate) sed 's|approval_exec .*|approval_exec /old/oshioki.so|' "$REFRESH/original" ;;
+    commented) sed 's/^Plugin/# Plugin/' "$REFRESH/original" ;;
+    marker) sed 's/^# END oshioki$/# END oshioki changed/' "$REFRESH/original" ;;
+    extra) sed '/^Plugin/p' "$REFRESH/original" ;;
+    unmarked) grep '^Plugin' "$REFRESH/original" ;;
+    duplicate) cat "$REFRESH/original"; printf '  Plugin   approval_exec /old/other.so\n' ;;
+  esac > "$REFRESH/sudo.conf"
+  cp "$REFRESH/sudo.conf" "$REFRESH/edited"
+  if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "accepted $edit plugin block on package refresh"
+  fi
+  cmp "$REFRESH/edited" "$REFRESH/sudo.conf" || fail "changed $edit plugin block"
+  cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "changed rule for $edit plugin"
+  [ ! -e "$pending" ] || fail "created recovery record for $edit plugin"
+done
+cp "$REFRESH/original" "$REFRESH/sudo.conf"
+printf 'testuser ALL=(ALL) NOPASSWD: /usr/bin/id\n' > "$REFRESH/sudoers.d/oshioki.edited"
+mv -f "$REFRESH/sudoers.d/oshioki.edited" "$REFRESH/sudoers.d/oshioki"
+if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "accepted an edited sudoers rule on package refresh"
+fi
+grep -Fq '/usr/bin/id' "$REFRESH/sudoers.d/oshioki" || fail "modified edited rule"
+cp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki"
+if FAIL_STAGE_PLUGIN=1 run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "ignored failed staging"
+fi
+cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "staging failure changed permission"
+cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "staging failure removed plugin"
+[ ! -e "$pending" ] || fail "staging failure required manual recovery"
+
+# An unguarded grant must come out even when staging would fail. A
+# subsequent retry still requires explicit review of the lost protection.
+if FAKE_SUDO_FLAVOR=sudo-rs FAIL_STAGE_PLUGIN=1 run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "succeeded with sudo-rs and a stale rule"
+fi
+[ -f "$pending" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "staging fault stranded unsafe rule"
+run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
+for alias_name in ALL OPS_TEAM; do
+  printf '%s ALL=(ALL) NOSETENV: NOPASSWD: ALL\n' "$alias_name" > "$REFRESH/alias"
+  mv -f "$REFRESH/alias" "$REFRESH/sudoers.d/oshioki"
+  if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "renewed a rule for $alias_name"
+  fi
+  grep -Fq 'ambiguous sudoers account' "$REFRESH/log" || fail "did not flag ambiguous account"
+  run_installer "$REFRESH" --remove-sudoers-dropin
+  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "could not remove old rule for $alias_name"
+done
+run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
+for broken in oshioki "$PLUGIN_NAME"; do
+  if FAIL_REFRESH_RENAME="$broken" run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "refresh succeeded with failed $broken install"
+  fi
+  grep -Fxq 'managed_user=testuser' "$pending" || fail "lost prior account"
+  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "failed refresh left passwordless rule"
+  grep -Fq '# BEGIN oshioki' "$REFRESH/sudo.conf" || fail "failed refresh removed plugin"
+  if run_installer --sudo-user admin "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "retry lost active policy silently"
+  fi
+  grep -Fq 'interrupted sudo refresh' "$REFRESH/log" || fail "missing recovery instructions"
+  run_installer "$REFRESH" --disable-prelaunch --dry-run
+  [ -f "$pending" ] || fail "dry run acknowledged recovery"
+  if FAIL_VISUDO=1 run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1; then
+    fail "recovery ignored visudo refusal"
+  fi
+  [ -f "$pending" ] || fail "failed recovery acknowledged"
+  run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
+  [ ! -e "$pending" ] || fail "activation did not resolve pending refresh"
+  grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$REFRESH/sudoers.d/oshioki" || fail "lost restored account"
+done
+# An active policy whose prerequisites disappear needs a decision. A
+# warning that permits a later package retry to forget the grant is unsafe.
+for missing in proof devices include; do
+  case "$missing" in
+    proof) export FAKE_SUDO_PLUGIN_UNLOADED=1 ;;
+    devices) printf '{"version":1,"devices":[]}\n' > "$REFRESH/state/devices.json" ;;
+    include) mv "$REFRESH/sudoers" "$REFRESH/sudoers.off" ;;
+  esac
+  if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "accepted loss of $missing"
+  fi
+  [ -f "$pending" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "lost $missing without safety cleanup"
+  cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "lost plugin on missing $missing"
+  case "$missing" in
+    proof) unset FAKE_SUDO_PLUGIN_UNLOADED ;;
+    devices) cp "$ACTIVE_REGISTRY/state/devices.json" "$REFRESH/state/devices.json" ;;
+    include) mv "$REFRESH/sudoers.off" "$REFRESH/sudoers" ;;
+  esac
+  run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
+done
+run_installer "$REFRESH" --remove-sudoers-dropin
+refresh_hook admin
+[ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "invented a rule for the package operator"
+grep -Fq '# BEGIN oshioki' "$REFRESH/sudo.conf" || fail "lost plugin without drop-in"
+if FAIL_REFRESH_RENAME=oshioki run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "ignored failed plugin-only refresh"
+fi
+grep -Fxq 'managed_user=' "$pending" || fail "invented a recovery account"
+run_installer "$REFRESH" --disable-prelaunch
+[ ! -e "$pending" ] || fail "disable did not resolve pending refresh"
+cp "$REFRESH/sudo.conf" "$REFRESH/disabled"
+refresh_hook admin
+cmp "$REFRESH/disabled" "$REFRESH/sudo.conf" || fail "reactivated after disable"
+[ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "recreated the disabled rule"
+cmp "$ACTIVE_REGISTRY/state/devices.json" "$REFRESH/state/devices.json" || fail "changed enrollment"
+refresh_rc=0
+FAKE_SUDO_FLAVOR=sudo-rs run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1 || refresh_rc=$?
+[ "$refresh_rc" = 3 ] && [ ! -e "$pending" ] || fail "sudo-rs lost the nonfatal refusal before deferred PAM"
+grep -Fq 'sudo-rs' "$REFRESH/log" || fail "no warning for unsupported sudo"
+
 # A software native identity may still use the approval plugin, but its
 # readable key cannot authorize passwordless sudo. The installer must leave
 # normal sudo authentication in place and remove any stale drop-in.
@@ -644,6 +783,10 @@ grep -Fq 'hardware-backed approval' "$SOFTWARE_REGISTRY/log" || fail "software-o
 run_installer --sudo-user testuser "$SOFTWARE_REGISTRY" --prelaunch-status \
   | grep -Fq 'sudo password required for software-only approvals' \
   || fail "software-only status did not require the sudo password"
+
+run_installer --sudo-user admin "$SOFTWARE_REGISTRY" --prelaunch --refresh-only >"$SOFTWARE_REGISTRY/log" 2>&1
+grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "lost software approval plugin on refresh"
+[ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "added a software-only rule on refresh"
 
 # The passwordless drop-in installs next to the plugin block, visudo-gated,
 # and status couples the two.

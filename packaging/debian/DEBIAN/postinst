@@ -12,6 +12,18 @@ STATE_DIR="${OSHIOKI_STATE_DIR:-/etc/oshioki}"
 # or a packager overriding one overrides both.
 PAM_D="${PAM_D:-/etc/pam.d}"
 
+# A failed active refresh may have already withdrawn the managed rule.
+# Even a missing install.env must not turn that into a successful retry.
+check_refresh() {
+  pending="$STATE_DIR/prelaunch-refresh.pending"
+  if [ -e "$pending" ] || [ -L "$pending" ]; then
+    echo "oshioki: interrupted sudo refresh. Keep root access and inspect $pending and the actual sudo policy." >&2
+    echo "oshioki: unset SUDO_USER and OSHIOKI_SUDO_USER in the recovery shell. Fix the failure and explicitly choose $INSTALLER --disable-prelaunch or restore with $INSTALLER --prelaunch --config-file $INSTALL_ENV (set OSHIOKI_SUDO_USER only for the intended rule)." >&2
+    echo "oshioki: verify sudo, then retry dpkg --configure oshioki." >&2
+    exit 1
+  fi
+}
+
 installer_hook() {
   HOOK_BIN=/usr/share/oshioki/oshioki \
   PLUGIN_BIN=/usr/share/oshioki/liboshioki_plugin.so \
@@ -65,6 +77,7 @@ case "$1" in
     fi
     install -d -m 0700 -o root -g root "$STATE_DIR"
 
+    check_refresh
     if [ -f "$INSTALL_ENV" ]; then
       # --prelaunch first, always: it writes the hook state (config.env,
       # hook.json), installs /usr/local/sbin/oshioki, and validates
@@ -73,14 +86,14 @@ case "$1" in
       # on the contextual PAM lane it refreshes those artifacts without
       # re-enabling the approval plugin or the blanket sudoers rule.
       #
-      # Exit 3 means the installer refused the passwordless sudoers rule
-      # because this host's sudo does not load the approval plugin (sudo-rs,
-      # or a classic sudo whose `sudo -V` does not list it), removed any
-      # existing rule, and left sudo on its password path. That is a safe,
-      # complete state, so it is a warning rather than a failed configure,
-      # and the contextual PAM step below still runs.
+      # Exit 3 warns an inactive host about unsupported sudo. It has
+      # no managed rule and can still attempt its separate PAM opt-in.
+      # Lost proof on a previously active host requires recovery instead.
       prelaunch_status=0
-      installer_hook --prelaunch --config-file "$INSTALL_ENV" || prelaunch_status=$?
+      # A missing prior version also occurs after a failed first configure.
+      # Only a direct installer invocation can request plugin activation.
+      installer_hook --prelaunch --refresh-only --config-file "$INSTALL_ENV" || prelaunch_status=$?
+      check_refresh
       case "$prelaunch_status" in
         0) ;;
         3)
@@ -91,9 +104,9 @@ case "$1" in
         *) exit "$prelaunch_status" ;;
       esac
     else
-      echo "oshioki: hook not enabled (no $INSTALL_ENV)." >&2
-      echo "oshioki: pre-seed that file (0600, root-owned) before installing," >&2
-      echo "oshioki: or create it now and run: $INSTALLER --prelaunch --config-file $INSTALL_ENV" >&2
+      echo "oshioki: hook not refreshed (no $INSTALL_ENV). Existing hook state is unchanged." >&2
+      echo "oshioki: to set up the hook, create that file (0600, root-owned)" >&2
+      echo "oshioki: and follow the activation guide before running: $INSTALLER --prelaunch --config-file $INSTALL_ENV" >&2
     fi
 
     # Record enablement through the helper, not systemctl: it remembers what

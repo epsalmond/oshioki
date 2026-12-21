@@ -49,6 +49,14 @@ Restart any running `oshioki-browser-relay serve` process after upgrading.
 
 ## Debian or Ubuntu
 
+Keep an independent root shell open. The **incoming package** controls sudo
+setup. Versions 0.4.3 and 0.5.1 can reactivate a disabled plugin whenever
+`/etc/oshioki/install.env` and an active enrollment remain. They can also
+choose the account running `sudo apt` for a passwordless rule. Before a
+rollback or reinstall of an older package, follow
+[restore ordinary sudo](../RUNBOOK.md#restore-ordinary-sudo) to keep an
+inactive host on password sudo. Older versions ignore pending recovery.
+
 With the signed [apt repository](apt-repository.md) configured, explicitly
 check for and install updates when you choose:
 
@@ -64,13 +72,56 @@ download the new `.deb` and install it directly:
 sudo apt install ./oshioki_X.Y.Z_amd64.deb
 ```
 
-Package configuration refreshes the hook when `/etc/oshioki/install.env`
-exists and try-restarts an already running packaged server. An existing PAM
-installation stays on PAM even if its original opt-in setting was removed.
-Read the output: a deferred PAM migration is not an active PAM installation.
-These package actions preserve enrolled devices. A running
-`oshioki-browser-relay serve` process still needs a manual restart after the
-upgrade.
+The package from this revision refreshes the hook when
+`/etc/oshioki/install.env` exists. First install, upgrade, reinstall and
+`dpkg-reconfigure` all leave an inactive plugin inactive. To activate it
+after testing an enrollment, follow [manual activation](install.md#activate-a-manually-configured-sudo-host).
+An active plugin stays configured. During replacement the installer removes
+its managed passwordless rule, then restores it only for the same account
+after checking the plugin and device eligibility. Software-only approvals
+require a password. A host without a managed rule gets none. An edited or
+unrecognized plugin block requires manual review before refresh. The
+installer also refuses to grant or renew a rule for `ALL` or a name that
+looks like a sudoers alias (an uppercase letter followed by uppercase
+letters, digits or underscores). Review the rule before using the
+installer's `--remove-sudoers-dropin` to remove an old managed grant.
+
+The separate `OSHIOKI_CONTEXTUAL_PAM=1` setting still requests migration on
+the first configure with an eligible device. Remove that setting to cancel a
+pending migration. An existing PAM installation stays on PAM even if its
+opt-in setting is removed. Check for a deferred migration in the output.
+
+Upgrades try to restart an already running packaged server and preserve
+enrolled devices. Restart any running `oshioki-browser-relay serve` manually.
+
+### Recover an interrupted sudo refresh
+
+If configuration stops with `interrupted sudo refresh`, keep the root shell.
+The plugin may still be active with a mismatched hook or no passwordless
+rule. Linux may still offer password fallback. Inspect the package error, root's `sudo -V`, `/etc/sudo.conf`,
+`/etc/sudoers.d/oshioki` and the previous account in
+`/etc/oshioki/prelaunch-refresh.pending`. An empty account means there was no
+managed rule. Never source this file or delete it to unblock a retry.
+
+1. Fix the cause. If an installer lock remains after a crash, stop automatic
+   package jobs and confirm no package manager, setup helper or installer is
+   running. Only then use `rmdir /etc/oshioki.install.lock` on the empty
+   stale directory. If in doubt, leave it in place.
+2. Run `unset SUDO_USER OSHIOKI_SUDO_USER` in the recovery shell. Check for
+   a separate PAM opt-in. Use `/usr/share/oshioki/install-oshioki-hook` with
+   **one** of the following choices.
+   - To return to ordinary sudo, run `--disable-prelaunch` and follow the
+     [runbook](../RUNBOOK.md#restore-ordinary-sudo) for any active PAM setup.
+   - To restore approval, check the device, transport and private input file.
+     Run `--prelaunch --config-file /etc/oshioki/install.env`. Set
+     `OSHIOKI_SUDO_USER` explicitly for that command only if you intend a
+     passwordless rule for that specific account.
+3. Check root's `sudo -V`, the managed rule and `visudo -c`. After successful
+   recovery, run `dpkg --configure oshioki`. Check the policy again and test
+   `sudo -k` then `sudo true` as the ordinary user in a second terminal. Keep
+   root access until the expected approval or password flow works.
+
+### Other services
 
 Phone setup's user services are separate from the packaged system service.
 For a managed Tailscale setup, run `/usr/sbin/oshioki-phone-setup` as the

@@ -48,8 +48,11 @@ before activating sudo approval, run this as your regular user.
 You can set up [browser approvals for Codex or Claude Code](harness-approvals.md)
 with this executable without activating sudo approval.
 
-A fresh install does not activate sudo approval without host configuration
-and a pinned device. Continue with [remote sudo](remote-sudo.md) or
+The package from this revision prepares a preconfigured host without
+activating the approval plugin, even with a pinned device. Explicit
+[activation](#activate-a-manually-configured-sudo-host) is required. The
+separate PAM opt-in and [older package behavior](update.md#debian-or-ubuntu)
+still matter on reinstall. Continue with [remote sudo](remote-sudo.md) or
 [phone approval](phone-enrollment.md). For Google login on this host, follow
 the [Google Cloud CLI login](browser-ceremony-relay.md) instructions. Its
 wrapper and background services remain opt-in.

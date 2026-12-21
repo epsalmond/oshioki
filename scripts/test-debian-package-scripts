@@ -147,7 +147,7 @@ run_postinst() {
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
     STUB_LOG="$CASE_ROOT/installer.log" STUB_FAIL_MODE="${STUB_FAIL_MODE:-}" \
     STUB_FAIL_STATUS="${STUB_FAIL_STATUS:-1}" UNIT_LOG="${UNIT_LOG:-}" \
-    bash "$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst" configure
+    bash "$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst" configure "$@"
 }
 run_prerm() {
   PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin" \
@@ -318,6 +318,38 @@ if grep -q -- '--contextual-pam' "$CASE_ROOT/installer.log"; then
   fail "postinst migrated a host that never opted in"
 fi
 
+# First install and all subsequent configure calls refresh the
+# existing plugin policy, irrespective of version ordering. The separate
+# contextual PAM opt-in still runs after the refresh.
+new_case postinst-refresh-only
+new_pam_fixture without-block
+make_stub_installer
+printf 'OSHIOKI_ORIGIN=https://sudo.test\nOSHIOKI_CONTEXTUAL_PAM=1\n' > "$CASE_ROOT/install.env"
+INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1
+grep -Fxq -- "--prelaunch --refresh-only --config-file $CASE_ROOT/install.env" "$CASE_ROOT/installer.log" ||
+  fail "first install requested automatic activation"
+for previous in 0.4.3 0.5.1 0.6.0; do
+  : > "$CASE_ROOT/installer.log"
+  INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst "$previous" >"$CASE_ROOT/log" 2>&1
+  printf '%s\n' "--prelaunch --refresh-only --config-file $CASE_ROOT/install.env" \
+    "--contextual-pam --config-file $CASE_ROOT/install.env" > "$CASE_ROOT/expected"
+  cmp "$CASE_ROOT/expected" "$CASE_ROOT/installer.log" ||
+    fail "wrong refresh or PAM migration after $previous"
+done
+
+# Removing install.env or having no previous version must not bypass an
+# unresolved active refresh. Leave any deferred PAM work for after recovery.
+: > "$CASE_ROOT/installer.log"
+: > "$CASE_ROOT/state/prelaunch-refresh.pending"
+for previous in 0.5.1 ''; do
+  if INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst "$previous" >"$CASE_ROOT/log" 2>&1; then
+    fail "postinst ignored pending recovery"
+  fi
+  grep -Fq 'interrupted sudo refresh' "$CASE_ROOT/log" || fail "missing recovery diagnostic"
+  [ ! -s "$CASE_ROOT/installer.log" ] || fail "pending recovery invoked installer"
+  rm -f "$CASE_ROOT/install.env"
+done
+
 # The opt-in key alone is enough on a host with no PAM block yet.
 new_case postinst-optin-key
 new_pam_fixture without-block
@@ -403,7 +435,7 @@ grep -Fxq -- '--contextual-pam' "$CASE_ROOT/installer.log" ||
 if grep -q -- '--config-file' "$CASE_ROOT/installer.log"; then
   fail "postinst named a config file that does not exist"
 fi
-grep -Fq 'hook not enabled' "$CASE_ROOT/log" || fail "postinst did not report the missing install.env"
+grep -Fq 'hook not refreshed' "$CASE_ROOT/log" || fail "postinst did not report the missing install.env"
 
 # Crash litter under $PAM_D is not a live lane.
 new_case postinst-pam-litter
