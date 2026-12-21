@@ -4,7 +4,11 @@ On a Mac, Oshioki can approve sudo through Touch ID without a server or network.
 
 ## Set up
 
-[Install Oshioki](install.md), then run as your logged-in user:
+[Install Oshioki](install.md). Keep a second root shell open until you
+verify a cold `sudo true` as your ordinary user. If sudo stops working,
+[restore ordinary sudo](../RUNBOOK.md#restore-ordinary-sudo) from that shell.
+
+Run setup as your logged-in user:
 
 ```sh
 oshioki-laptop-setup --local
@@ -12,7 +16,11 @@ oshioki-laptop-setup --local
 
 Setup creates a Secure Enclave identity, pins its public record on this host,
 configures a local socket, and starts the agent at login. Re-running it preserves
-the identity. Linux source users run `scripts/oshioki-laptop-setup --local`;
+the identity. If you already have a software identity, Mac setup stops
+before asking for sudo. The LaunchAgent has no terminal for software
+approvals. You can still run `oshioki-agent run` in a terminal.
+
+Linux source users run `scripts/oshioki-laptop-setup --local`;
 their software agent needs an open terminal and the normal sudo password.
 
 ## Use and verify
