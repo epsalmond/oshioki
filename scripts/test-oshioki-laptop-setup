@@ -84,7 +84,7 @@ verify_done() {
 
 mkdir -p "$TEST_ROOT/fake-bin" "$TEST_ROOT/stage/libexec" "$TEST_ROOT/home" "$TEST_ROOT/etc" "$TEST_ROOT/tmp"
 cp "$SCRIPT_DIR/oshioki-laptop-setup" "$TEST_ROOT/stage/"
-chmod 0755 "$TEST_ROOT/stage/oshioki-laptop-setup" "$TEST_ROOT/fake-bin"/* 2>/dev/null || true
+[ -x "$TEST_ROOT/stage/oshioki-laptop-setup" ] || fail "setup must be executable from a checkout"
 
 # Fake privilege boundary: leading VAR= assignments become environment, -v/-V
 # succeed, everything else executes for real (mkdir, tee, cat, chmod).
@@ -802,15 +802,19 @@ assert_one_sudo_parent "no-tty"
 assert_no_ticket_reset "no-tty"
 # With no terminal there is no final `sudo true`, and the closing line must
 # not promise the operator a prompt that this run never raises.
-grep -Fq 'agent socket is live and sudo validates' "$TEST_ROOT/one-elevation-notty.log" ||
-  fail "no-tty run did not close with the no-terminal message"
-if grep -Fq 'Touch ID prompt is coming' "$TEST_ROOT/one-elevation-notty.log"; then
-  fail "no-tty run promised a Touch ID prompt it never raises"
-fi
+grep -Fq "Run 'sudo true' in a terminal" "$TEST_ROOT/one-elevation-notty.log" ||
+  fail "no-tty run did not leave verification to the operator"
 
-# With a tty: the Terminal shape, where sudo keys by controlling terminal.
-# The final proof then runs, and because the install already took the ticket
-# it must say so rather than announce another prompt.
+# With a tty, sudo can use the install's timestamp and still ask for an
+# independent command approval. Only the result of the command is known.
+assert_sudo_verified() {
+  grep -Fq 'checking sudo true' "$1" || fail "no notice before the sudo check"
+  grep -Fq 'sudo true succeeded and the agent socket is live' "$1" ||
+    fail "missing verification result"
+  if grep -Eq 'unprompted|approved through the agent socket|Touch ID prompt is coming' "$1"; then
+    fail "verification assumed which authentication or approval took place"
+  fi
+}
 # Record the listener's descriptors before execing the real nc. PTY hangup
 # differs by host, so returning alone does not prove it shed the PTY.
 command -v nc > "$HOLDER_PIDS.nc"
@@ -840,25 +844,9 @@ tty_auths="$(sudo_auth_count)"
   { cat "$TEST_ROOT/sudo-auth.log" >&2; fail "tty run authenticated $tty_auths times, want exactly 1"; }
 assert_one_sudo_parent "tty"
 assert_no_ticket_reset "tty"
-# A warm ticket means `sudo -n true` never reaches PAM, so the close must claim
-# only what it actually proved -- sudoers parses, the ticket is live, and the
-# socket answered the liveness wait above -- and must not say the agent socket
-# approved anything, which nothing on this path asked it to do.
-grep -Fq 'rides the approval already given' "$TEST_ROOT/one-elevation-tty.log" ||
-  fail "the tty run did not say the final proof reuses the approval already given"
-grep -Fq 'no approval was needed' "$TEST_ROOT/one-elevation-tty.log" ||
-  fail "the warm-ticket close did not say what it actually proved"
-if grep -Fq 'approved through the agent socket' "$TEST_ROOT/one-elevation-tty.log"; then
-  fail "the warm-ticket close claimed an agent-socket approval it never made"
-fi
-if grep -Fq 'Touch ID prompt is coming' "$TEST_ROOT/one-elevation-tty.log"; then
-  fail "the tty run promised a second Touch ID prompt on a live ticket"
-fi
+assert_sudo_verified "$TEST_ROOT/one-elevation-tty.log"
 
-# Cold ticket, tty: the proof really does go through PAM, so the run says a
-# prompt is coming and then claims the agent-socket approval it just made.
-# Asserted on this run's OWN log: reading the warm run's log back would pass
-# whatever the cold path printed.
+# The same claim holds with a cold ticket, even on a password fallback.
 reset_sudo_ticket
 rm -f "${LAUNCHAGENTS_DIR:-$TEST_ROOT/home/Library/LaunchAgents}/com.oshioki.agent.plist"
 : > "$TEST_ROOT/pam-lane"
@@ -867,13 +855,16 @@ rm -f "${LAUNCHAGENTS_DIR:-$TEST_ROOT/home/Library/LaunchAgents}/com.oshioki.age
 SUDO_TICKET_TIMEOUT=0 SETUP_PTY=1 FAKE_UNAME=Darwin DEVICES_ACTIVE=1 \
   run_setup --yes --contextual-pam >"$TEST_ROOT/one-elevation-cold.log" 2>&1 ||
   { sed -n '1,40p' "$TEST_ROOT/one-elevation-cold.log" >&2; fail "cold-ticket tty run did not finish"; }
-grep -Fq 'Touch ID prompt is coming' "$TEST_ROOT/one-elevation-cold.log" ||
-  fail "a cold ticket did not announce the Touch ID prompt"
-grep -Fq 'approved through the agent socket' "$TEST_ROOT/one-elevation-cold.log" ||
-  fail "the cold-ticket close did not claim the approval it actually made"
-if grep -Fq 'rides the approval already given' "$TEST_ROOT/one-elevation-cold.log"; then
-  fail "a cold ticket claimed it reused an approval"
+assert_sudo_verified "$TEST_ROOT/one-elevation-cold.log"
+
+# A denied command must fail verification without a second attempt.
+reset_sudo_ticket
+if SUDO_DENY_MATCH='^true$' SETUP_PTY=1 FAKE_UNAME=Darwin DEVICES_ACTIVE=1 \
+  run_setup --yes --contextual-pam >"$TEST_ROOT/verify-denied.log" 2>&1; then
+  fail "setup succeeded after sudo true was denied"
 fi
+grep -Fq 'sudo true failed' "$TEST_ROOT/verify-denied.log" || fail "verification failure went unreported"
+[ "$(grep -Ec 'argv=(-n )?true$' "$TEST_ROOT/sudo-calls.log")" = 1 ] || fail "setup retried a denial"
 
 # 1: no secret-bearing temp file may outlive the run. A denied sudo at the
 # install.env copy exits under `set -e` before any rm, so only the EXIT trap
@@ -1767,6 +1758,51 @@ prog_y="$(plist_program "$plist_t")"
 [ "$prog_y" = "$BREW/opt/oshioki/bin/oshioki-agent" ] ||
   fail "keg-nomanifest: expected the flat binary at the opt path, got: $prog_y"
 mv "$TEST_ROOT/Oshioki.app.stash" "$CELLAR_KEG/Oshioki.app"
+
+# Source installs must preserve the workspace build's entire manifest.
+# The installer, not setup, decides whether each artifact still matches.
+source_root="$TEST_ROOT/source"
+release="$source_root/target/release"
+mkdir -p "$source_root/scripts" "$release"
+cp "$SCRIPT_DIR/oshioki-laptop-setup" "$source_root/scripts/"
+: > "$source_root/Cargo.toml"
+cp "$TEST_ROOT/fake-bin/oshioki" "$TEST_ROOT/fake-bin/oshioki-agent" "$release/"
+: > "$release/liboshioki_plugin.so"
+printf 'original' > "$release/liboshioki_pam.so"
+run_source_setup() {
+  FAKE_UNAME=Linux SETUP_CMD="$source_root/scripts/oshioki-laptop-setup" \
+    run_setup --local --yes --reconfigure >"$TEST_ROOT/source.log" 2>&1
+}
+source_setup() {
+  run_source_setup || { tail -10 "$TEST_ROOT/source.log" >&2; fail "source setup failed"; }
+}
+
+# A failure on the second artifact must leave a clean slate for a retry.
+mkdir "$TEST_ROOT/broken-hash"
+cat > "$TEST_ROOT/broken-hash/sha256sum" <<'SH'
+#!/usr/bin/env bash
+printf '%064d  oshioki\n' 0
+echo "simulated plugin hash failure" >&2
+exit 1
+SH
+chmod +x "$TEST_ROOT/broken-hash/sha256sum"
+if SETUP_PATH="$TEST_ROOT/broken-hash:/usr/bin:/bin" run_source_setup; then
+  fail "setup ignored a failed hash"
+fi
+grep -Fq "simulated plugin hash failure" "$TEST_ROOT/source.log" || fail "hash failure was not exercised"
+[ ! -e "$release/SHA256SUMS" ] || fail "setup published partial checksums"
+if compgen -G "$release/.SHA256SUMS.*" >/dev/null; then fail "setup left staged checksums"; fi
+source_setup
+( cd "$release" && sha256_line oshioki liboshioki_plugin.so ) > "$TEST_ROOT/plugin.sums"
+cmp "$TEST_ROOT/plugin.sums" "$release/SHA256SUMS" || fail "unexpected default plugin checksums"
+( cd "$release" && sha256_line oshioki liboshioki_plugin.so liboshioki_pam.so ) > "$release/SHA256SUMS"
+cp "$release/SHA256SUMS" "$TEST_ROOT/build.sums"
+source_setup
+cmp "$TEST_ROOT/build.sums" "$release/SHA256SUMS" || fail "setup discarded the PAM checksum"
+printf 'changed' > "$release/liboshioki_pam.so"
+printf 'changed' > "$release/liboshioki_plugin.so"
+source_setup
+cmp "$TEST_ROOT/build.sums" "$release/SHA256SUMS" || fail "setup blessed changed artifacts"
 
 # Self-policing teardown: check every tracked helper, including delayed
 # writers, rather than assuming rm or a listener-only name check proves exit.

@@ -28,9 +28,9 @@
 # Oshioki name and logo instead of a bare binary; set OSHIOKI_SIGN_IDENTITY
 # to sign the bundle too.
 #
-# One elevation per run: --local does all of its privileged work (config,
+# The --local install groups its privileged work (config,
 # install, pin, enable) in a single sudo of this script's --privileged-phase
-# subcommand, so setup costs one approval instead of one per step. The phase
+# subcommand. Verification can prompt again for sudo true. The phase
 # shows the installer's dry-run plan and asks before acting; only its
 # machine-readable value block goes to stdout, everything human-facing goes
 # to stderr. Server mode keeps its interactive multi-step flow.
@@ -300,10 +300,9 @@ if [ "$LOCAL" -eq 0 ]; then
 fi
 TOTAL_STEPS=5
 if [ "$LOCAL" -eq 1 ]; then TOTAL_STEPS=4; fi
-# Repo checkout without a prior build: compile what the installer needs and
-# write the checksum manifest the installer verifies, same as the release
-# lane. Brew layouts already ship all three, so this is a no-op there.
-if [ "$LOCAL" -eq 1 ]; then
+# Only the invoking user builds or generates checksums. The privileged
+# phase consumes the manifest through the installer's normal checks.
+if [ "$LOCAL" -eq 1 ] && [ "$PRIVILEGED" -eq 0 ]; then
   repo_root="$PARENT_DIR"
   if [ -f "$repo_root/Cargo.toml" ]; then
     release="$repo_root/target/release"
@@ -314,12 +313,27 @@ if [ "$LOCAL" -eq 1 ]; then
     fi
     plugin="$release/liboshioki_plugin.dylib"
     [ "$(uname -s)" = Darwin ] || plugin="$release/liboshioki_plugin.so"
-    if [ -f "$release/oshioki" ] && [ -f "$plugin" ]; then
-      if command -v sha256sum >/dev/null 2>&1; then
-        ( cd "$release" && sha256sum oshioki "$(basename "$plugin")" > SHA256SUMS )
-      else
-        ( cd "$release" && shasum -a 256 oshioki "$(basename "$plugin")" > SHA256SUMS )
-      fi
+    # Preserve the build's manifest, including its PAM digest. A mismatch
+    # must reach the installer. For a checkout without one, bootstrap only
+    # the two artifacts used by the default plugin install (docs/install.md).
+    manifest="$release/SHA256SUMS"
+    if [ -L "$manifest" ] || { [ -e "$manifest" ] && [ ! -f "$manifest" ]; }; then
+      die "expected a regular checksum file at $manifest"
+    fi
+    if [ -f "$release/oshioki" ] && [ -f "$plugin" ] && [ ! -e "$manifest" ]; then
+      (
+        cd "$release"
+        staged="$(mktemp .SHA256SUMS.XXXXXX)"
+        trap 'rm -f "$staged"' EXIT
+        trap 'exit 1' HUP INT TERM
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha256sum oshioki "$(basename "$plugin")"
+        else
+          shasum -a 256 oshioki "$(basename "$plugin")"
+        fi > "$staged"
+        # Publish both hashes atomically, without replacing a concurrent build's manifest.
+        link "$staged" SHA256SUMS
+      )
     fi
     [ -x "$AGENT_BIN" ] || AGENT_BIN="$release/oshioki-agent"
     [ -x "$AGENT_BIN" ] || die "agent not found after build: $AGENT_BIN"
@@ -1376,32 +1390,11 @@ else
   [ -S "$AGENT_SOCKET_V" ] || die "agent socket never appeared at $AGENT_SOCKET_V; see $AGENT_STATE/agent.log"
 fi
 if [ -t 0 ]; then
-  # Only promise a prompt when this sudo will really be a fresh
-  # authentication. The install above already elevated, and sudo's timestamp
-  # ticket from that elevation is still valid here, so the usual case is no
-  # prompt at all -- saying one is coming teaches the operator to distrust the
-  # message. `-n` never prompts: it succeeds on a live ticket and fails
-  # quietly without one, which is exactly the question being asked.
-  #
-  # A warm ticket also means that sudo never reached PAM, so it proved nothing
-  # about the agent: claiming "approved through the agent socket" there would
-  # be a claim about a code path this run did not execute. Say what was
-  # actually established instead -- sudo.conf and sudoers parse, the ticket is
-  # live, and the socket answered the liveness wait just above. Forcing a cold
-  # sudo with `-k` would buy a real proof at the cost of a second Touch ID
-  # sheet on every run, which is the whole thing this flow exists to avoid.
-  if [ -n "${SUDO:-}" ] && $SUDO -n true; then
-    info "final proof: one real sudo (it rides the approval already given; no new prompt)"
-    info "ready: sudo works and the agent socket is live; no approval was needed for this one, so it went unprompted."
-  else
-    info "final proof: one real sudo (a Touch ID prompt is coming)"
-    $SUDO true || die "sudo true was denied; see $AGENT_STATE/agent.log"
-    info "ready: sudo approved through the agent socket."
-  fi
+  # A warm timestamp can skip PAM while the approval plugin still prompts.
+  # A failed noninteractive probe could also mean denial. Ask only once.
+  info "checking sudo true. You may be asked for a password or approval."
+  $SUDO true || die "sudo true failed"
+  info "ready: sudo true succeeded and the agent socket is live."
 else
-  # No controlling terminal: sudo keys its timestamp by parent pid here, not
-  # by tty, so the ticket this run took belongs to this shell and dies with
-  # it. A `sudo true` typed afterwards in a terminal is a fresh
-  # authentication and will raise its own prompt.
-  info "ready: the agent socket is live and sudo validates. Run 'sudo true'."
+  info "the agent socket is live. Run 'sudo true' in a terminal to verify sudo."
 fi

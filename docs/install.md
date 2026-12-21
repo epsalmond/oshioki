@@ -60,20 +60,38 @@ wrapper and background services remain opt-in.
 
 ## From source
 
-Install Rust through rustup; this checkout selects its pinned toolchain.
-Linux also needs the PAM development headers (`libpam0g-dev` on Debian/Ubuntu).
+Install Rust through rustup. This checkout selects its pinned toolchain.
+On Debian or Ubuntu, install the build tools and PAM headers first.
+
+```sh
+sudo apt install build-essential pkg-config libpam0g-dev
+```
+
+From the checkout root, build the workspace.
 
 ```sh
 cargo build --locked --release --workspace
 ```
 
-Binaries are under `target/release`. To configure local sudo from this checkout:
+The binaries are under `target/release`. For local sudo, keep a second root
+shell open for recovery and run setup as your regular user.
 
 ```sh
 scripts/oshioki-laptop-setup --local
 ```
 
-For a manually configured host, create the installer manifest after building.
+On Linux, run the command setup prints in a separate terminal and keep it
+open for approvals. See [Run the agent](native-agent.md#run-the-agent) and
+[verify sudo](local-sudo.md#use-and-verify) before closing the root shell.
+
+### Source installer checksums
+
+Local setup creates a missing `target/release/SHA256SUMS` for the hook and
+plugin only. It preserves an existing manifest. For a manual install, before
+using contextual PAM, or after rebuilding previously hashed binaries, create
+the full manifest from the trusted workspace build. Investigate unexpected
+checksum mismatches before replacing any hashes.
+
 On Linux:
 
 ```sh

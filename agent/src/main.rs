@@ -1305,18 +1305,7 @@ async fn decide(
         }
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
-            let summary = format!(
-                "sudo on {}: {} (uid {}) wants to run as {}: {} {}\n  cwd: {}\n  callers: {}\n{}",
-                escape_for_terminal(&request.host),
-                escape_for_terminal(&request.user),
-                request.uid,
-                runas_label(request.runas_uid),
-                escape_for_terminal(&request.command),
-                escape_for_terminal(&quote_argv(&request.argv)),
-                escape_for_terminal(&request.cwd),
-                escape_for_terminal(&request.pid_chain.join(" <- ")),
-                format_env(request),
-            );
+            let summary = terminal_approval_summary(request);
             // No answer means no signed verdict: the hook fails closed when
             // the deadline passes, and a Deny nobody typed would be a lie
             // about a request nobody read.
@@ -1891,6 +1880,24 @@ const MAX_APPROVAL_REASON_CHARS: usize = 160;
 #[cfg(test)]
 fn approval_reason(request: &oshioki_protocol::RequestV1) -> String {
     approval_reason_for_raw(request)
+}
+
+fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
+    let session = session_name_for(request)
+        .map(|name| format!("  session: {name}\n"))
+        .unwrap_or_default();
+    format!(
+        "sudo on {}: {} (uid {}) wants to run as {}: {} {}\n  cwd: {}\n  callers: {}\n{session}{}",
+        escape_for_terminal(&request.host),
+        escape_for_terminal(&request.user),
+        request.uid,
+        runas_label(request.runas_uid),
+        escape_for_terminal(&request.command),
+        escape_for_terminal(&quote_argv(&request.argv)),
+        escape_for_terminal(&request.cwd),
+        escape_for_terminal(&request.pid_chain.join(" <- ")),
+        format_env(request),
+    )
 }
 
 /// The complete bound environment as approver-visible lines, empty when the
@@ -2862,6 +2869,19 @@ mod tests {
     fn target_account_is_always_named() {
         assert_eq!(runas_label(0), "root (uid 0)");
         assert_eq!(runas_label(1000), "uid 1000");
+    }
+
+    #[test]
+    fn terminal_summary_shows_the_escaped_session_and_full_environment() {
+        let mut request = request_for_reason();
+        assert!(!super::terminal_approval_summary(&request).contains("  session:"));
+        request.session = Some("maintenance\u{202e}".into());
+        request.env.push(EnvEntryV1 {
+            name: "LANG".into(),
+            value: "C".into(),
+        });
+        let summary = super::terminal_approval_summary(&request);
+        assert!(summary.contains("  session: maintenance\\u{202e}\n  env[0] LANG=C\n"));
     }
 
     /// With no session name, the reason is `<user>@<host> sudo <argv>` and
