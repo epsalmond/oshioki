@@ -289,7 +289,12 @@ ERR
   exit 1
 fi
 case "${1:-}" in
-  show) [ -f "$AGENT_STATE/agent.json" ] ;;
+  show)
+    [ -f "$AGENT_STATE/agent.json" ] || exit 1
+    signer=enclave
+    [ "$(uname -s)" != Linux ] || signer=software
+    printf 'LOCALFP01\nsigner: %s\n' "${AGENT_SIGNER:-$signer}"
+    ;;
   pair)
     [ -n "$NATS_PASS" ] || { echo "pair got no NATS_PASS" >&2; exit 1; }
     echo "$2" > "$AGENT_STATE/paired-url"
@@ -625,6 +630,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     SEEN_CHECKSUMS="${SEEN_CHECKSUMS:-}" \
     ENROLL_MODE="${ENROLL_MODE:-url}" \
     OSHIOKI_ENROLL_URL_TIMEOUT="${OSHIOKI_ENROLL_URL_TIMEOUT:-60}" \
+    AGENT_SIGNER="${AGENT_SIGNER:-}" \
     AGENT_KEYCHAIN_LOCKED="${AGENT_KEYCHAIN_LOCKED:-}" \
     "${SETUP_CMD:-$TEST_ROOT/stage/oshioki-laptop-setup}" "$@" </dev/null
 }
@@ -658,6 +664,28 @@ run_setup_local() {
     DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" \
     "$TEST_ROOT/stage/oshioki-laptop-setup" "$@" </dev/null
 }
+
+# A software identity can answer only on a terminal. Both Mac setup modes
+# must stop before the first sudo, even on an unattended rerun.
+mkdir -p "$AGENT_STATE"
+echo original > "$AGENT_STATE/agent.json"
+for mode in --local --reconfigure; do
+  if FAKE_UNAME=Darwin AGENT_SIGNER=software run_setup --yes "$mode" >"$TEST_ROOT/software.log" 2>&1; then
+    fail "Mac setup accepted a software identity ($mode)"
+  fi
+  grep -Fq 'software signer needs a terminal' "$TEST_ROOT/software.log" ||
+    fail "Mac setup did not explain the LaunchAgent limitation ($mode)"
+  [ ! -s "$TEST_ROOT/sudo-calls.log" ] || fail "Mac setup invoked sudo ($mode)"
+  [ ! -s "$CALL_LOG" ] || fail "Mac setup changed services ($mode)"
+  [ "$(cat "$AGENT_STATE/agent.json")" = original ] || fail "Mac setup replaced the identity ($mode)"
+done
+if FAKE_UNAME=Darwin SETUP_AGENT_BIN=/usr/bin/false run_setup --yes >"$TEST_ROOT/unreadable.log" 2>&1; then
+  fail "Mac setup treated an unreadable identity as absent"
+fi
+grep -Fq 'cannot check the existing agent identity' "$TEST_ROOT/unreadable.log" ||
+  fail "Mac setup did not report the unreadable identity"
+[ ! -s "$TEST_ROOT/sudo-calls.log" ] || fail "Mac setup invoked sudo with an unreadable identity"
+rm -f "$AGENT_STATE/agent.json"
 
 # Scenario A: fresh machine, identity missing, no devices. Full flow.
 DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/fresh.log" 2>&1 || fail "fresh setup failed"
