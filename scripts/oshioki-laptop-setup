@@ -316,15 +316,23 @@ if [ "$LOCAL" -eq 1 ] && [ "$PRIVILEGED" -eq 0 ]; then
     # Preserve the build's manifest, including its PAM digest. A mismatch
     # must reach the installer. For a checkout without one, bootstrap only
     # the two artifacts used by the default plugin install (docs/install.md).
-    if [ -f "$release/oshioki" ] && [ -f "$plugin" ] && [ ! -e "$release/SHA256SUMS" ]; then
+    manifest="$release/SHA256SUMS"
+    if [ -L "$manifest" ] || { [ -e "$manifest" ] && [ ! -f "$manifest" ]; }; then
+      die "expected a regular checksum file at $manifest"
+    fi
+    if [ -f "$release/oshioki" ] && [ -f "$plugin" ] && [ ! -e "$manifest" ]; then
       (
         cd "$release"
-        set -C
+        staged="$(mktemp .SHA256SUMS.XXXXXX)"
+        trap 'rm -f "$staged"' EXIT
+        trap 'exit 1' HUP INT TERM
         if command -v sha256sum >/dev/null 2>&1; then
-          sha256sum oshioki "$(basename "$plugin")" > SHA256SUMS
+          sha256sum oshioki "$(basename "$plugin")"
         else
-          shasum -a 256 oshioki "$(basename "$plugin")" > SHA256SUMS
-        fi
+          shasum -a 256 oshioki "$(basename "$plugin")"
+        fi > "$staged"
+        # Publish both hashes atomically, without replacing a concurrent build's manifest.
+        link "$staged" SHA256SUMS
       )
     fi
     [ -x "$AGENT_BIN" ] || AGENT_BIN="$release/oshioki-agent"

@@ -1769,11 +1769,29 @@ cp "$SCRIPT_DIR/oshioki-laptop-setup" "$source_root/scripts/"
 cp "$TEST_ROOT/fake-bin/oshioki" "$TEST_ROOT/fake-bin/oshioki-agent" "$release/"
 : > "$release/liboshioki_plugin.so"
 printf 'original' > "$release/liboshioki_pam.so"
-source_setup() {
+run_source_setup() {
   FAKE_UNAME=Linux SETUP_CMD="$source_root/scripts/oshioki-laptop-setup" \
-    run_setup --local --yes --reconfigure >"$TEST_ROOT/source.log" 2>&1 ||
-    { tail -10 "$TEST_ROOT/source.log" >&2; fail "source setup failed"; }
+    run_setup --local --yes --reconfigure >"$TEST_ROOT/source.log" 2>&1
 }
+source_setup() {
+  run_source_setup || { tail -10 "$TEST_ROOT/source.log" >&2; fail "source setup failed"; }
+}
+
+# A failure on the second artifact must leave a clean slate for a retry.
+mkdir "$TEST_ROOT/broken-hash"
+cat > "$TEST_ROOT/broken-hash/sha256sum" <<'SH'
+#!/usr/bin/env bash
+printf '%064d  oshioki\n' 0
+echo "simulated plugin hash failure" >&2
+exit 1
+SH
+chmod +x "$TEST_ROOT/broken-hash/sha256sum"
+if SETUP_PATH="$TEST_ROOT/broken-hash:/usr/bin:/bin" run_source_setup; then
+  fail "setup ignored a failed hash"
+fi
+grep -Fq "simulated plugin hash failure" "$TEST_ROOT/source.log" || fail "hash failure was not exercised"
+[ ! -e "$release/SHA256SUMS" ] || fail "setup published partial checksums"
+if compgen -G "$release/.SHA256SUMS.*" >/dev/null; then fail "setup left staged checksums"; fi
 source_setup
 ( cd "$release" && sha256_line oshioki liboshioki_plugin.so ) > "$TEST_ROOT/plugin.sums"
 cmp "$TEST_ROOT/plugin.sums" "$release/SHA256SUMS" || fail "unexpected default plugin checksums"
