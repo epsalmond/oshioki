@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `noninteractive_auth` setting before `sudo -n` can reach Oshioki, and print
   the setting after successful contextual PAM installation or refresh.
 
+### Fixed
+
+- Debian package maintenance preserves the sudo plugin activation choice
+  and the eligible managed account. Pre-seeding no longer activates the
+  plugin on first install. Interrupted active refreshes require
+  [explicit recovery](docs/update.md#recover-an-interrupted-sudo-refresh).
+
 ## [0.5.1] - 2026-10-25
 
 This is the first published release of the feature and security changes below.

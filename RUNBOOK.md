@@ -129,6 +129,18 @@ before closing that shell. The PAM removal checks that no service still names
 the module before unlinking it. Plugin removal also removes its coupled
 sudoers rule. These operations retain identity and enrollment state.
 
+On Debian and Ubuntu, keep the root shell open through any package changes.
+To keep an inactive host on ordinary sudo through a rollback or reinstall,
+move `/etc/oshioki/install.env`, if present, to a new private root-only backup
+outside `/etc/oshioki` before changing packages. This also suspends automatic
+hook refresh and any pending PAM opt-in. Older packages can otherwise
+reactivate sudo integration from retained enrollment. Check root's `sudo -V`,
+`visudo -c`, the absence of the managed sudoers rule and the PAM entries,
+then test a fresh password login with `sudo -k` and `sudo true` from a second
+terminal as the ordinary user. Restore the file only when ready to resume
+setup. Check for a newly generated file before restoring an old copy.
+Review [package update behavior](docs/update.md#debian-or-ubuntu).
+
 ## Authentication subject upgrade
 
 The server repairs an existing `OSHIOKI` stream and durable consumer when

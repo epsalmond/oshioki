@@ -72,6 +72,7 @@ cat > "$TEST_ROOT/fake-bin/install" <<'SH'
 #!/usr/bin/env bash
 args=(); while [ "$#" -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
 last_arg="${args[${#args[@]}-1]}"
+if [ "${FAIL_STAGE_PLUGIN:-0}" = 1 ] && [[ "$last_arg" == */plugin/oshioki.*.* ]]; then exit 1; fi
 [ -n "${FAIL_INSTALL_TARGET:-}" ] && [ "$(basename "$last_arg")" = "$FAIL_INSTALL_TARGET" ] && exit 1
 exec /usr/bin/install "${args[@]}"
 SH
@@ -653,6 +654,42 @@ for maintenance_user in admin ''; do
 done
 pending="$REFRESH/state/prelaunch-refresh.pending"
 [ ! -e "$pending" ] || fail "successful refresh left recovery pending"
+# An edited or unmarked directive is not evidence of operator intent.
+# Reject it before modifying the hook, grant, config or recovery record.
+cp "$REFRESH/sudo.conf" "$REFRESH/original"
+cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/rule"
+for edit in alternate commented marker extra unmarked duplicate; do
+  case "$edit" in
+    alternate) sed 's|approval_exec .*|approval_exec /old/oshioki.so|' "$REFRESH/original" ;;
+    commented) sed 's/^Plugin/# Plugin/' "$REFRESH/original" ;;
+    marker) sed 's/^# END oshioki$/# END oshioki changed/' "$REFRESH/original" ;;
+    extra) sed '/^Plugin/p' "$REFRESH/original" ;;
+    unmarked) grep '^Plugin' "$REFRESH/original" ;;
+    duplicate) cat "$REFRESH/original"; printf '  Plugin   approval_exec /old/other.so\n' ;;
+  esac > "$REFRESH/sudo.conf"
+  cp "$REFRESH/sudo.conf" "$REFRESH/edited"
+  if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "accepted $edit plugin block on package refresh"
+  fi
+  cmp "$REFRESH/edited" "$REFRESH/sudo.conf" || fail "changed $edit plugin block"
+  cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "changed rule for $edit plugin"
+  [ ! -e "$pending" ] || fail "created recovery record for $edit plugin"
+done
+cp "$REFRESH/original" "$REFRESH/sudo.conf"
+printf 'testuser ALL=(ALL) NOPASSWD: /usr/bin/id\n' > "$REFRESH/sudoers.d/oshioki.edited"
+mv -f "$REFRESH/sudoers.d/oshioki.edited" "$REFRESH/sudoers.d/oshioki"
+if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "accepted an edited sudoers rule on package refresh"
+fi
+grep -Fq '/usr/bin/id' "$REFRESH/sudoers.d/oshioki" || fail "modified edited rule"
+cp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki"
+if FAIL_STAGE_PLUGIN=1 run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "ignored failed staging"
+fi
+cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "staging failure changed permission"
+cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "staging failure removed plugin"
+[ ! -e "$pending" ] || fail "staging failure required manual recovery"
+
 for broken in oshioki "$PLUGIN_NAME"; do
   if FAIL_REFRESH_RENAME="$broken" run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
     fail "refresh succeeded with failed $broken install"
@@ -673,6 +710,26 @@ for broken in oshioki "$PLUGIN_NAME"; do
   run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
   [ ! -e "$pending" ] || fail "activation did not resolve pending refresh"
   grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$REFRESH/sudoers.d/oshioki" || fail "lost restored account"
+done
+# An active policy whose prerequisites disappear needs a decision. A
+# warning that permits a later package retry to forget the grant is unsafe.
+for missing in proof devices include; do
+  case "$missing" in
+    proof) export FAKE_SUDO_PLUGIN_UNLOADED=1 ;;
+    devices) printf '{"version":1,"devices":[]}\n' > "$REFRESH/state/devices.json" ;;
+    include) mv "$REFRESH/sudoers" "$REFRESH/sudoers.off" ;;
+  esac
+  if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "accepted loss of $missing"
+  fi
+  [ -f "$pending" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "lost $missing without safety cleanup"
+  cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "lost plugin on missing $missing"
+  case "$missing" in
+    proof) unset FAKE_SUDO_PLUGIN_UNLOADED ;;
+    devices) cp "$ACTIVE_REGISTRY/state/devices.json" "$REFRESH/state/devices.json" ;;
+    include) mv "$REFRESH/sudoers.off" "$REFRESH/sudoers" ;;
+  esac
+  run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
 done
 run_installer "$REFRESH" --remove-sudoers-dropin
 refresh_hook admin
