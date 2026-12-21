@@ -80,7 +80,11 @@ An active plugin stays configured. During replacement the installer removes
 its managed passwordless rule, then restores it only for the same account
 after checking the plugin and device eligibility. Software-only approvals
 require a password. A host without a managed rule gets none. An edited or
-unrecognized plugin block requires manual review before refresh.
+unrecognized plugin block requires manual review before refresh. The
+installer also refuses to grant or renew a rule for `ALL` or a name that
+looks like a sudoers alias (an uppercase letter followed by uppercase
+letters, digits or underscores). Review the rule before using the
+installer's `--remove-sudoers-dropin` to remove an old managed grant.
 
 The separate `OSHIOKI_CONTEXTUAL_PAM=1` setting still requests migration on
 the first configure with an eligible device. Remove that setting to cancel a
@@ -94,7 +98,7 @@ enrolled devices. Restart any running `oshioki-browser-relay serve` manually.
 
 If configuration stops with `interrupted sudo refresh`, keep the root shell.
 The plugin may still be active with a mismatched hook or no passwordless
-rule. Inspect the package error, root's `sudo -V`, `/etc/sudo.conf`,
+rule. Linux may still offer password fallback. Inspect the package error, root's `sudo -V`, `/etc/sudo.conf`,
 `/etc/sudoers.d/oshioki` and the previous account in
 `/etc/oshioki/prelaunch-refresh.pending`. An empty account means there was no
 managed rule. Never source this file or delete it to unblock a retry.

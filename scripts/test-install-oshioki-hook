@@ -690,6 +690,24 @@ cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "staging failure change
 cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "staging failure removed plugin"
 [ ! -e "$pending" ] || fail "staging failure required manual recovery"
 
+# An unguarded grant must come out even when staging would fail. A
+# subsequent retry still requires explicit review of the lost protection.
+if FAKE_SUDO_FLAVOR=sudo-rs FAIL_STAGE_PLUGIN=1 run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "succeeded with sudo-rs and a stale rule"
+fi
+[ -f "$pending" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "staging fault stranded unsafe rule"
+run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
+for alias_name in ALL OPS_TEAM; do
+  printf '%s ALL=(ALL) NOSETENV: NOPASSWD: ALL\n' "$alias_name" > "$REFRESH/alias"
+  mv -f "$REFRESH/alias" "$REFRESH/sudoers.d/oshioki"
+  if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+    fail "renewed a rule for $alias_name"
+  fi
+  grep -Fq 'ambiguous sudoers account' "$REFRESH/log" || fail "did not flag ambiguous account"
+  run_installer "$REFRESH" --remove-sudoers-dropin
+  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "could not remove old rule for $alias_name"
+done
+run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
 for broken in oshioki "$PLUGIN_NAME"; do
   if FAIL_REFRESH_RENAME="$broken" run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
     fail "refresh succeeded with failed $broken install"
@@ -746,6 +764,10 @@ refresh_hook admin
 cmp "$REFRESH/disabled" "$REFRESH/sudo.conf" || fail "reactivated after disable"
 [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "recreated the disabled rule"
 cmp "$ACTIVE_REGISTRY/state/devices.json" "$REFRESH/state/devices.json" || fail "changed enrollment"
+refresh_rc=0
+FAKE_SUDO_FLAVOR=sudo-rs run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1 || refresh_rc=$?
+[ "$refresh_rc" = 3 ] && [ ! -e "$pending" ] || fail "sudo-rs lost the nonfatal refusal before deferred PAM"
+grep -Fq 'sudo-rs' "$REFRESH/log" || fail "no warning for unsupported sudo"
 
 # A software native identity may still use the approval plugin, but its
 # readable key cannot authorize passwordless sudo. The installer must leave

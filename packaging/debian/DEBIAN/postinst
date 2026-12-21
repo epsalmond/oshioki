@@ -86,12 +86,9 @@ case "$1" in
       # on the contextual PAM lane it refreshes those artifacts without
       # re-enabling the approval plugin or the blanket sudoers rule.
       #
-      # Exit 3 means the installer refused the passwordless sudoers rule
-      # because this host's sudo does not load the approval plugin (sudo-rs,
-      # or a classic sudo whose `sudo -V` does not list it), removed any
-      # existing rule, and left sudo on its password path. That is a safe,
-      # complete state, so it is a warning rather than a failed configure,
-      # and the contextual PAM step below still runs.
+      # Exit 3 warns an inactive host about unsupported sudo. It has
+      # no managed rule and can still attempt its separate PAM opt-in.
+      # Lost proof on a previously active host requires recovery instead.
       prelaunch_status=0
       # A missing prior version also occurs after a failed first configure.
       # Only a direct installer invocation can request plugin activation.

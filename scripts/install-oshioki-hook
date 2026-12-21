@@ -166,6 +166,16 @@ valid_sudoers_user() {
   esac
   return 0
 }
+# A bare ALL or alias token is not an unambiguous login name in sudoers.
+# Keep recognizing the exact historical file for removal, but never grant
+# or renew it for a token that could designate multiple accounts.
+require_sudoers_account() {
+  local LC_ALL=C
+  valid_sudoers_user "$1" || die "invalid sudoers user: $1"
+  if [[ "$1" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+    die "ambiguous sudoers account: $1; review $SUDOERS_FILE and use --remove-sudoers-dropin for an old managed grant"
+  fi
+}
 contextual_pam_noninteractive_note() {
   echo "install-oshioki-hook: note: sudo -n stops before PAM by default. On classic sudo 1.9.10+, configure the account that runs agents with the scoped setting 'Defaults:<agent-user> noninteractive_auth' in a dotless /etc/sudoers.d file, then run 'sudo visudo -c'. Password fallback remains unavailable under -n." >&2
 }
@@ -343,7 +353,7 @@ install_sudoers_dropin() {
     echo "install-oshioki-hook: warning: no laptop user (set OSHIOKI_SUDO_USER); sudo keeps asking for passwords" >&2
     return 0
   fi
-  valid_sudoers_user "$user" || die "invalid sudoers user: $user"
+  require_sudoers_account "$user"
   if ! sudoers_included; then
     echo "install-oshioki-hook: warning: $MAIN_SUDOERS includes no sudoers.d directory; sudo keeps asking for passwords" >&2
     return 0
@@ -360,7 +370,7 @@ plan_sudoers_dropin() {
     return 0
   fi
   if [ -z "$user" ]; then echo "DRY: skip $SUDOERS_FILE (no laptop user named)"; return 0; fi
-  valid_sudoers_user "$user" || die "invalid sudoers user: $user"
+  require_sudoers_account "$user"
   if ! sudoers_included; then echo "DRY: skip $SUDOERS_FILE ($MAIN_SUDOERS includes no sudoers.d directory)"; return 0; fi
   echo "DRY: require root's sudo -V to list the Oshioki approval plugin, else remove $SUDOERS_FILE"
   printf 'DRY: write %s for passwordless sudo by %s\n' "$SUDOERS_FILE" "$user"
@@ -2252,6 +2262,17 @@ refresh_pending() { [ -e "$pending" ] || [ -L "$pending" ]; }
 sync_policy() {
   if [ "$(uname -s)" = Linux ]; then sync -f "$@"; else sync; fi
 }
+begin_refresh() {
+  local tmp
+  prepare_state_directory
+  tmp="$(mktemp "$pending.XXXXXX")"
+  printf 'plugin=active\nmanaged_user=%s\n' "$prelaunch_user" > "$tmp"
+  chmod 0600 "$tmp"
+  mv "$tmp" "$pending"
+  sync_policy "$STATE_DIR"
+  remove_sudoers_dropin
+  [ -z "$prelaunch_user" ] || sync_policy "$SUDOERS_D"
+}
 finish_refresh() {
   [ "$DRY_RUN" -eq 0 ] && refresh_pending || return 0
   validate_state_directory
@@ -2365,8 +2386,8 @@ done
 # Package maintenance refreshes an installed pair. Unlike an explicit
 # mode change, it never rewrites sudo.conf. Stage on the destination
 # filesystems, withdraw the blanket grant before either rename and leave
-# approval configured even if the second rename fails. A private protocol
-# mismatch must fail closed. Only the verified previous account can return.
+# approval configured even if the second rename fails. Linux can still
+# offer password fallback, but a mismatched pair gets no managed grant.
 refresh_active=0
 prelaunch_user="$(sudoers_user)"
 if [ "$REFRESH_ONLY" -eq 1 ]; then
@@ -2379,6 +2400,16 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
       prelaunch_user="$(owned_sudoers_dropin_user)" ||
         die "refusing to modify unverified sudoers drop-in: $SUDOERS_FILE"
     fi
+    if [ -n "$prelaunch_user" ]; then
+      # Never leave an unguarded grant behind just because staging fails.
+      # This check protects the old pair. Re-prove the replacement below.
+      if [ "$DRY_RUN" -eq 0 ] && ! nopasswd_proven; then
+        begin_refresh
+        no_plugin_proof_refusal
+        die "cannot verify the existing passwordless rule; resolve $pending"
+      fi
+      require_sudoers_account "$prelaunch_user"
+    fi
     pam_lane_active && die "both PAM and the approval plugin are configured; inspect sudo policy before refreshing"
   else
     # An orphaned, verified grant cannot be allowed to survive.
@@ -2387,18 +2418,11 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
 fi
 
 if [ "$refresh_active" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
-  prepare_state_directory
   hook_staged="$(mktemp "$SBIN_DIR/oshioki.XXXXXX")"
   plugin_staged="$(mktemp "$PLUGIN_DEST.XXXXXX")"
   install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$hook_staged"
   install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$plugin_staged"
-  tmp="$(mktemp "$pending.XXXXXX")"
-  printf 'plugin=active\nmanaged_user=%s\n' "$prelaunch_user" > "$tmp"
-  chmod 0600 "$tmp"
-  mv "$tmp" "$pending"
-  sync_policy "$STATE_DIR"
-  remove_sudoers_dropin
-  [ -z "$prelaunch_user" ] || sync_policy "$SUDOERS_D"
+  begin_refresh
   sudo_plugin_loaded || die "cannot confirm the existing approval plugin; verify sudo policy and resolve $pending"
   registry_has_active_devices || die "no active approval devices; restore enrollment or explicitly run --disable-prelaunch"
   mv -f "$hook_staged" "$SBIN_DIR/oshioki"
@@ -2431,6 +2455,10 @@ fi
 
 if [ "$REFRESH_ONLY" -eq 1 ]; then
   if [ "$refresh_active" -eq 0 ]; then
+    if ! pam_lane_active && sudo_is_sudo_rs; then
+      sudo_rs_refusal
+      exit "$EXIT_PLUGIN_REFUSED"
+    fi
     validate_sudo || die "sudo -V failed after refreshing the disabled hook"
     echo "install-oshioki-hook: keeping the approval plugin disabled; run --prelaunch without --refresh-only to activate it" >&2
     exit 0
