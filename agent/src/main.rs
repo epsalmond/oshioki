@@ -2258,6 +2258,8 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::sync::mpsc;
 
+    mod biometric_fixture_socket;
+
     /// One test decision, distinct per request id so a relayed answer can be
     /// told apart from a freshly minted one.
     fn test_decision(request_id: &str) -> oshioki_protocol::DecisionV1 {
