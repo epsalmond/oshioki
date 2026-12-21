@@ -27,8 +27,10 @@ sudo -k
 sudo true
 ```
 
-A setup run may finish using an existing sudo timestamp; that alone is not a
-new authentication. The cold check above exercises it.
+On Linux, enter your sudo password and review the request in the agent
+terminal. Answer `y` to approve. The plugin can ask for a separate approval
+for `sudo true` during setup even when sudo remembers your password. The
+cold check above exercises a new authentication.
 
 To label requests from a shell:
 

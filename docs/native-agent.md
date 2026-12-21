@@ -5,6 +5,10 @@ For a complete setup, start with [local sudo](local-sudo.md) or
 
 ## Commands
 
+For a [source build](install.md#from-source), run these commands from the
+checkout root using `target/release/oshioki-agent` in place of `oshioki-agent`.
+For example, run `target/release/oshioki-agent init`.
+
 | Command | Purpose |
 | --- | --- |
 | `oshioki-agent init` | Create an identity if none exists. |
@@ -60,14 +64,15 @@ needs NATS. Later server pairing preserves this fingerprint.
 Mac hardware approvals need a graphical login session but no terminal.
 Use [Mac autostart](mac-approvals.md#start-at-login) for persistent operation.
 
-A software agent needs a terminal for every decision. Linux setup writes
-`~/.config/oshioki/agent.env` and prints:
+A software agent needs a terminal for every decision. Linux laptop setup
+prints a command with absolute paths. With the default state directory,
+you can also start the agent from the checkout root.
 
 ```sh
 set -a
 . ~/.config/oshioki/agent.env
 set +a
-oshioki-agent run
+target/release/oshioki-agent run
 ```
 
 Keep that terminal open. No Linux user service is installed because it would

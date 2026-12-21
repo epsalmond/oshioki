@@ -95,13 +95,15 @@ Do not delete `agent.json` as an upgrade step.
 | `sudo oshioki enroll --resume <id>` | Resume pending enrollment. |
 | `sudo oshioki pin <fingerprint>` | Fetch a public device record from the server and pin it. |
 | `sudo oshioki pin-record <path>` | Pin an offline public record. |
-| `sudo oshioki revoke <fingerprint>` | Revoke on the server, then update the local registry. |
+| `sudo oshioki revoke <fingerprint>` | Disable locally, then request server revocation. |
 | `sudo oshioki watch` | Open browser pages for incoming requests. |
 
-Revocation needs a reachable server and hook-role NATS credentials, even on a
-socket-only host. Configure those in the private root-owned hook configuration
-for the operation. If there is no server, there is no serverless revoke command;
-disable sudo integration while resolving a lost or compromised pinned device.
+To complete [revocation](docs/configuration.md#device-revocation), configure
+hook-role NATS credentials and a reachable server. On a socket-only host
+the command can exit with an error after disabling the device locally.
+Check `sudo oshioki status` for `active=false`. The fingerprint cannot be
+pinned again while revocation is pending. Retry the same command when the
+server is reachable.
 
 ## Restore ordinary sudo
 
