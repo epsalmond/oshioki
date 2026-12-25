@@ -151,3 +151,10 @@ short-lived SSH connections. Codes and tokens never enter NATS.
 The [ceremony guide](browser-ceremony-relay.md) documents configuration and the
 current Google-only scope. [Contributing](../CONTRIBUTING.md) describes automated
 and supervised verification.
+
+## Sandboxed host commands
+
+The optional Linux [host command broker](sandbox-run.md) authenticates one
+sandbox over a Unix socket. It presents the complete request through the
+existing browser approval route and verifies the resulting signature locally
+before running a sealed program as a configured, unprivileged account.

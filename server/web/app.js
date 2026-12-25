@@ -583,8 +583,16 @@ async function approval() {
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
   text("host", request.host); text("user", `${request.user} / ${request.uid}`); text("runas", runAsLabel(request.runas_uid));
   if (request.session) { text("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
+  const hostRun = request.command.startsWith("Host run ");
+  if (hostRun) {
+    document.title = "Sandbox host command approval";
+    text("approval-heading", document.title);
+    text("process-chain-label", "Execution details");
+  }
   text("command", request.command);
-  text("argv", request.argv.map(quoteArgument).join("\n")); text("cwd", request.cwd); text("process-chain", request.pid_chain.join("\n"));
+  text("argv", request.argv.map(hostRun ? quoteReviewString : quoteArgument).join("\n"));
+  text("cwd", hostRun ? quoteReviewString(request.cwd) : request.cwd);
+  text("process-chain", request.pid_chain.join("\n"));
   text("env", formatEnvironment(request.env ?? []));
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
