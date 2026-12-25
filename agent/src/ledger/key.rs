@@ -23,9 +23,17 @@ pub enum UnlockError {
     NotInteractive,
     /// Touch ID refused or is unavailable for now. Trying again may work.
     Denied,
-    /// The history key no longer works, as after a change of fingerprints.
-    /// Existing receipts cannot be read. Offer [`super::Ledger::reset`].
+    /// The history key is known to be gone or changed, so existing receipts
+    /// cannot be read. Offer [`super::Ledger::reset`]. No other error is a
+    /// reason to.
     Unusable,
+    /// The key failed in a way this version does not know, so it may still
+    /// work. Show the code, offer another try, and never a reset.
+    Unknown {
+        /// The framework's error domain, or a word where there is none.
+        domain: &'static str,
+        code: isize,
+    },
     /// The Ledger's own files or directory failed.
     Fault(Fault),
 }
@@ -154,6 +162,21 @@ impl Default for EnclaveBackend {
 }
 
 #[cfg(target_os = "macos")]
+impl From<oshioki_enclave::HistoryKeyError> for UnlockError {
+    fn from(error: oshioki_enclave::HistoryKeyError) -> Self {
+        use oshioki_enclave::HistoryKeyError;
+
+        match error {
+            HistoryKeyError::Cancelled => Self::Cancelled,
+            HistoryKeyError::NotInteractive => Self::NotInteractive,
+            HistoryKeyError::Denied(_) => Self::Denied,
+            HistoryKeyError::Unusable => Self::Unusable,
+            HistoryKeyError::Unknown { domain, code } => Self::Unknown { domain, code },
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl HistoryKeyBackend for EnclaveBackend {
     fn protect(&self, secret: &[u8; 32]) -> Result<ProtectedSecret, Fault> {
         let key = oshioki_enclave::HistoryKey::create().map_err(|_| Fault::KeyCreate)?;
@@ -171,13 +194,10 @@ impl HistoryKeyBackend for EnclaveBackend {
         reason: &str,
         canceller: &UnlockCanceller,
     ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
-        use oshioki_enclave::HistoryKeyError;
-
         let key = oshioki_enclave::HistoryKey::reattach(
             protected.blob.clone(),
             protected.public_key.clone(),
-        )
-        .map_err(|_| UnlockError::Unusable)?;
+        )?;
         let sheet = oshioki_enclave::HistoryCanceller::default();
         canceller.on_cancel({
             let sheet = sheet.clone();
@@ -185,12 +205,7 @@ impl HistoryKeyBackend for EnclaveBackend {
         });
         key.decrypt(&protected.wrapped, reason, self.interaction, &sheet)
             .map(Zeroizing::new)
-            .map_err(|error| match error {
-                HistoryKeyError::Cancelled => UnlockError::Cancelled,
-                HistoryKeyError::NotInteractive => UnlockError::NotInteractive,
-                HistoryKeyError::Denied(_) => UnlockError::Denied,
-                HistoryKeyError::Unusable(_) => UnlockError::Unusable,
-            })
+            .map_err(UnlockError::from)
     }
 }
 

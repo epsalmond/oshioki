@@ -335,6 +335,22 @@ pub(crate) fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
     Ok(sec1.to_vec())
 }
 
+/// Why the framework would not take a blob, for callers that sort the codes.
+#[derive(Debug)]
+pub(crate) struct BlobRefused {
+    message: String,
+    pub(crate) domain: String,
+    pub(crate) code: isize,
+}
+
+impl std::fmt::Display for BlobRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BlobRefused {}
+
 /// Rebuilds a usable `SecKey` from a stored blob, with an `LAContext` carrying
 /// the reason the sheet will show. The context is returned so the caller can
 /// invalidate it at a deadline.
@@ -391,7 +407,12 @@ pub(crate) fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retain
     if key.is_null() {
         // SAFETY: a NULL return means the framework wrote an error we own.
         let error = unsafe { CFError::wrap_under_create_rule(error) };
-        bail!("SecKeyCreateWithData failed: {error}");
+        return Err(BlobRefused {
+            message: format!("SecKeyCreateWithData failed: {error}"),
+            domain: error.domain().to_string(),
+            code: error.code(),
+        }
+        .into());
     }
     // SAFETY: SecKeyCreateWithData follows the create rule.
     Ok((unsafe { SecKey::wrap_under_create_rule(key) }, context))
