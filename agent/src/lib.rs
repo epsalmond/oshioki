@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approval_view;
+pub mod ledger_view;
 pub mod secret_store;
 pub mod touchid;
 
