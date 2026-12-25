@@ -22,10 +22,13 @@ use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
 use clap::{CommandFactory as _, Parser, Subcommand};
 use futures::StreamExt as _;
+use oshioki_agent::approval_view::{
+    invocation_label, invoking_user_label, quote_argv, runas_label,
+};
 use oshioki_agent::{Identity, OpenedRequest, SignerKind, parse_enrollment_url, remaining_until};
 use oshioki_protocol::{
     ALLOW_PLAINTEXT_NATS_ENV, AUTH_ENVELOPE_TYPE, ActivationV1, AliveV1, AuthDecisionV1,
-    AuthEnvelopeV1, AuthInvocationV1, AuthRequestV1, DecisionV1, DeviceKindV1, OpenedAuthRequestV1,
+    AuthEnvelopeV1, AuthRequestV1, DecisionV1, DeviceKindV1, OpenedAuthRequestV1,
     RequestEnvelopeV1, allow_plaintext_nats, check_nats_url, escape_for_terminal, nats_url_is_tls,
 };
 use sha2::{Digest as _, Sha256};
@@ -383,8 +386,7 @@ fn requested_signer_kind(flag: Option<SignerArg>) -> Option<SignerKind> {
     flag.map(|flag| signer_kind(Some(flag)))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if terminal_logo::is_top_level_help(&arguments) {
         terminal_logo::maybe_print_for_arguments(&arguments);
@@ -401,6 +403,17 @@ async fn main() -> Result<()> {
         .with_writer(io::stderr)
         .init();
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if matches!(cli.verb, Verb::Run { .. })
+        && std::env::var_os("OSHIOKI_APPROVAL_UI").as_deref() != Some("sheet".as_ref())
+    {
+        return oshioki_enclave::run_app(move || run_cli(cli));
+    }
+    run_cli(cli)
+}
+
+#[tokio::main]
+async fn run_cli(cli: Cli) -> Result<()> {
     let identity_path = state_dir(cli.state)?.join("agent.json");
     match cli.verb {
         Verb::Pair {
@@ -1123,51 +1136,6 @@ fn authentication_summary(request: &AuthRequestV1) -> String {
     )
 }
 
-/// Names the account that invoked sudo. The numeric UID is always shown: the
-/// name is a host-side lookup that can fail, and the number is what PAM
-/// actually captured.
-fn invoking_user_label(request: &AuthRequestV1) -> String {
-    match &request.trusted.invoking_user {
-        Some(name) => format!("{name}, uid {}", request.trusted.invoking_uid),
-        None => format!("uid {}", request.trusted.invoking_uid),
-    }
-}
-
-/// Renders the submitted invocation with its status intact. "unavailable" and
-/// "truncated:" are part of the text an operator reads, because a partial
-/// command line presented as a whole one would be a claim this lane cannot
-/// make.
-fn invocation_label(invocation: &AuthInvocationV1) -> String {
-    match invocation {
-        AuthInvocationV1::Available { command, argv, .. } => {
-            let rendered = quote_argv(argv);
-            if rendered.is_empty() {
-                command.clone()
-            } else {
-                rendered
-            }
-        }
-        AuthInvocationV1::Truncated {
-            command,
-            argv,
-            omitted_args,
-            ..
-        } => {
-            let rendered = quote_argv(argv);
-            let shown = if rendered.is_empty() {
-                command.clone().unwrap_or_else(|| "(none)".to_owned())
-            } else {
-                rendered
-            };
-            match omitted_args {
-                Some(count) => format!("truncated: {shown} (+{count} more arguments)"),
-                None => format!("truncated: {shown}"),
-            }
-        }
-        AuthInvocationV1::Unavailable => "unavailable".to_owned(),
-    }
-}
-
 /// What a signer backend that asks the operator puts on screen. The same
 /// character budget as the command lane's reason applies, and the same rule:
 /// nothing shown here can change what is verified, which is the exact bytes.
@@ -1672,50 +1640,6 @@ async fn read_frame(reader: &mut tokio::net::unix::OwnedReadHalf) -> Result<Opti
     Ok(Some(payload))
 }
 
-/// Renders argv so the boundaries between arguments are visible.
-///
-/// Joined with plain spaces, `["/tmp/a b"]` and `["/tmp/a", "b"]` render
-/// identically, and the operator approves the wrong one of the two. Every
-/// argument that is not plainly printable, including the empty one, is
-/// wrapped in shell single quotes instead.
-fn quote_argv(argv: &[String]) -> String {
-    argv.iter()
-        .map(|argument| quote_argument(argument))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Single-quotes one argument unless every byte of it is unambiguous.
-///
-/// The escape is the shell's own: a single quote ends the quoted run, adds a
-/// backslash-escaped quote, and opens the next run.
-fn quote_argument(argument: &str) -> String {
-    let plain = !argument.is_empty()
-        && argument
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "@%+=:,./-_".contains(character));
-    if plain {
-        argument.to_owned()
-    } else {
-        format!("'{}'", argument.replace('\'', r"'\''"))
-    }
-}
-
-/// Names the account the command would run as.
-///
-/// The target is what the approval actually grants, so the prompt always
-/// shows it, including sudo's default of root. The name is derived from the
-/// number rather than resolved on this device: the account lives on the
-/// requesting host, whose passwd file this device cannot read, and only uid 0
-/// means the same thing everywhere.
-fn runas_label(runas_uid: u32) -> String {
-    if runas_uid == 0 {
-        "root (uid 0)".to_owned()
-    } else {
-        format!("uid {runas_uid}")
-    }
-}
-
 /// Where a verdict comes from: the Touch ID sheet on a Mac holding an enclave
 /// key, the terminal otherwise, or a fixed answer when the `unattended`
 /// feature's `--auto` flag was given.
@@ -1726,14 +1650,8 @@ enum Decider {
     TouchId(oshioki_agent::touchid::TouchIdPrompt),
 }
 
-/// What the operator is being asked to allow, shown on the Touch ID sheet
-/// itself: the companion review dialog this text once deferred to is gone
-/// (#70), so the sheet is the only thing an operator reads before approving.
-/// A hash and a request ID told them nothing; host, user, and the command
-/// are what a person actually recognizes at a glance. Everything here still
-/// comes from the signed request, so a truncated or even fully dropped
-/// suffix cannot change what gets executed — the full bytes are verified
-/// independently of this display string.
+/// Summary for the fallback Touch ID sheet. The full request bytes are
+/// verified independently of this display string.
 ///
 /// Format: `<session>: <user>@<host> sudo <argv...>`, with the `<session>: `
 /// prefix dropped when no session name resolves, and `sudo` omitted when
@@ -2111,15 +2029,15 @@ fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-/// The Touch ID sheet, and the two macOS facts the prompt needs: whether the
-/// screen is locked, and how to tear a sheet down at a deadline.
+/// The native Mac approval lanes and their lock and cancellation adapters.
 #[cfg(target_os = "macos")]
 mod mac {
     use std::sync::Arc;
 
     use anyhow::Result;
     use oshioki_agent::{
-        Identity, OpenedRequest,
+        Identity, MacApproval, OpenedRequest,
+        approval_view::ApprovalView,
         touchid::{AttemptError, Outcome, PromptCancel, ScreenLock, TouchIdPrompt},
     };
     use oshioki_enclave::SignError;
@@ -2133,7 +2051,7 @@ mod mac {
 
     impl ScreenLock for Screen {
         fn is_locked(&self) -> bool {
-            oshioki_enclave::screen_is_locked()
+            oshioki_enclave::approval_screen_is_locked()
         }
     }
 
@@ -2149,11 +2067,8 @@ mod mac {
         }
     }
 
-    /// Asks for one request with a Touch ID sheet.
-    ///
-    /// Returns the decision to publish, or `None` when there is nothing to
-    /// publish: the deadline passed with no answer, or the enclave refused and
-    /// the operator has been told to re-pair.
+    /// Asks for one command approval. Only a completed signature produces
+    /// a decision to publish.
     pub async fn decide(
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
@@ -2161,12 +2076,21 @@ mod mac {
     ) -> Result<Option<DecisionV1>> {
         let request = &opened.request;
         let reason = approval_reason_for_raw(request);
+        let expires_at = request.expires_at;
         let sign = {
-            let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
-            move || identity.approve(&opened, &reason).map_err(classify)
+            let (identity, opened) = (Arc::clone(identity), opened.clone());
+            move |attempt| {
+                let prompt = MacApproval {
+                    view: ApprovalView::command(&opened.request),
+                    sheet_reason: &reason,
+                    expires_at,
+                    attempt,
+                };
+                identity.approve_mac(&opened, prompt).map_err(classify)
+            }
         };
         match prompt
-            .ask(&request.request_id, request.expires_at, sign)
+            .ask_numbered(&request.request_id, expires_at, sign)
             .await
         {
             Ok(Outcome::Approved(decision)) => Ok(Some(decision)),
@@ -2183,24 +2107,19 @@ mod mac {
                 Ok(None)
             }
             Err(error) => {
-                // Not a verdict: the key is unusable, not refused. Biometry
-                // re-enrollment invalidates it permanently, and a new key means
-                // a new fingerprint for the host to pin.
+                // Presentation or signing failed. There is no operator verdict.
                 error!(
                     request_id = %escape_for_terminal(&request.request_id),
                     error = %escape_for_terminal(&format!("{error:#}")),
-                    "the Secure Enclave would not sign; re-pair with `oshioki-agent pair`"
+                    "native approval failed"
                 );
                 Ok(None)
             }
         }
     }
 
-    /// Asks for one contextual sudo authentication with a Touch ID sheet.
-    ///
-    /// The same sheet, the same serialization, and the same deadline rules as
-    /// a command approval — with no negative outcome to report. A dismissed
-    /// sheet publishes nothing, and the host's PAM stack asks for a password.
+    /// Asks for contextual sudo authentication. A dismissal publishes
+    /// nothing and the host's PAM stack can ask for a password.
     pub async fn authenticate(
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
@@ -2208,12 +2127,21 @@ mod mac {
     ) -> Result<Option<AuthDecisionV1>> {
         let request = &opened.request;
         let reason = authentication_reason(request);
+        let expires_at = request.expires_at;
         let sign = {
-            let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
-            move || identity.authenticate(&opened, &reason).map_err(classify)
+            let (identity, opened) = (Arc::clone(identity), opened.clone());
+            move |attempt| {
+                let prompt = MacApproval {
+                    view: ApprovalView::authentication(&opened.request),
+                    sheet_reason: &reason,
+                    expires_at,
+                    attempt,
+                };
+                identity.authenticate_mac(&opened, prompt).map_err(classify)
+            }
         };
         match prompt
-            .ask(&request.request_id, request.expires_at, sign)
+            .ask_numbered(&request.request_id, expires_at, sign)
             .await
         {
             Ok(Outcome::Approved(decision)) => Ok(Some(decision)),
@@ -2230,19 +2158,19 @@ mod mac {
                 error!(
                     request_id = %escape_for_terminal(&request.request_id),
                     error = %escape_for_terminal(&format!("{error:#}")),
-                    "the Secure Enclave would not sign; re-pair with `oshioki-agent pair`"
+                    "native approval failed"
                 );
                 Ok(None)
             }
         }
     }
 
-    /// A dismissed sheet is an answer; anything else is a broken key.
+    /// Distinguish dismissal and expiry from a presentation or signing error.
     fn classify(error: anyhow::Error) -> AttemptError {
-        if matches!(error.downcast_ref::<SignError>(), Some(SignError::Canceled)) {
-            AttemptError::Canceled
-        } else {
-            AttemptError::Failed(error)
+        match error.downcast_ref::<SignError>() {
+            Some(SignError::Canceled) => AttemptError::Canceled,
+            Some(SignError::Expired) => AttemptError::Expired,
+            _ => AttemptError::Failed(error),
         }
     }
 }
@@ -2623,6 +2551,57 @@ mod tests {
         );
         assert_eq!(admission.request_ids.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_window_keeps_the_full_execution_payload_visible() {
+        use oshioki_agent::approval_view::ApprovalView;
+
+        let mut request = request_for_reason();
+        request.command = "/usr/bin/printf".into();
+        request.argv = vec!["printf".into(), "a b".into(), "x".repeat(4096)];
+        request.cwd = r"C:\Windows".into();
+        request.session = Some("caller label".into());
+        request.env = vec![
+            EnvEntryV1 {
+                name: "PATH".into(),
+                value: "one".into(),
+            },
+            EnvEntryV1 {
+                name: "PATH".into(),
+                value: "two".into(),
+            },
+        ];
+        let view = ApprovalView::command(&request);
+        assert!(view.title.ends_with("as root (uid 0)"));
+        assert!(
+            view.command
+                .starts_with("Executable  /usr/bin/printf\nArguments  printf 'a b' ")
+        );
+        assert!(view.command.ends_with(&request.argv[2]));
+        assert!(view.details.contains(r"Working folder  C:\Windows"));
+        assert!(view.details.contains("Label from caller  caller label"));
+        assert_eq!(view.environment_label, "Environment (2)");
+        assert_eq!(view.environment, "PATH=one\nPATH=two");
+    }
+
+    #[test]
+    fn approval_window_identifies_sudo_context_and_its_status() {
+        use oshioki_agent::approval_view::ApprovalView;
+
+        let mut request = auth_request_for_tests();
+        let view = ApprovalView::authentication(&request);
+        assert_eq!(
+            view.title,
+            "Authenticate a sudo session on host.example for root"
+        );
+        assert_eq!(view.command_label, "Command from host (context only)");
+        assert_eq!(view.command, "truncated: apt upgrade (+2 more arguments)");
+        request.submitted.invocation = oshioki_protocol::AuthInvocationV1::Unavailable;
+        assert_eq!(
+            ApprovalView::authentication(&request).command,
+            "unavailable"
+        );
     }
 
     fn auth_request_for_tests() -> oshioki_protocol::AuthRequestV1 {

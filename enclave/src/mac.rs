@@ -20,6 +20,9 @@
 #![allow(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::window::{Review, ReviewSession, ReviewText, show_review};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use core_foundation::base::{CFType, TCFType as _};
@@ -67,6 +70,8 @@ pub enum SignError {
     /// same error either way, so the caller decides which of the two it was
     /// from its own deadline and lock state.
     Canceled,
+    /// The native request expired before a signature could be returned.
+    Expired,
     /// Anything else: a re-enrolled fingerprint invalidates the key, and a
     /// reconstruction that does not match the known public key is refused.
     Failed(anyhow::Error),
@@ -75,13 +80,24 @@ pub enum SignError {
 impl std::fmt::Display for SignError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Canceled => write!(formatter, "the Touch ID sheet was dismissed"),
+            Self::Canceled => write!(formatter, "the Touch ID prompt was dismissed"),
+            Self::Expired => write!(formatter, "the Touch ID prompt expired"),
             Self::Failed(error) => write!(formatter, "{error}"),
         }
     }
 }
 
 impl std::error::Error for SignError {}
+
+/// The result of trying the embedded path. Only presentation failures allow
+/// callers to retry with the system sheet and a fresh context.
+#[derive(Debug)]
+pub enum ApprovalSignError {
+    Denied,
+    Expired,
+    Unavailable(anyhow::Error),
+    Failed(anyhow::Error),
+}
 
 /// A P-256 key living in this Mac's Secure Enclave, behind Touch ID.
 ///
@@ -158,25 +174,125 @@ impl EnclaveSigner {
     /// this." This blocks for the whole interaction, so callers run it off the
     /// async runtime.
     pub fn sign_der(&self, message: &[u8], reason: &str) -> Result<Vec<u8>, SignError> {
-        let (key, context) = key_from_blob(&self.blob, reason).map_err(SignError::Failed)?;
-        // A reconstruction that ignored the blob would be a fresh, ungated key
-        // whose signatures verify against nothing the host pinned. Refuse.
-        let public_key_sec1 = public_key_sec1(&key).map_err(SignError::Failed)?;
-        if public_key_sec1 != self.public_key_sec1 {
-            return Err(SignError::Failed(anyhow!(
-                "the reconstructed enclave key is not the paired one"
-            )));
+        self.sign_sheet(message, reason, None)
+    }
+
+    fn sign_sheet(
+        &self,
+        message: &[u8],
+        reason: &str,
+        attempt: Option<u64>,
+    ) -> Result<Vec<u8>, SignError> {
+        let context = fresh_context(reason);
+        let _guard = Invalidate(&context);
+        let key = self.checked_key(&context).map_err(SignError::Failed)?;
+        if let Some(attempt) = attempt {
+            if !self.canceller.arm_attempt(attempt, context.clone()) {
+                return Err(SignError::Expired);
+            }
+        } else {
+            self.canceller.arm(context.clone());
         }
-        self.canceller.arm(context);
         let signed = key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message);
-        self.canceller.disarm();
+        if let Some(attempt) = attempt {
+            self.canceller.disarm_attempt(attempt);
+        } else {
+            self.canceller.disarm();
+        }
         signed.map_err(|error| {
-            if is_cancellation(&error) {
+            if error.code() == ERR_SEC_USER_CANCELED
+                || (attempt.is_none() && is_cancellation(&error))
+            {
                 SignError::Canceled
             } else {
                 SignError::Failed(anyhow!("SecKeyCreateSignature failed: {error}"))
             }
         })
+    }
+
+    /// Signs once with the context that authorized this request's embedded
+    /// view. The bytes stay in the same call across interruptions and lock retries.
+    pub fn sign_review(
+        &self,
+        message: &[u8],
+        text: &ReviewText,
+        expires_at: i64,
+        attempt: u64,
+    ) -> Result<Vec<u8>, ApprovalSignError> {
+        let expiry = UNIX_EPOCH + Duration::from_secs(u64::try_from(expires_at).unwrap_or(0));
+        let current = || self.canceller.is_current(attempt) && SystemTime::now() < expiry;
+        let session = ReviewSession::new();
+        loop {
+            while current() && approval_screen_is_locked() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !current() {
+                return Err(ApprovalSignError::Expired);
+            }
+            let context = fresh_context("authorize this Oshioki request");
+            let key = self
+                .checked_key(&context)
+                .map_err(ApprovalSignError::Failed)?;
+            let _guard = Invalidate(&context);
+            match show_review(
+                &session,
+                text,
+                &context,
+                &key,
+                expires_at,
+                &self.canceller,
+                attempt,
+            ) {
+                Review::Locked | Review::Interrupted => continue,
+                Review::Denied => return Err(ApprovalSignError::Denied),
+                Review::Expired => return Err(ApprovalSignError::Expired),
+                Review::Unavailable(error) => return Err(ApprovalSignError::Unavailable(error)),
+                Review::Failed(error) => return Err(ApprovalSignError::Failed(error)),
+                Review::Authenticated => {}
+            }
+            if !current() {
+                return Err(ApprovalSignError::Expired);
+            }
+            if approval_screen_is_locked() {
+                continue;
+            }
+            // SAFETY: evaluation has completed. This is the retained context
+            // paired with the view. Disabling interaction prevents Security
+            // from showing another prompt if it cannot reuse the authorization.
+            unsafe { context.setInteractionNotAllowed(true) };
+            if !self.canceller.arm_attempt(attempt, context.clone()) {
+                return Err(ApprovalSignError::Expired);
+            }
+            let result = self.checked_key(&context).and_then(|key| {
+                key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message)
+                    .map_err(|error| {
+                        anyhow!("enclave signing with interaction disabled failed: {error}")
+                    })
+            });
+            self.canceller.disarm_attempt(attempt);
+            if !current() {
+                return Err(ApprovalSignError::Expired);
+            }
+            return result.map_err(ApprovalSignError::Failed);
+        }
+    }
+
+    /// The fallback sheet is bound to the same numbered attempt and deadline.
+    pub fn sign_sheet_for_attempt(
+        &self,
+        message: &[u8],
+        reason: &str,
+        attempt: u64,
+    ) -> Result<Vec<u8>, SignError> {
+        self.sign_sheet(message, reason, Some(attempt))
+    }
+
+    fn checked_key(&self, context: &LAContext) -> Result<SecKey> {
+        let key = key_with_context(&self.blob, context)?;
+        if public_key_sec1(&key)? != self.public_key_sec1 {
+            bail!("the reconstructed enclave key is not the paired one");
+        }
+        Ok(key)
     }
 
     /// Whether the enclave refuses to hand out the private key, which it always
@@ -244,6 +360,27 @@ impl PromptCanceller {
         }
     }
 
+    pub(crate) fn is_current(&self, attempt: u64) -> bool {
+        let state = self.lock();
+        state.attempt == attempt && !state.cancelled
+    }
+
+    fn arm_attempt(&self, attempt: u64, context: Retained<LAContext>) -> bool {
+        let mut state = self.lock();
+        if state.attempt != attempt || state.cancelled {
+            return false;
+        }
+        state.context = Some(ContextHandle(context));
+        true
+    }
+
+    fn disarm_attempt(&self, attempt: u64) {
+        let mut state = self.lock();
+        if state.attempt == attempt {
+            state.context = None;
+        }
+    }
+
     fn arm(&self, context: Retained<LAContext>) {
         let mut state = self.lock();
         if state.cancelled {
@@ -271,11 +408,21 @@ impl PromptCanceller {
 /// Returns true when there is no window session at all, since nothing could
 /// show a sheet then either.
 pub fn screen_is_locked() -> bool {
+    session_lock_state().unwrap_or(true)
+}
+
+/// A headless agent tries the existing sheet fallback, while a locked GUI
+/// session waits for the operator.
+pub fn approval_screen_is_locked() -> bool {
+    session_lock_state().unwrap_or(false)
+}
+
+pub(crate) fn session_lock_state() -> Option<bool> {
     // SAFETY: CGSessionCopyCurrentDictionary takes no arguments and returns a
     // dictionary the caller owns, or NULL outside a window session.
     let session = unsafe { CGSessionCopyCurrentDictionary() };
     if session.is_null() {
-        return true;
+        return None;
     }
     // SAFETY: the "Copy" in the name is the create rule; the reference is ours.
     let session: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(session) };
@@ -286,10 +433,10 @@ pub fn screen_is_locked() -> bool {
         if name == CFString::from_static_string(SCREEN_IS_LOCKED) {
             // SAFETY: the value is borrowed from the dictionary we still hold.
             let value = unsafe { CFType::wrap_under_get_rule((*value).cast()) };
-            return is_true(&value);
+            return Some(is_true(&value));
         }
     }
-    false
+    Some(false)
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -339,14 +486,31 @@ fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
 /// the reason the sheet will show. The context is returned so the caller can
 /// invalidate it at a deadline.
 fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContext>)> {
+    let context = fresh_context(reason);
+    Ok((key_with_context(blob, &context)?, context))
+}
+
+fn fresh_context(reason: &str) -> Retained<LAContext> {
     // SAFETY: -[LAContext new] and -setLocalizedReason: take no unusual
     // arguments and have no thread affinity.
-    let context = unsafe {
+    unsafe {
         let context = LAContext::new();
         context.setLocalizedReason(&NSString::from_str(reason));
         context
-    };
-    let context_pointer: *const LAContext = &raw const *context;
+    }
+}
+
+struct Invalidate<'a>(&'a LAContext);
+
+impl Drop for Invalidate<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the context is still retained by the caller.
+        unsafe { self.0.invalidate() };
+    }
+}
+
+fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
+    let context_pointer = &raw const *context;
 
     // SAFETY: every constant here is a framework CFString the process does not
     // own, so the get rule applies. The LAContext pointer is an Objective-C
@@ -394,7 +558,7 @@ fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContex
         bail!("SecKeyCreateWithData failed: {error}");
     }
     // SAFETY: SecKeyCreateWithData follows the create rule.
-    Ok((unsafe { SecKey::wrap_under_create_rule(key) }, context))
+    Ok(unsafe { SecKey::wrap_under_create_rule(key) })
 }
 
 /// Whether a signing error is a dismissed sheet rather than a broken key.
@@ -403,12 +567,11 @@ fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContex
 /// sheet nobody was there to answer, and a context invalidated from another
 /// thread. Telling those apart is the caller's job.
 fn is_cancellation(error: &CFError) -> bool {
-    error.code() == ERR_SEC_USER_CANCELED
-        || error
-            .description()
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("cancel")
+    error
+        .description()
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("cancel")
 }
 
 #[cfg(test)]

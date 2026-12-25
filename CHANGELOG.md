@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Show an approval window with embedded Touch ID on macOS 12 and later.
+  Review the complete command before signing, or review the context for a
+  sudo session authentication. The system sheet remains available on older
+  Macs and through `OSHIOKI_APPROVAL_UI=sheet`.
+
 ## [0.5.2] - 2026-12-21
 
 ### Debian and Ubuntu sudo activation

@@ -13,3 +13,11 @@ mod mac;
 
 #[cfg(target_os = "macos")]
 pub use mac::{EnclaveSigner, PromptCanceller, SignError, screen_is_locked};
+
+#[cfg(target_os = "macos")]
+mod window;
+
+#[cfg(target_os = "macos")]
+pub use mac::{ApprovalSignError, approval_screen_is_locked};
+#[cfg(target_os = "macos")]
+pub use window::{ReviewText, app_running, render_review, run_app};

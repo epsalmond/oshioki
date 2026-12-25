@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approval_view;
 pub mod secret_store;
 pub mod touchid;
 
@@ -38,6 +39,15 @@ use oshioki_protocol::{
 /// What the enrollment proof signature approves, for a backend that asks.
 const ENROLL_REASON: &str = "enroll this device with a host";
 
+/// Display and lifecycle options for one Mac approval.
+#[cfg(target_os = "macos")]
+pub struct MacApproval<'a> {
+    pub view: approval_view::ApprovalView,
+    pub sheet_reason: &'a str,
+    pub expires_at: i64,
+    pub attempt: u64,
+}
+
 /// Signs approval challenges and enrollment proofs. DER ECDSA P-256 with
 /// SHA-256 as the message hash.
 pub trait Signer {
@@ -48,6 +58,13 @@ pub trait Signer {
     /// second person: a backend that asks the operator shows it, and one that
     /// does not ignores it.
     fn sign_der(&self, message: &[u8], reason: &str) -> Result<Vec<u8>>;
+
+    /// Backends without a native prompt keep their existing signing behavior
+    /// and their existing assurance level.
+    #[cfg(target_os = "macos")]
+    fn sign_mac_approval(&self, message: &[u8], prompt: MacApproval<'_>) -> Result<Vec<u8>> {
+        self.sign_der(message, prompt.sheet_reason)
+    }
 
     /// Starts a prompt attempt and returns its number. A backend that shows
     /// nothing has nothing to number.
@@ -91,6 +108,35 @@ impl Signer for EnclaveBackend {
         // the prompt tells a dismissed sheet from an unusable key.
         self.0.sign_der(message, reason).map_err(anyhow::Error::new)
     }
+    fn sign_mac_approval(&self, message: &[u8], prompt: MacApproval<'_>) -> Result<Vec<u8>> {
+        use oshioki_enclave::{ApprovalSignError, SignError};
+
+        if std::env::var_os("OSHIOKI_APPROVAL_UI").as_deref() != Some("sheet".as_ref()) {
+            match self.0.sign_review(
+                message,
+                &prompt.view.into(),
+                prompt.expires_at,
+                prompt.attempt,
+            ) {
+                Ok(signature) => return Ok(signature),
+                Err(ApprovalSignError::Denied) => return Err(SignError::Canceled.into()),
+                Err(ApprovalSignError::Expired) => return Err(SignError::Expired.into()),
+                Err(ApprovalSignError::Failed(error)) => {
+                    return Err(SignError::Failed(error).into());
+                }
+                Err(ApprovalSignError::Unavailable(error)) => {
+                    tracing::warn!(%error, "approval window unavailable, using the Touch ID sheet");
+                }
+            }
+        }
+        if remaining_until(prompt.expires_at).is_none() {
+            return Err(SignError::Expired.into());
+        }
+        self.0
+            .sign_sheet_for_attempt(message, prompt.sheet_reason, prompt.attempt)
+            .map_err(anyhow::Error::new)
+    }
+
     fn begin_prompt(&self) -> u64 {
         self.0.canceller().begin()
     }
@@ -602,9 +648,26 @@ impl Identity {
     /// the enclave backend this call blocks for the whole Touch ID interaction,
     /// so callers keep it off the async runtime.
     pub fn approve(&self, opened: &OpenedRequest, reason: &str) -> Result<DecisionV1> {
-        let signature = self
-            .signer
-            .sign_der(&approve_challenge(&opened.raw), reason)?;
+        self.approve_with(opened, |message| self.signer.sign_der(message, reason))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn approve_mac(
+        &self,
+        opened: &OpenedRequest,
+        prompt: MacApproval<'_>,
+    ) -> Result<DecisionV1> {
+        self.approve_with(opened, |message| {
+            self.signer.sign_mac_approval(message, prompt)
+        })
+    }
+
+    fn approve_with(
+        &self,
+        opened: &OpenedRequest,
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<DecisionV1> {
+        let signature = sign(&approve_challenge(&opened.raw))?;
         Ok(DecisionV1::ApproveNative(ApproveNativeV1 {
             version: VERSION_V1,
             request_id: opened.request.request_id.clone(),
@@ -679,10 +742,29 @@ impl Identity {
         opened: &OpenedAuthRequestV1,
         reason: &str,
     ) -> Result<AuthDecisionV1> {
+        self.authenticate_with(opened, |message| self.signer.sign_der(message, reason))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn authenticate_mac(
+        &self,
+        opened: &OpenedAuthRequestV1,
+        prompt: MacApproval<'_>,
+    ) -> Result<AuthDecisionV1> {
+        self.authenticate_with(opened, |message| {
+            self.signer.sign_mac_approval(message, prompt)
+        })
+    }
+
+    fn authenticate_with(
+        &self,
+        opened: &OpenedAuthRequestV1,
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<AuthDecisionV1> {
         if self.device_kind() != DeviceKindV1::SecureEnclave {
             bail!("a software identity cannot answer a sudo authentication request");
         }
-        let signature = self.signer.sign_der(&auth_challenge(&opened.raw), reason)?;
+        let signature = sign(&auth_challenge(&opened.raw))?;
         Ok(AuthDecisionV1::AuthenticateNative(AuthApproveNativeV1 {
             version: AUTH_WIRE_VERSION,
             request_id: opened.request.request_id.clone(),

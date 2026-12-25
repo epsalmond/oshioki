@@ -1,20 +1,24 @@
-//! The Touch ID prompt, as a state machine with the macOS calls behind traits.
+//! The native approval lifecycle is shared by both request lanes.
 //!
-//! On a Mac with an enclave key the signature is the approval: the sheet the
-//! enclave shows before signing is the only prompt the operator sees. That puts
-//! three timing rules in one place, and they are the reason this is a type and
-//! not a few lines inside the request loop.
+//! * One request at a time. A locked screen waits until unlock or expiry.
+//! * On macOS 12+ `AppKit` centers one panel above other windows across
+//!   Spaces, including full-screen Spaces. It uses light/dark colors and
+//!   named controls. Click the panel to give it keyboard focus.
+//! * A panel that becomes invisible after presentation waits in place. Its
+//!   context is invalidated and it reviews again with a fresh context when
+//!   visible. The one-second delay starts again.
+//! * A fresh context arms Touch ID only after one second of visible review
+//!   and after the command end has been in view. Only biometric authorization
+//!   permits one signature, over the existing challenge for the exact bytes.
+//!   Signing disables interaction and the context is invalidated afterwards.
+//! * Deny, Escape and the close box produce no signature or published verdict.
+//!   Setup/presentation failures log a reason and use a fresh system sheet;
+//!   `OSHIOKI_APPROVAL_UI=sheet` uses the sheet directly. Signing failures are
+//!   errors.
+//! * The deadline tears down either prompt and publishes nothing. A late
+//!   timer names the attempt that started it and cannot reach the next one.
 //!
-//! * One sheet at a time. Two sheets would race for the same fingerprint and
-//!   the operator could not tell which request they were answering.
-//! * A locked screen shows nothing. The enclave reports a dismissed sheet and
-//!   an absent operator identically, so a sheet raised against the lock screen
-//!   would read as a denial nobody made.
-//! * The request's deadline wins. When it passes, the sheet is invalidated and
-//!   no verdict is published: the hook has already failed closed by then, and a
-//!   verdict nobody gave would be a lie about a request nobody read.
-//!
-//! The traits keep the FFI out, so the rules above are tested on any platform.
+//! The traits keep platform calls outside this state machine.
 
 use std::sync::{
     Arc,
@@ -36,7 +40,7 @@ pub trait ScreenLock: Send + Sync + 'static {
     fn is_locked(&self) -> bool;
 }
 
-/// Dismisses the Touch ID sheet currently on screen, if any.
+/// Dismisses the native prompt currently on screen, if any.
 ///
 /// Cancellations are numbered because a deadline timer cannot always be
 /// stopped: aborting a task that has already reached its last few instructions
@@ -54,6 +58,8 @@ pub trait PromptCancel: Send + Sync + 'static {
 pub enum AttemptError {
     /// The sheet was dismissed, or nobody answered it.
     Canceled,
+    /// The request expired while the native prompt was running.
+    Expired,
     /// The key or the enclave refused. Not an answer, and not retryable.
     Failed(anyhow::Error),
 }
@@ -75,9 +81,7 @@ pub struct TouchIdPrompt {
     sheet: Mutex<()>,
 }
 
-/// The native approval sequence's serialization token. macOS takes this token
-/// before showing the companion review and keeps it until Touch ID finishes,
-/// so review windows cannot stack ahead of the biometric sheet.
+/// Reserves the native prompt through the end of biometric interaction.
 pub struct PromptPermit<'a> {
     _sheet: MutexGuard<'a, ()>,
 }
@@ -148,17 +152,44 @@ impl TouchIdPrompt {
         T: Send + 'static,
         F: FnOnce() -> Result<T, AttemptError> + Send + 'static,
     {
-        let permit = PromptPermit {
-            _sheet: self.sheet.lock().await,
-        };
-        self.ask_with_permit(permit, request_id, expires_at, sign)
+        self.ask_numbered(request_id, expires_at, move |_| sign())
             .await
     }
 
-    /// Runs the Touch ID portion while holding a permit acquired before the
-    /// companion review. The permit is consumed only after the biometric
-    /// interaction has completely returned.
+    /// Runs a prompt with an existing serialization permit.
     pub async fn ask_with_permit<T, F>(
+        &self,
+        permit: PromptPermit<'_>,
+        request_id: &str,
+        expires_at: i64,
+        sign: F,
+    ) -> Result<Outcome<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, AttemptError> + Send + 'static,
+    {
+        self.ask_attempt(permit, request_id, expires_at, move |_| sign())
+            .await
+    }
+
+    /// Supplies the attempt number to a native presenter shared across requests.
+    pub async fn ask_numbered<T, F>(
+        &self,
+        request_id: &str,
+        expires_at: i64,
+        sign: F,
+    ) -> Result<Outcome<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(u64) -> Result<T, AttemptError> + Send + 'static,
+    {
+        let permit = PromptPermit {
+            _sheet: self.sheet.lock().await,
+        };
+        self.ask_attempt(permit, request_id, expires_at, sign).await
+    }
+
+    async fn ask_attempt<T, F>(
         &self,
         _permit: PromptPermit<'_>,
         request_id: &str,
@@ -167,7 +198,7 @@ impl TouchIdPrompt {
     ) -> Result<Outcome<T>>
     where
         T: Send + 'static,
-        F: FnOnce() -> Result<T, AttemptError> + Send + 'static,
+        F: FnOnce(u64) -> Result<T, AttemptError> + Send + 'static,
     {
         let mut waited_for_the_screen = false;
         let remaining = loop {
@@ -185,11 +216,9 @@ impl TouchIdPrompt {
             }
             if !waited_for_the_screen {
                 waited_for_the_screen = true;
-                // Without this a machine with no window session, an ssh
-                // session for instance, expires every request in silence.
                 info!(
                     request_id,
-                    "the screen is locked, so the Touch ID sheet waits for it to unlock"
+                    "the screen is locked, so the Touch ID prompt waits for it to unlock"
                 );
             }
             tokio::time::sleep(self.poll.min(remaining)).await;
@@ -197,7 +226,7 @@ impl TouchIdPrompt {
         if waited_for_the_screen {
             info!(
                 request_id,
-                "the screen unlocked, raising the Touch ID sheet"
+                "the screen unlocked, raising the Touch ID prompt"
             );
         }
 
@@ -206,27 +235,29 @@ impl TouchIdPrompt {
         let expired = Arc::new(AtomicBool::new(false));
         let attempt = self.canceller.begin();
         let mut prompt_attempt = PromptAttempt::new(Arc::clone(&self.canceller), attempt);
+        let deadline_at = tokio::time::Instant::now() + remaining;
         let deadline = tokio::spawn({
             let expired = Arc::clone(&expired);
             let canceller = Arc::clone(&self.canceller);
             async move {
-                tokio::time::sleep(remaining).await;
+                tokio::time::sleep_until(deadline_at).await;
                 expired.store(true, Ordering::SeqCst);
                 canceller.cancel(attempt);
             }
         });
-        let signed = tokio::task::spawn_blocking(sign).await;
+        let signed = tokio::task::spawn_blocking(move || sign(attempt)).await;
         deadline.abort();
         prompt_attempt.finish();
 
         let signed = signed.context("the Touch ID prompt thread panicked")?;
         // An answer that arrives after the deadline is not a verdict: the hook
         // stopped listening, and a late approval must not be published as one.
-        if expired.load(Ordering::SeqCst) {
+        if expired.load(Ordering::SeqCst) || remaining_until(expires_at).is_none() {
             return Ok(Outcome::Expired);
         }
         match signed {
             Ok(value) => Ok(Outcome::Approved(value)),
+            Err(AttemptError::Expired) => Ok(Outcome::Expired),
             Err(AttemptError::Canceled) => Ok(Outcome::Denied),
             Err(AttemptError::Failed(error)) => Err(error),
         }
