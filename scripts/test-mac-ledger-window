@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Offscreen only. No key, broker, installed agent or real input is involved.
+set -euo pipefail
+
+if [[ "$(uname -s)" != Darwin ]]; then
+  echo "test-mac-ledger-window: SKIP (macOS only)"
+  exit 0
+fi
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+out="${CARGO_TARGET_DIR:-target}/mac-ledger-tests"
+mkdir -p "$out"
+build=(xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -warnings-as-errors
+  -target "$(uname -m)-apple-macosx11.0" -import-objc-header enclave/src/ledger/boundary.h
+  -module-cache-path "$out/modules")
+
+# The interface must not be able to authenticate, sign or read a key.
+"${build[@]}" -emit-object -whole-module-optimization -module-name OshiokiLedger \
+  enclave/src/ledger/*.swift -o "$out/ledger.o"
+if nm -u "$out/ledger.o" | grep -E '_OBJC_CLASS_\$_LA|_SecKey|_SecItem|_LAContext'; then
+  echo "the Ledger interface refers to an authentication or key API" >&2
+  exit 1
+fi
+
+"${build[@]}" enclave/src/ledger/*.swift enclave/tests/ledger_window.swift -o "$out/ledger-window"
+"$out/ledger-window"

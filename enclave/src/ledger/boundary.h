@@ -1,0 +1,206 @@
+// The whole boundary between Rust and the Ledger's Swift interface. Keep the
+// structs aligned with ledger.rs, which checks their sizes when it compiles.
+//
+// Every function runs on the main thread. Every pointer passed in is valid
+// only during the call, so Swift copies what it keeps. Strings are UTF-8,
+// NUL-terminated and already escaped. A null string means "absent".
+#ifndef OSHIOKI_LEDGER_BOUNDARY_H
+#define OSHIOKI_LEDGER_BOUNDARY_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    OSHIOKI_LEDGER_LOCKED,
+    OSHIOKI_LEDGER_UNLOCKING,
+    // A request has the user's attention. The window gives up the keyboard.
+    OSHIOKI_LEDGER_APPROVAL,
+    OSHIOKI_LEDGER_REFUSED,
+    OSHIOKI_LEDGER_UNREADABLE,
+    OSHIOKI_LEDGER_UNLOCKED,
+};
+
+// Requests to the owner of the state. None of them changes what is shown,
+// except that a lock also clears the window at once.
+enum {
+    OSHIOKI_LEDGER_REQUEST_UNLOCK,
+    OSHIOKI_LEDGER_REQUEST_LOCK,    // a: the reason below
+    OSHIOKI_LEDGER_REQUEST_CHANGE,  // a: the setting's index, b: the new value
+    OSHIOKI_LEDGER_REQUEST_DELETE,  // already confirmed
+    OSHIOKI_LEDGER_REQUEST_RESET,   // already confirmed
+    OSHIOKI_LEDGER_REQUEST_ACTIVE,  // the user is still reading
+};
+
+enum {
+    OSHIOKI_LEDGER_LOCK_BUTTON,
+    OSHIOKI_LEDGER_LOCK_CLOSED,
+    OSHIOKI_LEDGER_LOCK_FOCUS,
+};
+
+enum {
+    OSHIOKI_LEDGER_TONE_PLAIN,
+    OSHIOKI_LEDGER_TONE_GOOD,
+    OSHIOKI_LEDGER_TONE_ALERT,
+    OSHIOKI_LEDGER_TONE_CAUTION,
+};
+
+typedef struct {
+    const char *title;
+    const char *message;
+} OshiokiLedgerMessage;
+
+typedef struct {
+    const char *title;
+    const char *message;
+    const char *confirm;
+} OshiokiLedgerConfirmation;
+
+typedef struct {
+    const char *label;
+    const char *value;
+    const char *note;
+    const char *symbol;
+} OshiokiLedgerRow;
+
+typedef struct {
+    const char *title;
+    const char *note;
+    const OshiokiLedgerRow *rows;
+    size_t row_count;
+} OshiokiLedgerGroup;
+
+typedef struct {
+    const char *title;
+    const char *symbol;
+    const OshiokiLedgerGroup *groups;
+    size_t group_count;
+} OshiokiLedgerCard;
+
+typedef struct {
+    uint64_t id;
+    const char *day;
+    const char *time;
+    const char *row_title;
+    const char *row_summary;
+    const char *title;
+    const char *statement;
+    const char *command_label;
+    const char *command;
+    const char *symbol;
+    const OshiokiLedgerRow *rows;
+    size_t row_count;
+    int32_t tone;
+} OshiokiLedgerReceipt;
+
+typedef struct {
+    const char *label;
+    // Asked before the change when its title is not null.
+    OshiokiLedgerConfirmation confirmation;
+    uint16_t value;
+} OshiokiLedgerChoice;
+
+typedef struct {
+    const char *label;
+    const char *help;
+    // A setting without choices is a switch whose value is 0 or 1.
+    const OshiokiLedgerChoice *choices;
+    size_t choice_count;
+    uint16_t value;
+} OshiokiLedgerSetting;
+
+typedef struct {
+    const char *const *notices;
+    size_t notice_count;
+    const OshiokiLedgerReceipt *receipts;
+    size_t receipt_count;
+    // Shown when there are no receipts at all.
+    OshiokiLedgerMessage empty;
+    const OshiokiLedgerCard *cards;
+    size_t card_count;
+    OshiokiLedgerMessage no_connections;
+    const char *connections_note;
+    const OshiokiLedgerSetting *settings;
+    size_t setting_count;
+} OshiokiLedgerContents;
+
+typedef struct {
+    int32_t state;
+    OshiokiLedgerMessage message;
+    // Null when the message offers no button.
+    const char *action;
+    // Present only when unlocked.
+    const OshiokiLedgerContents *contents;
+} OshiokiLedgerScreen;
+
+// Copy that never changes and is never private.
+typedef struct {
+    const char *title;
+    const char *sections[3];
+    const char *lock;
+    const char *locked;
+    const char *cancel;
+    const char *search;
+    // The first entry of each list means "any".
+    const char *const *outcomes;
+    size_t outcome_count;
+    const char *const *services;
+    size_t service_count;
+    OshiokiLedgerMessage no_matches;
+    // What the window shows once it has locked itself.
+    OshiokiLedgerMessage locked_message;
+    const char *unlock;
+    const char *delete_label;
+    const char *delete_help;
+    OshiokiLedgerConfirmation delete_confirmation;
+    OshiokiLedgerConfirmation reset_confirmation;
+    const uint8_t *logo;
+    size_t logo_size;
+} OshiokiLedgerCopy;
+
+typedef struct {
+    void (*request)(int32_t kind, int32_t a, int32_t b);
+    // Whether a receipt of the contents last applied matches the search.
+    bool (*matches)(size_t receipt, const char *text, size_t outcome, size_t service);
+} OshiokiLedgerCallbacks;
+
+// What an offscreen render shows. It uses the same window, never on screen.
+typedef struct {
+    double width;
+    double height;
+    const char *search;
+    size_t selected;
+    size_t outcome;
+    int32_t section;
+    bool dark;
+    // The first confirmation the section offers is open.
+    bool confirming;
+    // A narrow window shows the receipt instead of the list.
+    bool reading;
+    bool reduce_motion;
+} OshiokiLedgerRender;
+
+// ledger.rs asserts the same numbers.
+_Static_assert(sizeof(OshiokiLedgerConfirmation) == 24, "confirmation layout");
+_Static_assert(sizeof(OshiokiLedgerRow) == 32, "row layout");
+_Static_assert(sizeof(OshiokiLedgerGroup) == 32, "group layout");
+_Static_assert(sizeof(OshiokiLedgerCard) == 32, "card layout");
+_Static_assert(sizeof(OshiokiLedgerReceipt) == 104, "receipt layout");
+_Static_assert(sizeof(OshiokiLedgerChoice) == 40, "choice layout");
+_Static_assert(sizeof(OshiokiLedgerSetting) == 40, "setting layout");
+_Static_assert(sizeof(OshiokiLedgerContents) == 104, "contents layout");
+_Static_assert(sizeof(OshiokiLedgerScreen) == 40, "screen layout");
+_Static_assert(sizeof(OshiokiLedgerCopy) == 216, "copy layout");
+_Static_assert(sizeof(OshiokiLedgerRender) == 48, "render layout");
+
+// Without `on_screen` there is no menu bar item and the window stays hidden,
+// for tests.
+void oshioki_ledger_install(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks, bool on_screen);
+void oshioki_ledger_remove(void);
+void oshioki_ledger_apply(const OshiokiLedgerScreen *screen);
+void oshioki_ledger_open(void);
+bool oshioki_ledger_render(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks,
+                           const OshiokiLedgerScreen *screen, OshiokiLedgerRender options, const char *path);
+bool oshioki_ledger_render_menu_bar(const char *path, bool dark);
+
+#endif
