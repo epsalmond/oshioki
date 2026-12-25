@@ -25,8 +25,10 @@ Choose additional checks for the behavior changed:
 | `scripts/dev test` | Quick checks plus disposable Compose and real Linux sudo integration |
 | `scripts/test-browser-relay` | Google ceremony orchestration, authenticated NATS, and subprocess cleanup with fake provider/device boundaries |
 | `scripts/test-mac-approval-window` | Offscreen Mac layout, Escape, environment disclosure, and when Touch ID can start. Uses no keys or live prompts. |
+| `scripts/test-mac-ledger-window` | Offscreen Mac layout, locking, search, and confirmations of the Ledger prototype. Checks that its interface code cannot reach authentication or key APIs. |
 | `scripts/test-pam-acceptance` | PAM integration in a disposable container |
 | `scripts/test-oshioki-phone-setup` | Phone setup with service and privilege boundaries replaced |
+| `scripts/test-prototype` | The terminal prototype in a pseudo-terminal (needs `cargo build -p oshioki-agent --examples`) |
 
 The automated sudo tests run in containers; they do not install a plugin on
 your host. Failed full-suite runs retain their state path and Compose logs.
@@ -48,6 +50,9 @@ must set `OSHIOKI_UID` themselves (host UID for rootful Docker, 0 for rootless).
 
 Run `cargo fmt --check` and `scripts/dev test --quick`, plus the relevant checks
 above. Update the affected journey or reference when behavior changes.
+
+Changes to layout, wording, interaction or visual style are approved in an
+interactive prototype first. Follow [design prototypes](docs/design-prototypes.md).
 
 Public protocol and persistence changes follow the
 [compatibility contract](docs/compatibility.md): additive wire fields need a
