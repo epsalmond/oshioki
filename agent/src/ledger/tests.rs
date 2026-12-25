@@ -591,6 +591,26 @@ fn opting_out_survives_a_settings_file_that_cannot_be_written() {
 }
 
 #[test]
+fn turning_capture_off_holds_when_the_setting_cannot_be_saved() {
+    let fixture = Fixture::recording();
+    let unlocked = fixture.unlock();
+    unlocked.set_capture_commands(true).unwrap();
+    unlocked.set_allow_tmux(true).unwrap();
+    let staging = fixture.dir.ledger().join("settings.json.tmp");
+    fs::create_dir_all(staging.join("in-the-way")).unwrap();
+    assert!(unlocked.set_capture_commands(false).is_err());
+    assert!(unlocked.set_allow_tmux(false).is_err());
+    // A later change must not bring the old settings back.
+    fs::remove_dir_all(staging).unwrap();
+    unlocked.set_retention_days(3).unwrap();
+    let settings = unlocked.settings();
+    assert!(!settings.capture_commands && !settings.allow_tmux);
+    fixture.sign("req-1");
+    let entries = fixture.activity().entries;
+    assert!(entries[0].receipt.captured.is_none());
+}
+
+#[test]
 fn receipts_expire_while_the_agent_is_not_running() {
     let mut fixture = Fixture::recording();
     fixture.sign("old");

@@ -182,6 +182,12 @@ impl Inner {
                 self.apply(&state.settings);
                 return state.store.delete_private(SETTINGS_FILE);
             }
+            // What was turned off stays off, or the next change that does save
+            // would turn it back on.
+            state.settings.capture_commands &= settings.capture_commands;
+            if !settings.allow_tmux {
+                state.settings.refuse_tmux();
+            }
             fail(state, fault);
             return Err(fault);
         }
