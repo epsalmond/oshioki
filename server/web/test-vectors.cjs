@@ -13,7 +13,7 @@ sodium.ready.then(() => {
   const browserContext = { console, TextEncoder, TextDecoder, crypto: {}, globalThis: {} };
   vm.createContext(browserContext);
   vm.runInContext(browserSource, browserContext, { filename: "app.js" });
-  const { formatEnvironment, quoteReviewString } = browserContext.globalThis.OshiokiApprovalReview;
+  const { formatEnvironment, quoteReviewString, renderCommandReview } = browserContext.globalThis.OshiokiApprovalReview;
   assert.equal(
     formatEnvironment([
       { name: "BASH_ENV", value: "/tmp/attacker-init" },
@@ -22,6 +22,27 @@ sodium.ready.then(() => {
     '[0] name="BASH_ENV" value="/tmp/attacker-init"\n[1] name="LD_PRELOAD" value="/tmp/evil\\\\n.so\\\\\\\";echo pwned"',
   );
   assert.equal(quoteReviewString("suffix\u202e-hidden"), '"suffix\\u202e-hidden"');
+
+  const elements = new Map();
+  browserContext.document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {});
+      return elements.get(id);
+    },
+  };
+  const command = 'Host run "/workspace/run" as "worker" (uid 2100, gid 2100). SHA-256 example.';
+  const warning = "WARNING: A writable executable is being run from a sealed snapshot.";
+  renderCommandReview({
+    command, argv: ["./run", "", "two words", "line\nbreak"], cwd: "/workspace/project dir",
+    pid_chain: [warning, "Host shebang interpreter /bin/sh"], env: [{ name: "PATH", value: "/usr/bin:/bin" }],
+  });
+  assert.equal(browserContext.document.title, "Sandbox host command approval");
+  assert.equal(elements.get("approval-heading").textContent, browserContext.document.title);
+  assert.equal(elements.get("command").textContent, command);
+  assert.equal(elements.get("argv").textContent, '"./run"\n""\n"two words"\n"line\\nbreak"');
+  assert.equal(elements.get("cwd").textContent, '"/workspace/project dir"');
+  assert.equal(elements.get("process-chain").textContent, warning + "\nHost shebang interpreter /bin/sh");
+  assert.equal(elements.get("env").textContent, '[0] name="PATH" value="/usr/bin:/bin"');
 
   const requestGolden = JSON.parse(fs.readFileSync(
     `${__dirname}/../../tests/compat/goldens/request-v1.json`,

@@ -25,6 +25,8 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 mod approvals;
+#[cfg(target_os = "linux")]
+mod host_run;
 mod registry;
 mod sudo_lane;
 #[path = "../../cli/terminal_logo.rs"]
@@ -85,6 +87,10 @@ fn approval_unavailable(detail: impl Into<String>) -> anyhow::Error {
 /// ordinary error (exit 1) and still beats a password.
 #[derive(Debug)]
 struct InvalidDecision(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("request explicitly denied")]
+struct CommandDenied;
 
 impl fmt::Display for InvalidDecision {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -181,6 +187,18 @@ enum Verb {
         #[command(subcommand)]
         command: approvals::ApprovalCommand,
     },
+    /// Ask an enrolled device to approve one command outside this sandbox.
+    #[cfg(target_os = "linux")]
+    Run(host_run::RunArgs),
+    /// Fetch a retained host-run result as JSON.
+    #[cfg(target_os = "linux")]
+    RunResult { id: Uuid },
+    /// Serve one administrator-provisioned Linux sandbox.
+    #[cfg(target_os = "linux")]
+    RunService(host_run::ServiceArgs),
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    RunWorker(host_run::WorkerArgs),
     /// Send a synthetic request through the approval flow.
     Test,
     /// Private installer verb. `scripts/install-oshioki-hook --contextual-pam`
@@ -220,6 +238,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    let cli = match cli.verb {
+        Verb::RunWorker(args) => std::process::exit(host_run::worker(&args)?),
+        Verb::RunService(_) => {
+            sudo_lane::enter()?;
+            cli
+        }
+        _ => cli,
+    };
     // Both privileged sudo verbs share the terminal/audit split and the
     // exit-status contract; only their payloads differ.
     let checking = matches!(cli.verb, Verb::Check { .. } | Verb::Authenticate { .. });
@@ -253,6 +280,14 @@ async fn run(cli: Cli, checking: bool, lane: Result<()>) -> Result<()> {
         Ok(Verb::Status) => cmd_status(),
         Ok(Verb::Watch) => cmd_watch().await,
         Ok(Verb::Approvals { command }) => approvals::run(command).await,
+        #[cfg(target_os = "linux")]
+        Ok(Verb::Run(args)) => std::process::exit(host_run::client_run(args).await),
+        #[cfg(target_os = "linux")]
+        Ok(Verb::RunResult { id }) => std::process::exit(host_run::client_result(id).await),
+        #[cfg(target_os = "linux")]
+        Ok(Verb::RunService(args)) => Box::pin(host_run::service(args)).await,
+        #[cfg(target_os = "linux")]
+        Ok(Verb::RunWorker(_)) => unreachable!("worker runs before the async runtime"),
         Ok(Verb::Test) => cmd_test().await,
         Ok(Verb::PamSelftest { module }) => pam_selftest::run(&module),
     };
@@ -1759,7 +1794,7 @@ async fn apply_decision(
             if request.expires_at <= now() {
                 bail!("request expired before its verdict was applied");
             }
-            bail!("request explicitly denied");
+            Err(CommandDenied.into())
         }
         DecisionV1::Approve(approval) => {
             approval

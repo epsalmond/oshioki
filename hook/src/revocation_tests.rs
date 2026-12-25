@@ -1022,3 +1022,57 @@ async fn revocation_cleanup_refuses_changed_tombstone_or_incarnation() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_browser_verdict_cannot_be_replayed_for_a_second_host_run() {
+    let dir = revocation_directory("host-run-replay");
+    let (device, key) = webauthn_test_device();
+    seed_registry(&dir, vec![device.clone()]);
+    let snapshot = registry::snapshot(&dir).unwrap();
+    let first = host_run::tests::fixture_request();
+    let first_raw = first.raw_json().unwrap();
+    let second = host_run::tests::fixture_request();
+    let second_raw = second.raw_json().unwrap();
+    let decision = revocation_command_decision(&key, &device, &first, &first_raw, 1);
+    apply_decision(
+        decision.clone(),
+        DecisionLane::Nats,
+        &first,
+        &first_raw,
+        &snapshot.registry.devices,
+        snapshot.revocation_epoch,
+        &dir,
+    )
+    .await
+    .unwrap();
+    let replay = apply_decision(
+        decision.clone(),
+        DecisionLane::Nats,
+        &second,
+        &second_raw,
+        &snapshot.registry.devices,
+        snapshot.revocation_epoch,
+        &dir,
+    )
+    .await
+    .unwrap_err();
+    assert!(is_invalid_decision(&replay));
+    let DecisionV1::Approve(mut relabelled) = decision else {
+        panic!("expected a browser approval");
+    };
+    relabelled.request_id.clone_from(&second.request_id);
+    let replay = apply_decision(
+        DecisionV1::Approve(relabelled),
+        DecisionLane::Nats,
+        &second,
+        &second_raw,
+        &snapshot.registry.devices,
+        snapshot.revocation_epoch,
+        &dir,
+    )
+    .await
+    .unwrap_err();
+    assert!(is_invalid_decision(&replay));
+    fs::remove_dir_all(dir).unwrap();
+}

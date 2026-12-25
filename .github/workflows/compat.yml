@@ -46,6 +46,13 @@ jobs:
         with:
           node-version: "20"
       - run: cargo test --workspace --locked
+      - name: Test host-run process isolation on Linux
+        shell: bash
+        run: |
+          test_binary="$(cargo test --locked -p oshioki-hook --bin oshioki --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "oshioki") | .executable')"
+          sudo env OSHIOKI_TEST_BINARY="$PWD/target/debug/oshioki" \
+            "$test_binary" --ignored --exact host_run::tests::real_worker_pins_script_and_reaps_the_pid_namespace
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: npm --prefix server/web ci
       - run: npm --prefix server/web test
