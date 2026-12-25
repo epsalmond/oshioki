@@ -230,6 +230,8 @@ pub struct LedgerFacts {
     pub unsaved: u64,
     /// Saved records that could not be read.
     pub unreadable: u64,
+    /// Settings could not be read or saved, so nothing is deleted by age.
+    pub deletion_paused: bool,
 }
 
 // ---- What a viewer shows ----------------------------------------------------
@@ -340,14 +342,14 @@ impl LedgerView {
             ),
             Self::Handoff => (
                 "Review the request first",
-                "A request arrived while you were unlocking Ledger. The unlock was cancelled \
-                 and nothing was signed.",
+                "A request arrived while you were unlocking Ledger. The unlock has ended and \
+                 nothing was signed.",
                 &[CoverAction::Review, CoverAction::Skip],
             ),
             Self::Unreadable => (
                 "This history can’t be read",
-                "The fingerprints on this Mac changed, so the key that protects these receipts \
-                 no longer works. Approvals and enrollment aren’t affected.",
+                "The key that protects these receipts no longer works. Changing the fingerprints \
+                 on this Mac does this. Approvals and enrollment aren’t affected.",
                 &[CoverAction::Reset],
             ),
             Self::Refused(refusal) => return Some(refusal.cover()),
@@ -468,6 +470,11 @@ impl Contents {
                     "saved receipts can’t"
                 )
             ));
+        }
+        if facts.deletion_paused {
+            notices.push(
+                "Settings can’t be read or saved, so old receipts aren’t being deleted.".to_owned(),
+            );
         }
         Self {
             activity: Activity::new(&facts.receipts, facts.settings.recording),
@@ -800,10 +807,12 @@ fn account(account: &Account) -> String {
     }
 }
 
-/// The last part of a path, whichever separator the host uses.
+/// The last part of a path. A backslash separates only Windows paths; in a
+/// Unix one it is part of the name, and must not hide the rest of it.
 fn program_name(path: &str) -> String {
+    let unix = path.starts_with('/');
     let name = path
-        .rsplit(['/', '\\'])
+        .rsplit(|each| each == '/' || (each == '\\' && !unix))
         .find(|part| !part.is_empty())
         .unwrap_or(path);
     escape_for_terminal(name)
@@ -1031,8 +1040,8 @@ impl Settings {
         [
             SettingRow {
                 label: "Save receipts on this Mac",
-                help: "Saves who asked, on which host, for which account and how the request \
-                       ended. Turning this off locks Ledger. Saved receipts stay until they \
+                help: "Saves who asked, the host, account and program, the devices the host \
+                       listed, and how the request ended. Turning this off locks Ledger. Saved receipts stay until they \
                        expire.",
                 control: Control::Switch(self.recording),
                 change: |value| Change::Recording(value != 0),
@@ -1176,6 +1185,7 @@ mod tests {
             settings,
             unsaved: 0,
             unreadable: 0,
+            deletion_paused: false,
         })
     }
 
@@ -1316,6 +1326,14 @@ mod tests {
     }
 
     #[test]
+    fn a_unix_name_keeps_its_backslash() {
+        // Escaping doubles it.
+        assert_eq!(program_name("/tmp/x\\systemctl"), r"x\\systemctl");
+        assert_eq!(program_name("C:\\Windows\\whoami.exe"), "whoami.exe");
+        assert_eq!(program_name("/usr/bin/"), "bin");
+    }
+
+    #[test]
     fn a_missing_host_name_is_not_known() {
         let view = view(vec![facts(1, NOW, "")], on());
         let receipt = &view.activity.receipts[0];
@@ -1421,12 +1439,14 @@ mod tests {
             settings: on(),
             unsaved: 3,
             unreadable: 1,
+            deletion_paused: true,
         });
         assert_eq!(
             incomplete.notices,
             [
                 "3 receipts weren’t saved since Oshioki started. Approvals weren’t affected.",
                 "1 saved receipt can’t be read.",
+                "Settings can’t be read or saved, so old receipts aren’t being deleted.",
             ]
         );
     }
