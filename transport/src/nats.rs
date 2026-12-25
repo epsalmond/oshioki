@@ -308,11 +308,12 @@ async fn ensure_request_consumer(
 }
 pub struct NatsTransport {
     client: async_nats::Client,
+    host: Option<String>,
 }
 
 impl NatsTransport {
     pub fn from_client(client: async_nats::Client) -> Self {
-        Self { client }
+        Self { client, host: None }
     }
 
     /// Hook role: configuration comes from `<directory>/config.env`. Sudo
@@ -353,11 +354,18 @@ impl NatsTransport {
         if nats_url_is_tls(&url) {
             options = options.require_tls(true);
         }
+        let host = env.get("OSHIOKI_HOST_NAME").cloned();
+        if let Some(host) = &host {
+            anyhow::ensure!(
+                crate::host_subject::valid_name(host),
+                "invalid OSHIOKI_HOST_NAME"
+            );
+        }
         options
             .connect(url)
             .await
             .context("connect to NATS")
-            .map(Self::from_client)
+            .map(|client| Self { client, host })
     }
 
     /// Server role: configuration comes from the process environment.
@@ -425,7 +433,8 @@ impl NatsTransport {
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn request_verdicts<T: Send + 'static>(
         &self,
-        request_subject: String,
+        legacy_lane: &str,
+        host: &str,
         request_id: &str,
         payload: Vec<u8>,
         timeout: Duration,
@@ -434,9 +443,21 @@ impl NatsTransport {
         accept: fn(&[u8], &str) -> Option<T>,
     ) -> BoxFuture<'_, DecisionStream<T>> {
         let request_id = request_id.to_owned();
-        let ack_subject = format!("oshioki.ack.{request_id}");
-        let decision_subject = format!("oshioki.verdict.{request_id}");
+        let scoped = self.host.as_deref();
+        let request_subject = scoped.map_or_else(
+            || format!("oshioki.{legacy_lane}.{host}"),
+            crate::host_subject::request,
+        );
+        let ack_subject = crate::host_subject::reply(scoped, "ack", &request_id);
+        let decision_subject = crate::host_subject::reply(scoped, "verdict", &request_id);
+        let invalid_scope = scoped.is_some_and(|name| name != host || has_browser_recipient);
         Box::pin(async move {
+            if invalid_scope {
+                let detail = anyhow::anyhow!(
+                    "managed host configuration changed or names a browser recipient"
+                );
+                return Err(failure(FailureKind::Transport, &detail));
+            }
             let started = tokio::time::Instant::now();
             let setup_timeout = timeout.min(DAEMON_ACK_TIMEOUT);
             let mut stage = "subscribing to decision";
@@ -580,6 +601,11 @@ impl NatsTransport {
                             "daemon or server delivery receipt timeout after {}ms; upgrade oshioki-server before using browser approvals if it predates DeliveryV1",
                             receipt_wait.as_millis()
                         )
+                    } else if scoped.is_some() {
+                        anyhow::anyhow!(
+                            "daemon acknowledgement timeout after {}ms; verify a current Mac agent is listening in the managed host account",
+                            receipt_wait.as_millis()
+                        )
                     } else {
                         anyhow::anyhow!(
                             "daemon acknowledgement timeout after {}ms",
@@ -704,7 +730,8 @@ impl HookTransport for NatsTransport {
         progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
     ) -> BoxFuture<'_, DecisionStream<DecisionV1>> {
         self.request_verdicts(
-            format!("oshioki.request.{host}"),
+            "request",
+            host,
             request_id,
             payload,
             timeout,
@@ -724,7 +751,8 @@ impl HookTransport for NatsTransport {
         progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
     ) -> BoxFuture<'_, DecisionStream<AuthDecisionV1>> {
         self.request_verdicts(
-            format!("oshioki.auth.{host}"),
+            "auth",
+            host,
             request_id,
             payload,
             timeout,

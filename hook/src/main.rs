@@ -778,7 +778,7 @@ async fn execute_request(request: RequestV1, timeout: Duration) -> Result<()> {
 // distinct user-visible status and exit classification.
 #[allow(clippy::single_match_else, clippy::too_many_lines)]
 async fn execute_request_at(
-    request: RequestV1,
+    mut request: RequestV1,
     timeout: Duration,
     directory: &Path,
     announce_url: bool,
@@ -796,9 +796,13 @@ async fn execute_request_at(
     // keeps its password lane. Revoking the last device, a registry another
     // sudo holds for longer than the lock budget, or a broken config.env must
     // not leave sudo with no way in.
-    let nats_url = transports_from(directory)
-        .map_err(|error| host_fault("read the transport configuration", &error))?
-        .nats_url;
+    let transports = transports_from(directory)
+        .map_err(|error| host_fault("read the transport configuration", &error))?;
+    let scoped = transports.host.is_some();
+    let nats_url = transports.nats_url;
+    if let Some(host) = transports.host {
+        request.host = host;
+    }
     let raw_request = request
         .raw_json()
         .map_err(|error| host_fault("serialize the approval request", &error.into()))?;
@@ -809,7 +813,7 @@ async fn execute_request_at(
         .registry
         .devices
         .iter()
-        .filter(|device| device.active)
+        .filter(|device| device.active && (!scoped || device.kind != DeviceKindV1::Webauthn))
         .cloned()
         .collect::<Vec<_>>();
     if active.is_empty() {
@@ -1091,6 +1095,7 @@ where
 /// instead of at the first sudo afterwards.
 #[derive(Debug)]
 struct Transports {
+    host: Option<String>,
     socket: Option<PathBuf>,
     nats_url: Option<String>,
 }
@@ -1108,6 +1113,7 @@ struct NatsFallbackOptions {
 fn transports_from(directory: &Path) -> Result<Transports> {
     let env = read_env_file(&directory.join("config.env"))?;
     let transports = Transports {
+        host: env.get("OSHIOKI_HOST_NAME").cloned(),
         socket: env
             .get("OSHIOKI_AGENT_SOCKET")
             .filter(|value| !value.is_empty())
@@ -1117,6 +1123,14 @@ fn transports_from(directory: &Path) -> Result<Transports> {
             .filter(|value| !value.is_empty())
             .cloned(),
     };
+    if let Some(host) = &transports.host {
+        anyhow::ensure!(
+            oshioki_transport::host_subject::valid_name(host)
+                && transports.nats_url.is_some()
+                && transports.socket.is_none(),
+            "OSHIOKI_HOST_NAME requires a valid managed host name and a NATS-only configuration"
+        );
+    }
     if transports.socket.is_none() && transports.nats_url.is_none() {
         bail!(
             "no approval transports configured: OSHIOKI_AGENT_SOCKET is unset and NATS_URL is not set in {}",
@@ -2283,7 +2297,7 @@ fn auth_recipients(registry: &DeviceRegistryV1) -> Vec<DevicePublicRecordV1> {
 
 #[allow(clippy::too_many_lines)]
 async fn execute_auth_request_at(
-    request: AuthRequestV1,
+    mut request: AuthRequestV1,
     timeout: Duration,
     directory: &Path,
     liveness: Option<LivenessWatch>,
@@ -2292,16 +2306,23 @@ async fn execute_auth_request_at(
     // root's own configuration, reading root's own registry, and serializing
     // a request this process just built. None of it is an answer about the
     // operator, so all of it stays password-eligible (`host_fault`).
-    let nats_url = transports_from(directory)
-        .map_err(|error| host_fault("read the transport configuration", &error))?
-        .nats_url;
+    let transports = transports_from(directory)
+        .map_err(|error| host_fault("read the transport configuration", &error))?;
+    let scoped = transports.host.is_some();
+    let nats_url = transports.nats_url;
+    if let Some(host) = transports.host {
+        request.trusted.host = host;
+    }
     let raw_request = request
         .raw_json()
         .map_err(|error| host_fault("serialize the authentication request", &error.into()))?;
     let snapshot = registry::decision_snapshot(directory)
         .await
         .map_err(|error| host_fault("read the device registry", &error))?;
-    let recipients = auth_recipients(&snapshot.registry);
+    let mut recipients = auth_recipients(&snapshot.registry);
+    if scoped {
+        recipients.retain(|device| device.kind == DeviceKindV1::SecureEnclave);
+    }
     if recipients.is_empty() {
         // Nothing is published in this case. With no hardware device to
         // answer, the honest result is unavailable and the PAM stack keeps

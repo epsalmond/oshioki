@@ -75,6 +75,7 @@ RP_ID="${OSHIOKI_RP_ID:-}"
 NATS_URL="${NATS_URL:-}"
 NATS_USER="${NATS_USER:-}"
 NATS_PASS="${NATS_PASS:-}"
+MANAGED_HOST=""
 ALLOW_PLAINTEXT="${OSHIOKI_ALLOW_PLAINTEXT_NATS:-}"
 AGENT_SOCKET="${OSHIOKI_AGENT_SOCKET:-}"
 BEGIN_MARK='# BEGIN oshioki'
@@ -631,6 +632,7 @@ load_config_file() {
       NATS_URL) NATS_URL="$value" ;;
       NATS_USER) NATS_USER="$value" ;;
       NATS_PASS) NATS_PASS="$value" ;;
+      OSHIOKI_HOST_NAME) MANAGED_HOST="$value" ;;
       OSHIOKI_ALLOW_PLAINTEXT_NATS) ALLOW_PLAINTEXT="$value" ;;
       OSHIOKI_AGENT_SOCKET) AGENT_SOCKET="$value" ;;
       OSHIOKI_LOCAL) : ;; # local-setup marker; inert, kept so the mode is visible in the file
@@ -2337,6 +2339,14 @@ fi
 
 [ -n "$ORIGIN" ] || die "OSHIOKI_ORIGIN is required"
 [ -n "$RP_ID" ] || die "OSHIOKI_RP_ID is required"
+if [ -n "$MANAGED_HOST" ]; then
+  case "$MANAGED_HOST" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789-]*|-*|*-) die "invalid OSHIOKI_HOST_NAME" ;;
+  esac
+  [ "${#MANAGED_HOST}" -le 63 ] || die "invalid OSHIOKI_HOST_NAME"
+  [ -n "$NATS_USER" ] && [ -n "$NATS_PASS" ] && [ -z "$AGENT_SOCKET" ] || die "managed host enrollment requires NATS credentials and no agent socket"
+fi
+
 # Transports are explicit: an empty NATS_URL means socket-only (no NATS
 # keys are written at all, never placeholders), and an empty socket with an
 # empty URL means nothing could approve, which fails here rather than at
@@ -2448,7 +2458,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   [ -z "$AGENT_SOCKET" ] || printf 'DRY: write OSHIOKI_AGENT_SOCKET=%s to config.env\n' "$AGENT_SOCKET"
   printf 'DRY: write %s/hook.json for origin %s and RP ID %s\n' "$STATE_DIR" "$ORIGIN" "$RP_ID"
 else
-  tmp="$(mktemp "$STATE_DIR/config.env.XXXXXX")"; [ -z "$NATS_URL" ] || printf 'NATS_URL=%s\n' "$NATS_URL" > "$tmp"; [ -z "$NATS_URL" ] || [ -z "$NATS_PASS" ] || printf 'NATS_USER=%s\nNATS_PASS=%s\n' "$NATS_USER" "$NATS_PASS" >> "$tmp"; [ -z "$ALLOW_PLAINTEXT" ] || printf 'OSHIOKI_ALLOW_PLAINTEXT_NATS=%s\n' "$ALLOW_PLAINTEXT" >> "$tmp"; [ -z "$AGENT_SOCKET" ] || printf 'OSHIOKI_AGENT_SOCKET=%s\n' "$AGENT_SOCKET" >> "$tmp"; chmod 0600 "$tmp"; chown "root:$ROOT_GROUP" "$tmp"; mv -f "$tmp" "$STATE_DIR/config.env"
+  tmp="$(mktemp "$STATE_DIR/config.env.XXXXXX")"; [ -z "$NATS_URL" ] || printf 'NATS_URL=%s\n' "$NATS_URL" > "$tmp"; [ -z "$NATS_URL" ] || [ -z "$NATS_PASS" ] || printf 'NATS_USER=%s\nNATS_PASS=%s\n' "$NATS_USER" "$NATS_PASS" >> "$tmp"; [ -z "$ALLOW_PLAINTEXT" ] || printf 'OSHIOKI_ALLOW_PLAINTEXT_NATS=%s\n' "$ALLOW_PLAINTEXT" >> "$tmp"; [ -z "$MANAGED_HOST" ] || printf 'OSHIOKI_HOST_NAME=%s\n' "$MANAGED_HOST" >> "$tmp"; [ -z "$AGENT_SOCKET" ] || printf 'OSHIOKI_AGENT_SOCKET=%s\n' "$AGENT_SOCKET" >> "$tmp"; chmod 0600 "$tmp"; chown "root:$ROOT_GROUP" "$tmp"; mv -f "$tmp" "$STATE_DIR/config.env"
   tmp="$(mktemp "$STATE_DIR/hook.json.XXXXXX")"; printf '{"version":1,"origin":"%s","rp_id":"%s","server_base_url":"%s"}\n' "$ORIGIN" "$RP_ID" "$ORIGIN" > "$tmp"; chmod 0600 "$tmp"; chown "root:$ROOT_GROUP" "$tmp"; mv -f "$tmp" "$STATE_DIR/hook.json"
   if [ ! -e "$STATE_DIR/devices.json" ]; then printf '{"version":1,"devices":[]}\n' > "$STATE_DIR/devices.json"; chmod 0600 "$STATE_DIR/devices.json"; chown "root:$ROOT_GROUP" "$STATE_DIR/devices.json"; fi
 fi

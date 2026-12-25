@@ -75,6 +75,24 @@ On Linux, a decode/unavailable fault on the plugin lane leaves PAM password
 fallback eligible. That is not a substitute for a restore path on Darwin
 passwordless installs.
 
+## Managed VM approval transport
+
+[VM enrollment](vm-enrollment.md) uses a separate NATS account and versioned
+subject namespace with the existing command and authentication envelopes.
+A candidate Mac agent can keep both account connections open with the same
+identity. Agent v0.5.1 continues to process its legacy subjects with its
+existing login. A seeded hook needs a candidate native agent in the VM
+account. With an older agent it receives no acknowledgement and contextual
+PAM keeps the password path available. Browser and phone approvals continue
+on the legacy account.
+
+Before downgrading a seeded guest to a package that predates VM enrollment,
+restore ordinary sudo from a retained root session. Remove its managed
+`install.env` and `config.env` or replace them with a supported legacy
+configuration before configuring the older package. Its installer rejects
+the managed host key. Keep the broker login revoked until a compatible guest
+is provisioned again.
+
 ## Wire rule
 
 Additive fields stay on the current numeric version. A semantic or

@@ -28,6 +28,7 @@ use oshioki_protocol::{
     AuthEnvelopeV1, AuthInvocationV1, AuthRequestV1, DecisionV1, DeviceKindV1, OpenedAuthRequestV1,
     RequestEnvelopeV1, allow_plaintext_nats, check_nats_url, escape_for_terminal, nats_url_is_tls,
 };
+use oshioki_transport::host_subject;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -647,6 +648,13 @@ async fn cmd_run(
     // agent answers socket requests from the start and joins NATS whenever it
     // becomes reachable: after a reboot the VPN is often a minute behind.
     let mut requests = subscribe_requests(&identity).await?;
+    let mut hosts = match subscribe_hosts(&identity_path.with_file_name("hosts-nats.env")).await {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            warn!(%error, "managed host approvals unavailable");
+            None
+        }
+    };
     #[cfg(feature = "unattended")]
     let auto = auto.map(|auto| match auto {
         Auto::Approve => true,
@@ -680,7 +688,7 @@ async fn cmd_run(
         Arc::clone(&admission),
     ));
     loop {
-        let message = tokio::select! {
+        let (message, nats, scoped_host) = tokio::select! {
             () = &mut stdin_closed => bail!(
                 "stdin is closed, so no approval prompt can be answered and every request \
                  would wait out its deadline; run the agent on a terminal"
@@ -690,13 +698,35 @@ async fn cmd_run(
                     Some((_, subscription)) => subscription.next().await,
                     None => std::future::pending().await,
                 }
-            } => message.context("request stream closed")?,
+            } => (
+                message.context("request stream closed")?,
+                requests.as_ref().map(|(nats, _)| nats.clone()),
+                None,
+            ),
+            message = async {
+                match hosts.as_mut() {
+                    Some((_, subscription)) => subscription.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(message) = message else {
+                    warn!("managed host request stream closed");
+                    hosts = None;
+                    continue;
+                };
+                let Some(host) = host_subject::request_host(message.subject.as_str()) else {
+                    continue;
+                };
+                let host = host.to_owned();
+                (message, hosts.as_ref().map(|(nats, _)| nats.clone()), Some(host))
+            }
         };
         dispatch_nats_request(
             &message.payload,
+            scoped_host,
             &identity,
             &decider,
-            requests.as_ref().map(|(nats, _)| nats.clone()),
+            nats,
             &admission,
         );
     }
@@ -733,6 +763,7 @@ struct EnvelopeTypeV1 {
 /// meaning is unknown is exactly what must not happen.
 fn dispatch_nats_request(
     payload: &[u8],
+    scoped_host: Option<String>,
     identity: &Arc<Identity>,
     decider: &Arc<Decider>,
     nats: Option<async_nats::Client>,
@@ -744,7 +775,14 @@ fn dispatch_nats_request(
             message_type: Some(message_type),
         }) => {
             if message_type == AUTH_ENVELOPE_TYPE {
-                dispatch_nats_authentication(payload, identity, decider, nats, admission);
+                dispatch_nats_authentication(
+                    payload,
+                    scoped_host,
+                    identity,
+                    decider,
+                    nats,
+                    admission,
+                );
             } else {
                 warn!(
                     envelope_type = %escape_for_terminal(&message_type),
@@ -761,13 +799,14 @@ fn dispatch_nats_request(
             return;
         }
     }
-    dispatch_nats_command(payload, identity, decider, nats, admission);
+    dispatch_nats_command(payload, scoped_host, identity, decider, nats, admission);
 }
 
 /// Decodes and admits one NATS delivery. Admission happens before opening the
 /// sealed body, so capacity drops do not spend crypto work or create tasks.
 fn dispatch_nats_command(
     payload: &[u8],
+    scoped_host: Option<String>,
     identity: &Arc<Identity>,
     decider: &Arc<Decider>,
     nats: Option<async_nats::Client>,
@@ -783,6 +822,14 @@ fn dispatch_nats_command(
             return;
         }
     };
+    // Opening also checks that this envelope's name matches the sealed body.
+    if scoped_host
+        .as_ref()
+        .is_some_and(|host| *host != envelope.host)
+    {
+        warn!("ignoring a managed host request whose name differs from the broker subject");
+        return;
+    }
     let Some(permit) = admission.reserve() else {
         warn!("discarding request while agent work is at capacity");
         return;
@@ -800,7 +847,8 @@ fn dispatch_nats_command(
         }
     };
     let payload_hash = payload_hash(&opened.raw);
-    let claim = permit.claim(&envelope.request_id, payload_hash);
+    let key = nats_dedupe_key(scoped_host.as_deref(), false, &envelope.request_id);
+    let claim = permit.claim(&key, payload_hash);
     if matches!(claim, Claim::Duplicate) {
         warn!(
             request_id = %escape_for_terminal(&envelope.request_id),
@@ -812,7 +860,8 @@ fn dispatch_nats_command(
     let decider = Arc::clone(decider);
     tokio::spawn(async move {
         if let Some(nats) = &nats
-            && let Err(error) = publish_alive(nats, &opened.request.request_id).await
+            && let Err(error) =
+                publish_alive(nats, scoped_host.as_deref(), &opened.request.request_id).await
         {
             warn!(
                 request_id = %escape_for_terminal(&opened.request.request_id),
@@ -821,12 +870,19 @@ fn dispatch_nats_command(
             );
             return;
         }
-        let verdict =
-            resolve_command_claim(claim, &identity, &decider, &opened, payload_hash).await;
+        let verdict = resolve_command_claim(
+            claim,
+            &identity,
+            &decider,
+            &opened,
+            payload_hash,
+            PromptOrigin::network(scoped_host.as_deref()),
+        )
+        .await;
         let result = match verdict {
             Ok(Some(decision)) => {
                 if let Some(nats) = nats {
-                    publish(&nats, &opened.request, decision).await
+                    publish(&nats, scoped_host.as_deref(), &opened.request, decision).await
                 } else {
                     Ok(())
                 }
@@ -858,6 +914,7 @@ async fn resolve_command_claim(
     decider: &Decider,
     opened: &OpenedRequest,
     payload_hash: [u8; 32],
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<DecisionV1>> {
     // Each turn of this loop either ends with an answer or hands the claim on.
     // Taking a claim over needs the previous owner to have died holding it, so
@@ -884,12 +941,15 @@ async fn resolve_command_claim(
                     // — this lane, or a delivery that got there first — is the
                     // one this lane waits on, so no transport is left
                     // unanswered.
-                    Relay::Abandoned => waiter.reclaim(&opened.request.request_id, payload_hash),
+                    Relay::Abandoned => waiter.reclaim(
+                        &nats_dedupe_key(origin.enrolled_host(), false, &opened.request.request_id),
+                        payload_hash,
+                    ),
                 };
             }
         }
     };
-    let decision = decide(identity, decider, opened).await?;
+    let decision = decide(identity, decider, opened, origin).await?;
     lease.answered(match &decision {
         Some(decision) => RequestOutcome::Command(Box::new(decision.clone())),
         None => RequestOutcome::Unanswered,
@@ -904,6 +964,7 @@ async fn resolve_command_claim(
 /// asking for a password.
 fn dispatch_nats_authentication(
     payload: &[u8],
+    scoped_host: Option<String>,
     identity: &Arc<Identity>,
     decider: &Arc<Decider>,
     nats: Option<async_nats::Client>,
@@ -919,6 +980,14 @@ fn dispatch_nats_authentication(
             return;
         }
     };
+    // Opening also checks that this envelope's name matches the sealed body.
+    if scoped_host
+        .as_ref()
+        .is_some_and(|host| *host != envelope.host)
+    {
+        warn!("ignoring a managed host request whose name differs from the broker subject");
+        return;
+    }
     // Checked before admission and before any crypto: a software key cannot
     // produce an assurance this lane accepts, so the honest answer is to say
     // nothing and let the host ask for a password.
@@ -942,7 +1011,8 @@ fn dispatch_nats_authentication(
         }
     };
     let payload_hash = payload_hash(&opened.raw);
-    let claim = permit.claim(&auth_dedupe_key(&envelope.request_id), payload_hash);
+    let key = nats_dedupe_key(scoped_host.as_deref(), true, &envelope.request_id);
+    let claim = permit.claim(&key, payload_hash);
     if matches!(claim, Claim::Duplicate) {
         warn!(
             request_id = %escape_for_terminal(&envelope.request_id),
@@ -954,7 +1024,8 @@ fn dispatch_nats_authentication(
     let decider = Arc::clone(decider);
     tokio::spawn(async move {
         if let Some(nats) = &nats
-            && let Err(error) = publish_alive(nats, &opened.request.request_id).await
+            && let Err(error) =
+                publish_alive(nats, scoped_host.as_deref(), &opened.request.request_id).await
         {
             warn!(
                 request_id = %escape_for_terminal(&opened.request.request_id),
@@ -963,11 +1034,21 @@ fn dispatch_nats_authentication(
             );
             return;
         }
-        let assertion =
-            resolve_authentication_claim(claim, &identity, &decider, &opened, payload_hash).await;
+        let assertion = resolve_authentication_claim(
+            claim,
+            &identity,
+            &decider,
+            &opened,
+            payload_hash,
+            PromptOrigin::network(scoped_host.as_deref()),
+        )
+        .await;
         let result = match assertion {
             Ok(Some(decision)) => match nats {
-                Some(nats) => publish_authentication(&nats, &opened.request, decision).await,
+                Some(nats) => {
+                    publish_authentication(&nats, scoped_host.as_deref(), &opened.request, decision)
+                        .await
+                }
                 None => Ok(()),
             },
             Ok(None) => Ok(()),
@@ -992,6 +1073,7 @@ async fn resolve_authentication_claim(
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
     payload_hash: [u8; 32],
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<AuthDecisionV1>> {
     let mut claim = claim;
     let lease = loop {
@@ -1009,14 +1091,15 @@ async fn resolve_authentication_claim(
                         });
                     }
                     Relay::Expired => return Ok(None),
-                    Relay::Abandoned => {
-                        waiter.reclaim(&auth_dedupe_key(&opened.request.request_id), payload_hash)
-                    }
+                    Relay::Abandoned => waiter.reclaim(
+                        &nats_dedupe_key(origin.enrolled_host(), true, &opened.request.request_id),
+                        payload_hash,
+                    ),
                 };
             }
         }
     };
-    let decision = decide_authentication(identity, decider, opened).await?;
+    let decision = decide_authentication(identity, decider, opened, origin).await?;
     lease.answered(match &decision {
         Some(decision) => RequestOutcome::Authentication(Box::new(decision.clone())),
         None => RequestOutcome::Unanswered,
@@ -1032,6 +1115,20 @@ async fn resolve_authentication_claim(
 /// way round) and make the real request look like a replay.
 fn auth_dedupe_key(request_id: &str) -> String {
     format!("auth:{request_id}")
+}
+
+// A decision for an enrolled host cannot be replayed through a legacy
+// subscription or shared with a different enrolled host's pending prompt.
+fn nats_dedupe_key(host: Option<&str>, auth: bool, request_id: &str) -> String {
+    let key = if auth {
+        auth_dedupe_key(request_id)
+    } else {
+        request_id.to_owned()
+    };
+    match host {
+        Some(host) => format!("host:{host}:{key}"),
+        None => key,
+    }
 }
 
 /// Whether this identity's key may answer an authentication request at all.
@@ -1061,6 +1158,7 @@ async fn decide_authentication(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<AuthDecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1068,7 +1166,7 @@ async fn decide_authentication(
     }
     match decider {
         #[cfg(target_os = "macos")]
-        Decider::TouchId(prompt) => mac::authenticate(prompt, identity, opened).await,
+        Decider::TouchId(prompt) => mac::authenticate(prompt, identity, opened, origin).await,
         // Decision: `run --auto` does not answer this lane, in either
         // direction. The flag exists so end-to-end tests can drive the
         // command lane without a human, and its `deny` arm has no meaning
@@ -1096,9 +1194,10 @@ async fn decide_authentication(
                 );
                 return Ok(None);
             };
-            Ok(Some(
-                identity.authenticate(opened, &authentication_reason(request))?,
-            ))
+            Ok(Some(identity.authenticate(
+                opened,
+                &authentication_reason(request, origin),
+            )?))
         }
     }
 }
@@ -1171,13 +1270,10 @@ fn invocation_label(invocation: &AuthInvocationV1) -> String {
 /// What a signer backend that asks the operator puts on screen. The same
 /// character budget as the command lane's reason applies, and the same rule:
 /// nothing shown here can change what is verified, which is the exact bytes.
-fn authentication_reason(request: &AuthRequestV1) -> String {
+fn authentication_reason(request: &AuthRequestV1, origin: PromptOrigin<'_>) -> String {
     let trusted = &request.trusted;
-    let head = format!(
-        "authenticate sudo: {}@{}",
-        escape_for_terminal(&trusted.pam_user),
-        escape_for_terminal(&trusted.host)
-    );
+    let (label, target) = origin.display(&trusted.pam_user, &trusted.host);
+    let head = format!("{label}authenticate sudo: {target}");
     let room = MAX_APPROVAL_REASON_CHARS.saturating_sub(head.chars().count() + 1);
     if room == 0 {
         return truncate_chars(&head, MAX_APPROVAL_REASON_CHARS);
@@ -1195,11 +1291,12 @@ fn authentication_reason(request: &AuthRequestV1) -> String {
 /// hook waits on for this request id.
 async fn publish_authentication(
     nats: &async_nats::Client,
+    scoped_host: Option<&str>,
     request: &AuthRequestV1,
     decision: AuthDecisionV1,
 ) -> Result<()> {
     nats.publish(
-        format!("oshioki.verdict.{}", request.request_id),
+        host_subject::reply(scoped_host, "verdict", &request.request_id),
         serde_json::to_vec(&decision)?.into(),
     )
     .await
@@ -1280,6 +1377,49 @@ async fn subscribe_requests(identity: &Identity) -> Result<Option<(async_nats::C
     Ok(Some((nats, lane(requests, authentications))))
 }
 
+/// A separate account connection keeps the legacy account and its requesters
+/// out of the namespace whose subject is trusted on the approval screen.
+async fn subscribe_hosts(
+    path: &std::path::Path,
+) -> Result<Option<(async_nats::Client, async_nats::Subscriber)>> {
+    let config = match std::fs::read_to_string(path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("read hosts-nats.env"),
+    };
+    let value = |key: &str| {
+        config
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value))
+            .with_context(|| format!("{key} missing in hosts-nats.env"))
+    };
+    let url = value("NATS_URL")?;
+    check_nats_url(url, false)
+        .map_err(|_| anyhow::anyhow!("invalid broker URL in hosts-nats.env"))?;
+    let client = async_nats::ConnectOptions::new()
+        .user_and_password(value("NATS_USER")?.to_owned(), value("NATS_PASS")?.to_owned())
+        .require_tls(nats_url_is_tls(url))
+        .retry_on_initial_connect()
+        .max_reconnects(None)
+        .reconnect_delay_callback(reconnect_delay)
+        .event_callback(|event| async move {
+            match event {
+                async_nats::Event::Connected => info!("managed host approval broker connected"),
+                async_nats::Event::Disconnected => warn!("managed host approval broker disconnected"),
+                async_nats::Event::ServerError(error) => {
+                    warn!(error = %escape_for_terminal(&error.to_string()), "managed host broker rejected an operation");
+                }
+                _ => {}
+            }
+        })
+        .connect(url)
+        .await
+        .map_err(|_| anyhow::anyhow!("connect to managed host approval broker"))?;
+    let requests = client.subscribe(host_subject::REQUESTS).await?;
+    Ok(Some((client, requests)))
+}
+
 /// Answer one opened request. `Ok(None)` means no verdict was produced —
 /// the request expired, nobody answered the prompt, or the Touch ID sheet
 /// was dismissed — and the caller must not publish anything. Delivery (NATS
@@ -1288,6 +1428,7 @@ async fn decide(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedRequest,
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<DecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1298,7 +1439,7 @@ async fn decide(
         Decider::TouchId(prompt) => {
             // The signature is the approval here, so this path builds the
             // whole decision rather than answering yes or no.
-            let Some(decision) = mac::decide(prompt, identity, opened).await? else {
+            let Some(decision) = mac::decide(prompt, identity, opened, origin).await? else {
                 return Ok(None);
             };
             return Ok(Some(decision));
@@ -1306,6 +1447,10 @@ async fn decide(
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
             let summary = terminal_approval_summary(request);
+            let summary = match origin.enrolled_host() {
+                Some(host) => format!("Enrolled VM {host}\n{summary}"),
+                None => summary,
+            };
             // No answer means no signed verdict: the hook fails closed when
             // the deadline passes, and a Deny nobody typed would be a lie
             // about a request nobody read.
@@ -1323,7 +1468,7 @@ async fn decide(
             answer
         }
     };
-    let reason = approval_reason_for_raw(request);
+    let reason = approval_reason_for_raw(request, origin);
     let decision = if approve {
         identity.approve(opened, &reason)?
     } else {
@@ -1359,11 +1504,12 @@ fn native_decider(_identity: &Arc<Identity>) -> Option<Decider> {
 /// Publishes one decision and says so in the log.
 async fn publish(
     nats: &async_nats::Client,
+    scoped_host: Option<&str>,
     request: &oshioki_protocol::RequestV1,
     decision: DecisionV1,
 ) -> Result<()> {
     nats.publish(
-        format!("oshioki.verdict.{}", request.request_id),
+        host_subject::reply(scoped_host, "verdict", &request.request_id),
         serde_json::to_vec(&decision)?.into(),
     )
     .await
@@ -1386,9 +1532,13 @@ async fn publish(
 /// Publishes a liveness acknowledgement before the decider is invoked. It
 /// carries no signature and cannot authorize a request; the hook uses it only
 /// to distinguish a live native agent from an unavailable transport.
-async fn publish_alive(nats: &async_nats::Client, request_id: &str) -> Result<()> {
+async fn publish_alive(
+    nats: &async_nats::Client,
+    scoped_host: Option<&str>,
+    request_id: &str,
+) -> Result<()> {
     nats.publish(
-        format!("oshioki.ack.{request_id}"),
+        host_subject::reply(scoped_host, "ack", request_id),
         serde_json::to_vec(&AliveV1::for_request(request_id))?.into(),
     )
     .await
@@ -1571,8 +1721,15 @@ async fn handle_socket(
         .flush()
         .await
         .context("flush socket acknowledgement")?;
-    let Some(decision) =
-        resolve_command_claim(claim, identity, decider, &opened, payload_hash).await?
+    let Some(decision) = resolve_command_claim(
+        claim,
+        identity,
+        decider,
+        &opened,
+        payload_hash,
+        PromptOrigin::Local,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -1636,8 +1793,15 @@ async fn handle_socket_authentication(
         .flush()
         .await
         .context("flush socket acknowledgement")?;
-    let Some(decision) =
-        resolve_authentication_claim(claim, identity, decider, &opened, payload_hash).await?
+    let Some(decision) = resolve_authentication_claim(
+        claim,
+        identity,
+        decider,
+        &opened,
+        payload_hash,
+        PromptOrigin::Local,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -1740,12 +1904,19 @@ enum Decider {
 /// `argv[0]` already names it. Host and user are never dropped; the argv
 /// tail is truncated with "…" to fit the cap, and the session prefix is the
 /// first thing dropped under pressure.
-fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1) -> String {
-    let target = format!(
-        "{}@{}",
-        escape_for_terminal(&request.user),
-        escape_for_terminal(&request.host)
-    );
+fn approval_reason_for_raw(
+    request: &oshioki_protocol::RequestV1,
+    origin: PromptOrigin<'_>,
+) -> String {
+    let (label, target) = origin.display(&request.user, &request.host);
+    format_approval_reason(request, &label, &target)
+}
+
+fn format_approval_reason(
+    request: &oshioki_protocol::RequestV1,
+    label: &str,
+    target: &str,
+) -> String {
     let argv = quote_argv(&request.argv);
     let wants_sudo_prefix = !matches!(request.argv.first(), Some(first) if first == "sudo");
     let command = if argv.is_empty() {
@@ -1762,22 +1933,58 @@ fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1) -> String {
     // is more useful than the session label when space is tight, so the
     // session is shown only when the full command fits alongside it too —
     // never as a surviving label next to a chopped-up command.
-    let target_only_room = MAX_APPROVAL_REASON_CHARS.saturating_sub(target.chars().count() + 1);
+    let target_only_room = MAX_APPROVAL_REASON_CHARS
+        .saturating_sub(label.chars().count() + target.chars().count() + 1);
     if target_only_room == 0 {
         // The target alone overflows the cap (an implausibly long
         // user/host): show as much of it as fits rather than nothing.
-        return truncate_chars(&target, MAX_APPROVAL_REASON_CHARS);
+        return truncate_chars(&format!("{label}{target}"), MAX_APPROVAL_REASON_CHARS);
     }
     if let Some(name) = &session {
         let prefix = format!("{name}: ");
-        let fixed_len = prefix.chars().count() + target.chars().count() + 1;
+        let fixed_len = label.chars().count() + prefix.chars().count() + target.chars().count() + 1;
         if fixed_len + command.chars().count() <= MAX_APPROVAL_REASON_CHARS {
-            return format!("{prefix}{target} {command}");
+            return format!("{label}{prefix}{target} {command}");
         }
         // The session plus the full command does not fit: drop the session
         // rather than show a truncated command next to an intact label.
     }
-    format!("{target} {}", truncate_chars(&command, target_only_room))
+    format!(
+        "{label}{target} {}",
+        truncate_chars(&command, target_only_room)
+    )
+}
+
+#[derive(Clone, Copy)]
+enum PromptOrigin<'a> {
+    Local,
+    Legacy,
+    Enrolled(&'a str),
+}
+
+impl<'a> PromptOrigin<'a> {
+    fn network(host: Option<&'a str>) -> Self {
+        host.map_or(Self::Legacy, Self::Enrolled)
+    }
+
+    fn enrolled_host(self) -> Option<&'a str> {
+        match self {
+            Self::Enrolled(host) => Some(host),
+            Self::Local | Self::Legacy => None,
+        }
+    }
+
+    fn display(self, user: &str, host: &str) -> (String, String) {
+        let user = escape_for_terminal(user);
+        match self {
+            Self::Local => ("This Mac: ".into(), user),
+            Self::Legacy => (
+                "Legacy host: ".into(),
+                format!("{user}@{}", escape_for_terminal(host)),
+            ),
+            Self::Enrolled(name) => (format!("Enrolled VM {name}: "), truncate_chars(&user, 40)),
+        }
+    }
 }
 
 /// Shrinks `value` to at most `max_chars` characters, replacing a dropped
@@ -1879,7 +2086,9 @@ const MAX_APPROVAL_REASON_CHARS: usize = 160;
 /// request. Production paths use the exact retained bytes directly.
 #[cfg(test)]
 fn approval_reason(request: &oshioki_protocol::RequestV1) -> String {
-    approval_reason_for_raw(request)
+    let user = escape_for_terminal(&request.user);
+    let host = escape_for_terminal(&request.host);
+    format_approval_reason(request, "", &format!("{user}@{host}"))
 }
 
 fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
@@ -2126,7 +2335,7 @@ mod mac {
     use oshioki_protocol::{AuthDecisionV1, DecisionV1, OpenedAuthRequestV1, escape_for_terminal};
     use tracing::{error, info};
 
-    use super::{approval_reason_for_raw, authentication_reason};
+    use super::{PromptOrigin, approval_reason_for_raw, authentication_reason};
 
     /// The login session's lock state, read fresh each time it is asked for.
     pub struct Screen;
@@ -2158,9 +2367,10 @@ mod mac {
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedRequest,
+        origin: PromptOrigin<'_>,
     ) -> Result<Option<DecisionV1>> {
         let request = &opened.request;
-        let reason = approval_reason_for_raw(request);
+        let reason = approval_reason_for_raw(request, origin);
         let sign = {
             let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
             move || identity.approve(&opened, &reason).map_err(classify)
@@ -2205,9 +2415,10 @@ mod mac {
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedAuthRequestV1,
+        origin: PromptOrigin<'_>,
     ) -> Result<Option<AuthDecisionV1>> {
         let request = &opened.request;
-        let reason = authentication_reason(request);
+        let reason = authentication_reason(request, origin);
         let sign = {
             let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
             move || identity.authenticate(&opened, &reason).map_err(classify)
@@ -2250,8 +2461,8 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::{
-        Claim, Cli, Decider, MAX_APPROVAL_REASON_CHARS, MAX_IN_FLIGHT_REQUESTS, Pairing, Prompter,
-        Relay, RequestAdmission, RequestOutcome, Verb, approval_reason,
+        Claim, Cli, Decider, MAX_APPROVAL_REASON_CHARS, MAX_IN_FLIGHT_REQUESTS, Pairing,
+        PromptOrigin, Prompter, Relay, RequestAdmission, RequestOutcome, Verb, approval_reason,
         authentication_prompt_output, authentication_reason, authentication_summary, bind_socket,
         decide, decide_authentication, dispatch_nats_request, format_env, load_or_create_with, now,
         payload_hash, prompt_output, quote_argv, runas_label, socket_path,
@@ -2561,7 +2772,7 @@ mod tests {
             request.issued_at = now();
             request.expires_at = request.issued_at + oshioki_protocol::MAX_REQUEST_LIFETIME_SECS;
             let payload = sealed_envelope_bytes(&identity, &request);
-            dispatch_nats_request(&payload, &identity, &decider, None, &admission);
+            dispatch_nats_request(&payload, None, &identity, &decider, None, &admission);
         }
         assert_eq!(
             admission.request_ids.lock().unwrap().len(),
@@ -2596,6 +2807,7 @@ mod tests {
         invalid.expires_at = invalid.issued_at + oshioki_protocol::MAX_REQUEST_LIFETIME_SECS;
         dispatch_nats_request(
             &serde_json::to_vec(&invalid).unwrap(),
+            None,
             &identity,
             &decider,
             None,
@@ -2607,6 +2819,7 @@ mod tests {
             oshioki_agent::Identity::from_material([0x44; 32], [0x55; 32], [0x66; 32]).unwrap();
         dispatch_nats_request(
             &sealed_envelope_bytes(&foreign, &request),
+            None,
             &identity,
             &decider,
             None,
@@ -2616,6 +2829,7 @@ mod tests {
 
         dispatch_nats_request(
             &sealed_envelope_bytes(&identity, &request),
+            None,
             &identity,
             &decider,
             None,
@@ -2623,6 +2837,54 @@ mod tests {
         );
         assert_eq!(admission.request_ids.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn managed_host_subject_must_match_the_name_in_the_request() {
+        let identity = std::sync::Arc::new(
+            oshioki_agent::Identity::from_material([0x44; 32], [0x55; 32], [0x66; 32]).unwrap(),
+        );
+        let (_sender, receiver) = mpsc::channel(1);
+        let decider = std::sync::Arc::new(Decider::Prompt(Prompter::new(receiver)));
+        let admission = RequestAdmission::new();
+        let mut request = request_for_log_probe();
+        request.host = "vm-two".into();
+        request.issued_at = now();
+        request.expires_at = request.issued_at + oshioki_protocol::MAX_REQUEST_LIFETIME_SECS;
+        let payload = sealed_envelope_bytes(&identity, &request);
+
+        dispatch_nats_request(
+            &payload,
+            Some("vm-one".into()),
+            &identity,
+            &decider,
+            None,
+            &admission,
+        );
+        assert!(admission.request_ids.lock().unwrap().is_empty());
+        dispatch_nats_request(
+            &payload,
+            Some("vm-two".into()),
+            &identity,
+            &decider,
+            None,
+            &admission,
+        );
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 1);
+
+        request.session = Some("Enrolled VM vm-two: fake".into());
+        let legacy = super::approval_reason_for_raw(&request, PromptOrigin::Legacy);
+        assert!(legacy.starts_with("Legacy host: "));
+        let host = "v".repeat(63);
+        let enrolled = super::approval_reason_for_raw(&request, PromptOrigin::Enrolled(&host));
+        assert!(enrolled.starts_with(&format!("Enrolled VM {host}: ")));
+        assert!(enrolled.contains("sudo "));
+        let mut authentication = auth_request_for_tests();
+        authentication.trusted.host = host.clone();
+        let reason = authentication_reason(&authentication, PromptOrigin::Enrolled(&host));
+        assert_eq!(reason.matches(&host).count(), 1);
+        assert!(reason.contains("apt upgrade"));
+        assert!(reason.chars().count() <= MAX_APPROVAL_REASON_CHARS);
     }
 
     fn auth_request_for_tests() -> oshioki_protocol::AuthRequestV1 {
@@ -2694,7 +2956,7 @@ mod tests {
         let decider = std::sync::Arc::new(Decider::Prompt(Prompter::new(receiver)));
         let admission = std::sync::Arc::new(RequestAdmission::new());
         let payload = auth_envelope_bytes(&identity, &auth_request_for_tests());
-        dispatch_nats_request(&payload, &identity, &decider, None, &admission);
+        dispatch_nats_request(&payload, None, &identity, &decider, None, &admission);
         assert!(admission.request_ids.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2722,6 +2984,7 @@ mod tests {
         envelope["type"] = serde_json::json!("sudo_something_else");
         dispatch_nats_request(
             &serde_json::to_vec(&envelope).unwrap(),
+            None,
             &identity,
             &decider,
             None,
@@ -2746,10 +3009,15 @@ mod tests {
         };
         for answer in [true, false] {
             assert!(
-                decide_authentication(&identity, &Decider::Auto(answer), &opened)
-                    .await
-                    .unwrap()
-                    .is_none()
+                decide_authentication(
+                    &identity,
+                    &Decider::Auto(answer),
+                    &opened,
+                    PromptOrigin::Local
+                )
+                .await
+                .unwrap()
+                .is_none()
             );
         }
     }
@@ -2800,9 +3068,10 @@ mod tests {
         let mut request = auth_request_for_tests();
         request.submitted.invocation = oshioki_protocol::AuthInvocationV1::Unavailable;
         assert!(authentication_summary(&request).contains("invocation: unavailable"));
-        assert!(authentication_reason(&request).contains("unavailable"));
+        assert!(authentication_reason(&request, PromptOrigin::Legacy).contains("unavailable"));
         assert!(
-            authentication_reason(&request).starts_with("authenticate sudo: root@host.example")
+            authentication_reason(&request, PromptOrigin::Legacy)
+                .starts_with("Legacy host: authenticate sudo: root@host.example")
         );
         let mut anonymous = auth_request_for_tests();
         anonymous.trusted.invoking_user = None;
@@ -3732,9 +4001,14 @@ mod tests {
             serde_json::from_slice(&sealed_envelope_bytes(&identity, &request)).unwrap();
         let opened = identity.open_request(&envelope).unwrap().unwrap();
         let (prompter, _sender) = canned_prompter("y");
-        let decision = decide(&identity, &Decider::Prompt(prompter), &opened)
-            .await
-            .unwrap();
+        let decision = decide(
+            &identity,
+            &Decider::Prompt(prompter),
+            &opened,
+            PromptOrigin::Local,
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(
                 decision,

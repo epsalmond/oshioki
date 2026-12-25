@@ -27,6 +27,9 @@ jobs:
           python-version: "3.11"
       - run: python3 scripts/test-google-login-setup
       - run: python3 scripts/test-browser-service
+      - name: Check native Mac agent
+        if: runner.os == 'macOS'
+        run: cargo check --locked -p oshioki-agent
 
   goldens:
     runs-on: ubuntu-24.04
@@ -47,6 +50,23 @@ jobs:
           node-version: "20"
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: VM enrollment in a disposable Ubuntu guest
+        run: |
+          sudo apt-get install --yes --no-install-recommends nats-server apache2-utils
+          go install github.com/nats-io/natscli/nats@v0.4.0
+          go_path="$(go env GOPATH)"
+          export PATH="$go_path/bin:$PATH"
+          cargo build --workspace --locked --features oshioki-agent/unattended
+          mkdir -p target/seed-test-stage
+          cp target/debug/{oshioki,oshioki-server,oshioki-browser-relay,liboshioki_plugin.so,liboshioki_pam.so} target/seed-test-stage/
+          cp scripts/{oshioki-google-login-setup,oshioki-browser-service} target/seed-test-stage/
+          (cd target/seed-test-stage && sha256sum oshioki* liboshioki* > SHA256SUMS)
+          version="$(cargo pkgid --locked -p oshioki-hook | sed 's/.*@//')"
+          packaging/build-deb target/seed-test-stage "$version" target/oshioki-seed-test.deb
+          fixture="$(cargo test --locked -p oshioki-agent --lib --no-run --message-format=json |
+            jq -r 'select(.profile.test and .executable != null) | .executable')"
+          scripts/test-host-seed --package target/oshioki-seed-test.deb \
+            --agent target/debug/oshioki-agent --pam-fixture "$fixture"
       - run: npm --prefix server/web ci
       - run: npm --prefix server/web test
 
