@@ -284,7 +284,7 @@ fn authentication(argv: &[&str]) -> OpenedAuthRequestV1 {
     OpenedAuthRequestV1 {
         raw: serde_json::to_vec(&request).unwrap(),
         request,
-        recipients: vec!["this-mac".into()],
+        recipients: vec!["this-mac".into(), "tablet".into()],
     }
 }
 
@@ -360,6 +360,7 @@ fn an_authentication_keeps_the_command_word_only() {
         let receipt = &fixture.activity().entries[0].receipt;
         assert_eq!(receipt.executable, executable);
         assert_eq!(receipt.lane, Lane::Authentication);
+        assert_eq!(receipt.recipients, ["this-mac", "tablet"]);
         assert_eq!(receipt.service.as_deref(), Some("sudo"));
         assert!(!serde_json::to_string(receipt).unwrap().contains(SECRET));
     }
@@ -825,6 +826,60 @@ fn an_idle_writer_deletes_expired_days_on_its_own() {
         drop(sender);
     });
     assert!(fixture.dir.day_files().is_empty());
+}
+
+/// Moves a Ledger file out of the directory and leaves a link to it.
+fn replace_with_link(fixture: &Fixture, path: &Path) -> (PathBuf, Vec<u8>) {
+    let target = fixture.dir.0.join("elsewhere");
+    fs::rename(path, &target).unwrap();
+    symlink(&target, path).unwrap();
+    let contents = fs::read(&target).unwrap();
+    (target, contents)
+}
+
+#[test]
+fn a_linked_day_file_is_not_followed() {
+    let fixture = Fixture::recording();
+    fixture.sign("req-1");
+    assert!(fixture.ledger.settle(SETTLE));
+    let day = fixture.dir.day_files().remove(0);
+    let (target, contents) = replace_with_link(&fixture, &day);
+    let activity = fixture.activity();
+    assert_eq!((activity.entries.len(), activity.unreadable), (0, 1));
+    fixture.sign("req-2");
+    assert!(fixture.ledger.settle(SETTLE));
+    assert_eq!(fixture.ledger.status().dropped, 2);
+    // Deleting takes the link, not what it points to.
+    fixture.unlock().delete_history().unwrap();
+    assert!(fs::symlink_metadata(&day).is_err());
+    assert_eq!(fs::read(&target).unwrap(), contents);
+}
+
+#[test]
+fn a_linked_key_file_is_not_followed() {
+    let fixture = Fixture::recording();
+    let key = fixture.dir.ledger().join("history-key.json");
+    let (target, contents) = replace_with_link(&fixture, &key);
+    assert!(matches!(
+        fixture.ledger.prepare(),
+        Err(UnlockError::Fault(Fault::Disk(_)))
+    ));
+    assert_eq!(fs::read(&target).unwrap(), contents);
+}
+
+#[test]
+fn a_linked_settings_file_is_not_followed() {
+    let mut fixture = Fixture::recording();
+    let settings = fixture.dir.ledger().join("settings.json");
+    let (target, contents) = replace_with_link(&fixture, &settings);
+    fixture.restart_after(1);
+    let status = fixture.ledger.status();
+    assert!(!status.recording && status.deletion_paused);
+    assert!(matches!(status.fault, Some(Fault::Disk(_))));
+    // Saving replaces the link and leaves its target alone.
+    fixture.ledger.stop_recording().unwrap();
+    assert!(fs::symlink_metadata(&settings).unwrap().is_file());
+    assert_eq!(fs::read(&target).unwrap(), contents);
 }
 
 #[test]
