@@ -1020,7 +1020,9 @@ int32_t oshioki_app_prepare(void) {
     @autoreleasepool {
         @try {
             if (![NSThread isMainThread] || !ActiveScreen()) return 0;
-            return [[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            NSApplication *app = NSApplication.sharedApplication;
+            return app.activationPolicy == NSApplicationActivationPolicyAccessory ||
+                [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         } @catch (NSException *exception) {
             (void)exception;
             return 0;
