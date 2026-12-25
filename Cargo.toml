@@ -88,6 +88,20 @@ tower = { version = "0.4" }
 # CLI
 clap = { version = "4", features = ["derive"] }
 
+# Terminal interface. Double-buffered drawing with display-width-aware cells,
+# and raw mode, focus and paste events through its crossterm backend. Default
+# features stay off: no macros, calendar, or layout cache.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+# Only to turn on `use-dev-tty`: crossterm's default input loop never returns
+# once the terminal has closed, and spins with whatever is still in memory.
+crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
+# Restores the terminal on signals without unsafe code. crossterm already
+# depends on it for window size changes.
+signal-hook = { version = "0.3" }
+# Display columns, measured the way ratatui measures them.
+unicode-segmentation = { version = "1" }
+unicode-width = { version = "0.2" }
+
 # Errors
 thiserror = { version = "2" }
 anyhow = { version = "1" }

@@ -35,6 +35,12 @@ sha2 = { workspace = true }
 futures = { workspace = true }
 time = { workspace = true }
 zeroize = { version = "1", features = ["derive"] }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+nix = { workspace = true, features = ["poll"] }
+signal-hook = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
 
 # The Secure Enclave backend and the Touch ID sheet. Linux builds, including
 # the Compose E2E and the container image, never see it.
