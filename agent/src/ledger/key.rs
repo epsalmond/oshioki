@@ -1,0 +1,276 @@
+//! Protection of the history secret by a device key that needs Touch ID.
+//!
+//! The device key is made for the Ledger alone. The approval signing key is
+//! never used here, and a context that unlocked history is invalidated before
+//! the call that used it returns, so it cannot go on to authorize a signature.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use oshioki_protocol::{decode_base64url, encode_base64url};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::{crypto::HistorySecret, fault::Fault};
+
+const KEY_FILE_VERSION: u8 = 1;
+
+/// Why the Ledger did not unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockError {
+    /// The sheet was dismissed or [`UnlockCanceller::cancel`] was called.
+    Cancelled,
+    /// Touch ID was needed and this caller may not ask for it.
+    NotInteractive,
+    /// Touch ID refused or is unavailable for now. Trying again may work.
+    Denied,
+    /// The history key no longer works, as after a change of fingerprints.
+    /// Existing receipts cannot be read. Offer [`super::Ledger::reset`].
+    Unusable,
+    /// The Ledger's own files or directory failed.
+    Fault(Fault),
+}
+
+impl From<Fault> for UnlockError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::KeyUnusable => Self::Unusable,
+            fault => Self::Fault(fault),
+        }
+    }
+}
+
+/// Stops one unlock attempt. Make a new one for each attempt: cancelling is
+/// permanent, so a late cancellation cannot reach a later attempt.
+#[derive(Clone, Default)]
+pub struct UnlockCanceller(Arc<Mutex<CancelState>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    dismiss: Option<Box<dyn Fn() + Send>>,
+}
+
+impl UnlockCanceller {
+    /// Dismisses the sheet now, or as soon as it would appear. The unlock call
+    /// then returns [`UnlockError::Cancelled`], even if a touch got there first.
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        if let Some(dismiss) = &state.dismiss {
+            dismiss();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    /// Registers how a backend dismisses its sheet.
+    pub fn on_cancel(&self, dismiss: impl Fn() + Send + 'static) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            dismiss();
+        }
+        state.dismiss = Some(Box::new(dismiss));
+    }
+}
+
+/// The history secret as a device key protects it. Nothing here is secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProtectedSecret {
+    /// The device key, in a form only this device can use.
+    pub blob: Vec<u8>,
+    /// The device key's public half, checked on every use.
+    pub public_key: Vec<u8>,
+    /// The history secret, encrypted to the device key.
+    pub wrapped: Vec<u8>,
+}
+
+/// The device key behind the Ledger. Tests replace it, so none needs a touch.
+pub trait HistoryKeyBackend: Send + Sync + 'static {
+    /// Makes a device key and encrypts `secret` to it, asking nothing of the
+    /// user.
+    fn protect(&self, secret: &[u8; 32]) -> Result<ProtectedSecret, Fault>;
+
+    /// Decrypts the secret after Touch ID. Blocks for the whole interaction.
+    fn open(
+        &self,
+        protected: &ProtectedSecret,
+        reason: &str,
+        canceller: &UnlockCanceller,
+    ) -> Result<Zeroizing<Vec<u8>>, UnlockError>;
+}
+
+/// The backend for a device without a Secure Enclave. A software key would
+/// put the secret next to the receipts, so there is no substitute.
+pub struct Unsupported;
+
+impl HistoryKeyBackend for Unsupported {
+    fn protect(&self, _secret: &[u8; 32]) -> Result<ProtectedSecret, Fault> {
+        Err(Fault::KeyUnsupported)
+    }
+
+    fn open(
+        &self,
+        _protected: &ProtectedSecret,
+        _reason: &str,
+        _canceller: &UnlockCanceller,
+    ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
+        Err(UnlockError::Fault(Fault::KeyUnsupported))
+    }
+}
+
+/// The history key in this Mac's Secure Enclave.
+#[cfg(target_os = "macos")]
+pub struct EnclaveBackend {
+    interaction: oshioki_enclave::Interaction,
+}
+
+#[cfg(target_os = "macos")]
+impl EnclaveBackend {
+    /// The backend the agent uses: opening shows a Touch ID sheet.
+    pub fn new() -> Self {
+        Self {
+            interaction: oshioki_enclave::Interaction::Allowed,
+        }
+    }
+
+    /// A backend that fails where a sheet would appear.
+    pub fn without_interaction() -> Self {
+        Self {
+            interaction: oshioki_enclave::Interaction::NotAllowed,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Default for EnclaveBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl HistoryKeyBackend for EnclaveBackend {
+    fn protect(&self, secret: &[u8; 32]) -> Result<ProtectedSecret, Fault> {
+        let key = oshioki_enclave::HistoryKey::create().map_err(|_| Fault::KeyCreate)?;
+        let wrapped = key.encrypt(secret).map_err(|_| Fault::KeyCreate)?;
+        Ok(ProtectedSecret {
+            blob: key.blob().to_vec(),
+            public_key: key.public_key_sec1().to_vec(),
+            wrapped,
+        })
+    }
+
+    fn open(
+        &self,
+        protected: &ProtectedSecret,
+        reason: &str,
+        canceller: &UnlockCanceller,
+    ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
+        use oshioki_enclave::HistoryKeyError;
+
+        let key = oshioki_enclave::HistoryKey::reattach(
+            protected.blob.clone(),
+            protected.public_key.clone(),
+        )
+        .map_err(|_| UnlockError::Unusable)?;
+        let sheet = oshioki_enclave::HistoryCanceller::default();
+        canceller.on_cancel({
+            let sheet = sheet.clone();
+            move || sheet.cancel()
+        });
+        key.decrypt(&protected.wrapped, reason, self.interaction, &sheet)
+            .map(Zeroizing::new)
+            .map_err(|error| match error {
+                HistoryKeyError::Cancelled => UnlockError::Cancelled,
+                HistoryKeyError::NotInteractive => UnlockError::NotInteractive,
+                HistoryKeyError::Denied(_) => UnlockError::Denied,
+                HistoryKeyError::Unusable(_) => UnlockError::Unusable,
+            })
+    }
+}
+
+/// The backend this build uses.
+pub(super) fn platform_backend() -> Arc<dyn HistoryKeyBackend> {
+    #[cfg(target_os = "macos")]
+    return Arc::new(EnclaveBackend::new());
+    #[cfg(not(target_os = "macos"))]
+    return Arc::new(Unsupported);
+}
+
+/// The history keypair as stored: the public half that records are sealed to,
+/// and the protected secret half.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct HistoryKeypair {
+    pub(super) public: [u8; 32],
+    pub(super) protected: ProtectedSecret,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyFile {
+    version: u8,
+    history_public_key: String,
+    device_key_blob: String,
+    device_public_key: String,
+    wrapped_secret: String,
+}
+
+impl HistoryKeypair {
+    pub(super) fn create(backend: &dyn HistoryKeyBackend) -> Result<Self, Fault> {
+        let secret = HistorySecret::generate()?;
+        Ok(Self {
+            public: secret.public(),
+            protected: backend.protect(secret.bytes())?,
+        })
+    }
+
+    /// Opens the secret half and checks that it belongs to the public half,
+    /// so a mixed-up key file is caught here and not as unreadable receipts.
+    pub(super) fn open(
+        &self,
+        backend: &dyn HistoryKeyBackend,
+        reason: &str,
+        canceller: &UnlockCanceller,
+    ) -> Result<HistorySecret, UnlockError> {
+        let opened = backend.open(&self.protected, reason, canceller)?;
+        if canceller.is_cancelled() {
+            return Err(UnlockError::Cancelled);
+        }
+        HistorySecret::from_bytes(&opened)
+            .filter(|secret| secret.public() == self.public)
+            .ok_or(UnlockError::Unusable)
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>, Fault> {
+        serde_json::to_vec_pretty(&KeyFile {
+            version: KEY_FILE_VERSION,
+            history_public_key: encode_base64url(&self.public),
+            device_key_blob: encode_base64url(&self.protected.blob),
+            device_public_key: encode_base64url(&self.protected.public_key),
+            wrapped_secret: encode_base64url(&self.protected.wrapped),
+        })
+        .map_err(|_| Fault::KeyCreate)
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
+        let file: KeyFile = serde_json::from_slice(bytes).ok()?;
+        if file.version != KEY_FILE_VERSION {
+            return None;
+        }
+        Some(Self {
+            public: decode_base64url(&file.history_public_key)
+                .ok()?
+                .try_into()
+                .ok()?,
+            protected: ProtectedSecret {
+                blob: decode_base64url(&file.device_key_blob).ok()?,
+                public_key: decode_base64url(&file.device_public_key).ok()?,
+                wrapped: decode_base64url(&file.wrapped_secret).ok()?,
+            },
+        })
+    }
+}

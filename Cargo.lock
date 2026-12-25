@@ -1520,8 +1520,10 @@ dependencies = [
  "anyhow",
  "async-nats",
  "base64",
+ "chacha20poly1305",
  "clap",
  "futures",
+ "hmac 0.12.1",
  "oshioki-enclave",
  "oshioki-protocol",
  "p256",
@@ -1535,6 +1537,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

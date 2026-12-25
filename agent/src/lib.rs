@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ledger;
 pub mod secret_store;
 pub mod touchid;
 
