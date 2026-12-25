@@ -56,9 +56,15 @@ class Client:
             assert line, "broker disconnected before the barrier"
             if line == b"PONG\r\n":
                 return messages
-            if line.startswith(b"MSG "):
+            if line == b"PING\r\n":
+                self.connection.sendall(b"PONG\r\n")
+                continue
+            opcode = line.split(maxsplit=1)[0]
+            if opcode in (b"MSG", b"HMSG"):
                 self.reader.read(int(line.split()[-1]) + 2)
-            messages.append(line.split(maxsplit=1)[0])
+                messages.append(b"MSG")
+            elif opcode not in (b"INFO", b"+OK"):
+                messages.append(opcode)
 
     def publish(self, subject):
         return self.barrier(f"PUB {subject} 1\r\nx")
@@ -180,8 +186,11 @@ def run_fixture(directory, stack, guest):
     assert not legacy.barrier()
 
     if guest:
+        # The real approver handles guest traffic. Keep the ACL probe's
+        # subscription out of that scenario and restore it for revocation.
+        assert not agent.barrier("UNSUB 1")
         verify_guest(guest, directory / "alpha.json", agent_state)
-        assert set(agent.barrier()) <= {b"MSG"}
+        assert not agent.barrier(f"SUB {prefix}.*.request 1")
 
     cli("remove", "typo", *broker_args, ok=False)
     # The file validates but NATS refuses to reload an incompatible change.

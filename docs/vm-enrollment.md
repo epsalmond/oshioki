@@ -49,8 +49,9 @@ the name in the seed.
 ## Provision each VM
 
 1. On the broker host, issue one seed for the new name. Use a unique name
-   for each VM and a private output directory. Hand the seed to the guest
-   provisioner after the command succeeds.
+   for each VM and a private output directory. Pass the main configuration
+   file the named broker loaded at startup as `--config`. Hand the seed to the
+   guest provisioner after the command succeeds.
 
    ~~~sh
    oshioki-host add build-17 --account-file vm-hosts.conf \
