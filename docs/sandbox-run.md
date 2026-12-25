@@ -16,9 +16,10 @@ store is also dedicated to that sandbox. A second sandbox, even with a known
 request ID, cannot read the store. A process inside the authorized sandbox can
 act for its sandbox UID, including sharing output it has already read.
 
-The broker resolves the working directory without symlinks and retains its
-open descriptor. It copies the named ELF executable or directly invoked
-shebang script into a sealed executable file before approval. The approval
+A short-lived helper running as the target account resolves the working
+directory without symlinks and retains its open descriptor. It copies the
+named ELF executable or directly invoked shebang script into a sealed
+executable file before approval, then passes those descriptors to the broker. The approval
 shows the executable digest and warns when the source could be writable. The
 runner uses only the sealed bytes and the pinned directory. It also resolves
 the working directory as the target user and refuses to run if that check
@@ -65,7 +66,9 @@ memfds, and util-linux `/usr/bin/unshare` with `--kill-child`. Start the broker
 from a root-owned supervisor outside the sandbox, in the host namespaces.
 Use a dedicated sandbox UID and GID and a separate dedicated target UID and
 GID. Neither account should hold approval or broker credentials. The sandbox
-must use distinct mount and PID namespaces with a host-visible init PID. Use
+must use distinct mount and PID namespaces with a host-visible init PID.
+The client must see the broker as UID 0 through the socket credentials. A
+user namespace that makes the host root UID unmapped will fail this check. Use
 an existing, browser-enrolled Oshioki host with access to its configured NATS
 transport. Keep `/etc/oshioki`, the result directory and the approval sockets and
 transports inaccessible to the sandbox. Deny sandbox network routes to the

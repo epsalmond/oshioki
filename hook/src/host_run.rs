@@ -440,7 +440,12 @@ impl Broker {
             }
             Input::RunV1 { as_user, cwd, argv } => {
                 if let Ok(_slot) = self.run_slot.try_acquire() {
-                    match self.prepare(pid, as_user.as_deref(), &cwd, argv) {
+                    let prepared = tokio::select! {
+                        biased;
+                        () = client_lost(&mut reader) => return Ok(()),
+                        result = self.prepare(pid, as_user.as_deref(), &cwd, argv) => result,
+                    };
+                    match prepared {
                         Ok((request, prepared)) => {
                             return self
                                 .handle_run(&mut reader, &mut writer, request, prepared)
@@ -456,7 +461,7 @@ impl Broker {
         send(&mut writer, finished(Disposition::Unavailable)).await
     }
 
-    fn prepare(
+    async fn prepare(
         &self,
         pid: i32,
         as_user: Option<&str>,
@@ -476,7 +481,8 @@ impl Broker {
                 checked_text(argument)?;
             }
         }
-        let prepared = Prepared::open(cwd, &argv[0])?;
+        let prepared =
+            worker::snapshot_as(&std::env::current_exe()?, &self.target, cwd, &argv[0]).await?;
         let request = request_for(
             &self.sandbox.principal,
             &self.target,
@@ -497,7 +503,7 @@ impl Broker {
     ) -> Result<()> {
         let id = Uuid::parse_str(&request.request_id)?;
         send(writer, Output::Accepted { id }).await?;
-        let verdict = wait_for_approval(reader, &request, approve(&request)).await;
+        let verdict = wait_for_approval(reader, &request, Box::pin(approve(&request))).await;
 
         let mut record = ResultRecord {
             owner: self.sandbox.principal.clone(),
@@ -549,10 +555,10 @@ fn request_for(
         dir.dev(),
         dir.ino()
     )];
-    if let Some(interpreter) = &prepared.interpreter {
+    if let Some(interpreter) = &prepared.snapshot.interpreter {
         notes.push(format!("Host shebang interpreter {interpreter}"));
     }
-    if prepared.writable {
+    if prepared.snapshot.writable {
         notes.push("WARNING: A writable executable is being run from a sealed snapshot.".into());
     }
     notes.push("Working-directory contents and files opened at runtime remain live.".into());
@@ -572,11 +578,11 @@ fn request_for(
         tty: None,
         command: format!(
             "Host run {} as {} (uid {}, gid {}, no supplementary groups). Sealed executable SHA-256 {}.",
-            serde_json::to_string(&prepared.command)?,
+            serde_json::to_string(&prepared.snapshot.command)?,
             serde_json::to_string(&target.name)?,
             target.uid,
             target.gid,
-            prepared.digest,
+            prepared.snapshot.digest,
         ),
         argv,
         pid_chain: notes,

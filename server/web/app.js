@@ -494,6 +494,20 @@ function formatEnvironment(environment) {
 function text(id, value) { document.getElementById(id).textContent = value; }
 function failure(error) { console.error(error); text("status", "This request could not be verified."); }
 
+function renderCommandReview(request) {
+  const hostRun = request.command.startsWith("Host run ");
+  if (hostRun) {
+    document.title = "Sandbox host command approval";
+    text("approval-heading", document.title);
+    text("process-chain-label", "Execution details");
+  }
+  text("command", request.command);
+  text("argv", request.argv.map(hostRun ? quoteReviewString : quoteArgument).join("\n"));
+  text("cwd", hostRun ? quoteReviewString(request.cwd) : request.cwd);
+  text("process-chain", request.pid_chain.join("\n"));
+  text("env", formatEnvironment(request.env ?? []));
+}
+
 async function enrollment() {
   const enrollmentId = requestId();
   // Remove the enrollment secret before any asynchronous initialization. A
@@ -583,17 +597,7 @@ async function approval() {
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
   text("host", request.host); text("user", `${request.user} / ${request.uid}`); text("runas", runAsLabel(request.runas_uid));
   if (request.session) { text("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
-  const hostRun = request.command.startsWith("Host run ");
-  if (hostRun) {
-    document.title = "Sandbox host command approval";
-    text("approval-heading", document.title);
-    text("process-chain-label", "Execution details");
-  }
-  text("command", request.command);
-  text("argv", request.argv.map(hostRun ? quoteReviewString : quoteArgument).join("\n"));
-  text("cwd", hostRun ? quoteReviewString(request.cwd) : request.cwd);
-  text("process-chain", request.pid_chain.join("\n"));
-  text("env", formatEnvironment(request.env ?? []));
+  renderCommandReview(request);
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
   document.getElementById("deny").addEventListener("click", async () => {
@@ -827,7 +831,7 @@ async function authentication() {
 // Keep the formatter available to the small, DOM-free unit test as well as
 // the page. The approval flow still starts only in a browser document.
 if (typeof globalThis !== "undefined") {
-  globalThis.OshiokiApprovalReview = { formatEnvironment, quoteReviewString, formatInvocation };
+  globalThis.OshiokiApprovalReview = { formatEnvironment, quoteReviewString, formatInvocation, renderCommandReview };
   globalThis.OshiokiPush = {
     parseEnrollmentUrl, pushSupport, pushSubscriptionRequest, pushStatusText,
     deviceByFingerprint, getSetting, setSetting, createPushBinding, savePushRegistration, syncOwnedPushSubscription, enablePushForDevice,

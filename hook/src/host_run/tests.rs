@@ -47,7 +47,7 @@ fn a_swapped_script_runs_the_snapshotted_bytes() {
     fs::write(&script, "#!/bin/sh\nprintf 'approved'\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let prepared = Prepared::open(directory.0.to_str().unwrap(), "./run-me").unwrap();
-    assert_eq!(prepared.interpreter.as_deref(), Some("/bin/sh"));
+    assert_eq!(prepared.snapshot.interpreter.as_deref(), Some("/bin/sh"));
 
     fs::rename(&script, directory.0.join("moved")).unwrap();
     fs::write(
@@ -202,19 +202,53 @@ fn argv_control_bytes_and_non_executable_files_fail_closed() {
 }
 
 #[tokio::test]
+async fn peer_authentication_rejects_mismatched_credentials_and_namespaces() {
+    let (_peer, stream) = UnixStream::pair().unwrap();
+    let credentials = stream.peer_cred().unwrap();
+    let mut sandbox = Sandbox {
+        principal: Principal {
+            sandbox: "test-sandbox".into(),
+            uid: credentials.uid(),
+            gid: credentials.gid(),
+        },
+        mount: File::open("/proc/self/ns/mnt").unwrap(),
+        pid: File::open("/proc/self/ns/pid").unwrap(),
+    };
+    assert_eq!(
+        sandbox.authenticate(&stream).unwrap(),
+        credentials.pid().unwrap()
+    );
+    sandbox.principal.uid ^= 1;
+    assert!(sandbox.authenticate(&stream).is_err());
+    sandbox.principal.uid ^= 1;
+    sandbox.principal.gid ^= 1;
+    assert!(sandbox.authenticate(&stream).is_err());
+    sandbox.principal.gid ^= 1;
+    sandbox.mount = File::open("/proc/self/ns/pid").unwrap();
+    assert!(sandbox.authenticate(&stream).is_err());
+    sandbox.mount = File::open("/proc/self/ns/mnt").unwrap();
+    sandbox.pid = File::open("/proc/self/ns/mnt").unwrap();
+    assert!(sandbox.authenticate(&stream).is_err());
+}
+
+#[tokio::test]
 #[ignore = "requires root and a dedicated Linux CI runner with PID namespaces"]
 async fn real_worker_pins_script_and_reaps_the_pid_namespace() {
     let helper = PathBuf::from(std::env::var_os("OSHIOKI_TEST_BINARY").unwrap());
     assert!(geteuid().is_root());
     let target = User::from_name("nobody").unwrap().unwrap();
     let directory = TestDirectory::new();
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_target_cannot_snapshot_private_files(&helper, &target, &directory.0).await;
     let cwd = directory.0.join("cwd");
     fs::create_dir(&cwd).unwrap();
     let script = cwd.join("run-me");
     let argv = vec!["./run-me".into(), "exact argument".into()];
     fs::write(&script, "#!/bin/sh\nprintf '%s' \"$1\"; exit 19\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let prepared = Prepared::open(cwd.to_str().unwrap(), "./run-me").unwrap();
+    let prepared = worker::snapshot_as(&helper, &target, cwd.to_str().unwrap(), "./run-me")
+        .await
+        .unwrap();
     fs::write(&script, "#!/bin/sh\nprintf replacement\n").unwrap();
 
     let mut launch = Launch::start_with(&helper, &prepared, &target, &argv).unwrap();
@@ -237,17 +271,28 @@ async fn real_worker_pins_script_and_reaps_the_pid_namespace() {
 
     fs::write(
         &script,
-        "#!/bin/sh\n/usr/bin/setsid /bin/sh -c 'printf detached; exec /usr/bin/sleep 60' & wait\n",
+        r#"#!/bin/sh
+/usr/bin/setsid /bin/sh -c '
+    while IFS= read -r line; do
+        case "$line" in
+            NSpid:*) set -- $line; printf "detached %s\n" "$2"; break;;
+        esac
+    done < /proc/self/status
+    exec /usr/bin/sleep 60
+' & wait
+"#,
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let prepared = Prepared::open(cwd.to_str().unwrap(), "./run-me").unwrap();
+    let prepared = worker::snapshot_as(&helper, &target, cwd.to_str().unwrap(), "./run-me")
+        .await
+        .unwrap();
     let mut launch = Launch::start_with(&helper, &prepared, &target, &argv).unwrap();
     let (mut client, stream) = UnixStream::pair().unwrap();
     let (mut reader, mut writer) = stream.into_split();
     let mut output = Capture::default();
     let mut errors = Capture::default();
-    let (disposition, ()) = timeout(Duration::from_secs(10), async {
+    let (disposition, detached) = timeout(Duration::from_secs(10), async {
         tokio::join!(
             monitor_child(
                 &mut reader,
@@ -257,17 +302,59 @@ async fn real_worker_pins_script_and_reaps_the_pid_namespace() {
                 &mut errors
             ),
             async {
-                let chunk: Output = read_frame(&mut client, RESPONSE_BYTES).await.unwrap();
-                assert!(matches!(chunk, Output::Chunk { stderr: false, .. }));
+                let mut line = Vec::new();
+                while !line.ends_with(b"\n") {
+                    let chunk: Output = read_frame(&mut client, RESPONSE_BYTES).await.unwrap();
+                    let Output::Chunk {
+                        stderr: false,
+                        base64,
+                    } = chunk
+                    else {
+                        panic!("expected detached process PID on stdout");
+                    };
+                    line.extend(STANDARD.decode(base64).unwrap());
+                }
+                let pid = std::str::from_utf8(&line)
+                    .unwrap()
+                    .strip_prefix("detached ")
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap();
+                let detached = PathBuf::from(format!("/proc/{pid}"));
+                assert!(detached.exists());
                 drop(client);
+                detached
             }
         )
     })
     .await
     .unwrap();
     assert_eq!(disposition, Disposition::Cancelled);
-    assert_eq!(output.bytes, b"detached");
+    assert!(output.bytes.starts_with(b"detached "));
+    assert!(
+        !detached.exists(),
+        "detached process outlived its PID namespace"
+    );
     assert!(launch.child.try_wait().unwrap().is_some());
+}
+
+async fn assert_target_cannot_snapshot_private_files(helper: &Path, target: &User, root: &Path) {
+    let private = root.join("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let inaccessible = private.join("program");
+    fs::copy("/usr/bin/true", &inaccessible).unwrap();
+    assert!(
+        worker::snapshot_as(helper, target, "/", inaccessible.to_str().unwrap())
+            .await
+            .is_err()
+    );
+    assert!(
+        worker::snapshot_as(helper, target, private.to_str().unwrap(), "/usr/bin/true")
+            .await
+            .is_err()
+    );
 }
 
 async fn worker_output(launch: &mut Launch) -> (Vec<u8>, Vec<u8>) {
