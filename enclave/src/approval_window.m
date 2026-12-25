@@ -368,6 +368,7 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic) CGFloat footerHeight;
 @property(nonatomic) CGFloat maxHeight;
 @property(nonatomic) NSRect displayVisibleFrame;
+@property(nonatomic, strong) NSNumber *displayID;
 @property(nonatomic) CGFloat bodyTop;
 @property(nonatomic) CGFloat commandLimit;
 @property(nonatomic) NSTimeInterval totalTime;
@@ -413,12 +414,12 @@ static NSRect CenteredReviewFrame(NSRect available, NSSize size) {
                       size.width, size.height);
 }
 
-static BOOL ReviewIsVisible(NSWindow *window) {
+static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     NSScreen *screen = window.screen;
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
     return window.visible && window.onActiveSpace && NSContainsRect(screen.frame, window.frame) &&
         (window.occlusionState & NSWindowOcclusionStateVisible) &&
-        display && !CGDisplayIsAsleep(display.unsignedIntValue);
+        expectedDisplay && [display isEqualToNumber:expectedDisplay] && !CGDisplayIsAsleep(display.unsignedIntValue);
 }
 
 @implementation OshiokiReview
@@ -775,7 +776,8 @@ static BOOL ReviewIsVisible(NSWindow *window) {
         [self finish:ReviewLocked code:0];
         return NO;
     }
-    BOOL visible = state == 1 && !self.screensAsleep && ReviewIsVisible(self.window);
+    // A biometric reply can arrive before AppKit reports a display move.
+    BOOL visible = state == 1 && !self.screensAsleep && ReviewIsVisible(self.window, self.displayID);
     BOOL timedOut = NSProcessInfo.processInfo.systemUptime - self.presentedAt > 2.0;
     switch (self.visibilityDecision(self.wasVisible, self.interrupted, visible, timedOut)) {
         case VisibilityVisible:
@@ -796,8 +798,10 @@ static BOOL ReviewIsVisible(NSWindow *window) {
     return NO;
 }
 
-- (void)fitToVisibleFrame:(NSRect)available {
-    if (self.closed || !self.window || self.reflowingDisplay) return;
+- (void)fitToVisibleFrame:(NSRect)available display:(NSNumber *)display {
+    if (self.closed || !self.window || self.reflowingDisplay || !display) return;
+    BOOL migrated = self.displayID && ![self.displayID isEqualToNumber:display];
+    self.displayID = display;
     NSRect current = self.window.frame;
     // AppKit may have resized the window before reporting the display change.
     // The command and footer frames still describe the existing layout.
@@ -805,13 +809,14 @@ static BOOL ReviewIsVisible(NSWindow *window) {
                              self.surface.footerTop + self.footerHeight);
     BOOL needsLayout = !NSEqualSizes(size, current.size) ||
         size.width > NSWidth(available) || size.height > NSHeight(available);
+    BOOL needsReposition = needsLayout || !NSContainsRect(available, current);
     self.displayVisibleFrame = available;
     if (!needsLayout) {
         // Keep the current layout and update the budget for later disclosure.
         // If the current panel already uses the gutter, it still fits as-is.
         self.maxHeight = MAX(size.height, ReviewLayoutLimit(available).height);
-        if (NSContainsRect(available, current)) return;
     }
+    if (!needsReposition && !migrated) return;
 
     self.reflowingDisplay = YES;
     @try {
@@ -836,14 +841,16 @@ static BOOL ReviewIsVisible(NSWindow *window) {
             }
             size = self.surface.bounds.size;
         }
-        [self.window setFrame:CenteredReviewFrame(available, size) display:NO];
+        if (needsReposition) {
+            [self.window setFrame:CenteredReviewFrame(available, size) display:NO];
+        }
         if (needsLayout) {
             self.window.contentView = self.surface;
             [self.window recalculateKeyViewLoop];
         }
         [self showPhase:SealPaused];
         [self updateCountdown:self.expiresAt - NSDate.date.timeIntervalSince1970];
-        [self.window invalidateShadow];
+        if (needsReposition) [self.window invalidateShadow];
     } @catch (NSException *exception) {
         (void)exception;
         NSLog(@"Oshioki approval closed because AppKit could not reposition the panel");
@@ -860,12 +867,12 @@ static BOOL ReviewIsVisible(NSWindow *window) {
     NSArray<NSScreen *> *screens = NSScreen.screens;
     for (NSScreen *screen in screens) {
         if ([screen.deviceDescription[@"NSScreenNumber"] isEqual:display]) {
-            [self fitToVisibleFrame:screen.visibleFrame];
+            [self fitToVisibleFrame:screen.visibleFrame display:display];
             return;
         }
     }
     NSScreen *screen = NSScreen.mainScreen ?: screens.firstObject;
-    if (screen) [self fitToVisibleFrame:screen.visibleFrame];
+    if (screen) [self fitToVisibleFrame:screen.visibleFrame display:screen.deviceDescription[@"NSScreenNumber"]];
 }
 
 - (void)windowDidChangeScreen:(NSNotification *)notification {
@@ -1124,6 +1131,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                     }
                     screenFrame = screen.visibleFrame;
                     review.displayVisibleFrame = screenFrame;
+                    review.displayID = screen.deviceDescription[@"NSScreenNumber"];
                     NSSize limit = ReviewLayoutLimit(screenFrame);
                     NSData *image = [NSData dataWithBytes:logo length:logoSize];
                     if (!ReviewLayoutFits(limit) ||
