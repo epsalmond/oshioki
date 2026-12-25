@@ -30,7 +30,7 @@ mod live {
     use std::time::Duration;
 
     use oshioki_agent::{
-        ledger_view::{Change, LedgerView},
+        ledger_view::{Change, LedgerView, Refusal},
         ledger_window::{LedgerWindow, LockReason, Request, UnlockAttempt},
     };
     use oshioki_enclave::HiddenLedger;
@@ -71,7 +71,8 @@ mod live {
         assert!(!window.show(contents(), None), "contents need an attempt");
 
         let first = unlock(&screen, &requests);
-        window.show(LedgerView::Unlocking, None);
+        assert!(!window.show(LedgerView::Unlocking, None), "needs one too");
+        assert!(window.show(LedgerView::Unlocking, Some(first)));
         assert!(screen.shows("Waiting for Touch ID"));
         assert!(window.show(contents(), Some(first)));
         assert!(screen.shows(PRIVATE));
@@ -80,12 +81,17 @@ mod live {
         assert!(next(&requests) == Request::Lock(LockReason::Button));
         assert!(!screen.shows(PRIVATE));
         assert!(!window.show(contents(), Some(first)), "a late success");
-        window.show(LedgerView::Unlocking, None);
+        assert!(!window.show(LedgerView::Unlocking, Some(first)));
+        assert!(!window.show(LedgerView::Locked, Some(first)));
         assert!(screen.shows("Ledger is locked"));
 
-        // The old attempt cannot ride on a new one.
+        // The old attempt can neither ride on a new one nor end it.
         let second = unlock(&screen, &requests);
         assert!(!window.show(contents(), Some(first)));
+        assert!(window.show(LedgerView::Unlocking, Some(second)));
+        assert!(!window.show(LedgerView::Locked, Some(first)));
+        assert!(!window.show(LedgerView::Refused(Refusal::Cancelled), Some(first)));
+        assert!(screen.shows("Waiting for Touch ID"));
         assert!(window.show(contents(), Some(second)));
         assert!(screen.shows(PRIVATE));
 
@@ -104,9 +110,18 @@ mod live {
         assert!(!screen.click(UNLOCK), "nothing to press during a request");
         assert!(!window.show(contents(), Some(second)));
 
+        // A lock with no unlock behind it applies, whatever is going on.
+        window.lock();
+        let third = unlock(&screen, &requests);
+        assert!(window.show(LedgerView::Unlocking, Some(third)));
+        window.lock();
+        assert!(screen.shows("Ledger is locked"));
+        assert!(!window.show(contents(), Some(third)));
+        assert!(!screen.shows(PRIVATE));
+
         window.open();
         assert!(!screen.anything_on_screen());
         drop(window);
-        assert!(!screen.shows("Approval waiting"), "dropping removes it");
+        assert!(!screen.shows("Ledger is locked"), "dropping removes it");
     }
 }

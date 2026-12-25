@@ -242,17 +242,29 @@ impl Ledger {
         Ok(Self(()))
     }
 
-    /// Shows a screen with nothing private, which clears any contents. An
-    /// `Unlocking` screen is ignored once the user no longer wants the unlock.
-    pub fn cover(&self, cover: LedgerCover) {
-        if let Some(shared) = lock(&SHARED).as_mut() {
-            if cover.state == LedgerState::Unlocking {
-                shared.session.unlocking(cover);
-            } else {
-                shared.session.cover(cover);
+    /// Shows a screen with nothing private, which clears any contents.
+    ///
+    /// With an attempt the screen answers that unlock, and is dropped with a
+    /// result of false once the user no longer wants it. Without one it always
+    /// applies and ends whatever unlock there is, except that `Unlocking` has
+    /// nothing to say without an attempt. `Approval` always applies.
+    pub fn cover(&self, cover: LedgerCover, attempt: Option<UnlockAttempt>) -> bool {
+        let shown = lock(&SHARED).as_mut().is_some_and(|shared| {
+            let session = &mut shared.session;
+            match (cover.state, attempt) {
+                (LedgerState::Unlocking, None) => false,
+                (LedgerState::Unlocking, Some(attempt)) => session.unlocking(attempt, cover),
+                (LedgerState::Approval, _) | (_, None) => {
+                    session.cover(cover);
+                    true
+                }
+                (_, Some(attempt)) => session.ended(attempt, cover),
             }
+        });
+        if shown {
+            on_main(show_pending);
         }
-        on_main(show_pending);
+        shown
     }
 
     /// Shows contents, or drops them and returns false when `attempt` is no
@@ -407,17 +419,26 @@ extern "C" fn request(kind: i32, a: i32, b: i32) {
         let Some(shared) = shared.as_mut() else {
             return;
         };
+        let session = &mut shared.session;
         let request = match (kind, a) {
-            (0, _) => LedgerRequest::Unlock(shared.session.unlock_requested()),
+            (0, _) => match session.begin() {
+                Some(attempt) => LedgerRequest::Unlock(attempt),
+                None => return,
+            },
             (1, reason) => {
-                shared.session.locked();
                 *lock(&MATCHER) = None;
+                if !session.locked() {
+                    return;
+                }
                 LedgerRequest::Lock(match reason {
                     1 => LedgerLock::Closed,
                     2 => LedgerLock::FocusLost,
                     _ => LedgerLock::Button,
                 })
             }
+            // The user pressed something on a screen that is being replaced.
+            (2 | 3, _) if !session.is_live() => return,
+            (4, _) if session.is_covering() => return,
             (2, index) => match (usize::try_from(index), u16::try_from(b)) {
                 (Ok(index), Ok(value)) => LedgerRequest::Change(index, value),
                 _ => return,

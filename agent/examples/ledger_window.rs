@@ -205,7 +205,9 @@ mod interactive {
             .map(|(_, _, control)| control)
             .collect();
         let mut prototype = Prototype::new(scenario);
+        // The unlock being answered, and the last one, for the late touch.
         let mut attempt: Option<UnlockAttempt> = None;
+        let mut last = None;
         let (text, enabled) = status(&prototype, false, false);
         panel.update(text, enabled);
         println!("Showing sample data. Close the controls or press Command-Q to quit.");
@@ -217,6 +219,7 @@ mod interactive {
                 Input::Window(Request::Active) => continue,
                 Input::Window(Request::Unlock(new)) => {
                     attempt = Some(new);
+                    last = attempt;
                     prototype.request_unlock();
                 }
                 Input::Window(Request::Lock(_)) => prototype.lock(),
@@ -228,7 +231,7 @@ mod interactive {
                     Some(Control::Simulate(event)) => prototype.event(*event),
                     Some(Control::LateTouch) => {
                         let late = LedgerView::unlocked(&prototype.scenario().facts());
-                        dropped = !window.show(late, attempt);
+                        dropped = !window.show(late, last);
                     }
                     Some(Control::Load(scenario)) => {
                         let reading = prototype.is_unlocked();
@@ -241,8 +244,13 @@ mod interactive {
                     None => {}
                 },
             }
+            // After a lock in the window this names the ended attempt, so it
+            // cannot cancel an unlock the user has asked for since.
             window.show(prototype.view(), attempt);
-            let (text, enabled) = status(&prototype, attempt.is_some(), dropped);
+            if !prototype.is_unlocked() && !prototype.unlock_is_waiting() {
+                attempt = None;
+            }
+            let (text, enabled) = status(&prototype, last.is_some(), dropped);
             panel.update(text, enabled);
         }
         Ok(())

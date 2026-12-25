@@ -22,9 +22,10 @@ use crate::ledger_view::{
 /// Something the user asked for in the window.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Request {
-    /// Show contents only with this attempt, and only after it succeeds.
+    /// Every answer to this names the attempt. See [`LedgerWindow::show`].
     Unlock(UnlockAttempt),
-    /// The window has already cleared itself.
+    /// The window has cleared itself and ended the newest attempt. Cancel its
+    /// prompt. An answer is not needed, and one that names it is dropped.
     Lock(LockReason),
     /// Confirmed first when it deletes receipts.
     Change(Change),
@@ -63,17 +64,29 @@ impl LedgerWindow {
     }
 
     /// Shows a view, from any thread. Everything but an unlocked view clears
-    /// the window. An unlocked one is dropped unless `attempt` is the unlock
-    /// the user is waiting for or reading under; the result says which.
+    /// the window.
+    ///
+    /// With an attempt, the view answers that unlock. Once the user no longer
+    /// wants it, the view is dropped, its contents are wiped, and the result
+    /// is false: raise no prompt for it. This is how `Unlocking`, `Unlocked`,
+    /// `Refused` and the `Locked` that follows a cancelled prompt are sent.
+    ///
+    /// Without an attempt, a view with nothing private always applies and ends
+    /// whatever unlock there is. An unlocking or unlocked view is refused.
+    ///
+    /// `ApprovalWaiting` and `Handoff` always apply, with or without one.
     pub fn show(&self, view: LedgerView, attempt: Option<UnlockAttempt>) -> bool {
         match (screen(view), attempt) {
-            (Err(cover), _) => {
-                self.0.cover(cover);
-                true
-            }
+            (Err(cover), attempt) => self.0.cover(cover, attempt),
             (Ok(contents), Some(attempt)) => self.0.unlocked(attempt, contents),
             (Ok(_), None) => false,
         }
+    }
+
+    /// Locks whatever is on screen or on its way, for every reason that is not
+    /// an answer to an unlock: idle, sleep, a locked screen or another user.
+    pub fn lock(&self) {
+        self.show(LedgerView::Locked, None);
     }
 
     /// Does what the menu bar item does. Call it only for the user's own
