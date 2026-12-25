@@ -24,7 +24,9 @@ use clap::{CommandFactory as _, Parser, Subcommand};
 use futures::StreamExt as _;
 use oshioki_agent::{
     Identity, OpenedRequest, SignerKind,
-    ledger::{ClaimedRequest, Ledger, LocalOutcome, PendingReceipt, Recorder, Transport},
+    ledger::{
+        ClaimedRequest, Ledger, LocalOutcome, PendingReceipt, ReceiptOutcome, Recorder, Transport,
+    },
     parse_enrollment_url, remaining_until,
 };
 use oshioki_protocol::{
@@ -929,6 +931,10 @@ async fn resolve_command_claim(
         }
     };
     receipt.owns_claim();
+    // Too late to ask, which `decide` reports as an error like any other.
+    if opened.request.expires_at <= now() {
+        receipt.ended(ReceiptOutcome::Expired);
+    }
     let local = decide(identity, decider, opened).await?;
     let outcome = (&local).into();
     let decision = local.into_signed();
@@ -1079,6 +1085,10 @@ async fn resolve_authentication_claim(
         }
     };
     receipt.owns_claim();
+    // As in `resolve_command_claim`.
+    if opened.request.expires_at <= now() {
+        receipt.ended(ReceiptOutcome::Expired);
+    }
     let local = decide_authentication(identity, decider, opened).await?;
     let outcome = (&local).into();
     let decision = local.into_signed();

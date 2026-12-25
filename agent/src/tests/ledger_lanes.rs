@@ -8,20 +8,26 @@ use std::time::Duration;
 
 use oshioki_agent::Identity;
 use oshioki_agent::ledger::{
-    ActivityEntry, Decision, Delivery, Fault, HistoryKeyBackend, Ledger, ProtectedSecret,
-    ReceiptOutcome, Transport, UnlockCanceller, UnlockError,
+    ActivityEntry, ClaimedRequest, Decision, Delivery, Fault, HistoryKeyBackend, Lane, Ledger,
+    ProtectedSecret, ReceiptOutcome, Transport, UnlockCanceller, UnlockError,
 };
-use oshioki_protocol::{AliveV1, DecisionV1, RequestV1, socket_v1::encode_frame};
+use oshioki_protocol::{
+    AliveV1, DecisionV1, OpenedAuthRequestV1, RequestV1, socket_v1::encode_frame,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::{
-    Decider, KillOnDrop, Prompter, RequestAdmission, dispatch_nats_request, now, read_socket_frame,
-    request_for_log_probe, sealed_envelope_bytes, socket_test_dir, which_nats_server,
+    Claim, Decider, KillOnDrop, Prompter, RequestAdmission, auth_request_for_tests,
+    dispatch_nats_request, now, read_socket_frame, request_for_log_probe, sealed_envelope_bytes,
+    socket_test_dir, which_nats_server,
 };
-use crate::handle_socket;
+use crate::{
+    auth_dedupe_key, handle_socket, payload_hash, resolve_authentication_claim,
+    resolve_command_claim,
+};
 
 /// Keeps the history secret as it is. These tests are about the lanes.
 struct Plain;
@@ -244,6 +250,142 @@ async fn an_unanswered_request_expires() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].receipt.outcome, ReceiptOutcome::Expired);
     assert_eq!(entries[0].delivery, Delivery::NotRecorded);
+}
+
+/// A delivery waiting on NATS decides once the socket's prompt has died.
+#[tokio::test]
+async fn a_waiting_delivery_that_takes_over_owes_the_receipt() {
+    let lanes = Lanes::new("ledger-takeover");
+    let (decider, closing) = prompt();
+    let (mut hook, served) = lanes.send(decider).await;
+    acknowledged(&mut hook, &lanes.request).await;
+    let (waiting, answers) = prompt();
+    dispatch_nats_request(
+        &lanes.payload,
+        &lanes.identity,
+        &Arc::new(waiting),
+        None,
+        &lanes.admission,
+    );
+    drop(closing);
+    let error = served.await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "stdin closed");
+    answer(&answers, "y").await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let signed = ReceiptOutcome::Signed(Decision::Approve);
+    while lanes.entries()[0].receipt.outcome != signed && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let entries = lanes.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].receipt.outcome, signed);
+    assert_eq!(entries[0].receipt.transport, Transport::Nats);
+}
+
+/// Resolves an authentication as its transports do once they have opened it.
+/// A software key may not open one, so this starts after that.
+async fn authenticate(lanes: &Lanes, expires_at: i64, decider: Decider) -> anyhow::Result<()> {
+    let mut request = auth_request_for_tests();
+    (request.issued_at, request.expires_at) = (expires_at - 60, expires_at);
+    let opened = OpenedAuthRequestV1 {
+        raw: request.raw_json().unwrap(),
+        request,
+        recipients: vec!["this-mac".into(), "phone".into()],
+    };
+    let hash = payload_hash(&opened.raw);
+    let claim = || {
+        let permit = lanes.admission.reserve().unwrap();
+        permit.claim(&auth_dedupe_key(&opened.request.request_id), hash)
+    };
+    let (owner, waiter) = (claim(), claim());
+    assert!(matches!(owner, Claim::Owner(_)) && matches!(waiter, Claim::Attach(_)));
+    let recorder = lanes.ledger.recorder();
+    let follow = |owner| {
+        recorder.follow(
+            ClaimedRequest::Authentication(&opened),
+            hash,
+            Transport::Socket,
+            owner,
+        )
+    };
+    // The waiter only takes over what is not yet too late.
+    let claim = if expires_at > now() {
+        drop((owner, follow(true)));
+        waiter
+    } else {
+        owner
+    };
+    let mut receipt = follow(matches!(claim, Claim::Owner(_)));
+    let resolved = resolve_authentication_claim(
+        claim,
+        &lanes.identity,
+        &decider,
+        &opened,
+        hash,
+        &mut receipt,
+    )
+    .await;
+    resolved.map(|answer| assert!(answer.is_none()))
+}
+
+#[tokio::test]
+async fn a_skipped_authentication_is_dismissed() {
+    let lanes = Lanes::new("ledger-auth");
+    let (decider, answers) = prompt();
+    let (resolved, ()) = tokio::join!(
+        authenticate(&lanes, now() + 60, decider),
+        answer(&answers, "no")
+    );
+    resolved.unwrap();
+    let entries = lanes.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].receipt.lane, Lane::Authentication);
+    assert_eq!(entries[0].receipt.outcome, ReceiptOutcome::Dismissed);
+    assert_eq!(entries[0].receipt.recipients, ["this-mac", "phone"]);
+}
+
+/// Neither lane asks about a request that is already too late. The error and
+/// the freed claim are as they were, and the receipt says why.
+#[tokio::test]
+async fn a_request_that_is_too_late_to_ask_about_expires() {
+    let lanes = Lanes::new("ledger-late-auth");
+    let error = authenticate(&lanes, now() - 1, prompt().0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "authentication request already expired");
+    assert_eq!(lanes.entries()[0].receipt.outcome, ReceiptOutcome::Expired);
+
+    let lanes = Lanes::new("ledger-late");
+    let envelope = serde_json::from_slice(&lanes.payload).unwrap();
+    let mut opened = lanes.identity.open_request(&envelope).unwrap().unwrap();
+    opened.request.expires_at = now() - 1;
+    let hash = payload_hash(&opened.raw);
+    let claim = || {
+        let permit = lanes.admission.reserve().unwrap();
+        permit.claim(&opened.request.request_id, hash)
+    };
+    let mut receipt = lanes.ledger.recorder().follow(
+        ClaimedRequest::Command(&opened),
+        hash,
+        Transport::Socket,
+        true,
+    );
+    let resolved = resolve_command_claim(
+        claim(),
+        &lanes.identity,
+        &prompt().0,
+        &opened,
+        hash,
+        &mut receipt,
+    )
+    .await;
+    assert_eq!(resolved.unwrap_err().to_string(), "request already expired");
+    assert!(matches!(claim(), Claim::Owner(_)));
+    drop(receipt);
+    let entries = lanes.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].receipt.outcome, ReceiptOutcome::Expired);
 }
 
 /// Both transports for real: the socket peer is gone by the time the answer
