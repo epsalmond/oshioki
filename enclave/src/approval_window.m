@@ -350,6 +350,9 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @interface OshiokiReview : NSObject <NSWindowDelegate>
 @property(nonatomic, strong) OshiokiSealPanel *window;
 @property(nonatomic, strong) OshiokiSealSurface *surface;
+@property(nonatomic, copy) NSArray<NSString *> *layoutFields;
+@property(nonatomic, strong) NSData *layoutLogo;
+@property(nonatomic) BOOL reflowingDisplay;
 @property(nonatomic, strong) OshiokiCommandBackground *commandBackground;
 @property(nonatomic, strong) OshiokiCountdownRing *countdownRing;
 @property(nonatomic, strong) OshiokiDenyButton *denyButton;
@@ -396,6 +399,19 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 
 static OshiokiReview *activeReview;
 
+static NSSize ReviewLayoutLimit(NSRect frame) {
+    return NSMakeSize(MIN(560, NSWidth(frame) - 24), NSHeight(frame) - 28);
+}
+
+static BOOL ReviewLayoutFits(NSSize limit) {
+    return limit.width >= 348 && limit.height >= 356;
+}
+
+static NSRect CenteredReviewFrame(NSRect available, NSSize size) {
+    return NSMakeRect(NSMidX(available) - size.width / 2, NSMidY(available) - size.height / 2,
+                      size.width, size.height);
+}
+
 static BOOL ReviewIsVisible(NSWindow *window) {
     NSScreen *screen = window.screen;
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
@@ -406,6 +422,9 @@ static BOOL ReviewIsVisible(NSWindow *window) {
 
 @implementation OshiokiReview
 - (BOOL)layout:(NSArray<NSString *> *)copy width:(CGFloat)width maxHeight:(CGFloat)maxHeight logo:(NSData *)logo {
+    self.layoutFields = copy;
+    self.layoutLogo = logo;
+    self.environmentPane = nil;
     self.maxHeight = maxHeight;
     BOOL compact = width < 480 || maxHeight < 465;
     CGFloat inset = compact ? 19 : 26;
@@ -568,7 +587,7 @@ static BOOL ReviewIsVisible(NSWindow *window) {
     y += 15;
     self.surface.footerTop = y;
     NSSize size = NSMakeSize(width, y + self.footerHeight);
-    if (self.window) {
+    if (self.window && !self.reflowingDisplay) {
         NSRect frame = self.window.frame;
         frame.origin.y = NSMaxY(frame) - size.height;
         NSScreen *screen = self.window.screen;
@@ -615,7 +634,7 @@ static BOOL ReviewIsVisible(NSWindow *window) {
     self.surface.phase = phase;
     self.surface.needsDisplay = YES;
     [self layoutFooter];
-    if (changed && self.window.keyWindow) {
+    if (changed && self.window.keyWindow && !self.reflowingDisplay) {
         NSString *message = [NSString stringWithFormat:@"%@. %@", self.status.stringValue, self.instructions.stringValue];
         NSAccessibilityPostNotificationWithUserInfo(self.surface, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: message, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
@@ -703,6 +722,8 @@ static BOOL ReviewIsVisible(NSWindow *window) {
         [self.timer invalidate];
         self.timer = nil;
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+        [NSNotificationCenter.defaultCenter removeObserver:self
+            name:NSApplicationDidChangeScreenParametersNotification object:NSApp];
         if (result != ReviewAuthenticated) [self.context invalidate];
         self.window.escapeHandler = nil;
         self.window.delegate = nil;
@@ -738,6 +759,7 @@ static BOOL ReviewIsVisible(NSWindow *window) {
 }
 
 - (BOOL)canReview {
+    if (self.reflowingDisplay) return NO;
     NSTimeInterval left = self.expiresAt - NSDate.date.timeIntervalSince1970;
     int32_t state = self.attemptState(self.attempt);
     if (left <= 0 || state == 0) {
@@ -768,6 +790,76 @@ static BOOL ReviewIsVisible(NSWindow *window) {
             break;
     }
     return NO;
+}
+
+- (void)fitToVisibleFrame:(NSRect)available {
+    if (self.closed || !self.window || self.reflowingDisplay) return;
+    NSRect current = self.window.frame;
+    // AppKit may have resized the window before reporting the display change.
+    // The command and footer frames still describe the existing layout.
+    NSSize size = NSMakeSize(NSWidth(self.commandBackground.frame) + 2 * self.surface.inset,
+                             self.surface.footerTop + self.footerHeight);
+    BOOL needsLayout = !NSEqualSizes(size, current.size) ||
+        size.width > NSWidth(available) || size.height > NSHeight(available);
+    if (!needsLayout && NSContainsRect(available, current)) return;
+
+    self.reflowingDisplay = YES;
+    @try {
+        // Stop the old round before setting the frame. AppKit may deliver
+        // occlusion notifications synchronously while adjusting the window.
+        [self interrupt];
+        if (needsLayout) {
+            NSSize limit = ReviewLayoutLimit(available);
+            BOOL fitted = ReviewLayoutFits(limit) &&
+                [self layout:self.layoutFields width:limit.width maxHeight:limit.height logo:self.layoutLogo];
+            if (!fitted) {
+                // The gutters are optional when a display can just contain
+                // the panel. Keep the same minimum usable content size.
+                limit = NSMakeSize(MIN(560, NSWidth(available)), NSHeight(available));
+                fitted = ReviewLayoutFits(limit) &&
+                    [self layout:self.layoutFields width:limit.width maxHeight:limit.height logo:self.layoutLogo];
+            }
+            if (!fitted) {
+                NSLog(@"Oshioki approval closed because the changed display cannot fit the panel");
+                [self finish:ReviewFailed code:5];
+                return;
+            }
+            size = self.surface.bounds.size;
+        }
+        [self.window setFrame:CenteredReviewFrame(available, size) display:NO];
+        if (needsLayout) {
+            self.window.contentView = self.surface;
+            [self.window recalculateKeyViewLoop];
+        }
+        [self showPhase:SealPaused];
+        [self updateCountdown:self.expiresAt - NSDate.date.timeIntervalSince1970];
+        [self.window invalidateShadow];
+    } @catch (NSException *exception) {
+        (void)exception;
+        NSLog(@"Oshioki approval closed because AppKit could not reposition the panel");
+        [self finish:ReviewFailed code:6];
+    } @finally {
+        self.reflowingDisplay = NO;
+    }
+}
+
+- (void)screenParametersDidChange:(NSNotification *)notification {
+    (void)notification;
+    if (self.closed || self.reflowingDisplay) return;
+    NSNumber *display = self.window.screen.deviceDescription[@"NSScreenNumber"];
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    for (NSScreen *screen in screens) {
+        if ([screen.deviceDescription[@"NSScreenNumber"] isEqual:display]) {
+            [self fitToVisibleFrame:screen.visibleFrame];
+            return;
+        }
+    }
+    NSScreen *screen = NSScreen.mainScreen ?: screens.firstObject;
+    if (screen) [self fitToVisibleFrame:screen.visibleFrame];
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    [self screenParametersDidChange:notification];
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
@@ -815,7 +907,7 @@ static BOOL ReviewIsVisible(NSWindow *window) {
 
 - (void)tick:(NSTimer *)timer {
     (void)timer;
-    if (self.closed) return;
+    if (self.closed || self.reflowingDisplay) return;
     @try {
         if (!self.completion) {
             NSTimeInterval left = self.expiresAt - NSDate.date.timeIntervalSince1970;
@@ -1021,10 +1113,10 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                         return;
                     }
                     screenFrame = screen.visibleFrame;
-                    CGFloat width = MIN(560, NSWidth(screenFrame) - 24);
-                    CGFloat height = NSHeight(screenFrame) - 28;
+                    NSSize limit = ReviewLayoutLimit(screenFrame);
                     NSData *image = [NSData dataWithBytes:logo length:logoSize];
-                    if (width < 348 || height < 356 || ![review layout:copy width:width maxHeight:height logo:image]) {
+                    if (!ReviewLayoutFits(limit) ||
+                        ![review layout:copy width:limit.width maxHeight:limit.height logo:image]) {
                         [review finish:ReviewUnavailable code:5];
                         return;
                     }
@@ -1065,8 +1157,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                 review.window.level = NSStatusWindowLevel;
                 review.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                     NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorTransient;
-                [review.window setFrameOrigin:NSMakePoint(NSMidX(screenFrame) - size.width / 2,
-                                                         NSMidY(screenFrame) - NSHeight(review.window.frame) / 2)];
+                [review.window setFrameOrigin:CenteredReviewFrame(screenFrame, review.window.frame.size).origin];
                 activeReview = review;
                 // Take key focus once for immediate Escape. Do not activate
                 // the app or reclaim the keyboard if the user switches away.
@@ -1078,6 +1169,8 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                                   name:NSWorkspaceScreensDidSleepNotification object:nil];
                 [workspace addObserver:review selector:@selector(screensDidWake:)
                                   name:NSWorkspaceScreensDidWakeNotification object:nil];
+                [NSNotificationCenter.defaultCenter addObserver:review selector:@selector(screenParametersDidChange:)
+                    name:NSApplicationDidChangeScreenParametersNotification object:NSApp];
                 state = attemptState(attempt);
                 if (state != 1 || expiresAt <= NSDate.date.timeIntervalSince1970) {
                     [review finish:state == 2 ? ReviewLocked : ReviewExpired code:0];

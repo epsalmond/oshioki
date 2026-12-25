@@ -3,15 +3,15 @@
 //! * One request at a time. A locked screen waits until unlock or expiry.
 //! * On macOS 12+ `AppKit` centers one panel above other windows across
 //!   Spaces, including full-screen Spaces. It uses light/dark colors and
-//!   named controls. Click the panel to give it keyboard focus.
-//! * A panel that becomes invisible after presentation waits in place. Its
-//!   context is invalidated and it reviews again with a fresh context when
-//!   visible. The one-second delay starts again.
+//!   named controls. The panel takes keyboard focus once for immediate Escape.
+//! * A panel that becomes invisible after presentation waits in place. A
+//!   display change can reposition it without reclaiming focus. Either
+//!   interruption invalidates the context and restarts the visible review.
 //! * A fresh context arms Touch ID only after one second of visible review
 //!   and after the command end has been in view. Only biometric authorization
 //!   permits one signature, over the existing challenge for the exact bytes.
 //!   Signing disables interaction and the context is invalidated afterwards.
-//! * Deny, Escape and the close box produce no signature or published verdict.
+//! * Deny or Escape while the panel is key produces no signature or published verdict.
 //!   Setup/presentation failures log a reason and use a fresh system sheet;
 //!   `OSHIOKI_APPROVAL_UI=sheet` uses the sheet directly. Signing failures are
 //!   errors.
