@@ -71,6 +71,7 @@ fn generate() -> Vectors {
             &oshioki_agent::OpenedRequest {
                 request: request(),
                 raw: raw.clone(),
+                recipients: vec![],
             },
             // The reason reaches a backend that asks the operator, and never
             // the signature: the vectors below must not move when it changes.

@@ -2743,6 +2743,7 @@ mod tests {
         let opened = oshioki_protocol::OpenedAuthRequestV1 {
             raw: request.raw_json().unwrap(),
             request,
+            recipients: vec![],
         };
         for answer in [true, false] {
             assert!(
@@ -3144,7 +3145,11 @@ mod tests {
             let mut request = request_for_reason();
             request.env = env;
             let raw = request.raw_json().unwrap();
-            let opened = oshioki_agent::OpenedRequest { request, raw };
+            let opened = oshioki_agent::OpenedRequest {
+                request,
+                raw,
+                recipients: vec![],
+            };
             match identity
                 .approve(&opened, &approval_reason(&opened.request))
                 .unwrap()

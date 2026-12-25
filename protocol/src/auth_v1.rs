@@ -289,6 +289,9 @@ impl AuthRequestV1 {
 pub struct OpenedAuthRequestV1 {
     pub request: AuthRequestV1,
     pub raw: Vec<u8>,
+    /// Fingerprint of every device the envelope was sealed to, this one
+    /// included. Unsigned routing data: a record of what the host sent.
+    pub recipients: Vec<String>,
 }
 
 /// Public envelope for the separate authentication transport lane.
@@ -376,7 +379,15 @@ impl AuthEnvelopeV1 {
                 "sealed authentication request does not match its envelope".into(),
             ));
         }
-        Ok(Some(OpenedAuthRequestV1 { request, raw }))
+        Ok(Some(OpenedAuthRequestV1 {
+            request,
+            raw,
+            recipients: self
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.clone())
+                .collect(),
+        }))
     }
 }
 

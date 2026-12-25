@@ -181,7 +181,11 @@ fn software_cannot_open_sign_or_answer_a_browser_ceremony() {
             .open_auth_request_at(&envelope, request.issued_at)
             .is_err()
     );
-    let opened = oshioki_protocol::OpenedAuthRequestV1 { request, raw };
+    let opened = oshioki_protocol::OpenedAuthRequestV1 {
+        request,
+        raw,
+        recipients: vec![],
+    };
     assert!(software.authenticate(&opened, "test").is_err());
     assert!(software.sign_browser_relay(b"test", "test").is_err());
 }
