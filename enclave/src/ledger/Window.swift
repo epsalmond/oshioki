@@ -117,6 +117,14 @@ final class RootView: FlippedView {
     private var editor: PrivateFieldEditor?
     /// Set between asking for an unlock and hearing back, so one press asks once.
     private var hasAsked = false
+    /// Contents that arrived while the window did not have the keyboard, and
+    /// so would not notice the user leaving. The cover stays until it does.
+    private var held: Contents?
+    /// Counts holds, so an old deadline cannot end a newer one.
+    private var holds = 0
+    /// True once the window can really be on screen. Offscreen it never gets
+    /// the keyboard.
+    var needsKeyboard = false
     private var lastActive: TimeInterval = 0
     /// Set only by the offscreen renderer; otherwise the system decides.
     var forcesReducedMotion = false
@@ -179,6 +187,7 @@ final class RootView: FlippedView {
         item.button?.target = self
         item.button?.action = #selector(open)
         statusItem = item
+        needsKeyboard = true
     }
 
     func remove() {
@@ -200,6 +209,8 @@ final class RootView: FlippedView {
         let previous = phase
         hasAsked = false
         if next == .unlocked, let new = raw.contents {
+            guard phase == .unlocked || !needsKeyboard || window.isKeyWindow else { return hold(Contents(new.pointee)) }
+            held = nil
             contents = Contents(new.pointee)
             if previous != .unlocked { section = 0 }
             confirmation = nil
@@ -212,20 +223,34 @@ final class RootView: FlippedView {
         phase = next
         rebuild()
         if previous != next { announce() }
-        if next == .unlocked, statusItem != nil {
-            // The user may have moved on during the unlock. Without this, a
-            // window that never had the keyboard could not notice losing it.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                guard let self = self, !self.window.isKeyWindow, self.phase == .unlocked else { return }
-                self.lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
-            }
+    }
+
+    /// The system's unlock sheet gives the keyboard back when it closes. If
+    /// that does not happen soon, the user has moved on.
+    private func hold(_ contents: Contents) {
+        held = contents
+        holds += 1
+        let hold = holds
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, self.held != nil, self.holds == hold else { return }
+            self.lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
         }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let ready = held else { return }
+        held = nil
+        contents = ready
+        phase = .unlocked
+        rebuild()
+        announce()
     }
 
     /// Removes every receipt, search and selection from the views and from
     /// this object. It runs before any state but unlocked is shown.
     private func clear() {
         contents = nil
+        held = nil
         search = Search()
         selected = nil
         confirmation = nil
@@ -247,7 +272,7 @@ final class RootView: FlippedView {
     /// comes next.
     func lockNow(_ reason: Int) {
         // An unlock may be on its way before the owner has said so.
-        guard phase == .unlocked || phase == .unlocking || hasAsked else { return }
+        guard phase == .unlocked || phase == .unlocking || hasAsked || held != nil else { return }
         clear()
         phase = .locked
         hasAsked = false
@@ -263,7 +288,7 @@ final class RootView: FlippedView {
     }
 
     private func askToUnlock() {
-        guard !hasAsked, phase == .locked || phase == .refused || phase == .unreadable else { return }
+        guard !hasAsked, held == nil, phase == .locked || phase == .refused || phase == .unreadable else { return }
         hasAsked = true
         ask(OSHIOKI_LEDGER_REQUEST_UNLOCK)
     }
@@ -342,7 +367,7 @@ final class RootView: FlippedView {
         switch phase {
         case .approval: return
         case .unlocking: lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
-        case _ where hasAsked: lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
+        case _ where hasAsked || held != nil: lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
         case _ where confirmation != nil: dismissConfirmation()
         default:
             guard let pane = root.body as? ActivityPane else { return }

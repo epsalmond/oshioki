@@ -224,6 +224,39 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     }
 }
 
+/// The user may have moved to another app during the unlock.
+@MainActor private func contentsWaitForTheKeyboard() {
+    let controller = makeController()
+    controller.needsKeyboard = true
+    let wait = { (seconds: TimeInterval) in
+        let end = Date(timeIntervalSinceNow: seconds)
+        while Date() < end { _ = RunLoop.main.run(mode: .default, before: end) }
+    }
+    requests = []
+    unlock(controller)
+    require(controller.phase != .unlocked && !words(controller).contains(canary), "contents did not wait")
+    press(controller, "Unlock with Touch ID")
+    require(requests.isEmpty, "a second unlock was asked for")
+    controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    require(controller.phase == .unlocked && words(controller).contains(canary), "contents never appeared")
+    wait(1.1)
+    require(controller.phase == .unlocked && requests.isEmpty, "an old deadline locked the window")
+
+    cover(controller, OSHIOKI_LEDGER_LOCKED)
+    unlock(controller)
+    cover(controller, OSHIOKI_LEDGER_APPROVAL)
+    controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    require(controller.contents == nil && !words(controller).contains(canary), "a request left contents waiting")
+
+    cover(controller, OSHIOKI_LEDGER_LOCKED)
+    unlock(controller)
+    wait(1.1)
+    require(requests == [[lockRequest, Int32(OSHIOKI_LEDGER_LOCK_FOCUS), 0]], "nobody looked, but it did not lock")
+    controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    require(controller.phase == .locked && !words(controller).contains(canary), "contents outlived the deadline")
+    controller.remove()
+}
+
 @MainActor private func theWindowOnlyAsks() {
     let controller = makeController()
     requests = []
@@ -331,6 +364,18 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     editor.selectAll(nil)
     editor.copy(nil)
     editor.cut(nil)
+    for delete in [#selector(NSResponder.deleteToEndOfLine(_:)), #selector(NSResponder.deleteToBeginningOfLine(_:)),
+                   #selector(NSResponder.deleteToEndOfParagraph(_:)), #selector(NSResponder.deleteToBeginningOfParagraph(_:))] {
+        editor.string = canary
+        editor.selectAll(nil)
+        editor.doCommand(by: delete)
+        require(editor.string.isEmpty, "\(delete) deleted nothing")
+        editor.doCommand(by: #selector(NSResponder.yank(_:)))
+        require(editor.string.isEmpty, "\(delete) kept the search in the kill buffer")
+        let other = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 20))
+        other.yank(nil)
+        require(!other.string.contains(canary), "\(delete) shared the search with another view")
+    }
     require(NSPasteboard.general.changeCount == pasteboard, "search reached the clipboard")
     require(!views(controller.root).contains { ($0 as? NSTextField)?.isSelectable == true && !($0 is NSSearchField) },
             "receipt text can be selected")
@@ -429,6 +474,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         NSApplication.shared.setActivationPolicy(.prohibited)
         everyOtherStateClears()
         lockingItselfClearsFirst()
+        contentsWaitForTheKeyboard()
         theWindowOnlyAsks()
         approvalsKeepTheKeyboard()
         nothingIsKept()

@@ -34,8 +34,13 @@ final class PrivateFieldEditor: NSTextView {
         editor.smartInsertDeleteEnabled = false
         editor.displaysLinkToolTips = false
         editor.allowsCharacterPickerTouchBarItem = false
+        // An SDK too old to know these builds an app that cannot have them on.
+        #if compiler(>=5.9)
         if #available(macOS 14.0, *) { editor.inlinePredictionType = .no }
+        #endif
+        #if compiler(>=6.0)
         if #available(macOS 15.0, *) { editor.writingToolsBehavior = .none }
+        #endif
         return editor
     }
 
@@ -45,6 +50,18 @@ final class PrivateFieldEditor: NSTextView {
                                  returnType: NSPasteboard.PasteboardType?) -> Any? { nil }
     override func copy(_ sender: Any?) {}
     override func cut(_ sender: Any?) {}
+    // Control-K and its relatives keep what they delete in a buffer the whole
+    // process shares, and Control-Y brings it back. Delete without keeping it.
+    override func yank(_ sender: Any?) {}
+    override func deleteToEndOfLine(_ sender: Any?) { discard { $0.moveToEndOfLineAndModifySelection(nil) } }
+    override func deleteToBeginningOfLine(_ sender: Any?) { discard { $0.moveToBeginningOfLineAndModifySelection(nil) } }
+    override func deleteToEndOfParagraph(_ sender: Any?) { discard { $0.moveToEndOfParagraphAndModifySelection(nil) } }
+    override func deleteToBeginningOfParagraph(_ sender: Any?) { discard { $0.moveToBeginningOfParagraphAndModifySelection(nil) } }
+    override func deleteToMark(_ sender: Any?) {}
+    private func discard(_ select: (NSTextView) -> Void) {
+        if selectedRange().length == 0 { select(self) }
+        if selectedRange().length > 0 { insertText("", replacementRange: selectedRange()) }
+    }
     override func checkTextInDocument(_ sender: Any?) {}
     override func quickLook(with event: NSEvent) {}
     override func dragSelection(with event: NSEvent, offset mouseOffset: NSSize, slideBack: Bool) -> Bool { false }
