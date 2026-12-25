@@ -9,8 +9,11 @@ pub enum Fault {
     /// The Ledger directory is not a directory this agent can use.
     Directory(io::ErrorKind),
     /// The settings file is unreadable. Recording stays off, and
-    /// [`super::Ledger::stop_recording`] replaces the file with the defaults.
+    /// [`super::Ledger::stop_recording`] replaces the file. The retention is
+    /// then still to be chosen.
     Settings,
+    /// Recording needs a retention, and the one the user chose was lost.
+    RetentionNotSet,
     /// There is no history key, so nothing can be encrypted or stored.
     KeyMissing,
     /// The history key file or the key itself cannot be used. Only
@@ -36,6 +39,7 @@ impl Fault {
         match self {
             Self::Directory(_) => "directory",
             Self::Settings => "settings",
+            Self::RetentionNotSet => "retention-not-set",
             Self::KeyMissing => "key-missing",
             Self::KeyUnusable => "key-unusable",
             Self::KeyUnsupported => "key-unsupported",

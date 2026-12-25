@@ -10,7 +10,7 @@ use oshioki_protocol::{AuthInvocationV1, OpenedAuthRequestV1};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{command_word::typed_command, outcome::ReceiptOutcome};
+use super::{command_word::typed_command, outcome::ReceiptOutcome, store::Window};
 use crate::OpenedRequest;
 
 const CLAIM_KEY_DOMAIN: &[u8] = b"oshioki/ledger/claim-key/v1\0";
@@ -268,11 +268,14 @@ pub struct ActivityEntry {
 }
 
 /// Combines stored records into one entry per claimed request, newest first.
-/// Records at or before `cutoff` have expired and are left out.
-pub(super) fn merge(records: Vec<Record>, cutoff: i64) -> Vec<ActivityEntry> {
+/// Records outside `window` have expired and are left out.
+pub(super) fn merge(records: Vec<Record>, window: Window) -> Vec<ActivityEntry> {
     let mut receipts: HashMap<ClaimKey, Receipt> = HashMap::new();
     let mut deliveries: HashMap<ClaimKey, bool> = HashMap::new();
-    for record in records.into_iter().filter(|record| record.at() > cutoff) {
+    for record in records
+        .into_iter()
+        .filter(|record| window.contains(record.at()))
+    {
         match record {
             Record::Receipt(receipt) => {
                 let replaces = receipts

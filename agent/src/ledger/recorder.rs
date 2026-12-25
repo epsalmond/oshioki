@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use tracing::warn;
@@ -23,14 +23,22 @@ use super::{
     key::{HistoryKeyBackend, HistoryKeypair},
     outcome::ReceiptOutcome,
     receipt::{ClaimedRequest, DeliveryEvent, Record, Transport},
-    settings::SettingsFile,
-    store::{Day, KEY_FILE, SECONDS_PER_DAY, SETTINGS_FILE, Store},
+    settings::{MAX_RETENTION_DAYS, SettingsFile},
+    store::{Day, KEY_FILE, SECONDS_PER_DAY, SETTINGS_FILE, Store, Window},
 };
 
 /// Records waiting for the writer. At most eight requests are ever in flight,
 /// so only a stuck disk fills this.
 pub(super) const QUEUE_CAPACITY: usize = 64;
-const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Seconds of wall-clock time between deletions of expired days.
+const PRUNE_INTERVAL: i64 = 60 * 60;
+/// How often an idle writer looks at the wall clock. This timer stands still
+/// while the Mac sleeps, so it is short: it is how long an expired file can
+/// stay after the Mac wakes.
+pub(super) const WAKE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// A receipt dated further ahead than this was made with a wrong clock, and
+/// would otherwise outlive its retention by as much.
+const MAX_CLOCK_SKEW: i64 = SECONDS_PER_DAY;
 
 pub(super) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -131,10 +139,27 @@ impl Inner {
     /// start-up is off. A day that will not delete is only a fault to report,
     /// because expired receipts are never shown.
     pub(super) fn load(&self, state: &mut State) -> Result<(), Fault> {
+        let read = self.read(state);
+        if read.is_ok() {
+            state.fault = None;
+        }
+        self.prune(state);
+        read
+    }
+
+    fn read(&self, state: &mut State) -> Result<(), Fault> {
         if !state.settings_loaded {
-            if let Some(bytes) = state.store.read_private(SETTINGS_FILE)? {
-                state.settings = SettingsFile::decode(&bytes)?;
+            let mut settings = match state.store.read_private(SETTINGS_FILE)? {
+                Some(bytes) => SettingsFile::decode(&bytes)?,
+                None => SettingsFile::default(),
+            };
+            // Receipts are only made once settings are saved, so receipts
+            // without a retention mean that the user's choice was lost.
+            if state.store.days()?.is_empty() {
+                settings.default_retention();
             }
+            settings.recording &= settings.retention_days().is_some();
+            state.settings = settings;
             state.settings_loaded = true;
             self.apply(&state.settings);
         }
@@ -142,8 +167,6 @@ impl Inner {
             None => KeySlot::Absent,
             Some(bytes) => HistoryKeypair::decode(&bytes).map_or(KeySlot::Corrupt, KeySlot::Ready),
         };
-        state.fault = None;
-        self.prune(state);
         Ok(())
     }
 
@@ -164,6 +187,9 @@ impl Inner {
     ) -> Result<(), Fault> {
         let mut settings = state.settings.clone();
         change(&mut settings)?;
+        if settings.recording && settings.retention_days().is_none() {
+            return Err(Fault::RetentionNotSet);
+        }
         if !settings.capture_commands {
             self.capture_commands.store(false, Ordering::SeqCst);
         }
@@ -175,10 +201,11 @@ impl Inner {
             .encode()
             .and_then(|bytes| state.store.write_private(SETTINGS_FILE, &bytes));
         if let Err(fault) = saved {
-            // A full disk can still delete. Without a file the defaults apply,
-            // and they record nothing, so an opt-out survives a restart.
+            // A full disk can still delete. Without a file nothing is recorded,
+            // so an opt-out survives a restart. The retention is remembered
+            // for this run, and after a restart it counts as lost.
             if state.settings.recording && !settings.recording {
-                state.settings = SettingsFile::default();
+                state.settings = settings.stopped();
                 self.apply(&state.settings);
                 return state.store.delete_private(SETTINGS_FILE);
             }
@@ -206,16 +233,40 @@ impl Inner {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Receipts at or before this moment have expired.
-    pub(super) fn cutoff(&self, state: &State) -> i64 {
-        self.now()
-            .saturating_sub(i64::from(state.settings.retention_days()) * SECONDS_PER_DAY)
+    /// The moments whose receipts may be shown. Without a known retention that
+    /// is everything the longest one would keep.
+    pub(super) fn window(&self, state: &State) -> Window {
+        let days = state
+            .settings
+            .retention_days()
+            .unwrap_or(MAX_RETENTION_DAYS);
+        let now = self.now();
+        Window {
+            after: now.saturating_sub(i64::from(days) * SECONDS_PER_DAY),
+            until: now.saturating_add(MAX_CLOCK_SKEW),
+        }
     }
 
-    /// Deletes days that have expired in full.
+    /// Deletes days that have expired in full. Without a known retention only
+    /// days that no setting could keep are deleted.
     pub(super) fn prune(&self, state: &mut State) {
-        if let Err(fault) = state.store.prune(self.cutoff(state)) {
+        let mut window = self.window(state);
+        if state.settings.retention_days().is_none() {
+            window.until = i64::MAX;
+        }
+        if let Err(fault) = state.store.prune(window) {
             fail(state, fault);
+        }
+    }
+
+    /// The writer's regular visit. Settings that could not be read are tried
+    /// again, because until then deletion is paused.
+    fn maintain(&self) {
+        let mut state = self.state();
+        if state.settings_loaded {
+            self.prune(&mut state);
+        } else if let Err(fault) = self.load(&mut state) {
+            fail(&mut state, fault);
         }
     }
 
@@ -261,12 +312,13 @@ fn fail(state: &mut State, fault: Fault) {
     }
 }
 
-/// Runs until every [`Recorder`] and [`super::Ledger`] is gone.
-pub(super) fn run_writer(inner: &Inner, jobs: &Receiver<Job>) {
+/// Runs until every [`Recorder`] and [`super::Ledger`] is gone. An idle writer
+/// wakes every `wake`.
+pub(super) fn run_writer(inner: &Inner, jobs: &Receiver<Job>, wake: Duration) {
     drop(inner.state());
-    let mut pruned = Instant::now();
+    let mut pruned = inner.now();
     loop {
-        match jobs.recv_timeout(PRUNE_INTERVAL.saturating_sub(pruned.elapsed())) {
+        match jobs.recv_timeout(wake) {
             Ok(Job::Write { generation, record }) => inner.write(generation, record),
             Ok(Job::Settle(done)) => {
                 let _ = done.try_send(());
@@ -277,9 +329,11 @@ pub(super) fn run_writer(inner: &Inner, jobs: &Receiver<Job>) {
         if inner.overflowed.swap(false, Ordering::SeqCst) {
             fail(&mut inner.state(), Fault::QueueFull);
         }
-        if pruned.elapsed() >= PRUNE_INTERVAL {
-            inner.prune(&mut inner.state());
-            pruned = Instant::now();
+        // A clock that went back is a reason to look again too.
+        let now = inner.now();
+        if !(pruned..pruned.saturating_add(PRUNE_INTERVAL)).contains(&now) {
+            inner.maintain();
+            pruned = now;
         }
     }
 }

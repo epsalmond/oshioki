@@ -38,9 +38,10 @@ impl Day {
         Self(at.div_euclid(SECONDS_PER_DAY))
     }
 
-    /// Whether every moment of this day is at or before `cutoff`.
-    fn ended_by(self, cutoff: i64) -> bool {
-        self.0.saturating_add(1).saturating_mul(SECONDS_PER_DAY) <= cutoff
+    /// Whether no moment of this day is in `window`.
+    fn is_outside(self, window: Window) -> bool {
+        let first = self.0.saturating_mul(SECONDS_PER_DAY);
+        first.saturating_add(SECONDS_PER_DAY - 1) <= window.after || first > window.until
     }
 
     fn file_name(self) -> Option<String> {
@@ -65,6 +66,21 @@ impl Day {
             time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
         let day = Self::of(date.midnight().assume_utc().unix_timestamp());
         (day.file_name()? == name).then_some(day)
+    }
+}
+
+/// The moments whose receipts have not expired.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Window {
+    /// Receipts at or before this are too old.
+    pub(super) after: i64,
+    /// Receipts later than this carry a date that cannot be right.
+    pub(super) until: i64,
+}
+
+impl Window {
+    pub(super) fn contains(self, at: i64) -> bool {
+        at > self.after && at <= self.until
     }
 }
 
@@ -163,9 +179,9 @@ impl Store {
         Ok(frames)
     }
 
-    /// Deletes every day that ended at or before `cutoff`.
-    pub(super) fn prune(&self, cutoff: i64) -> Result<(), Fault> {
-        self.delete_days(|day| day.ended_by(cutoff))
+    /// Deletes every day that is wholly outside `window`.
+    pub(super) fn prune(&self, window: Window) -> Result<(), Fault> {
+        self.delete_days(|day| day.is_outside(window))
     }
 
     pub(super) fn delete_all_days(&self) -> Result<(), Fault> {

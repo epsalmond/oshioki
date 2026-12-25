@@ -66,7 +66,9 @@ pub use {
 use crypto::HistorySecret;
 use key::HistoryKeypair;
 use receipt::{Record, merge};
-use recorder::{Clock, Handle, Inner, Job, KeySlot, QUEUE_CAPACITY, State, run_writer};
+use recorder::{
+    Clock, Handle, Inner, Job, KeySlot, QUEUE_CAPACITY, State, WAKE_INTERVAL, run_writer,
+};
 use store::{KEY_FILE, Store};
 
 /// The Ledger's directory inside the agent state directory.
@@ -80,6 +82,12 @@ pub struct Status {
     pub dropped: u64,
     /// The current problem, if there is one.
     pub fault: Option<Fault>,
+    /// The retention the user chose is not known, because the settings cannot
+    /// be read or were lost. Nothing is recorded, and only receipts older than
+    /// [`MAX_RETENTION_DAYS`] are deleted. It ends when the settings can be
+    /// read, or with [`UnlockedLedger::set_retention_days`] or
+    /// [`Ledger::reset`].
+    pub deletion_paused: bool,
 }
 
 /// The locked Ledger. Clones share one writer thread, which ends with the
@@ -127,7 +135,7 @@ impl Ledger {
         let writer = Arc::clone(&inner);
         let started = std::thread::Builder::new()
             .name("ledger".into())
-            .spawn(move || run_writer(&writer, &jobs));
+            .spawn(move || run_writer(&writer, &jobs, WAKE_INTERVAL));
         if started.is_err() {
             warn!(kind = "thread", "ledger fault; approvals are not affected");
             return None;
@@ -149,6 +157,7 @@ impl Ledger {
             recording: self.0.inner.is_recording(),
             dropped: self.0.inner.dropped(),
             fault: state.fault,
+            deletion_paused: state.settings.retention_days().is_none(),
         }
     }
 
@@ -236,6 +245,7 @@ impl Ledger {
     /// because it can only make the Ledger keep less.
     ///
     /// Recording is off for this run even when saving the setting fails.
+    /// Nothing is deleted, whatever state the settings were in.
     pub fn stop_recording(&self) -> Result<(), Fault> {
         let mut state = self.0.inner.state();
         self.0.inner.change_settings(&mut state, |settings| {
@@ -247,9 +257,10 @@ impl Ledger {
     /// Deletes all history and the history key, then makes a new key. For
     /// history that can no longer be unlocked; confirm with the user first.
     ///
-    /// Recording, retention and capture stay as set. Permission for tmux is
-    /// withdrawn, and tags made with the old key no longer verify. The agent's
-    /// identity is not touched.
+    /// Recording, retention and capture stay as set, and a retention that was
+    /// lost goes back to the default. Permission for tmux is withdrawn, and
+    /// tags made with the old key no longer verify. The agent's identity is
+    /// not touched.
     pub fn reset(&self) -> Result<(), Fault> {
         let inner = &self.0.inner;
         let mut state = inner.state();
@@ -259,6 +270,7 @@ impl Ledger {
         state.key = KeySlot::Absent;
         inner.change_settings(&mut state, |settings| {
             settings.refuse_tmux();
+            settings.default_retention();
             Ok(())
         })?;
         self.create_key(&mut state)?;
@@ -290,9 +302,9 @@ impl UnlockedLedger {
     /// Reads all receipts that have not expired.
     pub fn activity(&self) -> Result<Activity, Fault> {
         let inner = &self.ledger.0.inner;
-        let (store, cutoff) = {
+        let (store, window) = {
             let state = inner.state();
-            (state.store.clone(), inner.cutoff(&state))
+            (state.store.clone(), inner.window(&state))
         };
         // Read without the lock, so a long history does not stall the writer.
         let mut records = Vec::new();
@@ -310,7 +322,7 @@ impl UnlockedLedger {
             }
         }
         Ok(Activity {
-            entries: merge(records, cutoff),
+            entries: merge(records, window),
             unreadable,
         })
     }
@@ -324,6 +336,8 @@ impl UnlockedLedger {
         self.ledger.0.inner.state().settings.verified(&self.secret)
     }
 
+    /// Turning it on gives [`Fault::RetentionNotSet`] while deletion is
+    /// paused: have the user choose a retention first.
     pub fn set_recording(&self, recording: bool) -> Result<(), Fault> {
         self.change(|settings, _| {
             settings.recording = recording;

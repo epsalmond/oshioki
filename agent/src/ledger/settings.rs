@@ -14,7 +14,10 @@ pub const MAX_RETENTION_DAYS: u16 = 365;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub recording: bool,
-    pub retention_days: u16,
+    /// How long receipts are kept. `None` means the choice was lost, so only
+    /// receipts past [`MAX_RETENTION_DAYS`] are deleted and nothing can be
+    /// recorded until [`super::UnlockedLedger::set_retention_days`].
+    pub retention_days: Option<u16>,
     /// Whether receipts keep arguments and the working directory.
     pub capture_commands: bool,
     /// Whether the user allowed the Ledger inside tmux. True only when the tag
@@ -23,14 +26,16 @@ pub struct Settings {
 }
 
 /// The settings as stored. Every field but the version has a default, and the
-/// defaults record nothing.
+/// defaults record nothing and claim no retention.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SettingsFile {
     version: u8,
     #[serde(default)]
     pub(super) recording: bool,
-    #[serde(default = "default_retention_days")]
-    retention_days: u16,
+    /// Absent when it is not known what the user chose. Receipts are never
+    /// deleted by a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_days: Option<u16>,
     #[serde(default)]
     pub(super) capture_commands: bool,
     /// Not to be believed on its own: anyone who can edit the file can set it.
@@ -40,16 +45,12 @@ pub(super) struct SettingsFile {
     allow_tmux_tag: Option<String>,
 }
 
-fn default_retention_days() -> u16 {
-    DEFAULT_RETENTION_DAYS
-}
-
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
             recording: false,
-            retention_days: DEFAULT_RETENTION_DAYS,
+            retention_days: None,
             capture_commands: false,
             allow_tmux: false,
             allow_tmux_tag: None,
@@ -69,13 +70,30 @@ impl SettingsFile {
         serde_json::to_vec_pretty(self).map_err(|_| Fault::Settings)
     }
 
-    /// The retention in force. A hand-edited value is held to the range.
-    pub(super) fn retention_days(&self) -> u16 {
-        self.retention_days.clamp(1, MAX_RETENTION_DAYS)
+    /// The settings that record nothing and keep what is stored for as long as
+    /// these do.
+    pub(super) fn stopped(&self) -> Self {
+        Self {
+            retention_days: self.retention_days,
+            ..Self::default()
+        }
+    }
+
+    /// The retention the user chose, if it is known. A hand-edited value is
+    /// held to the range.
+    pub(super) fn retention_days(&self) -> Option<u16> {
+        self.retention_days
+            .map(|days| days.clamp(1, MAX_RETENTION_DAYS))
     }
 
     pub(super) fn set_retention_days(&mut self, days: u16) {
-        self.retention_days = days.clamp(1, MAX_RETENTION_DAYS);
+        self.retention_days = Some(days.clamp(1, MAX_RETENTION_DAYS));
+    }
+
+    /// Starts from the default retention. Only for a Ledger with no receipts,
+    /// where it cannot delete anything.
+    pub(super) fn default_retention(&mut self) {
+        self.retention_days.get_or_insert(DEFAULT_RETENTION_DAYS);
     }
 
     pub(super) fn allow_tmux(&mut self, secret: &HistorySecret) -> Result<(), Fault> {

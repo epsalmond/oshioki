@@ -18,7 +18,8 @@ use oshioki_protocol::{
 };
 use zeroize::Zeroizing;
 
-use super::recorder::QUEUE_CAPACITY;
+use super::recorder::{Inner, Job, QUEUE_CAPACITY, run_writer};
+use super::store::Store;
 use super::{
     Activity, ClaimedRequest, Decision, Delivery, Executable, Fault, HistoryKeyBackend, Lane,
     Ledger, ProtectedSecret, ReceiptOutcome, Transport, UnlockCanceller, UnlockError,
@@ -298,7 +299,8 @@ fn nothing_is_kept_or_created_until_the_user_opts_in() {
     // Opening the Ledger makes a key, and still records nothing.
     let settings = fixture.unlock().settings();
     assert!(!settings.recording && !settings.capture_commands && !settings.allow_tmux);
-    assert_eq!(settings.retention_days, 7);
+    assert_eq!(settings.retention_days, Some(7));
+    assert!(!fixture.ledger.status().deletion_paused);
     fixture.sign("req-2");
     assert!(fixture.activity().entries.is_empty());
     assert_eq!(fixture.dir.files(), ["history-key.json"]);
@@ -645,7 +647,183 @@ fn a_shorter_retention_takes_effect_at_once() {
     fixture.now.fetch_add(3 * DAY, Ordering::SeqCst);
     let unlocked = fixture.unlock();
     unlocked.set_retention_days(0).unwrap();
-    assert_eq!(unlocked.settings().retention_days, 1);
+    assert_eq!(unlocked.settings().retention_days, Some(1));
+    assert!(fixture.dir.day_files().is_empty());
+}
+
+/// Advances past the default retention but not past the one the user chose.
+const LONGER_THAN_DEFAULT: i64 = 20 * DAY;
+
+/// One receipt, kept for longer than the default, then unreadable settings.
+fn damaged_settings() -> Fixture {
+    let mut fixture = Fixture::recording();
+    fixture.unlock().set_retention_days(30).unwrap();
+    fixture.sign("req-1");
+    assert!(fixture.ledger.settle(SETTLE));
+    fs::write(fixture.dir.ledger().join("settings.json"), "{").unwrap();
+    fixture.restart_after(LONGER_THAN_DEFAULT);
+    // The writer is past its start-up, so only its regular visits are left.
+    assert!(fixture.ledger.settle(SETTLE));
+    fixture
+}
+
+#[test]
+fn unreadable_settings_pause_deletion_until_the_user_chooses_again() {
+    let mut fixture = damaged_settings();
+    let _ = fixture.ledger.prepare();
+    let status = fixture.ledger.status();
+    assert!(status.deletion_paused && !status.recording);
+    assert_eq!(fixture.dir.day_files().len(), 1);
+
+    // Repairing the file, also across a restart, is not a choice of retention.
+    fixture.ledger.stop_recording().unwrap();
+    fixture.restart_after(1);
+    assert_eq!(fixture.activity().entries.len(), 1);
+    let unlocked = fixture.unlock();
+    assert_eq!(unlocked.settings().retention_days, None);
+    assert_eq!(unlocked.set_recording(true), Err(Fault::RetentionNotSet));
+    assert!(fixture.ledger.status().deletion_paused);
+    assert!(!fixture.ledger.status().recording);
+
+    unlocked.set_retention_days(30).unwrap();
+    assert!(!fixture.ledger.status().deletion_paused);
+    unlocked.set_recording(true).unwrap();
+    assert_eq!(fixture.dir.day_files().len(), 1);
+    unlocked.set_retention_days(7).unwrap();
+    assert!(fixture.dir.day_files().is_empty());
+}
+
+#[test]
+fn paused_deletion_still_ends_at_the_longest_retention() {
+    let mut fixture = damaged_settings();
+    fixture.restart_after(346 * DAY);
+    assert!(fixture.ledger.status().deletion_paused);
+    assert!(fixture.dir.day_files().is_empty());
+}
+
+#[test]
+fn a_missing_settings_file_does_not_shorten_the_history() {
+    let mut fixture = damaged_settings();
+    fs::remove_file(fixture.dir.ledger().join("settings.json")).unwrap();
+    fixture.restart_after(1);
+    assert_eq!(fixture.activity().entries.len(), 1);
+    assert!(fixture.ledger.status().deletion_paused);
+}
+
+#[test]
+fn settings_that_become_readable_apply_without_a_restart() {
+    let fixture = damaged_settings();
+    assert!(fixture.ledger.status().deletion_paused);
+    let saved = r#"{"version":1,"recording":true,"retention_days":30}"#;
+    fs::write(fixture.dir.ledger().join("settings.json"), saved).unwrap();
+    fixture.now.fetch_add(3600, Ordering::SeqCst);
+    // The first makes the writer look, and the second waits until it has.
+    assert!(fixture.ledger.settle(SETTLE) && fixture.ledger.settle(SETTLE));
+    let status = fixture.ledger.status();
+    assert!(status.recording && !status.deletion_paused);
+    assert_eq!(status.fault, None);
+    assert_eq!(fixture.dir.day_files().len(), 1);
+}
+
+#[test]
+fn a_reset_ends_a_pause() {
+    let fixture = damaged_settings();
+    fixture.ledger.reset().unwrap();
+    assert!(!fixture.ledger.status().deletion_paused);
+    assert_eq!(fixture.unlock().settings().retention_days, Some(7));
+}
+
+#[test]
+fn an_opt_out_that_cannot_be_saved_keeps_the_retention() {
+    let mut fixture = Fixture::recording();
+    fixture.unlock().set_retention_days(30).unwrap();
+    fixture.sign("req-1");
+    assert!(fixture.ledger.settle(SETTLE));
+    let staging = fixture.dir.ledger().join("settings.json.tmp");
+    fs::create_dir_all(staging.join("in-the-way")).unwrap();
+    let _ = fixture.ledger.stop_recording();
+    fixture.now.fetch_add(LONGER_THAN_DEFAULT, Ordering::SeqCst);
+    assert_eq!(fixture.activity().entries.len(), 1);
+    assert!(!fixture.ledger.status().deletion_paused);
+
+    // The fallback deleted the file, so the next run does not know.
+    fixture.restart_after(1);
+    assert!(fixture.ledger.status().deletion_paused);
+    assert_eq!(fixture.dir.day_files().len(), 1);
+}
+
+#[test]
+fn a_receipt_from_a_clock_that_ran_ahead_expires() {
+    let fixture = Fixture::recording();
+    fixture.sign("req-1");
+    fixture.now.fetch_sub(DAY, Ordering::SeqCst);
+    assert_eq!(fixture.activity().entries.len(), 1);
+    // Hidden once it is more than a day ahead, though part of its day is not.
+    fixture.now.fetch_sub(1, Ordering::SeqCst);
+    assert!(fixture.activity().entries.is_empty());
+    assert_eq!(fixture.dir.day_files().len(), 1);
+    fixture.now.fetch_sub(DAY / 2, Ordering::SeqCst);
+    fixture.ledger.prepare().unwrap();
+    assert!(fixture.dir.day_files().is_empty());
+}
+
+#[test]
+fn paused_deletion_covers_receipts_from_the_future() {
+    let mut fixture = damaged_settings();
+    fixture.restart_after(-40 * DAY);
+    assert!(fixture.ledger.status().deletion_paused);
+    assert_eq!(fixture.dir.day_files().len(), 1);
+}
+
+/// The clock moves and the timer does not, as when a Mac has slept.
+#[test]
+fn a_writer_that_wakes_deletes_what_expired_meanwhile() {
+    let fixture = Fixture::recording();
+    fixture.sign("req-1");
+    assert!(fixture.ledger.settle(SETTLE));
+    fixture.now.fetch_add(9 * DAY, Ordering::SeqCst);
+    // The first wakes the writer, and the second waits until it has pruned.
+    assert!(fixture.ledger.settle(SETTLE) && fixture.ledger.settle(SETTLE));
+    assert!(fixture.dir.day_files().is_empty());
+}
+
+#[test]
+fn opening_the_ledger_deletes_what_expired_meanwhile() {
+    let fixture = Fixture::recording();
+    fixture.sign("req-1");
+    assert!(fixture.ledger.settle(SETTLE));
+    fixture.now.fetch_add(9 * DAY, Ordering::SeqCst);
+    drop(fixture.unlock());
+    assert!(fixture.dir.day_files().is_empty());
+}
+
+#[test]
+fn an_idle_writer_deletes_expired_days_on_its_own() {
+    let fixture = Fixture::recording();
+    fixture.sign("req-1");
+    assert!(fixture.ledger.settle(SETTLE));
+    let now = Arc::clone(&fixture.now);
+    let inner = Inner::new(
+        Store::new(fixture.dir.ledger()),
+        FakeBackend::new(),
+        Arc::new(move || now.load(Ordering::SeqCst)),
+    );
+    let (sender, jobs) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let inner = &inner;
+        scope.spawn(move || run_writer(inner, &jobs, Duration::from_millis(5)));
+        // Past its start-up, which prunes too.
+        let (done, settled) = mpsc::sync_channel(1);
+        sender.send(Job::Settle(done)).unwrap();
+        settled.recv().unwrap();
+        fixture.now.fetch_add(9 * DAY, Ordering::SeqCst);
+        let deadline = Instant::now() + SETTLE;
+        while !fixture.dir.day_files().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Ends the writer before any assertion can fail inside the scope.
+        drop(sender);
+    });
     assert!(fixture.dir.day_files().is_empty());
 }
 
