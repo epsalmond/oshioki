@@ -117,8 +117,15 @@ static void StrokeArc(NSRect bounds, CGFloat fraction, CGFloat lineWidth, NSColo
 @property(nonatomic) CGFloat sealSize;
 @property(nonatomic) CGFloat inset;
 @property(nonatomic) SealPhase phase;
+- (NSRect)sealFrame;
 @end
 @implementation OshiokiSealSurface
+- (NSRect)sealFrame {
+    CGFloat centerY = (self.footerTop + NSHeight(self.bounds)) / 2;
+    return NSMakeRect(NSWidth(self.bounds) - self.inset - self.sealSize, centerY - self.sealSize / 2,
+                      self.sealSize, self.sealSize);
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect bounds = self.bounds;
@@ -128,27 +135,28 @@ static void StrokeArc(NSRect bounds, CGFloat fraction, CGFloat lineWidth, NSColo
     NSRectFill(NSMakeRect(0, y, NSWidth(bounds), NSHeight(bounds) - y));
     StrokeLine(Edge(), NSMakePoint(0, y + 0.5), NSMakePoint(NSWidth(bounds), y + 0.5));
 
-    CGFloat r = self.sealSize / 2;
-    CGFloat x = self.inset + r;
-    CGFloat centerY = (y + NSHeight(bounds)) / 2;
+    NSRect seal = self.sealFrame;
+    CGFloat r = NSWidth(seal) / 2;
+    CGFloat x = NSMidX(seal);
+    CGFloat centerY = NSMidY(seal);
+    CGFloat tipX = NSMinX(seal) - 22;
     NSColor *traceColor = [Accent() colorWithAlphaComponent:0.37];
     StrokeLine(traceColor, NSMakePoint(x, y + 1), NSMakePoint(x, NSHeight(bounds)));
     for (NSInteger sign = -1; sign <= 1; sign += 2) {
-        CGFloat leftY = centerY + sign * r * 0.69;
+        CGFloat edgeY = centerY + sign * r * 0.69;
         CGFloat traceY = centerY + sign * r;
         NSBezierPath *trace = [NSBezierPath bezierPath];
-        [trace moveToPoint:NSMakePoint(0, leftY)];
-        [trace lineToPoint:NSMakePoint(self.inset - 6, leftY)];
+        [trace moveToPoint:NSMakePoint(NSWidth(bounds), edgeY)];
+        [trace lineToPoint:NSMakePoint(NSMaxX(seal) + 6, edgeY)];
         [trace lineToPoint:NSMakePoint(x, centerY)];
-        [trace lineToPoint:NSMakePoint(x + r, traceY)];
-        [trace lineToPoint:NSMakePoint(x + r + 22, traceY)];
+        [trace lineToPoint:NSMakePoint(NSMinX(seal), traceY)];
+        [trace lineToPoint:NSMakePoint(tipX, traceY)];
         [traceColor setStroke];
         trace.lineWidth = 1;
         [trace stroke];
         [traceColor setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x + r + 20, traceY - 2, 4, 4)] fill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(tipX - 2, traceY - 2, 4, 4)] fill];
     }
-    NSRect seal = NSMakeRect(x - r, centerY - r, self.sealSize, self.sealSize);
     FillRounded(seal, r, Tone(0xffffff, 0x0c0e13), Tone(0xc7cad1, 0x4b515e));
     StrokeArc(NSInsetRect(seal, 4, 4), 1, 1,
               self.phase == SealReady ? [Accent() colorWithAlphaComponent:0.35] : Edge());
@@ -310,6 +318,7 @@ static NSScrollView *ScrollPane(NSView *document, NSString *label) {
 
 static CGFloat WrappedLabel(NSTextField *label, NSString *text, CGFloat width) {
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.alignment = label.alignment;
     style.baseWritingDirection = NSWritingDirectionLeftToRight;
     style.lineBreakMode = NSLineBreakByWordWrapping;
     label.attributedStringValue = [[NSAttributedString alloc] initWithString:text
@@ -519,6 +528,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     self.status = Label(self.surface, @"", [NSFont systemFontOfSize:compact ? 15 : 17 weight:NSFontWeightSemibold],
         Ink(), NSZeroRect);
     self.instructions = Label(self.surface, @"", [NSFont systemFontOfSize:13.5], Muted(), NSZeroRect);
+    self.status.alignment = self.instructions.alignment = NSTextAlignmentRight;
     self.denyButton = [OshiokiDenyButton buttonWithTitle:@"Deny" target:self action:@selector(deny:)];
     self.denyButton.bordered = NO;
     self.denyButton.accessibilityLabel = @"Deny";
@@ -647,12 +657,12 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
 }
 
 - (void)layoutFooter {
+    NSRect seal = self.surface.sealFrame;
     CGFloat inset = self.surface.inset;
-    CGFloat width = NSWidth(self.surface.bounds);
-    CGFloat midY = self.surface.footerTop + self.footerHeight / 2;
+    CGFloat midY = NSMidY(seal);
     BOOL key = self.window.keyWindow || self.rendering;
     CGFloat buttonWidth = key ? 100 : 74;
-    self.denyButton.frame = NSMakeRect(width - inset - buttonWidth, midY - 19, buttonWidth, 38);
+    self.denyButton.frame = NSMakeRect(inset, midY - 19, buttonWidth, 38);
     if (self.denyButton.showsEscape != key || self.denyButton.attributedTitle.length == 0 ||
         [self.denyButton.title isEqualToString:@"Deny"]) {
         self.denyButton.showsEscape = key;
@@ -673,22 +683,22 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         case SealReady: status = @"Use Touch ID to approve"; instructions = self.signatureScope; break;
         case SealPaused: status = @"Touch ID paused"; instructions = @"Bring the request back into view."; break;
     }
-    CGFloat sealSize = self.surface.sealSize;
-    CGFloat x = inset + sealSize + (sealSize == 64 ? 20 : 12);
-    CGFloat textWidth = NSMinX(self.denyButton.frame) - x - 9;
+    CGFloat sealSize = NSWidth(seal);
+    CGFloat x = NSMaxX(self.denyButton.frame) + 9;
+    CGFloat textWidth = NSMinX(seal) - x - (sealSize == 64 ? 20 : 12);
     CGFloat statusHeight = WrappedLabel(self.status, status, textWidth);
     CGFloat instructionsHeight = WrappedLabel(self.instructions, instructions, textWidth);
     CGFloat textTop = midY - (statusHeight + 3 + instructionsHeight) / 2;
     self.status.frame = NSMakeRect(x, textTop, textWidth, statusHeight);
     self.instructions.frame = NSMakeRect(x, textTop + statusHeight + 3, textWidth, instructionsHeight);
     CGFloat iconSize = sealSize == 64 ? 38 : 29;
-    NSRect iconFrame = NSMakeRect(inset + (sealSize - iconSize) / 2, midY - iconSize / 2, iconSize, iconSize);
+    NSRect iconFrame = NSMakeRect(NSMidX(seal) - iconSize / 2, midY - iconSize / 2, iconSize, iconSize);
     NSSize nativeSize = self.authView.fittingSize;
     if (nativeSize.width > 0 && nativeSize.height > 0) {
         CGFloat scale = MIN(1, (sealSize - 10) / MAX(nativeSize.width, nativeSize.height));
         nativeSize.width *= scale;
         nativeSize.height *= scale;
-        self.authView.frame = NSMakeRect(NSMidX(iconFrame) - nativeSize.width / 2, midY - nativeSize.height / 2,
+        self.authView.frame = NSMakeRect(NSMidX(seal) - nativeSize.width / 2, midY - nativeSize.height / 2,
                                           nativeSize.width, nativeSize.height);
     } else {
         self.authView.frame = iconFrame;
