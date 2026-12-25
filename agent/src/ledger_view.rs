@@ -634,7 +634,7 @@ pub struct Receipt {
 impl Receipt {
     fn new(facts: &ReceiptFacts) -> Self {
         let service = facts.service;
-        let host = escape_for_terminal(&facts.host);
+        let host = host_name(&facts.host);
         let (command_label, command) = command(facts);
         let mut row_title = facts.outcome.label().to_owned();
         if facts.outcome == Outcome::Signed(Decision::Deny) {
@@ -688,6 +688,14 @@ impl Receipt {
                 .iter()
                 .any(|text| text.contains(word.as_str()) || text.contains(escaped.as_str()))
         })
+    }
+}
+
+fn host_name(host: &str) -> String {
+    if host.is_empty() {
+        NOT_KNOWN.to_owned()
+    } else {
+        escape_for_terminal(host)
     }
 }
 
@@ -892,7 +900,7 @@ impl Host {
                 Some(field(service.label(), format!("last seen {}", at.full())))
             })
             .collect();
-        let name = escape_for_terminal(name);
+        let name = host_name(name);
         let listed = latest(&|receipt| !receipt.recipients.is_empty());
         // Only a command request lists every active device. A login leaves out
         // software-key devices, so it can never show that one is missing.
@@ -1305,6 +1313,16 @@ mod tests {
         assert_eq!(host.name, "n\\u{202e}as\\u{001b}[2J\\u{000a}\\u{0000}");
         // An odd name stays out of the heading.
         assert_eq!(receipt.title, "Authenticate sudo");
+    }
+
+    #[test]
+    fn a_missing_host_name_is_not_known() {
+        let view = view(vec![facts(1, NOW, "")], on());
+        let receipt = &view.activity.receipts[0];
+        assert_eq!(receipt.row_summary, "Not known · systemctl");
+        assert_eq!(receipt.title, "Run as administrator");
+        assert_eq!(value(receipt, "Host"), Some("Not known"));
+        assert_eq!(view.connections.hosts[0].name, "Not known");
     }
 
     #[test]
