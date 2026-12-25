@@ -22,7 +22,11 @@ use anyhow::{Context as _, Result, bail};
 use clap::ValueEnum;
 use clap::{CommandFactory as _, Parser, Subcommand};
 use futures::StreamExt as _;
-use oshioki_agent::{Identity, OpenedRequest, SignerKind, parse_enrollment_url, remaining_until};
+use oshioki_agent::{
+    Identity, OpenedRequest, SignerKind,
+    ledger::{ClaimedRequest, Ledger, LocalOutcome, PendingReceipt, Recorder, Transport},
+    parse_enrollment_url, remaining_until,
+};
 use oshioki_protocol::{
     ALLOW_PLAINTEXT_NATS_ENV, AUTH_ENVELOPE_TYPE, ActivationV1, AliveV1, AuthDecisionV1,
     AuthEnvelopeV1, AuthInvocationV1, AuthRequestV1, DecisionV1, DeviceKindV1, OpenedAuthRequestV1,
@@ -59,6 +63,9 @@ const SOCKET_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 struct RequestAdmission {
     permits: Arc<Semaphore>,
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
+    /// Carried here only to reach both transports. Admission never waits on
+    /// it or asks it anything.
+    recorder: Recorder,
 }
 
 /// What a lane produced for one claimed request.
@@ -136,13 +143,20 @@ enum Relay {
 struct RequestPermit {
     permit: OwnedSemaphorePermit,
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
+    recorder: Recorder,
 }
 
 impl RequestAdmission {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_recorder(Recorder::disabled())
+    }
+
+    fn with_recorder(recorder: Recorder) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_ids: Arc::new(StdMutex::new(HashMap::new())),
+            recorder,
         }
     }
 
@@ -150,6 +164,7 @@ impl RequestAdmission {
         Some(RequestPermit {
             permit: Arc::clone(&self.permits).try_acquire_owned().ok()?,
             request_ids: Arc::clone(&self.request_ids),
+            recorder: self.recorder.clone(),
         })
     }
 }
@@ -266,6 +281,8 @@ impl RequestWaiter {
         RequestPermit {
             permit: self.permit,
             request_ids: self.request_ids,
+            // The delivery that is reclaiming already follows its receipt.
+            recorder: Recorder::disabled(),
         }
         .claim(request_id, payload_hash)
     }
@@ -672,7 +689,12 @@ async fn cmd_run(
         Decider::Prompt(prompter)
     };
     let decider = Arc::new(decider);
-    let admission = Arc::new(RequestAdmission::new());
+    // Whatever is wrong with the Ledger, the agent runs without it.
+    let recorder = identity_path
+        .parent()
+        .and_then(Ledger::start)
+        .map_or_else(Recorder::disabled, |ledger| ledger.recorder());
+    let admission = Arc::new(RequestAdmission::with_recorder(recorder));
     tokio::spawn(serve_socket(
         socket,
         Arc::clone(&identity),
@@ -810,7 +832,14 @@ fn dispatch_nats_command(
     }
     let identity = Arc::clone(identity);
     let decider = Arc::clone(decider);
+    let recorder = admission.recorder.clone();
     tokio::spawn(async move {
+        let mut receipt = recorder.follow(
+            ClaimedRequest::Command(&opened),
+            payload_hash,
+            Transport::Nats,
+            matches!(claim, Claim::Owner(_)),
+        );
         if let Some(nats) = &nats
             && let Err(error) = publish_alive(nats, &opened.request.request_id).await
         {
@@ -821,12 +850,21 @@ fn dispatch_nats_command(
             );
             return;
         }
-        let verdict =
-            resolve_command_claim(claim, &identity, &decider, &opened, payload_hash).await;
+        let verdict = resolve_command_claim(
+            claim,
+            &identity,
+            &decider,
+            &opened,
+            payload_hash,
+            &mut receipt,
+        )
+        .await;
         let result = match verdict {
             Ok(Some(decision)) => {
                 if let Some(nats) = nats {
-                    publish(&nats, &opened.request, decision).await
+                    let published = publish(&nats, &opened.request, decision).await;
+                    receipt.delivered(published.is_ok());
+                    published
                 } else {
                     Ok(())
                 }
@@ -858,6 +896,7 @@ async fn resolve_command_claim(
     decider: &Decider,
     opened: &OpenedRequest,
     payload_hash: [u8; 32],
+    receipt: &mut PendingReceipt<'_>,
 ) -> Result<Option<DecisionV1>> {
     // Each turn of this loop either ends with an answer or hands the claim on.
     // Taking a claim over needs the previous owner to have died holding it, so
@@ -889,11 +928,15 @@ async fn resolve_command_claim(
             }
         }
     };
-    let decision = decide(identity, decider, opened).await?;
+    receipt.owns_claim();
+    let local = decide(identity, decider, opened).await?;
+    let outcome = (&local).into();
+    let decision = local.into_signed();
     lease.answered(match &decision {
         Some(decision) => RequestOutcome::Command(Box::new(decision.clone())),
         None => RequestOutcome::Unanswered,
     });
+    receipt.ended(outcome);
     Ok(decision)
 }
 
@@ -952,7 +995,14 @@ fn dispatch_nats_authentication(
     }
     let identity = Arc::clone(identity);
     let decider = Arc::clone(decider);
+    let recorder = admission.recorder.clone();
     tokio::spawn(async move {
+        let mut receipt = recorder.follow(
+            ClaimedRequest::Authentication(&opened),
+            payload_hash,
+            Transport::Nats,
+            matches!(claim, Claim::Owner(_)),
+        );
         if let Some(nats) = &nats
             && let Err(error) = publish_alive(nats, &opened.request.request_id).await
         {
@@ -963,11 +1013,22 @@ fn dispatch_nats_authentication(
             );
             return;
         }
-        let assertion =
-            resolve_authentication_claim(claim, &identity, &decider, &opened, payload_hash).await;
+        let assertion = resolve_authentication_claim(
+            claim,
+            &identity,
+            &decider,
+            &opened,
+            payload_hash,
+            &mut receipt,
+        )
+        .await;
         let result = match assertion {
             Ok(Some(decision)) => match nats {
-                Some(nats) => publish_authentication(&nats, &opened.request, decision).await,
+                Some(nats) => {
+                    let published = publish_authentication(&nats, &opened.request, decision).await;
+                    receipt.delivered(published.is_ok());
+                    published
+                }
                 None => Ok(()),
             },
             Ok(None) => Ok(()),
@@ -992,6 +1053,7 @@ async fn resolve_authentication_claim(
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
     payload_hash: [u8; 32],
+    receipt: &mut PendingReceipt<'_>,
 ) -> Result<Option<AuthDecisionV1>> {
     let mut claim = claim;
     let lease = loop {
@@ -1016,11 +1078,15 @@ async fn resolve_authentication_claim(
             }
         }
     };
-    let decision = decide_authentication(identity, decider, opened).await?;
+    receipt.owns_claim();
+    let local = decide_authentication(identity, decider, opened).await?;
+    let outcome = (&local).into();
+    let decision = local.into_signed();
     lease.answered(match &decision {
         Some(decision) => RequestOutcome::Authentication(Box::new(decision.clone())),
         None => RequestOutcome::Unanswered,
     });
+    receipt.ended(outcome);
     Ok(decision)
 }
 
@@ -1049,9 +1115,9 @@ fn identity_may_authenticate(identity: &Identity, request_id: &str) -> bool {
     false
 }
 
-/// Answers one opened authentication request. `Ok(None)` means no assertion
-/// was produced — the request expired, the operator skipped the prompt, or
-/// the sheet was dismissed — and the caller publishes nothing.
+/// Answers one opened authentication request. Anything but a signed outcome
+/// means no assertion was produced — the request expired, the operator skipped
+/// the prompt, or the sheet was dismissed — and the caller publishes nothing.
 ///
 /// There is no negative answer to publish. A refusal on this lane is silence:
 /// the host's PAM stack then asks for a password, which is the outcome the
@@ -1061,7 +1127,7 @@ async fn decide_authentication(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
-) -> Result<Option<AuthDecisionV1>> {
+) -> Result<LocalOutcome<AuthDecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
         bail!("authentication request already expired");
@@ -1081,24 +1147,28 @@ async fn decide_authentication(
                 request_id = %escape_for_terminal(&request.request_id),
                 "ignoring authentication request: --auto never answers a sudo authentication"
             );
-            Ok(None)
+            Ok(LocalOutcome::Failed)
         }
         Decider::Prompt(prompter) => {
             let summary = authentication_summary(request);
-            let Some(()) = prompter
+            let unanswered = match prompter
                 .ask_authentication(&request.request_id, &summary, request.expires_at)
                 .await?
-            else {
-                info!(
-                    request_id = %escape_for_terminal(&request.request_id),
-                    host = %escape_for_terminal(&request.trusted.host),
-                    "authentication request was not answered"
-                );
-                return Ok(None);
+            {
+                AuthenticationAnswer::Authenticate => {
+                    return Ok(LocalOutcome::Signed(
+                        identity.authenticate(opened, &authentication_reason(request))?,
+                    ));
+                }
+                AuthenticationAnswer::Skipped => LocalOutcome::Dismissed,
+                AuthenticationAnswer::Expired => LocalOutcome::Expired,
             };
-            Ok(Some(
-                identity.authenticate(opened, &authentication_reason(request))?,
-            ))
+            info!(
+                request_id = %escape_for_terminal(&request.request_id),
+                host = %escape_for_terminal(&request.trusted.host),
+                "authentication request was not answered"
+            );
+            Ok(unanswered)
         }
     }
 }
@@ -1280,15 +1350,16 @@ async fn subscribe_requests(identity: &Identity) -> Result<Option<(async_nats::C
     Ok(Some((nats, lane(requests, authentications))))
 }
 
-/// Answer one opened request. `Ok(None)` means no verdict was produced —
-/// the request expired, nobody answered the prompt, or the Touch ID sheet
-/// was dismissed — and the caller must not publish anything. Delivery (NATS
-/// or socket) is the caller's job, so every transport shares this decider.
+/// Answer one opened request. Anything but a signed outcome means no verdict
+/// was produced — the request expired, nobody answered the prompt, or the
+/// Touch ID sheet was dismissed — and the caller must not publish anything.
+/// Delivery (NATS or socket) is the caller's job, so every transport shares
+/// this decider.
 async fn decide(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedRequest,
-) -> Result<Option<DecisionV1>> {
+) -> Result<LocalOutcome<DecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
         bail!("request already expired");
@@ -1298,10 +1369,7 @@ async fn decide(
         Decider::TouchId(prompt) => {
             // The signature is the approval here, so this path builds the
             // whole decision rather than answering yes or no.
-            let Some(decision) = mac::decide(prompt, identity, opened).await? else {
-                return Ok(None);
-            };
-            return Ok(Some(decision));
+            return mac::decide(prompt, identity, opened).await;
         }
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
@@ -1318,7 +1386,7 @@ async fn decide(
                     host = %escape_for_terminal(&request.host),
                     "request expired unanswered"
                 );
-                return Ok(None);
+                return Ok(LocalOutcome::Expired);
             };
             answer
         }
@@ -1332,7 +1400,7 @@ async fn decide(
         // to deny for it. Silence (timeout, dismissal) signs nothing.
         identity.deny(opened, &reason)?
     };
-    Ok(Some(decision))
+    Ok(LocalOutcome::Signed(decision))
 }
 
 /// The prompt a Mac holding an enclave key uses: the Touch ID sheet itself.
@@ -1552,6 +1620,7 @@ async fn handle_socket(
         }
     };
     let payload_hash = payload_hash(&opened.raw);
+    let recorder = permit.recorder.clone();
     let claim = permit.claim(&envelope.request_id, payload_hash);
     if matches!(claim, Claim::Duplicate) {
         warn!(
@@ -1560,6 +1629,12 @@ async fn handle_socket(
         );
         return Ok(());
     }
+    let mut receipt = recorder.follow(
+        ClaimedRequest::Command(&opened),
+        payload_hash,
+        Transport::Socket,
+        matches!(claim, Claim::Owner(_)),
+    );
     let alive = oshioki_protocol::socket_v1::encode_frame(&serde_json::to_vec(
         &AliveV1::for_request(&opened.request.request_id),
     )?)?;
@@ -1571,16 +1646,22 @@ async fn handle_socket(
         .flush()
         .await
         .context("flush socket acknowledgement")?;
-    let Some(decision) =
-        resolve_command_claim(claim, identity, decider, &opened, payload_hash).await?
+    let Some(decision) = resolve_command_claim(
+        claim,
+        identity,
+        decider,
+        &opened,
+        payload_hash,
+        &mut receipt,
+    )
+    .await?
     else {
         return Ok(());
     };
     let frame = oshioki_protocol::socket_v1::encode_frame(&serde_json::to_vec(&decision)?)?;
-    writer
-        .write_all(&frame)
-        .await
-        .context("write socket verdict")?;
+    let written = writer.write_all(&frame).await;
+    receipt.delivered(written.is_ok());
+    written.context("write socket verdict")?;
     info!(
         request_id = %escape_for_terminal(&opened.request.request_id),
         "socket decision answered"
@@ -1617,6 +1698,7 @@ async fn handle_socket_authentication(
         }
     };
     let payload_hash = payload_hash(&opened.raw);
+    let recorder = permit.recorder.clone();
     let claim = permit.claim(&auth_dedupe_key(&envelope.request_id), payload_hash);
     if matches!(claim, Claim::Duplicate) {
         warn!(
@@ -1625,6 +1707,12 @@ async fn handle_socket_authentication(
         );
         return Ok(());
     }
+    let mut receipt = recorder.follow(
+        ClaimedRequest::Authentication(&opened),
+        payload_hash,
+        Transport::Socket,
+        matches!(claim, Claim::Owner(_)),
+    );
     let alive = oshioki_protocol::socket_v1::encode_frame(&serde_json::to_vec(
         &AliveV1::for_request(&opened.request.request_id),
     )?)?;
@@ -1636,16 +1724,22 @@ async fn handle_socket_authentication(
         .flush()
         .await
         .context("flush socket acknowledgement")?;
-    let Some(decision) =
-        resolve_authentication_claim(claim, identity, decider, &opened, payload_hash).await?
+    let Some(decision) = resolve_authentication_claim(
+        claim,
+        identity,
+        decider,
+        &opened,
+        payload_hash,
+        &mut receipt,
+    )
+    .await?
     else {
         return Ok(());
     };
     let frame = oshioki_protocol::socket_v1::encode_frame(&serde_json::to_vec(&decision)?)?;
-    writer
-        .write_all(&frame)
-        .await
-        .context("write socket authentication")?;
+    let written = writer.write_all(&frame).await;
+    receipt.delivered(written.is_ok());
+    written.context("write socket authentication")?;
     info!(
         request_id = %escape_for_terminal(&opened.request.request_id),
         "socket authentication answered"
@@ -1917,6 +2011,14 @@ fn format_env(request: &oshioki_protocol::RequestV1) -> String {
     shown
 }
 
+/// What the terminal said to one sudo authentication.
+#[derive(Debug, PartialEq, Eq)]
+enum AuthenticationAnswer {
+    Authenticate,
+    Skipped,
+    Expired,
+}
+
 /// The terminal prompt, serialized across concurrent requests.
 ///
 /// Stdin is read by one long-lived task feeding a channel. A reader started
@@ -1986,8 +2088,8 @@ impl Prompter {
     /// the affirmative one: an empty line authenticates, and anything else —
     /// a stray word, a dismissal, the deadline — skips.
     ///
-    /// `Some(())` means authenticate; `None` means publish nothing, which on
-    /// this lane is how the host is told to ask for a password instead. There
+    /// Anything but `Authenticate` means publish nothing, which on this lane
+    /// is how the host is told to ask for a password instead. There
     /// is deliberately no way to answer "no" here: a refusal that travelled
     /// as a message would be a way to fail an authentication the operator
     /// never saw.
@@ -1996,10 +2098,10 @@ impl Prompter {
         request_id: &str,
         summary: &str,
         expires_at: i64,
-    ) -> Result<Option<()>> {
+    ) -> Result<AuthenticationAnswer> {
         let mut lines = self.lines.lock().await;
         let Some(remaining) = remaining_until(expires_at) else {
-            return Ok(None);
+            return Ok(AuthenticationAnswer::Expired);
         };
         while lines.try_recv().is_ok() {}
         print!(
@@ -2008,11 +2110,12 @@ impl Prompter {
         );
         io::stdout().flush()?;
         match tokio::time::timeout(remaining, lines.recv()).await {
-            Ok(Some(answer)) => Ok(answer.trim().is_empty().then_some(())),
+            Ok(Some(answer)) if answer.trim().is_empty() => Ok(AuthenticationAnswer::Authenticate),
+            Ok(Some(_)) => Ok(AuthenticationAnswer::Skipped),
             Ok(None) => bail!("stdin closed"),
             Err(_) => {
                 println!("\nauthentication request expired before it was answered");
-                Ok(None)
+                Ok(AuthenticationAnswer::Expired)
             }
         }
     }
@@ -2120,6 +2223,7 @@ mod mac {
     use anyhow::Result;
     use oshioki_agent::{
         Identity, OpenedRequest,
+        ledger::LocalOutcome,
         touchid::{AttemptError, Outcome, PromptCancel, ScreenLock, TouchIdPrompt},
     };
     use oshioki_enclave::SignError;
@@ -2151,36 +2255,34 @@ mod mac {
 
     /// Asks for one request with a Touch ID sheet.
     ///
-    /// Returns the decision to publish, or `None` when there is nothing to
-    /// publish: the deadline passed with no answer, or the enclave refused and
-    /// the operator has been told to re-pair.
+    /// Only a signed outcome is published. Otherwise the sheet was dismissed,
+    /// the deadline passed with no answer, or the enclave refused and the
+    /// operator has been told to re-pair.
     pub async fn decide(
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedRequest,
-    ) -> Result<Option<DecisionV1>> {
+    ) -> Result<LocalOutcome<DecisionV1>> {
         let request = &opened.request;
         let reason = approval_reason_for_raw(request);
         let sign = {
             let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
             move || identity.approve(&opened, &reason).map_err(classify)
         };
-        match prompt
+        let result = prompt
             .ask(&request.request_id, request.expires_at, sign)
-            .await
-        {
-            Ok(Outcome::Approved(decision)) => Ok(Some(decision)),
+            .await;
+        match &result {
             // Dismissal carries no signature, and an unsigned denial is
             // indistinguishable from a forgery: the hook fails closed at
             // the deadline instead.
-            Ok(Outcome::Denied) => Ok(None),
+            Ok(Outcome::Approved(_) | Outcome::Denied) => {}
             Ok(Outcome::Expired) => {
                 info!(
                     request_id = %escape_for_terminal(&request.request_id),
                     host = %escape_for_terminal(&request.host),
                     "request expired unanswered"
                 );
-                Ok(None)
             }
             Err(error) => {
                 // Not a verdict: the key is unusable, not refused. Biometry
@@ -2191,9 +2293,9 @@ mod mac {
                     error = %escape_for_terminal(&format!("{error:#}")),
                     "the Secure Enclave would not sign; re-pair with `oshioki-agent pair`"
                 );
-                Ok(None)
             }
         }
+        Ok(LocalOutcome::from_prompt(result))
     }
 
     /// Asks for one contextual sudo authentication with a Touch ID sheet.
@@ -2205,26 +2307,24 @@ mod mac {
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedAuthRequestV1,
-    ) -> Result<Option<AuthDecisionV1>> {
+    ) -> Result<LocalOutcome<AuthDecisionV1>> {
         let request = &opened.request;
         let reason = authentication_reason(request);
         let sign = {
             let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
             move || identity.authenticate(&opened, &reason).map_err(classify)
         };
-        match prompt
+        let result = prompt
             .ask(&request.request_id, request.expires_at, sign)
-            .await
-        {
-            Ok(Outcome::Approved(decision)) => Ok(Some(decision)),
-            Ok(Outcome::Denied) => Ok(None),
+            .await;
+        match &result {
+            Ok(Outcome::Approved(_) | Outcome::Denied) => {}
             Ok(Outcome::Expired) => {
                 info!(
                     request_id = %escape_for_terminal(&request.request_id),
                     host = %escape_for_terminal(&request.trusted.host),
                     "authentication request expired unanswered"
                 );
-                Ok(None)
             }
             Err(error) => {
                 error!(
@@ -2232,9 +2332,9 @@ mod mac {
                     error = %escape_for_terminal(&format!("{error:#}")),
                     "the Secure Enclave would not sign; re-pair with `oshioki-agent pair`"
                 );
-                Ok(None)
             }
         }
+        Ok(LocalOutcome::from_prompt(result))
     }
 
     /// A dismissed sheet is an answer; anything else is a broken key.
@@ -2250,11 +2350,12 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::{
-        Claim, Cli, Decider, MAX_APPROVAL_REASON_CHARS, MAX_IN_FLIGHT_REQUESTS, Pairing, Prompter,
-        Relay, RequestAdmission, RequestOutcome, Verb, approval_reason,
-        authentication_prompt_output, authentication_reason, authentication_summary, bind_socket,
-        decide, decide_authentication, dispatch_nats_request, format_env, load_or_create_with, now,
-        payload_hash, prompt_output, quote_argv, runas_label, socket_path,
+        AuthenticationAnswer, Claim, Cli, Decider, LocalOutcome, MAX_APPROVAL_REASON_CHARS,
+        MAX_IN_FLIGHT_REQUESTS, Pairing, Prompter, Relay, RequestAdmission, RequestOutcome, Verb,
+        approval_reason, authentication_prompt_output, authentication_reason,
+        authentication_summary, bind_socket, decide, decide_authentication, dispatch_nats_request,
+        format_env, load_or_create_with, now, payload_hash, prompt_output, quote_argv, runas_label,
+        socket_path,
     };
     use clap::Parser as _;
     use oshioki_agent::SignerKind;
@@ -2266,6 +2367,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     mod biometric_fixture_socket;
+    mod ledger_lanes;
 
     /// One test decision, distinct per request id so a relayed answer can be
     /// told apart from a freshly minted one.
@@ -2750,6 +2852,7 @@ mod tests {
                 decide_authentication(&identity, &Decider::Auto(answer), &opened)
                     .await
                     .unwrap()
+                    .into_signed()
                     .is_none()
             );
         }
@@ -2773,7 +2876,12 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             sender.send(answer.to_owned()).await.unwrap();
             let decided = asked.await.unwrap().unwrap();
-            assert_eq!(decided.is_some(), authenticates, "{answer:?}");
+            let expected = if authenticates {
+                AuthenticationAnswer::Authenticate
+            } else {
+                AuthenticationAnswer::Skipped
+            };
+            assert_eq!(decided, expected, "{answer:?}");
         }
     }
 
@@ -3743,12 +3851,16 @@ mod tests {
         assert!(
             matches!(
                 decision,
-                Some(oshioki_protocol::DecisionV1::ApproveNative(_))
+                LocalOutcome::Signed(oshioki_protocol::DecisionV1::ApproveNative(_))
             ),
             "the canned yes should approve"
         );
 
-        // Local socket path: the same request through `handle_socket`.
+        // Local socket path: the same request through `handle_socket`, with a
+        // Ledger that has lost its directory and has a fault to log.
+        let ledger = ledger_lanes::recording_ledger(&dir);
+        std::fs::remove_dir_all(dir.join("ledger")).unwrap();
+        std::fs::write(dir.join("ledger"), "in the way").unwrap();
         let (mut hook_side, agent_side) = tokio::net::UnixStream::pair().unwrap();
         let frame =
             oshioki_protocol::socket_v1::encode_frame(&sealed_envelope_bytes(&identity, &request))
@@ -3760,7 +3872,9 @@ mod tests {
             agent_side,
             &identity,
             &decider,
-            RequestAdmission::new().reserve().unwrap(),
+            RequestAdmission::with_recorder(ledger.recorder())
+                .reserve()
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -3769,7 +3883,11 @@ mod tests {
         let len = usize::try_from(u32::from_be_bytes(prefix)).unwrap();
         assert!(len > 0, "the socket path should answer");
 
+        assert!(ledger.settle(std::time::Duration::from_secs(10)));
+        assert_eq!(ledger.status().dropped, 2);
+
         let text = logs.text();
+        assert!(text.contains("ledger fault"), "{text}");
         assert!(
             text.contains("req-logprobe-1"),
             "the capture missed the decision paths:\n{text}"
