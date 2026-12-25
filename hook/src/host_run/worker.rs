@@ -52,6 +52,9 @@ impl Prepared {
         checked_text(cwd)?;
         checked_text(command)?;
         let directory = open_absolute(Path::new(cwd), OFlag::O_DIRECTORY)?;
+        // O_PATH checks the ancestors, but does not require search access
+        // on the final directory itself.
+        access(&fd_path(std::process::id(), &directory), AccessFlags::X_OK)?;
         let command_path = Path::new(command);
         let (source, command) = if command_path.is_absolute() {
             (
