@@ -1303,13 +1303,17 @@ async fn decide(
     Ok(Some(decision))
 }
 
-/// The prompt a Mac holding an enclave key uses: the Touch ID sheet itself.
+/// Native Touch ID approvals for a Mac holding an enclave key.
 #[cfg(target_os = "macos")]
 fn native_decider(identity: &Arc<Identity>) -> Option<Decider> {
     if identity.signer_kind() != SignerKind::Enclave {
         return None;
     }
-    info!("approvals are the Touch ID sheet; nothing is read from stdin");
+    if oshioki_enclave::app_running() {
+        info!("approvals use the Oshioki window with Touch ID and a system sheet fallback");
+    } else {
+        info!("approvals use the system Touch ID sheet");
+    }
     Some(Decider::TouchId(
         oshioki_agent::touchid::TouchIdPrompt::new(
             Box::new(mac::Screen),
@@ -1640,7 +1644,7 @@ async fn read_frame(reader: &mut tokio::net::unix::OwnedReadHalf) -> Result<Opti
     Ok(Some(payload))
 }
 
-/// Where a verdict comes from: the Touch ID sheet on a Mac holding an enclave
+/// Where a verdict comes from: native Touch ID on a Mac holding an enclave
 /// key, the terminal otherwise, or a fixed answer when the `unattended`
 /// feature's `--auto` flag was given.
 enum Decider {
@@ -2573,16 +2577,64 @@ mod tests {
             },
         ];
         let view = ApprovalView::command(&request);
-        assert!(view.title.ends_with("as root (uid 0)"));
+        assert_eq!(view.title, "Run as administrator on host.example");
         assert!(
             view.command
                 .starts_with("Executable  /usr/bin/printf\nArguments  printf 'a b' ")
         );
         assert!(view.command.ends_with(&request.argv[2]));
-        assert!(view.details.contains(r"Working folder  C:\Windows"));
-        assert!(view.details.contains("Label from caller  caller label"));
+        assert!(
+            view.details
+                .contains(&("Working folder", r"C:\Windows".into()))
+        );
+        assert!(
+            view.details
+                .contains(&("Requester’s label", "caller label".into()))
+        );
+        assert!(
+            view.details
+                .contains(&("Requested by", "eric (UID 1000)".into()))
+        );
+        assert!(view.details.contains(&(
+            "Target account",
+            "UID 0 · root on Unix · SYSTEM on Windows".into()
+        )));
+        assert!(view.warning.is_empty());
         assert_eq!(view.environment_label, "Environment (2)");
         assert_eq!(view.environment, "PATH=one\nPATH=two");
+    }
+
+    #[test]
+    fn approval_window_keeps_untrusted_names_out_of_chrome() {
+        use oshioki_agent::approval_view::ApprovalView;
+
+        let mut request = request_for_reason();
+        request.runas_uid = 1001;
+        request.host = "host\nDeny\u{202e}".into();
+        request.session = Some("Touch ID ready".into());
+        request.env = vec![EnvEntryV1 {
+            name: "A=B".into(),
+            value: "value\u{200b}".into(),
+        }];
+        let view = ApprovalView::command(&request);
+        assert_eq!(view.title, "Run as UID 1001");
+        assert!(
+            view.details
+                .contains(&("Host", r"host\u{000a}Deny\u{202e}".into()))
+        );
+        assert!(
+            view.details
+                .contains(&("Requester’s label", "Touch ID ready".into()))
+        );
+        assert_eq!(view.environment, r"'A=B'=value\u{200b}");
+        assert_eq!(view.warning, "Hidden characters are shown as escapes.");
+
+        request.host = "W".repeat(22);
+        assert!(
+            ApprovalView::command(&request)
+                .details
+                .contains(&("Host", request.host))
+        );
     }
 
     #[test]
@@ -2591,12 +2643,22 @@ mod tests {
 
         let mut request = auth_request_for_tests();
         let view = ApprovalView::authentication(&request);
-        assert_eq!(
-            view.title,
-            "Authenticate a sudo session on host.example for root"
-        );
+        assert_eq!(view.title, "Authenticate sudo on host.example");
         assert_eq!(view.command_label, "Command from host (context only)");
         assert_eq!(view.command, "truncated: apt upgrade (+2 more arguments)");
+        assert_eq!(view.warning, "Host supplied a partial command.");
+        assert_eq!(
+            view.signature_scope,
+            "Authenticates only this sudo session."
+        );
+        assert!(
+            view.details
+                .contains(&("Sudo account", "root (UID 0)".into()))
+        );
+        assert!(
+            view.details
+                .contains(&("Requested by", "eric (UID 1000)".into()))
+        );
         request.submitted.invocation = oshioki_protocol::AuthInvocationV1::Unavailable;
         assert_eq!(
             ApprovalView::authentication(&request).command,

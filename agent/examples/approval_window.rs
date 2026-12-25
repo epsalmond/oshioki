@@ -4,39 +4,29 @@
 const SAMPLE_NAMES: [&str; 5] = ["short", "windows", "long", "escaped", "sudo"];
 
 #[cfg(any(target_os = "macos", test))]
-fn select_samples(names: &[std::ffi::OsString]) -> anyhow::Result<Vec<&'static str>> {
-    if names.is_empty() {
-        return Ok(SAMPLE_NAMES.to_vec());
+fn select_sample(names: &[std::ffi::OsString]) -> anyhow::Result<&'static str> {
+    match names {
+        [] => Ok("short"),
+        [name] => SAMPLE_NAMES
+            .into_iter()
+            .find(|sample| name == *sample)
+            .ok_or_else(|| {
+                anyhow::anyhow!("unknown sample {}", name.to_string_lossy().escape_debug())
+            }),
+        _ => anyhow::bail!("choose one sample: short, windows, long, escaped, or sudo"),
     }
-    names
-        .iter()
-        .map(|name| {
-            SAMPLE_NAMES
-                .into_iter()
-                .find(|sample| name == *sample)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "unknown sample {}. Use short, windows, long, escaped, or sudo",
-                        name.to_string_lossy().escape_debug()
-                    )
-                })
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SAMPLE_NAMES, select_samples};
+    use super::select_sample;
 
     #[test]
-    fn sample_selection_defaults_to_all_and_preserves_order_and_repeats() {
-        assert_eq!(select_samples(&[]).unwrap(), SAMPLE_NAMES);
-        let requested = ["long".into(), "short".into(), "long".into()];
-        assert_eq!(
-            select_samples(&requested).unwrap(),
-            ["long", "short", "long"]
-        );
-        assert!(select_samples(&["typo".into()]).is_err());
+    fn interactive_demo_opens_one_sample() {
+        assert_eq!(select_sample(&[]).unwrap(), "short");
+        assert_eq!(select_sample(&["long".into()]).unwrap(), "long");
+        assert!(select_sample(&["typo".into()]).is_err());
+        assert!(select_sample(&["short".into(), "long".into()]).is_err());
     }
 }
 
@@ -53,8 +43,8 @@ fn main() -> anyhow::Result<()> {
     match args.as_slice() {
         [flag, path] if flag == "--render" => demo::render(Path::new(path)),
         names => {
-            let selected = select_samples(names)?;
-            oshioki_enclave::run_app(move || demo::interactive(&selected))
+            let selected = select_sample(names)?;
+            oshioki_enclave::run_app(move || demo::interactive(selected))
         }
     }
 }
@@ -81,8 +71,25 @@ mod demo {
     }
 
     fn samples(now: i64) -> Result<Vec<Sample>> {
+        let long_arguments = [
+            "-a",
+            "--numeric-ids",
+            "--itemize-changes",
+            "--compress",
+            "--partial",
+            "--protect-args",
+            "--exclude=.cache/",
+            "--exclude=node_modules/",
+            "--exclude=target/",
+            "--exclude=.git/",
+            "--exclude=logs/",
+        ];
         let invocation = [
-            ("short", "/usr/bin/id", vec!["-u".into()]),
+            (
+                "short",
+                "/usr/bin/systemctl",
+                vec!["restart".into(), "caddy".into()],
+            ),
             (
                 "windows",
                 r"C:\Windows\System32\whoami.exe",
@@ -90,43 +97,51 @@ mod demo {
             ),
             (
                 "long",
-                "/bin/echo",
-                (0..280).map(|i| format!("argument {i:03}")).collect(),
+                "/usr/bin/rsync",
+                long_arguments
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain([
+                        format!("--exclude={}", "x".repeat(512)),
+                        "/srv/projects/".into(),
+                        "/srv/archive/".into(),
+                    ])
+                    .collect(),
             ),
             (
                 "escaped",
-                "/bin/echo",
-                vec!["control\x1b bidi\u{202e} zero\u{200b}width".into()],
+                "/usr/bin/printf",
+                vec![r"%s\n".into(), "build\u{200b}ready\u{202e}\x1b".into()],
             ),
         ];
         let nonce = encode_base64url(&[7; 16]);
         let mut samples = Vec::new();
         for (name, command, arguments) in invocation {
+            let (host, cwd, label) = match name {
+                "short" => ("nas", "/etc/caddy", "Restart web proxy"),
+                "long" => ("nas", "/srv", "Archive projects"),
+                "windows" => ("win11-vm", r"C:\Windows", "Check access"),
+                _ => ("nas", "/var/tmp", "Check build output"),
+            };
             let request = RequestV1 {
                 version: VERSION_V1,
                 request_id: format!("sample-{name}"),
                 nonce: nonce.clone(),
-                host: if name == "windows" {
-                    "win11-vm"
-                } else {
-                    "build-host"
-                }
-                .into(),
-                user: "epsal".into(),
+                host: host.into(),
+                user: "codex".into(),
                 uid: 501,
                 runas_uid: 0,
-                cwd: if name == "windows" {
-                    r"C:\Windows"
-                } else {
-                    "/var/tmp"
-                }
-                .into(),
+                cwd: cwd.into(),
                 tty: None,
                 command: command.into(),
                 argv: std::iter::once(command.to_owned())
                     .chain(arguments)
                     .collect(),
-                pid_chain: vec!["sudo (2406)".into(), "bash (2383)".into()],
+                pid_chain: if name == "windows" {
+                    vec!["PowerShell (2406)".into(), "codex (2383)".into()]
+                } else {
+                    vec!["sudo (2406)".into(), "codex (2383)".into()]
+                },
                 env: vec![
                     EnvEntryV1 {
                         name: "PATH".into(),
@@ -137,7 +152,7 @@ mod demo {
                         value: "en_US.UTF-8".into(),
                     },
                 ],
-                session: Some("Build review".into()),
+                session: Some(label.into()),
                 issued_at: now,
                 expires_at: now + 60,
             };
@@ -162,12 +177,12 @@ mod demo {
             issued_at: now,
             expires_at: now + 60,
             trusted: TrustedAuthContextV1 {
-                host: "build-host".into(),
+                host: "nas".into(),
                 service: "sudo".into(),
-                pam_user: "epsal".into(),
+                pam_user: "codex".into(),
                 pam_uid: 501,
                 invoking_uid: 501,
-                invoking_user: Some("epsal".into()),
+                invoking_user: Some("codex".into()),
                 tty: Some("/dev/ttys003".into()),
             },
             submitted: SubmittedAuthContextV1 {
@@ -194,39 +209,34 @@ mod demo {
         for sample in samples(now())? {
             for (style, dark) in [("light", false), ("dark", true)] {
                 let name = format!("{}-{style}.png", sample.name);
-                oshioki_enclave::render_review(&sample.text, &dir.join(name), dark)?;
+                oshioki_enclave::render_review(&sample.text, &dir.join(name), dark, true)?;
+                if sample.name == "short" {
+                    let first_second = format!("first-second-{style}.png");
+                    oshioki_enclave::render_review(
+                        &sample.text,
+                        &dir.join(first_second),
+                        dark,
+                        false,
+                    )?;
+                }
             }
         }
         Ok(())
     }
 
-    pub fn interactive(selected: &[&str]) -> Result<()> {
+    pub fn interactive(name: &str) -> Result<()> {
         ensure!(oshioki_enclave::app_running(), "AppKit could not start");
         let key = EnclaveSigner::create()?;
         let verifier = VerifyingKey::from_sec1_bytes(key.public_key_sec1())?;
-        let mut summary = Vec::with_capacity(selected.len());
-        let mut failures = 0;
-        // Each occurrence gets a fresh deadline, including repeated names.
-        for name in selected {
-            let issued_at = now();
-            let sample = samples(issued_at)?
-                .into_iter()
-                .find(|sample| sample.name == *name)
-                .expect("every supported name has a demo sample");
-            println!("Showing {}", sample.name);
-            std::io::stdout().flush()?;
-            match approve_sample(&key, &verifier, &sample, issued_at + 60) {
-                Ok(outcome) => summary.push(format!("{}: {outcome}", sample.name)),
-                Err(error) => {
-                    failures += 1;
-                    summary.push(format!("{}: failed: {error:#}", sample.name));
-                }
-            }
-        }
-        for outcome in summary {
-            println!("{outcome}");
-        }
-        ensure!(failures == 0, "{failures} sample(s) failed");
+        let issued_at = now();
+        let sample = samples(issued_at)?
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .expect("every supported name has a demo sample");
+        println!("Showing {}", sample.name);
+        std::io::stdout().flush()?;
+        let outcome = approve_sample(&key, &verifier, &sample, issued_at + 60)?;
+        println!("{}: {outcome}", sample.name);
         Ok(())
     }
 

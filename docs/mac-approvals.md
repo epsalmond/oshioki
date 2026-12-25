@@ -1,10 +1,12 @@
 # Mac approvals
 
-On macOS 12 and later, the agent shows a single approval window with
-Touch ID built in. Review the complete command, working folder, caller chain,
-and any label supplied by the caller. The command wraps, scrolls, and can be
-selected. Expand **Environment** to review the full list in execution order.
-The window shows how long the request has left.
+On macOS 12 and later, the agent opens a centered Oshioki approval window
+with Touch ID built in. Review the target account, the complete command,
+the requester, the working folder, the caller chain, and the requester’s
+label. The command wraps, scrolls, and can be selected. Expand **Environment**
+to see every entry in execution order. The countdown shows how long the
+request has left. A warning identifies control or hidden characters that
+the window prints as escapes.
 
 Contextual PAM approvals authenticate a sudo session. The invocation is
 context supplied by the requesting host. The signature guarantees the
@@ -47,15 +49,19 @@ For the source installer, substitute `dev.oshioki.agent` and its log path.
 
 ## Prompts and recovery
 
-Only one request is shown at a time. Touch ID becomes ready after the
-window has been visible for one second. If the command scrolls, first scroll
-to its end. Touch ID authorizes the Secure Enclave signature for that request.
-**Deny**, Escape while the window has keyboard focus, and closing the window
-leave the request unanswered. The panel follows you across Spaces. If it
-becomes invisible during review, Touch ID pauses and the one-second delay
-starts again when the panel returns. A locked screen waits until unlock. The request
-deadline dismisses the prompt and leaves it unanswered. PAM can then fall back
-to a password, and command approval fails closed.
+Only one request is shown at a time. The panel takes keyboard focus on
+arrival so Escape works immediately. **Deny** works by click, and its Esc
+cue appears while the panel has keyboard focus. Denial dismisses the panel
+and leaves the request unanswered. macOS returns keyboard focus when the
+panel closes. You can switch apps during review.
+
+Touch ID becomes ready after a visible second and after the end of the
+command has been in view. Touch the sensor once to authorize the Secure
+Enclave signature for that request. If the panel becomes invisible, Touch ID
+pauses. When it returns, the one-second delay and scroll check start again.
+A locked screen waits until unlock. The deadline dismisses the panel and
+leaves the request unanswered. PAM can then fall back to a password, and
+command approval fails closed.
 
 On macOS 11 or when embedded authentication cannot be presented, the agent
 logs the reason and uses the system Touch ID sheet. Set
@@ -86,15 +92,16 @@ further authentication UI disabled.
 cargo run -p oshioki-agent --example approval_window
 ```
 
-Pass sample names to run only those cases, in the order listed. The names
-are `short`, `windows`, `long`, `escaped`, and `sudo`. For example:
+The demo defaults to `short`. Pass one sample name to open a different
+request. The other samples are `windows`, `long`, `escaped`, and `sudo`.
 
 ```sh
-cargo run -p oshioki-agent --example approval_window -- short long
+cargo run -p oshioki-agent --example approval_window -- long
 ```
 
-To render all sample windows in light and dark mode without opening a window
-or accessing Touch ID, run:
+Render all samples and the first-second state in light and dark mode with
+the command below. The previews use the live layout and a stand-in glyph for
+Apple’s authentication view. Rendering requires neither a window nor Touch ID.
 
 ```sh
 cargo run -p oshioki-agent --example approval_window -- --render target/approval-window

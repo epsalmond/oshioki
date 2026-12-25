@@ -15,27 +15,43 @@ use security_framework_sys::base::SecKeyRef;
 
 use crate::mac::PromptCanceller;
 
+// Same artwork as the terminal and app bundle. Standalone agent binaries
+// carry their own copy, with no bundle or working-directory dependency.
+static SEAL_LOGO: &[u8] = include_bytes!("../../assets/oshioki-cli.png");
+
 /// Display copy only. Keep the signing bytes separate from this data.
 pub struct ReviewText {
     pub title: String,
     pub command_label: String,
     pub command: String,
-    pub details: String,
+    pub warning: String,
+    pub details: [(&'static str, String); 7],
     pub environment_label: String,
     pub environment: String,
+    pub signature_scope: &'static str,
 }
 
 impl ReviewText {
-    fn fields(&self) -> Result<[CString; 6]> {
-        let field = |s: &str| CString::new(s).context("review text contains a NUL");
-        Ok([
-            field(&self.title)?,
-            field(&self.command_label)?,
-            field(&self.command)?,
-            field(&self.details)?,
-            field(&self.environment_label)?,
-            field(&self.environment)?,
-        ])
+    fn fields(&self) -> Result<Vec<CString>> {
+        // Keep field order and metadata slots aligned with Field in
+        // approval_window.m. Labels and values cross the boundary separately.
+        [
+            self.title.as_str(),
+            &self.command_label,
+            &self.command,
+            &self.warning,
+            &self.environment_label,
+            &self.environment,
+            self.signature_scope,
+        ]
+        .into_iter()
+        .chain(
+            self.details
+                .iter()
+                .flat_map(|(label, value)| [*label, value.as_str()]),
+        )
+        .map(|field| CString::new(field).context("review text contains a NUL"))
+        .collect()
     }
 }
 
@@ -80,17 +96,27 @@ pub fn app_running() -> bool {
     APP_RUNNING.load(Ordering::Acquire)
 }
 
-pub fn render_review(text: &ReviewText, path: &Path, dark: bool) -> Result<()> {
+pub fn render_review(text: &ReviewText, path: &Path, dark: bool, ready: bool) -> Result<()> {
     let fields = text.fields()?;
-    let pointers = fields.each_ref().map(|field| field.as_ptr());
+    let pointers: Vec<_> = fields.iter().map(|field| field.as_ptr()).collect();
     let path = CString::new(path.as_os_str().as_encoded_bytes())?;
     anyhow::ensure!(
         MainThreadMarker::new().is_some(),
         "render on the main thread"
     );
-    // SAFETY: all six strings and the path are NUL terminated and live until
-    // the synchronous renderer returns. No LAContext or window is created.
-    if !unsafe { oshioki_render_review(pointers.as_ptr(), path.as_ptr(), dark) } {
+    // SAFETY: the NUL-terminated fields, path and static asset remain valid
+    // throughout rendering. No LAContext or window is created.
+    if !unsafe {
+        oshioki_render_review(
+            pointers.as_ptr(),
+            pointers.len(),
+            SEAL_LOGO.as_ptr(),
+            SEAL_LOGO.len(),
+            path.as_ptr(),
+            dark,
+            ready,
+        )
+    } {
         bail!("offscreen approval render failed");
     }
     Ok(())
@@ -143,7 +169,7 @@ pub(crate) fn show_review(
         Ok(fields) => fields,
         Err(error) => return Review::Unavailable(error),
     };
-    let pointers = fields.each_ref().map(|field| field.as_ptr());
+    let pointers: Vec<_> = fields.iter().map(|field| field.as_ptr()).collect();
     let attempt = Attempt { canceller, attempt };
     // SAFETY: the native call blocks until this authentication round ends.
     // The borrowed pointers live that long. Native code clears the callback
@@ -152,6 +178,9 @@ pub(crate) fn show_review(
         oshioki_show_review(
             session.0,
             pointers.as_ptr(),
+            pointers.len(),
+            SEAL_LOGO.as_ptr(),
+            SEAL_LOGO.len(),
             (&raw const *context).cast(),
             key.as_concrete_TypeRef(),
             expires_at,
@@ -291,6 +320,9 @@ unsafe extern "C" {
     fn oshioki_show_review(
         session: u64,
         fields: *const *const c_char,
+        field_count: usize,
+        logo: *const u8,
+        logo_size: usize,
         context: *const c_void,
         key: SecKeyRef,
         expires_at: i64,
@@ -298,6 +330,13 @@ unsafe extern "C" {
         attempt: *const c_void,
         visibility_action: extern "C" fn(bool, bool, bool, bool) -> VisibilityAction,
     ) -> Reply;
-    fn oshioki_render_review(fields: *const *const c_char, path: *const c_char, dark: bool)
-    -> bool;
+    fn oshioki_render_review(
+        fields: *const *const c_char,
+        field_count: usize,
+        logo: *const u8,
+        logo_size: usize,
+        path: *const c_char,
+        dark: bool,
+        ready: bool,
+    ) -> bool;
 }
