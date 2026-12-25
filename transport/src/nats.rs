@@ -601,6 +601,11 @@ impl NatsTransport {
                             "daemon or server delivery receipt timeout after {}ms; upgrade oshioki-server before using browser approvals if it predates DeliveryV1",
                             receipt_wait.as_millis()
                         )
+                    } else if scoped.is_some() {
+                        anyhow::anyhow!(
+                            "daemon acknowledgement timeout after {}ms; verify a current Mac agent is listening in the managed host account",
+                            receipt_wait.as_millis()
+                        )
                     } else {
                         anyhow::anyhow!(
                             "daemon acknowledgement timeout after {}ms",

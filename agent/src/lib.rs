@@ -1135,6 +1135,75 @@ mod tests {
         assert_ne!(auth_challenge(&raw), approve_challenge(&raw));
     }
 
+    /// Drives the real PAM verifier in a disposable guest using the same
+    /// software key as the command test, with a simulated hardware label.
+    #[tokio::test]
+    #[ignore = "requires the private broker and guest from scripts/test-host-seed"]
+    async fn guest_pam_seed_fixture() {
+        use futures::StreamExt as _;
+        use oshioki_protocol::AliveV1;
+        use oshioki_transport::host_subject;
+
+        let directory = PathBuf::from(std::env::var_os("OSHIOKI_TEST_SEED_STATE").unwrap());
+        let mut identity = Identity::load(&directory.join("agent.json")).unwrap();
+        assert_eq!(identity.device_kind(), DeviceKindV1::Software);
+        identity.signing = SigningFileV1::Enclave {
+            blob: String::new(),
+        };
+        let config = fs::read_to_string(directory.join("hosts-nats.env")).unwrap();
+        let settings = config
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect::<std::collections::HashMap<_, _>>();
+        let url = settings["NATS_URL"];
+        assert!(url.starts_with("nats://127.0.0.1:"));
+        let client = async_nats::ConnectOptions::new()
+            .user_and_password(
+                settings["NATS_USER"].to_owned(),
+                settings["NATS_PASS"].to_owned(),
+            )
+            .connect(url)
+            .await
+            .unwrap();
+        let mut subscription = client
+            .subscribe(host_subject::request("alpha"))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        println!("contextual PAM fixture ready");
+        while let Some(message) = subscription.next().await {
+            let Ok(envelope) = serde_json::from_slice::<AuthEnvelopeV1>(&message.payload) else {
+                continue;
+            };
+            let Some(opened) = identity.open_auth_request(&envelope).unwrap() else {
+                continue;
+            };
+            if opened.request.trusted.pam_user != "acceptfixture" {
+                continue;
+            }
+            assert_eq!(opened.request.trusted.host, "alpha");
+            let id = &opened.request.request_id;
+            let alive = serde_json::to_vec(&AliveV1::for_request(id)).unwrap();
+            client
+                .publish(host_subject::reply(Some("alpha"), "ack", id), alive.into())
+                .await
+                .unwrap();
+            let assertion = identity
+                .authenticate(&opened, "disposable guest sudo")
+                .unwrap();
+            client
+                .publish(
+                    host_subject::reply(Some("alpha"), "verdict", id),
+                    serde_json::to_vec(&assertion).unwrap().into(),
+                )
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            return;
+        }
+        panic!("fixture did not receive the guest authentication request");
+    }
+
     /// A software key may not answer this lane at all: it refuses before it
     /// opens anything, and refuses again if a caller hands it an already
     /// opened request. Hardware assurance is the whole content of a sudo

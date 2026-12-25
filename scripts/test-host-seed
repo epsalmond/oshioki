@@ -170,7 +170,7 @@ def run_fixture(directory, stack, guest):
 
     if guest:
         verify_guest(guest, directory / "alpha.json", agent_state)
-        assert agent.barrier() == [b"MSG", b"MSG"]
+        assert agent.barrier() == [b"MSG", b"MSG", b"MSG"]
 
     cli("remove", "alpha", *broker_args)
     expect_line(broker.stderr, rb"Reloaded server configuration")
@@ -191,8 +191,12 @@ def verify_guest(guest, seed, agent_state):
     agent = subprocess.Popen([guest.agent, "--state", agent_state, "run", "--auto", "approve"],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     container = f"oshioki-seed-{secrets.token_hex(6)}"
+    env["OSHIOKI_TEST_SEED_STATE"] = str(agent_state)
+    fixture = subprocess.Popen([guest.pam_fixture, "--ignored", "--nocapture", "guest_pam_seed_fixture"],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     try:
         expect_line(agent.stdout, rb"managed host approval broker connected")
+        expect_line(fixture.stdout, rb"contextual PAM fixture ready")
         subprocess.run([
             "docker", "run", "--rm", "--name", container, "--network", "host",
             "--mount", f"type=bind,src={seed},dst=/seed.json,readonly",
@@ -208,14 +212,18 @@ def verify_guest(guest, seed, agent_state):
                 if runuser -u fixture -- sudo -k -S -p 'guest password fallback: ' /usr/bin/true </dev/null; then
                     exit 1
                 fi
+                useradd -M -G sudo acceptfixture
+                test "$(runuser -u acceptfixture -- sudo -k -S /usr/bin/id -u </dev/null)" = 0
             """,
         ], check=True, timeout=300)
         expect_line(agent.stdout, rb"software key, which cannot answer a sudo authentication")
-        print("fresh guest install, repeated first boot, signed command and contextual PAM fallback passed")
+        assert fixture.wait(timeout=5) == 0
+        print("guest install, reapply, signed command, PAM fallback and signed first sudo passed")
     finally:
-        agent.terminate()
-        agent.wait(timeout=5)
-        agent.stdout.close()
+        for process in (fixture, agent):
+            process.terminate()
+            process.wait(timeout=5)
+            process.stdout.close()
         subprocess.run(["docker", "rm", "-f", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -223,9 +231,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=lambda path: Path(path).resolve())
     parser.add_argument("--agent", type=lambda path: Path(path).resolve())
+    parser.add_argument("--pam-fixture", type=lambda path: Path(path).resolve())
     args = parser.parse_args()
-    if bool(args.package) != bool(args.agent):
-        parser.error("provide both --package and --agent for the guest test")
+    enabled = [args.package, args.agent, args.pam_fixture]
+    if any(enabled) and not all(enabled):
+        parser.error("provide --package, --agent and --pam-fixture for the guest test")
     if args.package:
         args.version = subprocess.check_output(
             ["dpkg-deb", "-f", args.package, "Version"], text=True,
