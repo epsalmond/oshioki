@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Issue, revoke, and install per-machine Oshioki enrollment seeds."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+
+ACCOUNT = "OSHIOKI_HOSTS"
+APPROVER = "oshioki-vm-approver"
+PREFIX = "oshioki.host.v1"
+STATE = Path("/etc/oshioki")
+PACKAGE = Path("/usr/share/oshioki")
+ROOT_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+
+
+def private_write(path, data, replace=False):
+    """Publish a complete 0600 file. Creation refuses an existing destination."""
+    fd, staging = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        if replace:
+            os.replace(staging, path)
+        else:
+            os.link(staging, path)
+    finally:
+        Path(staging).unlink(missing_ok=True)
+
+
+def private_read(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("expected an owner-only regular file")
+        data = source.read(65537)
+        if len(data) > 65536:
+            raise ValueError("file exceeds the enrollment size limit")
+        return data
+
+
+def host_name(value):
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", value):
+        raise ValueError("host name must be a single lowercase DNS label")
+    return value
+
+
+def broker_url(value):
+    if any(char.isspace() or ord(char) < 32 for char in value):
+        raise ValueError("invalid broker URL")
+    url = urlsplit(value)
+    if (not url.hostname or not url.port or url.username is not None or
+            url.password is not None or url.path or url.query or url.fragment):
+        raise ValueError("broker URL must contain only a scheme, host and port")
+    if url.scheme == "nats" and url.hostname in ("127.0.0.1", "::1"):
+        return value
+    if url.scheme != "tls":
+        raise ValueError("the broker URL must use TLS outside loopback")
+    return value
+
+
+def public_record(value):
+    if value["kind"] != "secure-enclave" or value["active"] is not True:
+        raise ValueError("the device must be an active Secure Enclave public record")
+    # Copy only the fields emitted by device-record. In particular, never
+    # include fields from an identity file or a future extension in the seed.
+    keys = ("version", "kind", "fingerprint", "credential_id",
+            "credential_public_key", "box_public_key", "label", "api_token_hash",
+            "sign_count", "active")
+    return {key: value[key] for key in keys}
+
+
+def permissions(user, password, publish, subscribe):
+    result = subprocess.run(
+        ["htpasswd", "-niBC", "10", user], input=(password + "\n").encode(),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    )
+    password_hash = result.stdout.decode().strip().split(":", 1)[1]
+    # NATS 2.10 recognizes the 2a tag. The generated ASCII password has
+    # identical bcrypt semantics under Apache htpasswd's 2y tag.
+    password_hash = password_hash.replace("$2y$", "$2a$", 1)
+    return {"user": user, "password": password_hash, "permissions": {
+        "publish": {"allow": publish}, "subscribe": {"allow": subscribe},
+    }}
+
+
+def account_config(users):
+    return (json.dumps({ACCOUNT: {"users": users}}, indent=2) + "\n").encode()
+
+
+def credentials(url, user, password):
+    return f"NATS_URL={url}\nNATS_USER={user}\nNATS_PASS={password}\n"
+
+
+def init(args):
+    url = broker_url(args.url)
+    password = secrets.token_urlsafe(32)
+    approver = permissions(
+        APPROVER, password, [f"{PREFIX}.*.ack.*", f"{PREFIX}.*.verdict.*"],
+        [f"{PREFIX}.*.request"],
+    )
+    private_write(args.approver_file, credentials(url, APPROVER, password).encode())
+    try:
+        private_write(args.account_file, account_config([approver]))
+    except OSError:
+        args.approver_file.unlink()
+        raise
+
+
+def change(args):
+    name = host_name(args.name)
+    user = f"oshioki-vm-host-{name}"
+    lock_path = args.account_file.with_suffix(".lock")
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = private_read(args.account_file)
+        users = json.loads(previous)[ACCOUNT]["users"]
+        updated = [entry for entry in users if entry["user"] != user]
+        if args.action == "add":
+            if len(updated) != len(users):
+                raise ValueError("host already exists. Remove it before issuing a new seed")
+            device = public_record(json.loads(args.device.read_bytes()))
+            password = secrets.token_urlsafe(32)
+            broker = broker_url(args.url)
+            subject = f"{PREFIX}.{name}"
+            updated.append(permissions(
+                user, password, [f"{subject}.request"],
+                [f"{subject}.ack.*", f"{subject}.verdict.*"],
+            ))
+            seed = {"version": 1, "name": name, "url": broker, "password": password,
+                    "package_version": args.package_version, "device": device}
+            private_write(args.out, json.dumps(seed).encode() + b"\n")
+        try:
+            private_write(args.account_file, account_config(updated), replace=True)
+            subprocess.run(["nats-server", "-t", "-c", args.config], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["nats-server", "--signal", f"reload={args.pid_file}"], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.CalledProcessError):
+            if args.action == "add":
+                args.out.unlink()
+            private_write(args.account_file, previous, replace=True)
+            raise ValueError("could not validate or signal the broker; original account file restored") from None
+
+
+def install(args):
+    if os.geteuid() != 0:
+        raise ValueError("run install as root in the new guest")
+    seed = json.loads(private_read(args.seed))
+    if seed["version"] != 1:
+        raise ValueError("unknown enrollment seed version")
+    name = host_name(seed["name"])
+    url = broker_url(seed["url"])
+    password = seed["password"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", password):
+        raise ValueError("invalid enrollment password")
+    version = subprocess.check_output(
+        ["/usr/bin/dpkg-query", "-W", "-f=${Version}", "oshioki"], env=ROOT_ENV,
+    ).decode()
+    if version != seed["package_version"]:
+        raise ValueError("install the Oshioki package version named in the seed")
+    device = public_record(seed["device"])
+    install_env = STATE / "install.env"
+    config = (credentials(url, f"oshioki-vm-host-{name}", password)
+              + f"OSHIOKI_HOST_NAME={name}\n").encode()
+    if install_env.exists():
+        if private_read(install_env) != config:
+            raise ValueError("the guest already has a different Oshioki configuration")
+    else:
+        if (STATE / "config.env").exists() or (STATE / "devices.json").exists():
+            raise ValueError("install requires a fresh guest")
+        private_write(install_env, config)
+    installer = PACKAGE / "install-oshioki-hook"
+    subprocess.run([installer, "--prelaunch", "--refresh-only", "--config-file", install_env],
+                   check=True, env=ROOT_ENV)
+    with tempfile.TemporaryDirectory(dir=STATE) as temporary:
+        record = Path(temporary) / "device.json"
+        record.write_text(json.dumps(device), encoding="utf-8")
+        subprocess.run([PACKAGE / "oshioki", "pin-record", record],
+                       input=(device["fingerprint"] + "\n").encode(), check=True, env=ROOT_ENV)
+
+    subprocess.run([installer, "--contextual-pam", "--config-file", install_env],
+                   check=True, env=ROOT_ENV)
+    subprocess.run([installer, "--contextual-pam-status"], check=True, env=ROOT_ENV)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    setup = commands.add_parser("init", help="create the isolated broker account and approver login")
+    setup.add_argument("--approver-file", type=Path, required=True)
+    add = commands.add_parser("add", help="issue a seed for one new host")
+    remove = commands.add_parser("remove", help="revoke one host login")
+    for command in (setup, add, remove):
+        command.add_argument("--account-file", type=Path, required=True)
+    for command in (add, remove):
+        command.add_argument("name")
+        command.add_argument("--config", type=Path, required=True)
+        command.add_argument("--pid-file", type=Path, required=True)
+    for command in (setup, add):
+        command.add_argument("--url", required=True)
+    add.add_argument("--device", type=Path, required=True)
+    add.add_argument("--package-version", required=True)
+    add.add_argument("--out", type=Path, required=True)
+    guest = commands.add_parser("install", help="activate contextual PAM in a fresh Debian guest")
+    guest.add_argument("seed", type=Path)
+    args = parser.parse_args()
+    try:
+        {"init": init, "add": change, "remove": change, "install": install}[args.action](args)
+    except (KeyError, TypeError, json.JSONDecodeError):
+        parser.exit(1, "oshioki-host: invalid account, device or seed file\n")
+    except ValueError as error:
+        parser.exit(1, f"oshioki-host: {error}\n")
+    except (OSError, subprocess.CalledProcessError):
+        parser.exit(1, "oshioki-host: file operation or required command failed\n")
+
+
+if __name__ == "__main__":
+    main()

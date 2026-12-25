@@ -1524,6 +1524,7 @@ dependencies = [
  "futures",
  "oshioki-enclave",
  "oshioki-protocol",
+ "oshioki-transport",
  "p256",
  "rand 0.8.8",
  "security-framework",
