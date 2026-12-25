@@ -221,7 +221,8 @@ impl Ledger {
         let secret = key.open(inner.backend.as_ref(), reason, canceller)?;
         // A reset during the touch replaced the key this secret belongs to.
         let current = matches!(&inner.state().key, KeySlot::Ready(now) if *now == key);
-        if !current {
+        // Checked last, because waiting for the state can take a while.
+        if !current || canceller.is_cancelled() {
             return Err(UnlockError::Cancelled);
         }
         Ok(UnlockedLedger {

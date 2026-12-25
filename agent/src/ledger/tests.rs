@@ -5,8 +5,9 @@ use std::{
     os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
 };
@@ -39,6 +40,8 @@ struct FakeBackend {
     device: AtomicU64,
     /// Cancels the attempt while the "touch" is succeeding.
     cancel_late: AtomicBool,
+    /// Reports that the "touch" has begun, then waits to be let through.
+    touch: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl FakeBackend {
@@ -46,6 +49,7 @@ impl FakeBackend {
         Arc::new(Self {
             device: AtomicU64::new(0x5a),
             cancel_late: AtomicBool::new(false),
+            touch: Mutex::new(None),
         })
     }
 
@@ -72,6 +76,10 @@ impl HistoryKeyBackend for FakeBackend {
     ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
         if self.cancel_late.load(Ordering::SeqCst) {
             canceller.cancel();
+        }
+        if let Some((touched, released)) = self.touch.lock().unwrap().take() {
+            touched.send(()).unwrap();
+            released.recv().unwrap();
         }
         Ok(Zeroizing::new(self.mask(&protected.wrapped)))
     }
@@ -760,6 +768,28 @@ fn a_touch_after_cancellation_does_not_unlock() {
     fixture.backend.cancel_late.store(true, Ordering::SeqCst);
     let unlocked = fixture.ledger.unlock("test", &UnlockCanceller::default());
     assert_eq!(unlocked.err(), Some(UnlockError::Cancelled));
+}
+
+/// The touch succeeds, and the cancellation comes while the unlock is still
+/// waiting for a writer stuck on its disk.
+#[test]
+fn a_cancellation_after_the_touch_does_not_unlock() {
+    let fixture = Fixture::new();
+    fixture.ledger.prepare().unwrap();
+    let canceller = UnlockCanceller::default();
+    let (touched, touch) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    *fixture.backend.touch.lock().unwrap() = Some((touched, released));
+    std::thread::scope(|scope| {
+        let unlocking = scope.spawn(|| fixture.ledger.unlock("test", &canceller).err());
+        touch.recv().unwrap();
+        let stuck = fixture.ledger.0.inner.state();
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        canceller.cancel();
+        drop(stuck);
+        assert_eq!(unlocking.join().unwrap(), Some(UnlockError::Cancelled));
+    });
 }
 
 #[test]
