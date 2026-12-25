@@ -261,7 +261,11 @@ static void TestDisplayMigration(void) {
 
 int main(void) {
     @autoreleasepool {
-        [NSApplication sharedApplication];
+        // The packaged agent declares LSUIElement, so AppKit can already
+        // have the requested activation policy before we prepare the panel.
+        Require(oshioki_app_prepare() && NSApp.activationPolicy == NSApplicationActivationPolicyAccessory,
+                "could not prepare the approval agent");
+        Require(oshioki_app_prepare(), "an existing accessory app incorrectly selected sheet fallback");
         NSSize screen = NSMakeSize(560, 720);
         NSString *shortText = @"/usr/bin/id -u";
         NSString *longText = [@"" stringByPaddingToLength:65535 withString:@"a" startingAtIndex:0];
