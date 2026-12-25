@@ -10,6 +10,8 @@
 
 pub mod approval_view;
 pub mod ledger_view;
+#[cfg(target_os = "macos")]
+pub mod ledger_window;
 pub mod secret_store;
 pub mod touchid;
 
