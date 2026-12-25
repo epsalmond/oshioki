@@ -1,7 +1,7 @@
 //! `Security.framework` and `LocalAuthentication` bindings.
 //!
-//! The workspace denies `unsafe_code`; this module is the one place that lifts
-//! it, because every call here is a raw framework call. Each `unsafe` block
+//! The workspace denies `unsafe_code`; this module and `history` are the places
+//! that lift it, because every call here is a raw framework call. Each `unsafe` block
 //! names the invariant it relies on.
 //!
 //! The design comes from the issue #9 spike:
@@ -309,7 +309,7 @@ fn is_true(value: &CFType) -> bool {
 }
 
 /// The enclave-encrypted key blob from a live key's attributes.
-fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
+pub(crate) fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
     let attributes = key.attributes();
     let (keys, values) = attributes.get_keys_and_values();
     for (name, value) in keys.iter().zip(values.iter()) {
@@ -325,7 +325,7 @@ fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
 }
 
 /// The 65-byte SEC1 uncompressed public point of an enclave key.
-fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
+pub(crate) fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
     let public = key
         .public_key()
         .context("SecKeyCopyPublicKey returned no public key")?;
@@ -338,7 +338,7 @@ fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
 /// Rebuilds a usable `SecKey` from a stored blob, with an `LAContext` carrying
 /// the reason the sheet will show. The context is returned so the caller can
 /// invalidate it at a deadline.
-fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContext>)> {
+pub(crate) fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContext>)> {
     // SAFETY: -[LAContext new] and -setLocalizedReason: take no unusual
     // arguments and have no thread affinity.
     let context = unsafe {

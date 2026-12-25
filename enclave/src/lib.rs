@@ -9,7 +9,11 @@
 //! targets this crate is empty, and nothing links Security.framework.
 
 #[cfg(target_os = "macos")]
+mod history;
+#[cfg(target_os = "macos")]
 mod mac;
 
+#[cfg(target_os = "macos")]
+pub use history::{HistoryCanceller, HistoryKey, HistoryKeyError, Interaction};
 #[cfg(target_os = "macos")]
 pub use mac::{EnclaveSigner, PromptCanceller, SignError, screen_is_locked};
