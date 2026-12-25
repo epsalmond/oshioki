@@ -122,6 +122,34 @@ static TestKeyPanel *AttachPanel(OshiokiReview *review) {
     return panel;
 }
 
+static void TestFooterOrder(CGFloat width) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(width, 720));
+    review.authView = [NSView new];
+    [review attachAuthenticationView];
+    review.previewGlyph = [NSImageView new];
+    for (int key = 0; key <= 1; key++) {
+        review.rendering = key != 0;
+        for (SealPhase phase = SealReview; phase <= SealPaused; phase++) {
+            [review showPhase:phase];
+            NSRect deny = review.denyButton.frame;
+            CGFloat sealLeft = width - review.surface.inset - review.surface.sealSize;
+            Require(NSMinX(deny) == review.surface.inset, "Deny must be on the Escape side");
+            for (NSTextField *label in @[review.status, review.instructions]) {
+                NSParagraphStyle *style = [label.attributedStringValue attribute:NSParagraphStyleAttributeName
+                                                                         atIndex:0 effectiveRange:NULL];
+                Require(style.alignment == NSTextAlignmentRight, "instructions must sit next to the seal");
+                Require(NSMinX(label.frame) > NSMaxX(deny) && NSMaxX(label.frame) < sealLeft - 24,
+                        "footer text overlaps Deny or the seal's circuit traces");
+                Require(NSMinY(label.frame) >= review.surface.footerTop &&
+                        NSMaxY(label.frame) <= NSHeight(review.surface.bounds), "footer text clipped");
+            }
+            CGFloat center = sealLeft + review.surface.sealSize / 2;
+            Require(NSMidX(review.authView.frame) == center && NSMidX(review.previewGlyph.frame) == center,
+                    "Touch ID must be centered in the right-hand seal in both layouts");
+        }
+    }
+}
+
 static void TestEscape(void) {
     OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
     TestKeyPanel *panel = AttachPanel(review);
@@ -274,6 +302,8 @@ int main(void) {
         Require(NSHeight(brief.surface.frame) < NSHeight(longer.surface.frame), "short panel too tall");
         TestCommand(brief, shortText, NO);
         TestCommand(longer, longText, YES);
+        TestFooterOrder(348);
+        TestFooterOrder(560);
         TestEscape();
         TestDisclosure(longText);
         TestCurrentReply();
