@@ -85,6 +85,10 @@ impl LedgerWindow {
 
     /// Locks whatever is on screen or on its way, for every reason that is not
     /// an answer to an unlock: idle, sleep, a locked screen or another user.
+    ///
+    /// It replaces `ApprovalWaiting` and `Handoff` too, and then offers an
+    /// unlock. While a request is live, show that view again instead: it has
+    /// already cleared the window.
     pub fn lock(&self) {
         self.show(LedgerView::Locked, None);
     }

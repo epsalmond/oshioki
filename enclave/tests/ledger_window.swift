@@ -250,7 +250,9 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
 
     cover(controller, OSHIOKI_LEDGER_LOCKED)
     unlock(controller)
-    wait(1.1)
+    wait(0.6)
+    unlock(controller) // A refresh does not extend the wait.
+    wait(0.6)
     require(requests == [[lockRequest, Int32(OSHIOKI_LEDGER_LOCK_FOCUS), 0]], "nobody looked, but it did not lock")
     controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     require(controller.phase == .locked && !words(controller).contains(canary), "contents outlived the deadline")

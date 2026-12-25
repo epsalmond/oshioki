@@ -228,7 +228,10 @@ final class RootView: FlippedView {
     /// The system's unlock sheet gives the keyboard back when it closes. If
     /// that does not happen soon, the user has moved on.
     private func hold(_ contents: Contents) {
+        let isRefresh = held != nil
         held = contents
+        // A refresh does not extend the deadline.
+        guard !isRefresh else { return }
         holds += 1
         let hold = holds
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in

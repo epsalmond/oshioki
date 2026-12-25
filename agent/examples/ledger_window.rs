@@ -246,7 +246,10 @@ mod interactive {
             }
             // After a lock in the window this names the ended attempt, so it
             // cannot cancel an unlock the user has asked for since.
-            window.show(prototype.view(), attempt);
+            if !window.show(prototype.view(), attempt) {
+                // The user has already left that unlock.
+                prototype.lock();
+            }
             if !prototype.is_unlocked() && !prototype.unlock_is_waiting() {
                 attempt = None;
             }
