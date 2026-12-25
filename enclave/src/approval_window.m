@@ -367,6 +367,7 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic) BOOL rendering;
 @property(nonatomic) CGFloat footerHeight;
 @property(nonatomic) CGFloat maxHeight;
+@property(nonatomic) NSRect displayVisibleFrame;
 @property(nonatomic) CGFloat bodyTop;
 @property(nonatomic) CGFloat commandLimit;
 @property(nonatomic) NSTimeInterval totalTime;
@@ -590,8 +591,11 @@ static BOOL ReviewIsVisible(NSWindow *window) {
     if (self.window && !self.reflowingDisplay) {
         NSRect frame = self.window.frame;
         frame.origin.y = NSMaxY(frame) - size.height;
-        NSScreen *screen = self.window.screen;
-        if (screen) frame.origin.y = MAX(NSMinY(screen.visibleFrame), NSMinY(frame));
+        NSRect available = self.displayVisibleFrame;
+        if (NSIsEmptyRect(available) && self.window.screen) available = self.window.screen.visibleFrame;
+        if (!NSIsEmptyRect(available)) {
+            frame.origin.y = MAX(NSMinY(available), MIN(NSMinY(frame), NSMaxY(available) - size.height));
+        }
         frame.size = size;
         [self.window setFrame:frame display:YES];
     } else {
@@ -801,7 +805,13 @@ static BOOL ReviewIsVisible(NSWindow *window) {
                              self.surface.footerTop + self.footerHeight);
     BOOL needsLayout = !NSEqualSizes(size, current.size) ||
         size.width > NSWidth(available) || size.height > NSHeight(available);
-    if (!needsLayout && NSContainsRect(available, current)) return;
+    self.displayVisibleFrame = available;
+    if (!needsLayout) {
+        // Keep the current layout and update the budget for later disclosure.
+        // If the current panel already uses the gutter, it still fits as-is.
+        self.maxHeight = MAX(size.height, ReviewLayoutLimit(available).height);
+        if (NSContainsRect(available, current)) return;
+    }
 
     self.reflowingDisplay = YES;
     @try {
@@ -1113,6 +1123,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                         return;
                     }
                     screenFrame = screen.visibleFrame;
+                    review.displayVisibleFrame = screenFrame;
                     NSSize limit = ReviewLayoutLimit(screenFrame);
                     NSData *image = [NSData dataWithBytes:logo length:logoSize];
                     if (!ReviewLayoutFits(limit) ||
