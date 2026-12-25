@@ -748,14 +748,14 @@ async fn monitor_child(
     saved_stderr: &mut Capture,
 ) -> Disposition {
     let liveness = child.stdin.take();
-    let stdout = child.stdout.take().expect("created stdout pipe");
-    let stderr = child.stderr.take().expect("created stderr pipe");
+    let mut stdout = child.stdout.take().expect("created stdout pipe");
+    let mut stderr = child.stderr.take().expect("created stderr pipe");
     let deadline = Instant::now() + RUN_TIMEOUT;
     let result = tokio::select! {
         biased;
         () = client_lost(reader) => Disposition::Cancelled,
         result = timeout_at(deadline, async {
-            stream_pipes(writer, stdout, stderr, saved_stdout, saved_stderr).await?;
+            stream_pipes(writer, &mut stdout, &mut stderr, saved_stdout, saved_stderr).await?;
             Ok::<_, anyhow::Error>(child.wait().await?)
         }) => {
             match result {
@@ -772,8 +772,30 @@ async fn monitor_child(
         if !matches!(timeout(SOCKET_TIMEOUT, child.wait()).await, Ok(Ok(_))) {
             let _ = child.kill().await;
         }
+        // The dropped client can still fetch bytes that reached the pipes
+        // before teardown, including bytes we never got to stream.
+        tokio::join!(
+            drain_capture(&mut stdout, saved_stdout),
+            drain_capture(&mut stderr, saved_stderr),
+        );
     }
     result
+}
+
+async fn drain_capture(reader: &mut (impl AsyncRead + Unpin), capture: &mut Capture) {
+    let drain = async {
+        let mut bytes = [0; 4096];
+        loop {
+            let size = reader.read(&mut bytes).await?;
+            if size == 0 {
+                return Ok::<_, std::io::Error>(());
+            }
+            capture.record(&bytes[..size]);
+        }
+    };
+    if !matches!(timeout(SOCKET_TIMEOUT, drain).await, Ok(Ok(()))) {
+        capture.truncated = true;
+    }
 }
 
 async fn stream_pipes(

@@ -191,6 +191,38 @@ async fn losing_the_client_stops_and_reaps_the_running_job() {
     assert!(child.try_wait().unwrap().is_some());
 }
 
+#[tokio::test]
+async fn a_disconnected_client_can_recover_output_queued_before_teardown() {
+    let (client, stream) = UnixStream::pair().unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let mut child = tokio::process::Command::new("/usr/bin/dash")
+        .args(["-c", "printf queued; printf ready >&2; read -r unused"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut checkpoint = [0; 5];
+    child
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(&checkpoint, b"ready");
+    drop(client);
+    reader.readable().await.unwrap();
+
+    let mut out = Capture::default();
+    let mut err = Capture::default();
+    let result = monitor_child(&mut reader, &mut writer, &mut child, &mut out, &mut err).await;
+    assert_eq!(result, Disposition::Cancelled);
+    assert_eq!(out.bytes, b"queued");
+    assert!(!out.truncated);
+}
+
 #[test]
 fn argv_control_bytes_and_non_executable_files_fail_closed() {
     assert!(checked_text("line\nbreak").is_err());
