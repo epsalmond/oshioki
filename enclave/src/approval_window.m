@@ -34,6 +34,7 @@ typedef NS_ENUM(NSUInteger, Field) {
 };
 
 typedef NS_ENUM(NSInteger, SealPhase) { SealReview, SealScroll, SealReady, SealPaused };
+static const CGFloat SealTraceLength = 22;
 
 static NSColor *RGB(NSUInteger hex) {
     return [NSColor colorWithSRGBRed:((hex >> 16) & 255) / 255.0
@@ -139,7 +140,7 @@ static void StrokeArc(NSRect bounds, CGFloat fraction, CGFloat lineWidth, NSColo
     CGFloat r = NSWidth(seal) / 2;
     CGFloat x = NSMidX(seal);
     CGFloat centerY = NSMidY(seal);
-    CGFloat tipX = NSMinX(seal) - 22;
+    CGFloat tipX = NSMinX(seal) - SealTraceLength;
     NSColor *traceColor = [Accent() colorWithAlphaComponent:0.37];
     StrokeLine(traceColor, NSMakePoint(x, y + 1), NSMakePoint(x, NSHeight(bounds)));
     for (NSInteger sign = -1; sign <= 1; sign += 2) {
@@ -685,7 +686,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     }
     CGFloat sealSize = NSWidth(seal);
     CGFloat x = NSMaxX(self.denyButton.frame) + 9;
-    CGFloat textWidth = NSMinX(seal) - x - (sealSize == 64 ? 20 : 12);
+    CGFloat textWidth = NSMinX(seal) - x - SealTraceLength - 4;
     CGFloat statusHeight = WrappedLabel(self.status, status, textWidth);
     CGFloat instructionsHeight = WrappedLabel(self.instructions, instructions, textWidth);
     CGFloat textTop = midY - (statusHeight + 3 + instructionsHeight) / 2;
