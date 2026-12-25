@@ -4,13 +4,16 @@
 //! label, process chain or terminal, so none of those can be stored. `Debug`
 //! prints no contents, which keeps receipts out of logs and panics.
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 use oshioki_protocol::{AuthInvocationV1, OpenedAuthRequestV1};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{command_word::typed_command, outcome::ReceiptOutcome, store::Window};
+use super::{command_word::typed_command, outcome::ReceiptOutcome};
 use crate::OpenedRequest;
 
 const CLAIM_KEY_DOMAIN: &[u8] = b"oshioki/ledger/claim-key/v1\0";
@@ -267,15 +270,32 @@ pub struct ActivityEntry {
     pub delivery: Delivery,
 }
 
-/// Combines stored records into one entry per claimed request, newest first.
-/// Records outside `window` have expired and are left out.
-pub(super) fn merge(records: Vec<Record>, window: Window) -> Vec<ActivityEntry> {
+/// The moments whose receipts are shown.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Window {
+    /// Receipts at or before this have expired.
+    pub(super) after: i64,
+    /// Receipts later than this carry a date that cannot be right now.
+    pub(super) until: i64,
+}
+
+/// Combines stored records into one entry per claimed request, newest first,
+/// and counts the requests left out because their receipt is dated after
+/// `window`. Expired records are left out without a count.
+pub(super) fn merge(records: Vec<Record>, window: Window) -> (Vec<ActivityEntry>, usize) {
     let mut receipts: HashMap<ClaimKey, Receipt> = HashMap::new();
     let mut deliveries: HashMap<ClaimKey, bool> = HashMap::new();
+    let mut ahead: HashSet<ClaimKey> = HashSet::new();
     for record in records
         .into_iter()
-        .filter(|record| window.contains(record.at()))
+        .filter(|record| record.at() > window.after)
     {
+        if record.at() > window.until {
+            if let Record::Receipt(receipt) = record {
+                ahead.insert(receipt.key);
+            }
+            continue;
+        }
         match record {
             Record::Receipt(receipt) => {
                 let replaces = receipts
@@ -290,6 +310,7 @@ pub(super) fn merge(records: Vec<Record>, window: Window) -> Vec<ActivityEntry> 
             }
         }
     }
+    ahead.retain(|key| !receipts.contains_key(key));
     let mut entries: Vec<ActivityEntry> = receipts
         .into_values()
         .map(|receipt| ActivityEntry {
@@ -302,5 +323,5 @@ pub(super) fn merge(records: Vec<Record>, window: Window) -> Vec<ActivityEntry> 
         })
         .collect();
     entries.sort_by_key(|entry| std::cmp::Reverse((entry.receipt.at, entry.receipt.key.0)));
-    entries
+    (entries, ahead.len())
 }

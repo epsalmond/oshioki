@@ -753,27 +753,79 @@ fn an_opt_out_that_cannot_be_saved_keeps_the_retention() {
     assert_eq!(fixture.dir.day_files().len(), 1);
 }
 
+/// Hours of prunes while the clock is far behind, by the writer and on open.
 #[test]
-fn a_receipt_from_a_clock_that_ran_ahead_expires() {
-    let fixture = Fixture::recording();
+fn a_clock_set_back_hides_receipts_and_deletes_none() {
+    let mut fixture = Fixture::recording();
     fixture.sign("req-1");
+    fixture.sign("req-2");
+    let shown = |fixture: &Fixture| {
+        let activity = fixture.activity();
+        assert_eq!(activity.unreadable, 0);
+        (activity.entries.len(), activity.dated_ahead)
+    };
     fixture.now.fetch_sub(DAY, Ordering::SeqCst);
-    assert_eq!(fixture.activity().entries.len(), 1);
-    // Hidden once it is more than a day ahead, though part of its day is not.
+    assert_eq!(shown(&fixture), (2, 0));
     fixture.now.fetch_sub(1, Ordering::SeqCst);
-    assert!(fixture.activity().entries.is_empty());
-    assert_eq!(fixture.dir.day_files().len(), 1);
-    fixture.now.fetch_sub(DAY / 2, Ordering::SeqCst);
-    fixture.ledger.prepare().unwrap();
+    assert_eq!(shown(&fixture), (0, 2));
+    // As a Mac that lost its clock's battery starts up.
+    fixture.restart_after(-NOON);
+    assert!(fixture.ledger.settle(SETTLE) && fixture.ledger.settle(SETTLE));
+    fixture.now.fetch_add(3600, Ordering::SeqCst);
+    assert!(fixture.ledger.settle(SETTLE) && fixture.ledger.settle(SETTLE));
+    assert_eq!(shown(&fixture), (0, 2));
+
+    // With the right time they are back, and expire as they always would.
+    fixture.now.store(NOON + 3600, Ordering::SeqCst);
+    assert_eq!(shown(&fixture), (2, 0));
+    fixture.now.store(NOON + 8 * DAY, Ordering::SeqCst);
+    assert_eq!(shown(&fixture), (0, 0));
     assert!(fixture.dir.day_files().is_empty());
 }
 
 #[test]
-fn paused_deletion_covers_receipts_from_the_future() {
-    let mut fixture = damaged_settings();
-    fixture.restart_after(-40 * DAY);
-    assert!(fixture.ledger.status().deletion_paused);
-    assert_eq!(fixture.dir.day_files().len(), 1);
+fn the_user_can_delete_receipts_that_are_dated_ahead() {
+    let deletions: [fn(&Fixture); 2] = [
+        |fixture| fixture.unlock().delete_history().unwrap(),
+        |fixture| fixture.ledger.reset().unwrap(),
+    ];
+    for delete in deletions {
+        let fixture = Fixture::recording();
+        fixture.sign("req-1");
+        fixture.now.fetch_sub(30 * DAY, Ordering::SeqCst);
+        assert_eq!(fixture.activity().dated_ahead, 1);
+        delete(&fixture);
+        assert_eq!(fixture.activity().dated_ahead, 0);
+        assert!(fixture.dir.day_files().is_empty());
+    }
+}
+
+/// Seven receipts, a day apart, and a clock that jumps ahead and back.
+#[test]
+fn a_clock_set_forward_deletes_only_what_that_date_would() {
+    let fixture = Fixture::recording();
+    for day in 0..7 {
+        fixture.now.store(NOON + day * DAY, Ordering::SeqCst);
+        fixture.sign(&format!("req-{day}"));
+    }
+    assert_eq!(fixture.activity().entries.len(), 7);
+    // On day 10 the receipts of days 0 to 2 are past seven days, and day 3
+    // ends that very noon.
+    fixture.now.store(NOON + 10 * DAY, Ordering::SeqCst);
+    assert_eq!(fixture.activity().entries.len(), 3);
+    assert_eq!(fixture.dir.day_files().len(), 4);
+    fixture.sign("wrong date");
+    assert!(fixture.ledger.settle(SETTLE));
+
+    fixture.now.store(NOON + 6 * DAY, Ordering::SeqCst);
+    let activity = fixture.activity();
+    assert_eq!((activity.entries.len(), activity.dated_ahead), (4, 1));
+    // The one with the wrong date appears on it, and expires counted from it.
+    fixture.now.store(NOON + 10 * DAY, Ordering::SeqCst);
+    assert_eq!(fixture.activity().dated_ahead, 0);
+    fixture.now.store(NOON + 18 * DAY, Ordering::SeqCst);
+    drop(fixture.unlock());
+    assert!(fixture.dir.day_files().is_empty());
 }
 
 /// The clock moves and the timer does not, as when a Mac has slept.

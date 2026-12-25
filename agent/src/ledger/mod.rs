@@ -22,6 +22,16 @@
 //! readable. The one setting that must not be forged, `allow tmux`, carries a
 //! tag. Restoring an older tagged settings file can still undo an opt-out.
 //!
+//! Expiry goes by this device's clock, and a wrong clock can only do so much.
+//! One set back deletes nothing: receipts that then lie more than a day
+//! ahead are hidden, counted in [`Activity::dated_ahead`], and back when the
+//! clock is right. One set forward deletes what would have expired by that
+//! date anyway, and nothing newer. What remains is that such an early deletion
+//! is final, and that a receipt keeps the date it was made with. One made
+//! while the clock ran ahead stays hidden until that date and expires counted
+//! from it, so it can be kept for longer than the retention. One made while
+//! the clock ran behind can expire early.
+//!
 //! One agent writes to a state directory at a time, as its socket enforces.
 //! Two agents given separate sockets and one directory could damage each
 //! other's receipts.
@@ -284,6 +294,9 @@ impl Ledger {
 pub struct Activity {
     /// Newest first, one per request, without expired ones.
     pub entries: Vec<ActivityEntry>,
+    /// Requests left out of `entries` because their receipt is dated more than
+    /// a day ahead. They are kept, and appear once the clock reaches them.
+    pub dated_ahead: usize,
     /// Stored records that did not open with this key or made no sense, and
     /// whole days that could not be read, each counted once.
     pub unreadable: usize,
@@ -321,8 +334,10 @@ impl UnlockedLedger {
                 }
             }
         }
+        let (entries, dated_ahead) = merge(records, window);
         Ok(Activity {
-            entries: merge(records, window),
+            entries,
+            dated_ahead,
             unreadable,
         })
     }

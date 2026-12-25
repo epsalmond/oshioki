@@ -22,9 +22,9 @@ use super::{
     fault::Fault,
     key::{HistoryKeyBackend, HistoryKeypair},
     outcome::ReceiptOutcome,
-    receipt::{ClaimedRequest, DeliveryEvent, Record, Transport},
+    receipt::{ClaimedRequest, DeliveryEvent, Record, Transport, Window},
     settings::{MAX_RETENTION_DAYS, SettingsFile},
-    store::{Day, KEY_FILE, SECONDS_PER_DAY, SETTINGS_FILE, Store, Window},
+    store::{Day, KEY_FILE, SECONDS_PER_DAY, SETTINGS_FILE, Store},
 };
 
 /// Records waiting for the writer. At most eight requests are ever in flight,
@@ -36,8 +36,8 @@ const PRUNE_INTERVAL: i64 = 60 * 60;
 /// while the Mac sleeps, so it is short: it is how long an expired file can
 /// stay after the Mac wakes.
 pub(super) const WAKE_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// A receipt dated further ahead than this was made with a wrong clock, and
-/// would otherwise outlive its retention by as much.
+/// A receipt dated further ahead than this is hidden: the clock is wrong now,
+/// or was wrong when the receipt was made.
 const MAX_CLOCK_SKEW: i64 = SECONDS_PER_DAY;
 
 pub(super) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -248,13 +248,10 @@ impl Inner {
     }
 
     /// Deletes days that have expired in full. Without a known retention only
-    /// days that no setting could keep are deleted.
+    /// days that no setting could keep are deleted. A date in the future is
+    /// never a reason to delete, because the clock may be what is wrong.
     pub(super) fn prune(&self, state: &mut State) {
-        let mut window = self.window(state);
-        if state.settings.retention_days().is_none() {
-            window.until = i64::MAX;
-        }
-        if let Err(fault) = state.store.prune(window) {
+        if let Err(fault) = state.store.prune(self.window(state).after) {
             fail(state, fault);
         }
     }
