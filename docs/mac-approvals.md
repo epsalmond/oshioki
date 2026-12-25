@@ -60,10 +60,12 @@ command has been in view. No click is required. Touch the sensor once to
 authorize the Secure Enclave signature for that request. Keyboard input
 cannot approve it.
 
-If the panel becomes invisible or needs to move to fit a changed display,
-Touch ID pauses. The one-second delay and scroll check restart when the
-panel is visible again. If the new display is too small to show the
-request, the panel closes without signing. Retry on a larger display.
+Touch ID pauses if the panel becomes invisible, moves to another display,
+or needs to move or resize to fit the screen. The one-second delay and
+scroll check restart when the panel is visible again. If the new display
+is too small to show the request, the panel closes without signing.
+Retry on a larger display.
+
 A locked screen waits until unlock. The deadline dismisses the panel and
 leaves the request unanswered. PAM can then fall back to a password, and
 command approval fails closed.

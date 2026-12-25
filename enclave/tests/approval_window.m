@@ -206,7 +206,7 @@ static void TestDisplayChange(NSString *command) {
     EvaluationCounter *counter = Ready(review);
     NSRect smaller = NSMakeRect(80, 100, 504, 428);
     int64_t deadline = review.expiresAt;
-    [review fitToVisibleFrame:smaller];
+    [review fitToVisibleFrame:smaller display:@11];
     Require(review.window == panel && NSContainsRect(smaller, panel.frame), "stranded on smaller display");
     Require(!panel.reclaimedFocus && !panel.visible, "display change took keyboard focus");
     Require(!review.closed && review.interrupted && !review.visibleSince && !review.sawEnd,
@@ -219,7 +219,7 @@ static void TestDisplayChange(NSString *command) {
     Require(counter.invalidated, "display change left the context valid");
     DeliverSuccess(counter);
     Require(!review.closed && review.completion, "stale context completed the new round");
-    [review fitToVisibleFrame:NSMakeRect(0, 0, 200, 250)];
+    [review fitToVisibleFrame:NSMakeRect(0, 0, 200, 250) display:@11];
     Require(review.closed && review.terminalReply.result == ReviewFailed, "unusable display did not fail closed");
 }
 
@@ -228,12 +228,34 @@ static void TestDisclosureAfterChange(void) {
     TestKeyPanel *panel = AttachPanel(review);
     EvaluationCounter *counter = Ready(review);
     NSRect available = NSInsetRect(panel.frame, -24, -6);
-    [review fitToVisibleFrame:available];
+    [review fitToVisibleFrame:available display:@11];
     Require(!counter.invalidated && !panel.reclaimedFocus, "unnecessary display interruption");
     review.disclosure.state = NSControlStateValueOn;
     [review toggleEnvironment:review.disclosure];
     Require(NSContainsRect(available, panel.frame) && !review.environmentPane.hidden,
             "expanded environment outgrew the changed display");
+    [review deny:nil];
+}
+
+static void TestDisplayMigration(void) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+    TestKeyPanel *panel = AttachPanel(review);
+    EvaluationCounter *counter = Ready(review);
+    NSRect available = NSInsetRect(panel.frame, -50, -50);
+    [review fitToVisibleFrame:available display:@11];
+    [review fitToVisibleFrame:available display:@11];
+    Require(!counter.invalidated, "unchanged display interrupted the request");
+    // AppKit already positioned the window before delivering the notification.
+    [panel setFrameOrigin:NSMakePoint(NSMinX(panel.frame) + 10, NSMinY(panel.frame) + 10)];
+    NSRect migratedFrame = panel.frame;
+    [review fitToVisibleFrame:available display:@22];
+    Require(counter.invalidated && review.interrupted && !review.sawEnd && !review.visibleSince,
+            "old context remained armed across a display migration");
+    Require(NSEqualRects(panel.frame, migratedFrame) && [review.displayID isEqualToNumber:@22],
+            "panel moved again or lost track of its new display");
+    Require(!panel.reclaimedFocus && !panel.visible, "display migration took keyboard focus");
+    DeliverSuccess(counter);
+    Require(!review.closed && review.completion, "old display approved on a new screen");
     [review deny:nil];
 }
 
@@ -255,6 +277,7 @@ int main(void) {
         TestLateTerminalReply(ReviewExpired);
         TestDisplayChange(longText);
         TestDisclosureAfterChange();
+        TestDisplayMigration();
         puts("Mac approval window checks passed");
     }
     return 0;
