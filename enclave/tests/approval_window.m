@@ -13,6 +13,7 @@ static void Require(BOOL condition, const char *message) {
 @interface EvaluationCounter : NSObject
 @property(nonatomic) NSUInteger requests;
 @property(nonatomic) BOOL invalidated;
+@property(nonatomic, copy) void (^reply)(BOOL, NSError *);
 @end
 @implementation EvaluationCounter
 - (void)invalidate { self.invalidated = YES; }
@@ -20,7 +21,7 @@ static void Require(BOOL condition, const char *message) {
               localizedReason:(NSString *)reason reply:(void (^)(BOOL, NSError *))reply {
     (void)access;
     (void)reason;
-    (void)reply;
+    self.reply = reply;
     Require(operation == LAAccessControlOperationUseKeySign, "unexpected evaluation type");
     self.requests++;
 }
@@ -59,10 +60,16 @@ static void TestCommand(OshiokiReview *review, NSString *command, BOOL scrolls) 
     review.completion = ^(ReviewReply reply) { (void)reply; };
     [review tick:nil];
     Require(!counter.requests && review.visibleSince > 0, "biometrics started on presentation");
+    review.visibleSince = NSProcessInfo.processInfo.systemUptime - 0.5;
+    [review tick:nil];
+    Require(!counter.requests, "biometrics started during the first second");
     review.visibleSince = NSProcessInfo.processInfo.systemUptime - 1.1;
     [review tick:nil];
     if (scrolls) {
         Require(!counter.requests && review.surface.phase == SealScroll, "scroll gate opened early");
+        [text scrollPoint:NSMakePoint(0, NSHeight(text.frame) - NSHeight(review.commandPane.documentVisibleRect) - 25)];
+        [review tick:nil];
+        Require(!counter.requests, "biometrics started with the last line hidden");
         [text scrollPoint:NSMakePoint(0, NSHeight(text.frame))];
         NSLayoutManager *layout = text.layoutManager;
         NSRect last = [layout boundingRectForGlyphRange:NSMakeRange(layout.numberOfGlyphs - 1, 1)
@@ -97,13 +104,14 @@ static void TestDisclosure(NSString *command) {
 // Only simulate the key-window bit. AppKit retains control of the user's keyboard.
 @interface TestKeyPanel : OshiokiSealPanel
 @property(nonatomic) BOOL hasFocus;
+@property(nonatomic) BOOL reclaimedFocus;
 @end
 @implementation TestKeyPanel
 - (BOOL)isKeyWindow { return self.hasFocus; }
+- (void)makeKeyAndOrderFront:(id)sender { (void)sender; self.reclaimedFocus = YES; }
 @end
 
-static void TestEscape(void) {
-    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+static TestKeyPanel *AttachPanel(OshiokiReview *review) {
     TestKeyPanel *panel = [[TestKeyPanel alloc] initWithContentRect:review.surface.frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:YES];
@@ -111,6 +119,12 @@ static void TestEscape(void) {
     panel.contentView = review.surface;
     Require(panel.canBecomeKeyWindow && !panel.defaultButtonCell, "unexpected keyboard policy");
     review.window = panel;
+    return panel;
+}
+
+static void TestEscape(void) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+    TestKeyPanel *panel = AttachPanel(review);
     [review windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification
                                                             object:panel]];
     Require(!review.denyButton.showsEscape, "Escape hint visible when the panel is inactive");
@@ -137,6 +151,92 @@ static void TestEscape(void) {
     Require(!panel.visible && !panel.escapeHandler, "panel did not release keyboard handling");
 }
 
+static EvaluationCounter *Ready(OshiokiReview *review) {
+    EvaluationCounter *counter = [EvaluationCounter new];
+    review.context = (id)counter;
+    review.wasVisible = YES;
+    review.visibleSince = NSProcessInfo.processInfo.systemUptime - 1.1;
+    review.sawEnd = YES;
+    review.totalTime = 30;
+    review.expiresAt = NSDate.date.timeIntervalSince1970 + 30;
+    review.completion = ^(ReviewReply reply) {
+        Require(reply.result != ReviewAuthenticated, "stale callback approved a request");
+    };
+    [review tick:nil];
+    Require(counter.requests == 1 && counter.reply, "evaluation was never armed");
+    return counter;
+}
+
+static void DeliverSuccess(EvaluationCounter *counter) {
+    counter.reply(YES, nil);
+    // The production callback dispatches asynchronously to the AppKit queue.
+    __block BOOL drained = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        drained = YES;
+        CFRunLoopStop(CFRunLoopGetCurrent());
+    });
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2, false);
+    Require(drained, "callback did not run");
+}
+
+static void TestCurrentReply(void) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+    EvaluationCounter *counter = Ready(review);
+    __block NSUInteger replies = 0;
+    review.completion = ^(ReviewReply reply) {
+        Require(reply.result == ReviewAuthenticated, "current reply was rejected");
+        replies++;
+    };
+    DeliverSuccess(counter);
+    Require(review.closed && replies == 1, "current reply failed to complete once");
+}
+
+static void TestLateTerminalReply(ReviewResult result) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+    EvaluationCounter *counter = Ready(review);
+    [review finish:result code:0];
+    Require(counter.invalidated, "terminal outcome left the context valid");
+    DeliverSuccess(counter);
+    Require(review.closed && review.terminalReply.result == result, "late callback changed the outcome");
+}
+
+static void TestDisplayChange(NSString *command) {
+    OshiokiReview *review = Fixture(command, NSMakeSize(560, 720));
+    TestKeyPanel *panel = AttachPanel(review);
+    EvaluationCounter *counter = Ready(review);
+    NSRect smaller = NSMakeRect(80, 100, 504, 428);
+    int64_t deadline = review.expiresAt;
+    [review fitToVisibleFrame:smaller];
+    Require(review.window == panel && NSContainsRect(smaller, panel.frame), "stranded on smaller display");
+    Require(!panel.reclaimedFocus && !panel.visible, "display change took keyboard focus");
+    Require(!review.closed && review.interrupted && !review.visibleSince && !review.sawEnd,
+            "display change failed to restart review");
+    Require(review.expiresAt == deadline && panel.contentView == review.surface,
+            "display change replaced the deadline or detached the review");
+    Require([((NSTextView *)review.commandPane.documentView).string isEqualToString:command],
+            "display change lost part of the command");
+    review.context = (id)[EvaluationCounter new];
+    Require(counter.invalidated, "display change left the context valid");
+    DeliverSuccess(counter);
+    Require(!review.closed && review.completion, "stale context completed the new round");
+    [review fitToVisibleFrame:NSMakeRect(0, 0, 200, 250)];
+    Require(review.closed && review.terminalReply.result == ReviewFailed, "unusable display did not fail closed");
+}
+
+static void TestDisclosureAfterChange(void) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+    TestKeyPanel *panel = AttachPanel(review);
+    EvaluationCounter *counter = Ready(review);
+    NSRect available = NSInsetRect(panel.frame, -24, -6);
+    [review fitToVisibleFrame:available];
+    Require(!counter.invalidated && !panel.reclaimedFocus, "unnecessary display interruption");
+    review.disclosure.state = NSControlStateValueOn;
+    [review toggleEnvironment:review.disclosure];
+    Require(NSContainsRect(available, panel.frame) && !review.environmentPane.hidden,
+            "expanded environment outgrew the changed display");
+    [review deny:nil];
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -150,6 +250,11 @@ int main(void) {
         TestCommand(longer, longText, YES);
         TestEscape();
         TestDisclosure(longText);
+        TestCurrentReply();
+        TestLateTerminalReply(ReviewDenied);
+        TestLateTerminalReply(ReviewExpired);
+        TestDisplayChange(longText);
+        TestDisclosureAfterChange();
         puts("Mac approval window checks passed");
     }
     return 0;

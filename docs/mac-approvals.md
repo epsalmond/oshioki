@@ -52,13 +52,18 @@ For the source installer, substitute `dev.oshioki.agent` and its log path.
 Only one request is shown at a time. The panel takes keyboard focus on
 arrival so Escape works immediately. **Deny** works by click, and its Esc
 cue appears while the panel has keyboard focus. Denial dismisses the panel
-and leaves the request unanswered. macOS returns keyboard focus when the
-panel closes. You can switch apps during review.
+and leaves the request unanswered. The panel releases focus when it closes.
+You can switch apps during review without the panel taking focus back.
 
-Touch ID becomes ready after a visible second and after the end of the
-command has been in view. Touch the sensor once to authorize the Secure
-Enclave signature for that request. If the panel becomes invisible, Touch ID
-pauses. When it returns, the one-second delay and scroll check start again.
+Touch ID becomes ready after one visible second and after the end of the
+command has been in view. No click is required. Touch the sensor once to
+authorize the Secure Enclave signature for that request. Keyboard input
+cannot approve it.
+
+If the panel becomes invisible or needs to move to fit a changed display,
+Touch ID pauses. The one-second delay and scroll check restart when the
+panel is visible again. If the new display is too small to show the
+request, the panel closes without signing. Retry on a larger display.
 A locked screen waits until unlock. The deadline dismisses the panel and
 leaves the request unanswered. PAM can then fall back to a password, and
 command approval fails closed.
