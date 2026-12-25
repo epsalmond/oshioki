@@ -10,7 +10,7 @@ the name in the seed.
 
 1. On the broker host, use `oshioki-host` from the Debian package (or
    `scripts/oshioki-host` from the same source revision). The broker
-   needs `nats-server` and `htpasswd` (Ubuntu's `apache2-utils`). In a
+   needs NATS Server 2.10 or newer, the `nats` CLI and `htpasswd` (Ubuntu's `apache2-utils`). In a
    broker-owner-only directory alongside its NATS configuration, run:
 
    ~~~sh
@@ -18,16 +18,20 @@ the name in the seed.
      --url tls://broker.example:4231 --approver-file hosts-nats.env
    ~~~
 
-2. Include `vm-hosts.conf` inside the broker's existing `accounts` map
-   and configure a PID file. Retain the existing authorization and TLS
-   settings. Validate the configuration and activate it using the broker's
-   normal administration procedure. Keep this account independent of the
-   legacy account, with no subject mappings, exports or imports. The
-   provisioning commands take the same main configuration and PID file.
+2. Include `vm-hosts.conf` inside the broker's existing `accounts` map.
+   Retain the existing authorization and TLS settings. Keep the VM
+   account independent of the legacy account, with no subject mappings,
+   exports or imports. Validate and activate the configuration through the
+   broker's normal administration procedure.
+
+   Save a private NATS CLI context named `oshioki-reload` on the broker host.
+   Use a system-account login authorized to publish to
+   `$SYS.REQ.SERVER.*.RELOAD` and subscribe to `_INBOX.>`. Keep that login on
+   the broker host. Take the broker ID from its startup log. The command
+   waits for that broker to confirm the reload.
    [NATS configuration and reload](https://docs.nats.io/reference/config/)
 
    ~~~text
-   pid_file: "/path/to/nats-server.pid"
    accounts {
      include ./vm-hosts.conf
    }
@@ -45,12 +49,12 @@ the name in the seed.
 ## Provision each VM
 
 1. On the broker host, issue one seed for the new name. Use a unique name
-   for each VM and a private output directory. Check the broker's reload
-   event before handing the seed to the guest provisioner.
+   for each VM and a private output directory. Hand the seed to the guest
+   provisioner after the command succeeds.
 
    ~~~sh
    oshioki-host add build-17 --account-file vm-hosts.conf \
-     --config nats-server.conf --pid-file /path/to/nats-server.pid \
+     --config nats-server.conf --reload-context oshioki-reload --server-id SERVER_ID \
      --url tls://broker.example:4231 --device mac-device.json \
      --package-version VERSION --out build-17.seed.json
    ~~~
@@ -61,8 +65,7 @@ the name in the seed.
    Use a root first-boot script to apply it before starting the workload:
 
    ~~~sh
-   oshioki-host install /run/oshioki-seed.json
-   rm -f /run/oshioki-seed.json
+   oshioki-host install /run/oshioki-seed.json && rm -f /run/oshioki-seed.json
    ~~~
 
    - **Fly Machines.** Use an app dedicated to this VM. Fly app secrets are
@@ -94,12 +97,15 @@ Run this when deleting a VM or if its login leaks:
 
 ~~~sh
 oshioki-host remove build-17 --account-file vm-hosts.conf \
-  --config nats-server.conf --pid-file /path/to/nats-server.pid
+  --config nats-server.conf --reload-context oshioki-reload --server-id SERVER_ID
 ~~~
 
-Confirm the broker's reload event and remove the seed from provisioning
-storage. Reload disconnects the revoked login. To reuse a name after
-revocation, add it again and issue a fresh seed to a fresh instance.
+A confirmed reload disconnects the revoked login. If the broker rejects the
+reload, the validated file keeps the login removed and the command reports
+that the running broker may still admit it. Fix the reload error and issue
+`nats --context oshioki-reload server config reload --force SERVER_ID`.
+Remove the seed from provisioning storage. To reuse a name after revocation,
+add it again and issue a fresh seed to a fresh instance.
 
 The first-boot operation pins the existing Mac public key locally. A separate
 short-lived enrollment service would still need to authenticate each new

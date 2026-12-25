@@ -50,6 +50,9 @@ jobs:
       - name: VM enrollment in a disposable Ubuntu guest
         run: |
           sudo apt-get install --yes --no-install-recommends nats-server apache2-utils
+          go install github.com/nats-io/natscli/nats@v0.4.0
+          go_path="$(go env GOPATH)"
+          export PATH="$go_path/bin:$PATH"
           cargo build --workspace --locked --features oshioki-agent/unattended
           mkdir -p target/seed-test-stage
           cp target/debug/{oshioki,oshioki-server,oshioki-browser-relay,liboshioki_plugin.so,liboshioki_pam.so} target/seed-test-stage/

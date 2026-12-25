@@ -120,7 +120,22 @@ def init(args):
         raise
 
 
+def reload_broker(args):
+    subject = f"$SYS.REQ.SERVER.{args.server_id}.RELOAD"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}
+    reply = subprocess.run(
+        ["nats", "--context", args.reload_context, "--timeout", "5s",
+         "request", "--raw", "--no-templates", subject, ""],
+        input=b"", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, env=env,
+    )
+    response = json.loads(reply.stdout)
+    if response.get("error") or (response.get("server") or {}).get("id") != args.server_id:
+        raise ValueError("broker did not confirm config reload")
+
+
 def change(args):
+    if not re.fullmatch(r"N[A-Z2-7]{55}", args.server_id):
+        raise ValueError("invalid NATS server ID")
     name = host_name(args.name)
     user = f"oshioki-vm-host-{name}"
     lock_path = args.account_file.with_suffix(".lock")
@@ -129,8 +144,12 @@ def change(args):
         previous = private_read(args.account_file, limit=None)
         users = json.loads(previous)[ACCOUNT]["users"]
         updated = [entry for entry in users if entry["user"] != user]
-        if args.action == "add":
-            if len(updated) != len(users):
+        exists = len(updated) != len(users)
+        adding = args.action == "add"
+        if not adding and not exists:
+            raise ValueError("host is absent from the managed account file")
+        if adding:
+            if exists:
                 raise ValueError("host already exists. Remove it before issuing a new seed")
             device = public_record(json.loads(args.device.read_bytes()))
             password = secrets.token_urlsafe(32)
@@ -147,13 +166,19 @@ def change(args):
             private_write(args.account_file, account_config(updated), replace=True)
             subprocess.run(["nats-server", "-t", "-c", args.config], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["nats-server", "--signal", f"reload={args.pid_file}"], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.CalledProcessError):
-            if args.action == "add":
+            if adding:
                 args.out.unlink()
             private_write(args.account_file, previous, replace=True)
-            raise ValueError("could not validate or signal the broker; original account file restored") from None
+            raise ValueError("broker config validation failed. Original account file restored") from None
+        try:
+            reload_broker(args)
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            if adding:
+                args.out.unlink()
+                private_write(args.account_file, previous, replace=True)
+                raise ValueError("broker did not confirm reload. Seed withdrawn and account file restored") from None
+            raise ValueError("login removed from disk. Broker did not confirm reload; retry the broker reload before treating the login as revoked") from None
 
 
 def install(args):
@@ -212,7 +237,8 @@ def main():
     for command in (add, remove):
         command.add_argument("name")
         command.add_argument("--config", type=Path, required=True)
-        command.add_argument("--pid-file", type=Path, required=True)
+        command.add_argument("--reload-context", required=True, help="NATS CLI context for the system account")
+        command.add_argument("--server-id", required=True, help="broker ID from nats server info")
     for command in (setup, add):
         command.add_argument("--url", required=True)
     add.add_argument("--device", type=Path, required=True)

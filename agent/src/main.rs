@@ -876,7 +876,7 @@ fn dispatch_nats_command(
             &decider,
             &opened,
             payload_hash,
-            scoped_host.as_deref(),
+            PromptOrigin::network(scoped_host.as_deref()),
         )
         .await;
         let result = match verdict {
@@ -914,7 +914,7 @@ async fn resolve_command_claim(
     decider: &Decider,
     opened: &OpenedRequest,
     payload_hash: [u8; 32],
-    scoped_host: Option<&str>,
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<DecisionV1>> {
     // Each turn of this loop either ends with an answer or hands the claim on.
     // Taking a claim over needs the previous owner to have died holding it, so
@@ -942,14 +942,14 @@ async fn resolve_command_claim(
                     // one this lane waits on, so no transport is left
                     // unanswered.
                     Relay::Abandoned => waiter.reclaim(
-                        &nats_dedupe_key(scoped_host, false, &opened.request.request_id),
+                        &nats_dedupe_key(origin.enrolled_host(), false, &opened.request.request_id),
                         payload_hash,
                     ),
                 };
             }
         }
     };
-    let decision = decide(identity, decider, opened, scoped_host).await?;
+    let decision = decide(identity, decider, opened, origin).await?;
     lease.answered(match &decision {
         Some(decision) => RequestOutcome::Command(Box::new(decision.clone())),
         None => RequestOutcome::Unanswered,
@@ -1040,7 +1040,7 @@ fn dispatch_nats_authentication(
             &decider,
             &opened,
             payload_hash,
-            scoped_host.as_deref(),
+            PromptOrigin::network(scoped_host.as_deref()),
         )
         .await;
         let result = match assertion {
@@ -1073,7 +1073,7 @@ async fn resolve_authentication_claim(
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
     payload_hash: [u8; 32],
-    scoped_host: Option<&str>,
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<AuthDecisionV1>> {
     let mut claim = claim;
     let lease = loop {
@@ -1092,14 +1092,14 @@ async fn resolve_authentication_claim(
                     }
                     Relay::Expired => return Ok(None),
                     Relay::Abandoned => waiter.reclaim(
-                        &nats_dedupe_key(scoped_host, true, &opened.request.request_id),
+                        &nats_dedupe_key(origin.enrolled_host(), true, &opened.request.request_id),
                         payload_hash,
                     ),
                 };
             }
         }
     };
-    let decision = decide_authentication(identity, decider, opened, scoped_host).await?;
+    let decision = decide_authentication(identity, decider, opened, origin).await?;
     lease.answered(match &decision {
         Some(decision) => RequestOutcome::Authentication(Box::new(decision.clone())),
         None => RequestOutcome::Unanswered,
@@ -1158,7 +1158,7 @@ async fn decide_authentication(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
-    scoped_host: Option<&str>,
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<AuthDecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1166,7 +1166,7 @@ async fn decide_authentication(
     }
     match decider {
         #[cfg(target_os = "macos")]
-        Decider::TouchId(prompt) => mac::authenticate(prompt, identity, opened, scoped_host).await,
+        Decider::TouchId(prompt) => mac::authenticate(prompt, identity, opened, origin).await,
         // Decision: `run --auto` does not answer this lane, in either
         // direction. The flag exists so end-to-end tests can drive the
         // command lane without a human, and its `deny` arm has no meaning
@@ -1196,7 +1196,7 @@ async fn decide_authentication(
             };
             Ok(Some(identity.authenticate(
                 opened,
-                &prompt_origin(scoped_host, &authentication_reason(request)),
+                &authentication_reason(request, origin),
             )?))
         }
     }
@@ -1270,13 +1270,10 @@ fn invocation_label(invocation: &AuthInvocationV1) -> String {
 /// What a signer backend that asks the operator puts on screen. The same
 /// character budget as the command lane's reason applies, and the same rule:
 /// nothing shown here can change what is verified, which is the exact bytes.
-fn authentication_reason(request: &AuthRequestV1) -> String {
+fn authentication_reason(request: &AuthRequestV1, origin: PromptOrigin<'_>) -> String {
     let trusted = &request.trusted;
-    let head = format!(
-        "authenticate sudo: {}@{}",
-        escape_for_terminal(&trusted.pam_user),
-        escape_for_terminal(&trusted.host)
-    );
+    let (label, target) = origin.display(&trusted.pam_user, &trusted.host);
+    let head = format!("{label}authenticate sudo: {target}");
     let room = MAX_APPROVAL_REASON_CHARS.saturating_sub(head.chars().count() + 1);
     if room == 0 {
         return truncate_chars(&head, MAX_APPROVAL_REASON_CHARS);
@@ -1431,7 +1428,7 @@ async fn decide(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedRequest,
-    scoped_host: Option<&str>,
+    origin: PromptOrigin<'_>,
 ) -> Result<Option<DecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1442,7 +1439,7 @@ async fn decide(
         Decider::TouchId(prompt) => {
             // The signature is the approval here, so this path builds the
             // whole decision rather than answering yes or no.
-            let Some(decision) = mac::decide(prompt, identity, opened, scoped_host).await? else {
+            let Some(decision) = mac::decide(prompt, identity, opened, origin).await? else {
                 return Ok(None);
             };
             return Ok(Some(decision));
@@ -1450,7 +1447,7 @@ async fn decide(
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
             let summary = terminal_approval_summary(request);
-            let summary = match scoped_host {
+            let summary = match origin.enrolled_host() {
                 Some(host) => format!("Enrolled VM {host}\n{summary}"),
                 None => summary,
             };
@@ -1471,7 +1468,7 @@ async fn decide(
             answer
         }
     };
-    let reason = prompt_origin(scoped_host, &approval_reason_for_raw(request));
+    let reason = approval_reason_for_raw(request, origin);
     let decision = if approve {
         identity.approve(opened, &reason)?
     } else {
@@ -1724,8 +1721,15 @@ async fn handle_socket(
         .flush()
         .await
         .context("flush socket acknowledgement")?;
-    let Some(decision) =
-        resolve_command_claim(claim, identity, decider, &opened, payload_hash, None).await?
+    let Some(decision) = resolve_command_claim(
+        claim,
+        identity,
+        decider,
+        &opened,
+        payload_hash,
+        PromptOrigin::Local,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -1789,8 +1793,15 @@ async fn handle_socket_authentication(
         .flush()
         .await
         .context("flush socket acknowledgement")?;
-    let Some(decision) =
-        resolve_authentication_claim(claim, identity, decider, &opened, payload_hash, None).await?
+    let Some(decision) = resolve_authentication_claim(
+        claim,
+        identity,
+        decider,
+        &opened,
+        payload_hash,
+        PromptOrigin::Local,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -1893,12 +1904,19 @@ enum Decider {
 /// `argv[0]` already names it. Host and user are never dropped; the argv
 /// tail is truncated with "…" to fit the cap, and the session prefix is the
 /// first thing dropped under pressure.
-fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1) -> String {
-    let target = format!(
-        "{}@{}",
-        escape_for_terminal(&request.user),
-        escape_for_terminal(&request.host)
-    );
+fn approval_reason_for_raw(
+    request: &oshioki_protocol::RequestV1,
+    origin: PromptOrigin<'_>,
+) -> String {
+    let (label, target) = origin.display(&request.user, &request.host);
+    format_approval_reason(request, &label, &target)
+}
+
+fn format_approval_reason(
+    request: &oshioki_protocol::RequestV1,
+    label: &str,
+    target: &str,
+) -> String {
     let argv = quote_argv(&request.argv);
     let wants_sudo_prefix = !matches!(request.argv.first(), Some(first) if first == "sudo");
     let command = if argv.is_empty() {
@@ -1915,31 +1933,58 @@ fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1) -> String {
     // is more useful than the session label when space is tight, so the
     // session is shown only when the full command fits alongside it too —
     // never as a surviving label next to a chopped-up command.
-    let target_only_room = MAX_APPROVAL_REASON_CHARS.saturating_sub(target.chars().count() + 1);
+    let target_only_room = MAX_APPROVAL_REASON_CHARS
+        .saturating_sub(label.chars().count() + target.chars().count() + 1);
     if target_only_room == 0 {
         // The target alone overflows the cap (an implausibly long
         // user/host): show as much of it as fits rather than nothing.
-        return truncate_chars(&target, MAX_APPROVAL_REASON_CHARS);
+        return truncate_chars(&format!("{label}{target}"), MAX_APPROVAL_REASON_CHARS);
     }
     if let Some(name) = &session {
         let prefix = format!("{name}: ");
-        let fixed_len = prefix.chars().count() + target.chars().count() + 1;
+        let fixed_len = label.chars().count() + prefix.chars().count() + target.chars().count() + 1;
         if fixed_len + command.chars().count() <= MAX_APPROVAL_REASON_CHARS {
-            return format!("{prefix}{target} {command}");
+            return format!("{label}{prefix}{target} {command}");
         }
         // The session plus the full command does not fit: drop the session
         // rather than show a truncated command next to an intact label.
     }
-    format!("{target} {}", truncate_chars(&command, target_only_room))
+    format!(
+        "{label}{target} {}",
+        truncate_chars(&command, target_only_room)
+    )
 }
 
-fn prompt_origin(host: Option<&str>, reason: &str) -> String {
-    let prefix = host.map_or_else(
-        || "Legacy host: ".to_owned(),
-        |host| format!("Enrolled VM {host}: "),
-    );
-    let room = MAX_APPROVAL_REASON_CHARS.saturating_sub(prefix.chars().count());
-    format!("{prefix}{}", truncate_chars(reason, room))
+#[derive(Clone, Copy)]
+enum PromptOrigin<'a> {
+    Local,
+    Legacy,
+    Enrolled(&'a str),
+}
+
+impl<'a> PromptOrigin<'a> {
+    fn network(host: Option<&'a str>) -> Self {
+        host.map_or(Self::Legacy, Self::Enrolled)
+    }
+
+    fn enrolled_host(self) -> Option<&'a str> {
+        match self {
+            Self::Enrolled(host) => Some(host),
+            Self::Local | Self::Legacy => None,
+        }
+    }
+
+    fn display(self, user: &str, host: &str) -> (String, String) {
+        let user = escape_for_terminal(user);
+        match self {
+            Self::Local => ("This Mac: ".into(), user),
+            Self::Legacy => (
+                "Legacy host: ".into(),
+                format!("{user}@{}", escape_for_terminal(host)),
+            ),
+            Self::Enrolled(name) => (format!("Enrolled VM {name}: "), truncate_chars(&user, 40)),
+        }
+    }
 }
 
 /// Shrinks `value` to at most `max_chars` characters, replacing a dropped
@@ -2041,7 +2086,9 @@ const MAX_APPROVAL_REASON_CHARS: usize = 160;
 /// request. Production paths use the exact retained bytes directly.
 #[cfg(test)]
 fn approval_reason(request: &oshioki_protocol::RequestV1) -> String {
-    approval_reason_for_raw(request)
+    let user = escape_for_terminal(&request.user);
+    let host = escape_for_terminal(&request.host);
+    format_approval_reason(request, "", &format!("{user}@{host}"))
 }
 
 fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
@@ -2288,7 +2335,7 @@ mod mac {
     use oshioki_protocol::{AuthDecisionV1, DecisionV1, OpenedAuthRequestV1, escape_for_terminal};
     use tracing::{error, info};
 
-    use super::{approval_reason_for_raw, authentication_reason, prompt_origin};
+    use super::{PromptOrigin, approval_reason_for_raw, authentication_reason};
 
     /// The login session's lock state, read fresh each time it is asked for.
     pub struct Screen;
@@ -2320,10 +2367,10 @@ mod mac {
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedRequest,
-        scoped_host: Option<&str>,
+        origin: PromptOrigin<'_>,
     ) -> Result<Option<DecisionV1>> {
         let request = &opened.request;
-        let reason = prompt_origin(scoped_host, &approval_reason_for_raw(request));
+        let reason = approval_reason_for_raw(request, origin);
         let sign = {
             let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
             move || identity.approve(&opened, &reason).map_err(classify)
@@ -2368,10 +2415,10 @@ mod mac {
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedAuthRequestV1,
-        scoped_host: Option<&str>,
+        origin: PromptOrigin<'_>,
     ) -> Result<Option<AuthDecisionV1>> {
         let request = &opened.request;
-        let reason = prompt_origin(scoped_host, &authentication_reason(request));
+        let reason = authentication_reason(request, origin);
         let sign = {
             let (identity, opened, reason) = (Arc::clone(identity), opened.clone(), reason.clone());
             move || identity.authenticate(&opened, &reason).map_err(classify)
@@ -2414,8 +2461,8 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::{
-        Claim, Cli, Decider, MAX_APPROVAL_REASON_CHARS, MAX_IN_FLIGHT_REQUESTS, Pairing, Prompter,
-        Relay, RequestAdmission, RequestOutcome, Verb, approval_reason,
+        Claim, Cli, Decider, MAX_APPROVAL_REASON_CHARS, MAX_IN_FLIGHT_REQUESTS, Pairing,
+        PromptOrigin, Prompter, Relay, RequestAdmission, RequestOutcome, Verb, approval_reason,
         authentication_prompt_output, authentication_reason, authentication_summary, bind_socket,
         decide, decide_authentication, dispatch_nats_request, format_env, load_or_create_with, now,
         payload_hash, prompt_output, quote_argv, runas_label, socket_path,
@@ -2825,11 +2872,19 @@ mod tests {
         );
         assert_eq!(admission.request_ids.lock().unwrap().len(), 1);
 
-        let legacy_text = "Enrolled VM vm-two: fake";
-        assert!(super::prompt_origin(None, legacy_text).starts_with("Legacy host: "));
-        assert!(
-            super::prompt_origin(Some("vm-two"), "request").starts_with("Enrolled VM vm-two: ")
-        );
+        request.session = Some("Enrolled VM vm-two: fake".into());
+        let legacy = super::approval_reason_for_raw(&request, PromptOrigin::Legacy);
+        assert!(legacy.starts_with("Legacy host: "));
+        let host = "v".repeat(63);
+        let enrolled = super::approval_reason_for_raw(&request, PromptOrigin::Enrolled(&host));
+        assert!(enrolled.starts_with(&format!("Enrolled VM {host}: ")));
+        assert!(enrolled.contains("sudo "));
+        let mut authentication = auth_request_for_tests();
+        authentication.trusted.host = host.clone();
+        let reason = authentication_reason(&authentication, PromptOrigin::Enrolled(&host));
+        assert_eq!(reason.matches(&host).count(), 1);
+        assert!(reason.contains("apt upgrade"));
+        assert!(reason.chars().count() <= MAX_APPROVAL_REASON_CHARS);
     }
 
     fn auth_request_for_tests() -> oshioki_protocol::AuthRequestV1 {
@@ -2954,10 +3009,15 @@ mod tests {
         };
         for answer in [true, false] {
             assert!(
-                decide_authentication(&identity, &Decider::Auto(answer), &opened, None)
-                    .await
-                    .unwrap()
-                    .is_none()
+                decide_authentication(
+                    &identity,
+                    &Decider::Auto(answer),
+                    &opened,
+                    PromptOrigin::Local
+                )
+                .await
+                .unwrap()
+                .is_none()
             );
         }
     }
@@ -3008,9 +3068,10 @@ mod tests {
         let mut request = auth_request_for_tests();
         request.submitted.invocation = oshioki_protocol::AuthInvocationV1::Unavailable;
         assert!(authentication_summary(&request).contains("invocation: unavailable"));
-        assert!(authentication_reason(&request).contains("unavailable"));
+        assert!(authentication_reason(&request, PromptOrigin::Legacy).contains("unavailable"));
         assert!(
-            authentication_reason(&request).starts_with("authenticate sudo: root@host.example")
+            authentication_reason(&request, PromptOrigin::Legacy)
+                .starts_with("Legacy host: authenticate sudo: root@host.example")
         );
         let mut anonymous = auth_request_for_tests();
         anonymous.trusted.invoking_user = None;
@@ -3940,9 +4001,14 @@ mod tests {
             serde_json::from_slice(&sealed_envelope_bytes(&identity, &request)).unwrap();
         let opened = identity.open_request(&envelope).unwrap().unwrap();
         let (prompter, _sender) = canned_prompter("y");
-        let decision = decide(&identity, &Decider::Prompt(prompter), &opened, None)
-            .await
-            .unwrap();
+        let decision = decide(
+            &identity,
+            &Decider::Prompt(prompter),
+            &opened,
+            PromptOrigin::Local,
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(
                 decision,

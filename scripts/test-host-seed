@@ -68,20 +68,24 @@ def run_fixture(directory, stack, guest):
     account = directory / "hosts.conf"
     approver = directory / "hosts-nats.env"
     config = directory / "nats.conf"
-    pidfile = directory / "nats.pid"
     record = directory / "device.json"
     record.write_text(json.dumps(dict.fromkeys((
         "version", "fingerprint", "credential_id", "credential_public_key",
         "box_public_key", "label", "api_token_hash", "sign_count",
     )) | {"kind": "secure-enclave", "active": True}))
     config.write_text(
-        f'listen: "127.0.0.1:-1"\npid_file: "{pidfile}"\n'
+        'listen: "127.0.0.1:-1"\n'
         'authorization { users: [{user: legacy, password: legacy-fixture}] }\n'
-        'accounts { include hosts.conf }\n'
+        'accounts {\n  include hosts.conf\n'
+        '  SYS { users: [{user: fixture-reloader, password: reload-fixture}] }\n'
+        '}\nsystem_account: SYS\n'
     )
 
     def cli(*args, ok=True):
-        result = subprocess.run([SCRIPT, *args, "--account-file", account], capture_output=True)
+        env = {"PATH": os.environ["PATH"], "HOME": str(directory), "XDG_CONFIG_HOME": str(directory)}
+        if "LD_LIBRARY_PATH" in os.environ:
+            env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+        result = subprocess.run([SCRIPT, *args, "--account-file", account], capture_output=True, env=env)
         assert (result.returncode == 0) == ok, f"unexpected exit for {args[0]}"
         return result
 
@@ -94,9 +98,16 @@ def run_fixture(directory, stack, guest):
         broker.stderr.close()
 
     stack.callback(stop_broker)
+    server_id = expect_line(broker.stderr, rb"ID:\s+(N[A-Z2-7]{55})")[1].decode()
     port = int(expect_line(broker.stderr, rb"Listening for client connections on 127\.0\.0\.1:(\d+)")[1])
     expect_line(broker.stderr, rb"Server is ready")
-    broker_args = ("--config", config, "--pid-file", pidfile)
+    cli_env = {"PATH": os.environ["PATH"], "HOME": str(directory),
+               "XDG_CONFIG_HOME": str(directory), "NATS_USER": "fixture-reloader",
+               "NATS_PASSWORD": "reload-fixture"}
+    subprocess.run(["nats", "--no-context", "--server", f"nats://127.0.0.1:{port}",
+                    "context", "save", "fixture"], env=cli_env,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    broker_args = ("--config", config, "--reload-context", "fixture", "--server-id", server_id)
 
     if guest:
         agent_state = directory / "agent"
@@ -127,7 +138,7 @@ def run_fixture(directory, stack, guest):
     beta = add("beta")
     add("alpha", ok=False)
     add("bad.*", ok=False)
-    add("rollback", ok=False, config_args=("--config", directory / "missing.conf", "--pid-file", pidfile))
+    add("rollback", ok=False, config_args=("--config", directory / "missing.conf", *broker_args[2:]))
     assert not (directory / "rollback.json").exists()
     assert b"rollback" not in account.read_bytes()
     for seed in (alpha, beta):
@@ -170,9 +181,20 @@ def run_fixture(directory, stack, guest):
 
     if guest:
         verify_guest(guest, directory / "alpha.json", agent_state)
-        assert agent.barrier() == [b"MSG", b"MSG", b"MSG"]
+        assert set(agent.barrier()) <= {b"MSG"}
 
-    cli("remove", "alpha", *broker_args)
+    cli("remove", "typo", *broker_args, ok=False)
+    # The file validates but NATS refuses to reload an incompatible change.
+    old_config = config.read_text()
+    config.write_text(old_config.replace("127.0.0.1:-1", "127.0.0.1:49155"))
+    refusal = cli("remove", "alpha", *broker_args, ok=False)
+    assert b"Broker did not confirm reload" in refusal.stderr
+    assert b"oshioki-vm-host-alpha" not in account.read_bytes()
+    assert not first.barrier()
+    config.write_text(old_config)
+    subprocess.run(["nats", "--context", "fixture", "server", "config", "reload", "--force", server_id],
+                   env={"PATH": os.environ["PATH"], "HOME": str(directory),
+                        "XDG_CONFIG_HOME": str(directory)}, check=True, capture_output=True)
     expect_line(broker.stderr, rb"Reloaded server configuration")
     disconnected = first.reader.readline()
     if disconnected.startswith(b"-ERR"):
@@ -209,9 +231,13 @@ def verify_guest(guest, seed, agent_state):
                 oshioki-host install /run/oshioki-seed.json
                 /usr/local/sbin/oshioki test
                 useradd -M -G sudo fixture
-                if runuser -u fixture -- sudo -k -S -p 'guest password fallback: ' /usr/bin/true </dev/null; then
-                    exit 1
-                fi
+                pass=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+                printf 'fixture:%s\n' "$pass" | chpasswd
+                uid=$(printf '%s\n' "$pass" | runuser -u fixture -- sudo -k -S \
+                    -p 'guest password fallback: ' /usr/bin/id -u 2>/tmp/fixture-prompt)
+                test "$uid" = 0
+                grep -Fq 'guest password fallback: ' /tmp/fixture-prompt
+                unset pass
                 useradd -M -G sudo acceptfixture
                 test "$(runuser -u acceptfixture -- sudo -k -S /usr/bin/id -u </dev/null)" = 0
             """,

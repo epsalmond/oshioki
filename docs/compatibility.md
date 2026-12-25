@@ -86,6 +86,13 @@ account. With an older agent it receives no acknowledgement and contextual
 PAM keeps the password path available. Browser and phone approvals continue
 on the legacy account.
 
+Before downgrading a seeded guest to a package that predates VM enrollment,
+restore ordinary sudo from a retained root session. Remove its managed
+`install.env` and `config.env` or replace them with a supported legacy
+configuration before configuring the older package. Its installer rejects
+the managed host key. Keep the broker login revoked until a compatible guest
+is provisioned again.
+
 ## Wire rule
 
 Additive fields stay on the current numeric version. A semantic or
