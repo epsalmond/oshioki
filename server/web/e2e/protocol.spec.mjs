@@ -53,11 +53,12 @@ test.afterEach(async () => {
 });
 
 function hook(args, binary = hookBinary) {
-  const child = spawn(binary, args, {
+  const confirm = binary === hookBinary && args[0] === "enroll";
+  const child = spawn(binary, confirm ? [...args, "--expect-fingerprint", "-"] : args, {
     env: hookConfigDir
       ? { ...process.env, OSHIOKI_CONFIG_DIR: hookConfigDir }
       : process.env,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [confirm ? "pipe" : "ignore", "pipe", "pipe"],
   });
   let stdout = "";
   let stderr = "";
@@ -152,10 +153,23 @@ async function navigate(page, url) {
   }
 }
 
+async function confirmFingerprint(page, processHandle) {
+  // Compatibility tests also exercise an older host and page.
+  if (!processHandle.child.stdin) return;
+  const shown = page.locator("#fingerprint");
+  await expect(shown).toHaveText(/^[a-zA-Z0-9_-]{22}$/);
+  const fingerprint = await shown.textContent();
+  const host = await waitForMatch(processHandle, /Fingerprint: ([A-Za-z0-9_-]{22})/);
+  expect(host[1]).toBe(fingerprint);
+  await waitForMatch(processHandle, /Device kind: webauthn .*not independently verified/);
+  processHandle.child.stdin.end(fingerprint + "\n");
+}
+
 async function completeEnrollment(profile, processHandle, url) {
   await navigate(profile.page, url);
   await expect(profile.page).not.toHaveURL(/#/);
   await profile.page.getByRole("button", { name: "Continue" }).click();
+  await confirmFingerprint(profile.page, processHandle);
   await expect(profile.page.locator("#status")).toContainText("Enrolled as");
   const result = await processHandle.exited;
   const fingerprint = (await profile.page.locator("#status").textContent()).match(/^Enrolled as (\S+)\. Passkey/)[1];
@@ -879,6 +893,7 @@ test("enrollment retries cancelled passkey prompts without a duplicate credentia
     element.click();
     element.dispatchEvent(new MouseEvent("click"));
   });
+  await confirmFingerprint(page, operator);
   await expect(page.locator("#status")).toContainText("Enrolled as");
   await expect(button).toBeHidden();
   expect((await operator.exited).code).toBe(0);
@@ -906,6 +921,26 @@ test("an aborted enrollment submission does not offer to enroll twice", async ({
   await expect(page.locator("#status")).toContainText("could not be verified");
   await expect(page.locator("#enroll")).toBeHidden();
   expect(await page.evaluate(() => window.submissions)).toBe(1);
+  await context.close();
+});
+
+test("a mismatched device is neither pinned nor activated and the invitation is spent", async ({ browser }) => {
+  const { page, context } = await virtualProfile(browser, []);
+  const operator = hook(["enroll"]);
+  const url = await enrollmentUrl(operator);
+  const id = new URL(url).pathname.split("/").at(-1);
+  await navigate(page, url);
+  await page.locator("#enroll").click();
+  await expect(page.locator("#fingerprint")).toHaveText(/^[a-zA-Z0-9_-]{22}$/);
+  const fingerprint = await page.locator("#fingerprint").textContent();
+  operator.child.stdin.end((fingerprint.startsWith("A") ? "B" : "A") + fingerprint.slice(1) + "\n");
+  const result = await operator.exited;
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("fingerprint confirmation failed");
+  expect(existsSync(join(hookConfigDir, "enrollments", id + ".json"))).toBe(false);
+  expect((await hook(["status"]).exited).stdout).not.toContain(fingerprint);
+  const status = await page.evaluate(id => fetch(`/api/v1/enrollments/${id}/status`).then(r => r.json()), id);
+  expect(status.status).not.toBe("active");
   await context.close();
 });
 

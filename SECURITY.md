@@ -32,6 +32,19 @@ the report is confirmed. Please give us a reasonable window to fix before any
 public disclosure, and do not exfiltrate or retain other users' data while
 investigating.
 
+## Enrollment trust
+
+The host verifies key possession and the enrollment transcript. Device kind is
+reported by the pairing client. Neither native pairing nor browser passkeys
+provide hardware attestation. A signature alone cannot establish where a key
+is stored, whether it can be copied, or which local check unlocked it.
+
+The operator decides whether to trust the device and its pairing software.
+Keep the invitation private. Check the reported kind and compare the fingerprint
+with the trusted device before confirming. Automation must obtain its expected
+fingerprint independently of the server. Browser enrollment also requires
+trust in the code served by the configured HTTPS origin.
+
 ## Scope notes for reviewers
 
 - Plaintext sudo commands must never enter SQLite, logs, notifications, or
@@ -41,8 +54,9 @@ investigating.
   to produce an approval the hook accepts.
 - The sudo lanes (`oshioki check`, `oshioki authenticate`) never consult the
   caller's environment or working directory for configuration, transport, or
-  helper execution: they restart in `/` with only a fixed `PATH`, read only
-  `/etc/oshioki`, and run curl with `-q`.
+  helper execution: they restart in `/` with only a fixed `PATH`, read configuration
+  from `/etc/oshioki`, and run curl with `-q`. Command approval also checks
+  whether `/etc/sudoers.d/oshioki` exists.
 - Release agent builds must offer no prompt bypass: `run --auto` exists only
   under the `unattended` cargo feature.
 - `unsafe` is confined to the macOS `enclave` crate and the existing sudo

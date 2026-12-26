@@ -79,11 +79,14 @@ its identity. For a server-paired Mac, start a fresh `sudo oshioki enroll` on th
 host, then on the Mac:
 
 ```sh
-oshioki-agent pair '<enrollment-url>' --label my-mac --force
+oshioki-agent pair - --label my-mac --force
 ```
 
-Use ordinary `pair` (without `--force`) for each remaining host. Restart the
-agent, verify the new device, and revoke the old fingerprint on each host.
+Paste the invitation at the prompt. Check the kind and type the first 12
+characters of the Mac fingerprint on the host. Cancelling spends the
+invitation. Use ordinary `pair` (without `--force`) for each remaining host.
+Restart the agent, verify the new device, and revoke the old fingerprint on
+each host.
 
 For a socket-only Mac, use `oshioki-agent init --force`, then re-run
 `oshioki-laptop-setup --local` to pin the replacement.
@@ -94,7 +97,7 @@ Do not delete `agent.json` as an upgrade step.
 | Host command | Purpose |
 | --- | --- |
 | `sudo oshioki enroll` | Start enrollment. |
-| `sudo oshioki enroll --resume <id>` | Resume pending enrollment. |
+| `sudo oshioki enroll --resume <id>` | Resume before fingerprint confirmation starts. |
 | `sudo oshioki pin <fingerprint>` | Fetch a public device record from the server and pin it. |
 | `sudo oshioki pin-record <path>` | Pin an offline public record. |
 | `sudo oshioki revoke <fingerprint>` | Disable locally, then request server revocation. |

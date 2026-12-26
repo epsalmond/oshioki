@@ -22,8 +22,15 @@ and neither substitutes for Google's own authentication.
 ## Command approval
 
 The hook serializes `RequestV1` once, derives its challenge from those bytes,
-and seals the same bytes to each active pinned device. It includes the complete
-effective environment in original order, including duplicate names.
+and seals the same bytes to each eligible active pinned device. If the managed
+`/etc/sudoers.d/oshioki` rule exists or its absence is uncertain, only devices
+pinned as `secure-enclave` or `webauthn` receive the command. The hook checks
+again at final authorization. No eligible device means approval is unavailable
+and the Linux password fallback remains eligible. The hook does not inspect
+other administrator-defined sudoers rules.
+
+The request includes the complete effective environment in original order,
+including duplicate names.
 Unrepresentable private-protocol input is rejected.
 
 The plugin's private payload carries an environment-complete marker and count.
@@ -100,14 +107,24 @@ and process cleanup.
 The host owns an enrollment secret; the server stores its hash. Enrollment
 binds registration and proof of key possession with an HMAC transcript.
 For a browser, the hook verifies origin, RP ID, user presence and verification,
-and the ES256 key before atomically pinning the record.
+and the ES256 key. The host spends the invitation before asking the operator
+to confirm the reported device kind and the first 12 base64url characters
+(72 bits) of the fingerprint shown on the device. An automated enrollment
+compares the full fingerprint from an independent source. A mismatch, refusal
+or expiry leaves the registry unchanged and sends no activation.
+
+Device kind is a claim by the enrollment client. Native key possession and
+WebAuthn user verification do not attest hardware provenance, key export
+policy or biometric method. The operator must trust the client and device,
+including the HTTPS origin serving the browser client. The hook relies on
+that decision when it selects devices for passwordless sudo and PAM.
 
 Native pairing publishes its signed proof through NATS. Native agents do not
 use the HTTP submission endpoint. After pinning, the host confirms server
 activation by reading the matching public device record over HTTPS, for up to
 15 seconds. A timeout leaves the local pin intact but server activation uncertain.
 
-| Device kind | Signing key | Use |
+| Reported device kind | Expected signing key | Use |
 | --- | --- | --- |
 | `webauthn` | Browser authenticator | Browser approval and authentication |
 | `secure-enclave` | Mac Secure Enclave P-256 | Touch ID approval and authentication |

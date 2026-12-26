@@ -58,12 +58,24 @@ pairing command printed by the host:
 set -a
 . ~/.config/oshioki/agent.env
 set +a
-oshioki-agent pair '<enrollment-url>' --label my-mac
+oshioki-agent pair - --label my-mac
+```
+
+Paste the complete enrollment URL at the Mac prompt and use Touch ID.
+Compare the fingerprint and reported kind (`secure-enclave`) on both screens.
+The host relies on you to verify the device and its signing backend. Type
+the first 12 characters shown by the Mac on the host. If anything differs,
+press Enter to cancel and start a new enrollment. After pairing finishes,
+start the agent on the Mac.
+
+```sh
 oshioki-agent run
 ```
 
-Pairing requires Touch ID. A second enrollment reuses the identity; do not
-use `--force` when adding another host. Leave the agent running for the test.
+An older agent can show its fingerprint and signer with `oshioki-agent show`
+in another terminal. Upgrade it before pairing if it lacks stdin support.
+A second enrollment reuses the identity. Leave out `--force` when adding
+another host and keep the agent running for the test.
 
 For persistent operation, [Mac approvals](mac-approvals.md#start-at-login)
 explains the two LaunchAgent installers. Do not start a second agent alongside

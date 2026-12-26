@@ -239,6 +239,11 @@ case "${1:-}" in
     if [ -f "$AGENT_STATE/pinned" ] || [ "${DEVICES_ACTIVE:-0}" = 1 ]; then echo "  fp  label  kind=SecureEnclave  active=true"; else echo "Enrolled devices (0):"; fi
     ;;
   enroll)
+    signer=secure-enclave
+    [ "$(uname -s)" != Linux ] || signer=software
+    [ "$2" = --expect-fingerprint ] && [ "$3" = "$signer:LOCALFP01" ] || {
+      echo "missing local agent fingerprint" >&2; exit 1
+    }
     # ENROLL_MODE stands in for the three shapes the real verb has: it
     # prints a URL, it gives up with its own explanation, or it is stuck on
     # something that never answers and prints nothing at all.
@@ -252,9 +257,9 @@ case "${1:-}" in
         ;;
       *)
         echo "Enrollment URL (expires in five minutes):"
-        echo "  https://enroll.test/e/id?value=secret"
+        echo "  https://enroll.test/enroll/id#secret"
         echo "Native agent:"
-        echo "  oshioki-agent pair 'https://enroll.test/e/id?value=secret'"
+        echo "  oshioki-agent pair - --label my-device"
         ;;
     esac
     ;;
@@ -297,7 +302,11 @@ case "${1:-}" in
     ;;
   pair)
     [ -n "$NATS_PASS" ] || { echo "pair got no NATS_PASS" >&2; exit 1; }
-    echo "$2" > "$AGENT_STATE/paired-url"
+    [ "$2" = - ] || exit 1
+    case "$*" in *enroll.test*) exit 1 ;; esac
+    if env | grep -Fq 'https://enroll.test/'; then exit 1; fi
+    IFS= read -r link || exit 1
+    printf '%s\n' "$link" > "$AGENT_STATE/paired-url"
     : > "$AGENT_STATE/agent.json"
     : > "$AGENT_STATE/pinned"
     ;;
@@ -703,7 +712,7 @@ fi
 [ "$(file_mode "$TEST_ROOT/etc/install.env")" = 600 ] || fail "install.env is not 0600"
 grep -Fq 'OSHIOKI_AGENT_SOCKET=' "$APPLIED_CONFIG" || fail "installer never saw the socket key"
 [ -f "$AGENT_STATE/agent.json" ] || fail "pair never created the identity"
-grep -Fq 'https://enroll.test/e/id' "$AGENT_STATE/paired-url" || fail "pair got the wrong URL"
+grep -Fq 'https://enroll.test/enroll/id#secret' "$AGENT_STATE/paired-url" || fail "pair got the wrong URL"
 if [ "$(uname -s)" = Darwin ]; then
   plist="$TEST_ROOT/home/Library/LaunchAgents/com.oshioki.agent.plist"
   [ -f "$plist" ] || fail "LaunchAgent plist missing"
@@ -936,7 +945,7 @@ fi
 
 # An enrollment that produces no URL says which of the two failures it was,
 # so the operator knows whether to read the hook's reason or go looking for
-# an unreachable server. Both cases run against a fresh identity.
+# an unreachable server. The second attempt must reuse the new identity.
 rm -f "$AGENT_STATE/agent.json"
 if ENROLL_MODE=fail DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/enroll-fail.log" 2>&1; then
   fail "setup continued after enrollment failed"
@@ -945,14 +954,15 @@ grep -Fq 'could not connect to nats://nats.test' "$TEST_ROOT/enroll-fail.log" ||
   fail "the hook's own enrollment error was swallowed"
 grep -Fq 'exited without printing one' "$TEST_ROOT/enroll-fail.log" ||
   fail "a hook that exited was not reported as having exited"
-rm -f "$AGENT_STATE/agent.json"
+[ -f "$AGENT_STATE/agent.json" ] || fail "setup did not initialize the agent before enrollment"
 if ENROLL_MODE=hang OSHIOKI_ENROLL_URL_TIMEOUT=2 DEVICES_ACTIVE=0 \
    run_setup --yes >"$TEST_ROOT/enroll-hang.log" 2>&1; then
   fail "setup continued after enrollment hung"
 fi
 grep -Fq 'was still running after 2s' "$TEST_ROOT/enroll-hang.log" ||
   fail "a stuck enrollment was not reported as stuck: $(tail -1 "$TEST_ROOT/enroll-hang.log")"
-rm -f "$AGENT_STATE/agent.json"
+DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/enroll-retry.log" 2>&1 || fail "retry did not complete"
+[ -s "$AGENT_STATE/paired-url" ] || fail "retry skipped pairing the initialized identity"
 
 # Scenario B: re-run is idempotent. Identity exists, devices active, enroll
 # must not run again.

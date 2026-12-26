@@ -345,11 +345,11 @@ struct Cli {
 enum Verb {
     /// Enroll this device with a host using the URL printed by `oshioki enroll`.
     Pair {
-        /// Enrollment URL printed by `oshioki enroll`.
-        #[arg(value_name = "ENROLLMENT_URL", allow_hyphen_values = true)]
-        enrollment_url: String,
+        /// Read the enrollment URL from stdin with -, or omit it for a terminal prompt.
+        #[arg(value_name = "-")]
+        enrollment_url: Option<String>,
         /// Label shown on the host's device list.
-        #[arg(long)]
+        #[arg(long, default_value = "my-device")]
         label: String,
         /// Where the signing key lives. Defaults to the Secure Enclave on
         /// macOS and to a software key everywhere else. Ignored when this
@@ -477,9 +477,14 @@ async fn run_cli(cli: Cli) -> Result<()> {
             signer,
             force,
         } => {
+            let url = pairing_url(
+                enrollment_url,
+                io::stdin().is_terminal(),
+                &mut io::stdin().lock(),
+            )?;
             cmd_pair(
                 &identity_path,
-                &enrollment_url,
+                &url,
                 &label,
                 Pairing {
                     requested: requested_signer_kind(signer),
@@ -651,6 +656,33 @@ fn remove_old_secret(path: &std::path::Path) {
     }
 }
 
+fn pairing_url(
+    argument: Option<String>,
+    terminal: bool,
+    input: &mut impl BufRead,
+) -> Result<String> {
+    if let Some(url) = argument {
+        if url != "-" {
+            eprintln!(
+                "Warning: a positional enrollment URL is visible in process arguments. Use pair - and paste it on stdin."
+            );
+            return Ok(url);
+        }
+    } else if !terminal {
+        bail!("use pair - to read the enrollment URL from stdin");
+    }
+    if terminal {
+        eprint!("Paste the enrollment URL and press Enter: ");
+        io::stderr().flush()?;
+    }
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        bail!("missing enrollment URL on stdin");
+    }
+    Ok(line.trim().to_owned())
+}
+
 async fn cmd_pair(
     identity_path: &std::path::Path,
     url: &str,
@@ -683,6 +715,12 @@ async fn cmd_pair(
     .await
     .context("publish submission")?;
     nats.flush().await?;
+    println!(
+        "Device kind: {}\nFingerprint: {}\nConfirm these on the host before activation.",
+        identity.device_kind(),
+        identity.fingerprint()
+    );
+    io::stdout().flush()?;
     let message = tokio::time::timeout(PAIR_TIMEOUT, activations.next())
         .await
         .context("no activation before the enrollment expired")?
@@ -3457,6 +3495,35 @@ mod tests {
         assert!(
             shown.contains("  env[1] PATH=/tmp/bin:/usr/bin\n"),
             "{shown}"
+        );
+    }
+
+    #[test]
+    fn pair_can_prompt_without_a_positional_link() {
+        for args in [
+            vec![],
+            vec!["-"],
+            vec!["--label", "mbp"],
+            vec!["-", "--label", "mbp"],
+        ] {
+            assert!(Cli::try_parse_from(["oshioki-agent", "pair"].into_iter().chain(args)).is_ok());
+        }
+    }
+
+    #[test]
+    fn pair_reads_one_link_and_rejects_missing_input() {
+        let link = "https://sudo.test/enroll/example#secret";
+        for (arg, tty) in [(None, true), (Some("-".to_owned()), false)] {
+            let lines = format!("{link}\r\nnext\n");
+            let mut input = lines.as_bytes();
+            assert_eq!(super::pairing_url(arg, tty, &mut input).unwrap(), link);
+            assert_eq!(input, b"next\n");
+        }
+        assert!(super::pairing_url(None, false, &mut link.as_bytes()).is_err());
+        assert!(super::pairing_url(Some("-".into()), false, &mut std::io::empty()).is_err());
+        assert_eq!(
+            super::pairing_url(Some(link.into()), false, &mut std::io::empty()).unwrap(),
+            link
         );
     }
 

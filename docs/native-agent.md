@@ -12,7 +12,7 @@ For example, run `target/release/oshioki-agent init`.
 | Command | Purpose |
 | --- | --- |
 | `oshioki-agent init` | Create an identity if none exists. |
-| `oshioki-agent pair '<enrollment-url>' --label <label>` | Pair with a host waiting in `sudo oshioki enroll`. |
+| `oshioki-agent pair - --label <label>` | Pair with a host waiting in `sudo oshioki enroll`. |
 | `oshioki-agent run` | Listen on the local socket and, when configured, NATS. |
 | `oshioki-agent ui` | Open Oshioki in a local terminal on the Mac running the agent. |
 | `oshioki-agent show` | Show the fingerprint and signing backend. |
@@ -20,6 +20,22 @@ For example, run `target/release/oshioki-agent init`.
 
 The default state directory is `~/.config/oshioki`; override it with
 `--state` or `OSHIOKI_AGENT_STATE`. Its `agent.json` is private (0600).
+
+Paste the complete link at the agent prompt. Running `pair` without the dash
+also prompts on a terminal. In scripts, send one line to `pair -` on stdin.
+Keep the link out of shell arguments, environment variables and logs.
+The positional URL form is deprecated and prints a warning.
+
+On the host, check the reported kind and type the first 12 characters of the
+fingerprint shown by the trusted agent. For unattended enrollment, obtain
+the full fingerprint independently with `oshioki-agent init` or
+`oshioki-agent show` on the device, then use
+`sudo oshioki enroll --expect-fingerprint <fingerprint>` on the host.
+To check the kind too, supply `secure-enclave:<fingerprint>` or
+`software:<fingerprint>`. Laptop setup checks both values from the local
+agent automatically. If setup stops before activation, rerun it to retry
+with the same identity. `--expect-fingerprint -` reads the full fingerprint
+from stdin after submission.
 
 ## Identity lifetime
 
@@ -47,7 +63,8 @@ oshioki-agent device-record --label my-device > /tmp/oshioki-device.json
 
 Copy the public record to the host. On the approval device, read
 `oshioki-agent show` and send its fingerprint to the host over a trusted
-channel independent of the record file. Compare it with the fingerprint
+channel independent of the record file. Check that the reported kind matches
+the signing backend you trust. Compare the fingerprint with the one
 printed by `pin-record` before typing the full value to confirm:
 
 ```sh
