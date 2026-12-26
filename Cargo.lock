@@ -1656,7 +1656,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oshioki-agent"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-browser-relay"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-enclave"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-hook"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-pam"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "serde",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-plugin"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "nix",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-protocol"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1792,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-server"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "oshioki-transport"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-nats",
