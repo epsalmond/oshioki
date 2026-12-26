@@ -289,6 +289,9 @@ impl AuthRequestV1 {
 pub struct OpenedAuthRequestV1 {
     pub request: AuthRequestV1,
     pub raw: Vec<u8>,
+    /// Fingerprint of every device the envelope was sealed to, this one
+    /// included. Unsigned routing data: a record of what the host sent.
+    pub recipients: Vec<String>,
 }
 
 /// Public envelope for the separate authentication transport lane.
@@ -376,7 +379,15 @@ impl AuthEnvelopeV1 {
                 "sealed authentication request does not match its envelope".into(),
             ));
         }
-        Ok(Some(OpenedAuthRequestV1 { request, raw }))
+        Ok(Some(OpenedAuthRequestV1 {
+            request,
+            raw,
+            recipients: self
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.clone())
+                .collect(),
+        }))
     }
 }
 
@@ -1122,6 +1133,32 @@ mod tests {
                 .open_for_device(&device.fingerprint, &box_secret, NOW)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn opened_auth_request_names_every_device_it_was_sealed_to() {
+        let box_secret = StaticSecret::from([9; 32]);
+        let box_public = x25519_dalek::PublicKey::from(&box_secret).to_bytes();
+        let device = secure_enclave_device(&signing_key(), &box_public);
+        let (other, _) = webauthn_fixture(&signing_key());
+        let raw = auth_request().raw_json().unwrap();
+        let envelope = AuthEnvelopeV1 {
+            message_type: AUTH_ENVELOPE_TYPE.into(),
+            version: AUTH_WIRE_VERSION,
+            request_id: "auth-1".into(),
+            host: "host.example".into(),
+            issued_at: NOW,
+            expires_at: NOW + 60,
+            sealed: vec![
+                seal_v1(&raw, &other).unwrap(),
+                seal_v1(&raw, &device).unwrap(),
+            ],
+        };
+        let opened = envelope
+            .open_for_device(&device.fingerprint, &box_secret, NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.recipients, [other.fingerprint, device.fingerprint]);
     }
 
     #[test]

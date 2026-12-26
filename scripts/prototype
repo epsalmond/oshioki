@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Opens one of the interactive design prototypes. See docs/design-prototypes.md.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+
+usage() {
+  cat <<'USAGE'
+usage: scripts/prototype NAME [OPTION ...]
+       scripts/prototype list
+       scripts/prototype --help
+
+Opens an interactive design prototype built from this checkout.
+
+  ledger-terminal   the Ledger in a terminal (macOS and Linux)
+  ledger-mac        the Ledger window (macOS only)
+  approval-window   the Touch ID approval window, with a sample request
+                    (macOS only)
+
+Options after NAME go to the prototype. To see them, run
+`scripts/prototype NAME --help`.
+
+The two Ledger prototypes run on invented data and simulate every unlock.
+approval-window asks for a real Touch ID and signs its sample request with a
+throwaway key.
+USAGE
+}
+
+require_mac() {
+  if [ "$(uname -s)" != Darwin ]; then
+    echo "scripts/prototype: $1 is a Mac window, so it runs only on macOS." >&2
+    echo "On this system, try: scripts/prototype ledger-terminal" >&2
+    exit 1
+  fi
+}
+
+# exec matters: the prototype must be the shell's own job, or Ctrl-Z would stop
+# it and leave the shell waiting.
+example() {
+  local name="$1"
+  shift
+  if [ ! -f "$REPO_ROOT/agent/examples/$name.rs" ]; then
+    echo "scripts/prototype: this checkout does not have that prototype yet." >&2
+    exit 1
+  fi
+  exec cargo run --quiet --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
+    -p oshioki-agent --example "$name" -- "$@"
+}
+
+wants_help() {
+  [ "${1:-}" = --help ] || [ "${1:-}" = -h ]
+}
+
+if [ "$#" -eq 0 ]; then
+  usage >&2
+  exit 2
+fi
+name="$1"
+shift
+
+case "$name" in
+  -h | --help | help) usage ;;
+  list) printf '%s\n' ledger-terminal ledger-mac approval-window ;;
+  ledger-terminal) example ledger_terminal "$@" ;;
+  ledger-mac)
+    require_mac "$name"
+    if wants_help "$@"; then
+      echo "usage: scripts/prototype ledger-mac [SCENARIO | --list | --render DIRECTORY]"
+      exit 0
+    fi
+    example ledger_window "$@"
+    ;;
+  approval-window)
+    require_mac "$name"
+    if wants_help "$@"; then
+      echo "usage: scripts/prototype approval-window [short|windows|long|escaped|sudo]"
+      echo "       scripts/prototype approval-window --render DIRECTORY"
+      exit 0
+    fi
+    example approval_window "$@"
+    ;;
+  *)
+    echo "scripts/prototype: no prototype named '$name'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

@@ -35,6 +35,7 @@ local_checks() {
     echo "test-nats-lane-upgrade: SKIP (Linux with nats-server or docker)"
   fi
   "$REPO_ROOT/scripts/test-cli-help"
+  "$REPO_ROOT/scripts/test-prototype"
   npm --prefix "$REPO_ROOT/server/web" ci
   npm --prefix "$REPO_ROOT/server/web" test
   if [ "$(uname -s)" = Linux ]; then

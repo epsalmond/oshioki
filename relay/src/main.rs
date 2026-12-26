@@ -953,15 +953,24 @@ mod native_approval {
         let challenge = approval_challenge(lane, &attempt.attempt, attempt.expires, nonce, account);
         let reason = format!("authorize gcloud for {account} via {destination}");
         let signer = Arc::clone(signer);
+        let expires = i64::try_from(attempt.expires).context("ceremony expiry is too large")?;
+        let Some(remaining) = oshioki_agent::remaining_until(expires) else {
+            return Ok(None);
+        };
+        let lock = oshioki_agent::prompt_lock::wait(
+            signer.identity_path(),
+            tokio::time::Instant::now() + remaining,
+        )
+        .await?;
         let sign = move || {
+            let _lock = lock;
             signer
                 .sign_browser_relay(&challenge, &reason)
                 .map_err(classify)
         };
-        let expires = i64::try_from(attempt.expires).context("ceremony expiry is too large")?;
         match prompt.ask(&attempt.attempt, expires, sign).await? {
             Outcome::Approved(signature) => Ok(Some(signature)),
-            Outcome::Denied | Outcome::Expired => Ok(None),
+            Outcome::Denied | Outcome::Expired | Outcome::Unreviewed => Ok(None),
         }
     }
 

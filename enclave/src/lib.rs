@@ -9,8 +9,17 @@
 //! targets this crate is empty, and nothing links Security.framework.
 
 #[cfg(target_os = "macos")]
+mod history;
+#[cfg(target_os = "macos")]
 mod mac;
 
+#[cfg(all(feature = "simulated-touch", not(debug_assertions)))]
+compile_error!("simulated-touch requires debug assertions");
+#[cfg(all(target_os = "macos", feature = "simulated-touch"))]
+pub mod simulated_touch;
+
+#[cfg(target_os = "macos")]
+pub use history::{HistoryCanceller, HistoryKey, HistoryKeyError, HistoryTouch, Interaction};
 #[cfg(target_os = "macos")]
 pub use mac::{EnclaveSigner, PromptCanceller, SignError, screen_is_locked};
 
@@ -21,3 +30,24 @@ mod window;
 pub use mac::{ApprovalSignError, approval_screen_is_locked};
 #[cfg(target_os = "macos")]
 pub use window::{ReviewText, app_running, render_review, run_app};
+
+#[cfg(target_os = "macos")]
+mod ledger;
+#[cfg(any(target_os = "macos", test))]
+mod ledger_session;
+#[cfg(target_os = "macos")]
+pub mod ledger_terminal;
+
+#[cfg(target_os = "macos")]
+pub use ledger::{
+    Ledger, LedgerCard, LedgerChoice, LedgerConfirmation, LedgerContents, LedgerCopy, LedgerCover,
+    LedgerGroup, LedgerLock, LedgerMessage, LedgerReceipt, LedgerRender, LedgerRequest, LedgerRow,
+    LedgerSetting, LedgerState, LedgerText, LedgerTone, render_ledger, render_ledger_menu_bar,
+};
+#[cfg(target_os = "macos")]
+pub use ledger_session::UnlockAttempt;
+
+#[cfg(all(target_os = "macos", feature = "prototype"))]
+mod prototype;
+#[cfg(all(target_os = "macos", feature = "prototype"))]
+pub use prototype::{HiddenLedger, PrototypeButton, PrototypeControls, PrototypeGroup};

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+binary=${1:?usage: assert-no-simulated-touch AGENT_BINARY}
+dump=$(mktemp)
+trap 'rm -f "$dump"' EXIT
+
+reject() {
+  echo "$binary contains the VM touch adapter" >&2
+  exit 1
+}
+
+nm "$binary" > "$dump"
+if grep -Eq 'oshioki_simulated_sheet|OshiokiSimulatedTouch' "$dump"; then reject; fi
+strings "$binary" > "$dump"
+if grep -Eq 'OSHIOKI_VM_SOFTWARE_KEY_V1|OSHIOKI SIMULATED TOUCH ID|capture-ledger-window' "$dump"; then reject; fi

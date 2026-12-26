@@ -25,8 +25,10 @@ Choose additional checks for the behavior changed:
 | `scripts/dev test` | Quick checks plus disposable Compose and real Linux sudo integration |
 | `scripts/test-browser-relay` | Google ceremony orchestration, authenticated NATS, and subprocess cleanup with fake provider/device boundaries |
 | `scripts/test-mac-approval-window` | Offscreen Mac layout, Escape, environment disclosure, and when Touch ID can start. Uses no keys or live prompts. |
+| `scripts/test-mac-ledger-window` | Offscreen Mac layout, locking, search, and confirmations of the Oshioki window. Checks that its interface code cannot reach authentication or key APIs. |
 | `scripts/test-pam-acceptance` | PAM integration in a disposable container |
 | `scripts/test-oshioki-phone-setup` | Phone setup with service and privilege boundaries replaced |
+| `scripts/test-prototype` | The terminal prototype in a pseudo-terminal (needs `cargo build -p oshioki-agent --examples`) |
 
 The automated sudo tests run in containers; they do not install a plugin on
 your host. Failed full-suite runs retain their state path and Compose logs.
@@ -48,6 +50,9 @@ must set `OSHIOKI_UID` themselves (host UID for rootful Docker, 0 for rootless).
 
 Run `cargo fmt --check` and `scripts/dev test --quick`, plus the relevant checks
 above. Update the affected journey or reference when behavior changes.
+
+Changes to layout, wording, interaction or visual style are approved in an
+interactive prototype first. Follow [design prototypes](docs/design-prototypes.md).
 
 Public protocol and persistence changes follow the
 [compatibility contract](docs/compatibility.md): additive wire fields need a
@@ -97,6 +102,33 @@ The socket tests use an unnamed Unix socket pair. On macOS they also drive the
 command approval prompt with a simulated screen and an explicitly software
 key. No commands run. The fixture uses no real Touch ID, Keychain, or PAM
 session. Keep physical acceptance separate.
+
+## The Oshioki window in a macOS VM
+
+Build the kit on an arm64 Mac with `scripts/mac/build-ledger-vm-kit OUT`. Share
+the kit with an offline, disposable arm64 macOS guest and run `bash OUT/run`
+as its logged-in desktop user. The guest needs passwordless sudo, Accessibility,
+screen recording, and permission to automate Terminal. Pass scenario numbers to
+run them individually. The runner installs and disables the real sudo plugin
+with the repository installer. It saves each run’s evidence under
+`OUT/results/run.*`. The default simulated touch appears in the Oshioki window
+or the terminal’s panel. Like Apple’s sensor view, it answers only while
+Oshioki is active or that window has the keyboard. Scenarios 12 and 13 also exercise the
+system-sheet stand-in in a separate process, with `system-sheet` in the guest’s
+touch-control directory. It can put Finder in front when it closes, matching
+a focus change macOS can make when the system sheet closes. Scenario 14 checks
+both embedded presentations. Terminal stays the front app while the panel holds
+the keyboard. Terminal scenarios require the terminal to support Oshioki’s focus-reporting
+check. Screenshots and Accessibility dumps capture what the guest can observe,
+including when macOS excludes the window from captures.
+Run `7-lock` in a fresh guest to check screen lock separately from display sleep.
+
+The debug-only adapter uses fresh software signing and history keys. It tests
+the app, terminal, and sudo flow around the touch, including cancellation,
+focus, and expiry. It cannot test Secure Enclave key protection, fingerprint
+matching, the system Touch ID sheet, the embedded system sensor view, or
+authentication reuse by LocalAuthentication. Those checks need a real Mac
+with Touch ID.
 
 ## Supervised acceptance
 

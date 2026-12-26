@@ -2,15 +2,14 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#ifdef OSHIOKI_SIMULATED_TOUCH
+#import "simulated_touch.h"
+#endif
 #import <Security/Security.h>
 #import <dlfcn.h>
 #import <stdint.h>
 
-// Keep the EmbeddedUI framework out of the binary's load commands so macOS 11
-// can launch. This protocol declares only the initializer we use.
-@protocol OshiokiAuthenticationView
-- (instancetype)initWithContext:(LAContext *)context controlSize:(NSControlSize)controlSize;
-@end
+#import "embedded_touch.h"
 
 typedef int32_t (*AttemptState)(const void *);
 typedef NS_ENUM(int32_t, ReviewResult) {
@@ -396,6 +395,7 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic) uint64_t session;
 @property(nonatomic) AttemptState attemptState;
 @property(nonatomic) VisibilityDecision visibilityDecision;
+@property(nonatomic) void (*ledgerDidClose)(void);
 @property(nonatomic) BOOL wasVisible;
 @property(nonatomic) BOOL interrupted;
 @property(nonatomic) BOOL screensAsleep;
@@ -407,6 +407,9 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic) NSTimeInterval presentedAt;
 @property(nonatomic) BOOL sawEnd;
 @property(nonatomic) BOOL evaluating;
+#ifdef OSHIOKI_SIMULATED_TOUCH
+@property(nonatomic, strong) OshiokiSimulatedTouch *simulatedTouch;
+#endif
 @end
 
 static OshiokiReview *activeReview;
@@ -725,6 +728,10 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
 }
 
 - (void)completeRound:(ReviewReply)reply {
+#ifdef OSHIOKI_SIMULATED_TOUCH
+    [self.simulatedTouch cancel];
+    self.simulatedTouch = nil;
+#endif
     void (^completion)(ReviewReply) = self.completion;
     self.completion = nil;
     self.attempt = NULL;
@@ -751,16 +758,23 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         result = ReviewFailed;
         code = 2;
     }
+    void (*ledgerDidClose)(void) = self.ledgerDidClose;
+    self.ledgerDidClose = NULL;
     self.terminalReply = (ReviewReply){result, code};
     // While between rounds there is no waiting worker. Remember denial so
     // the next round receives it instead of reopening.
     if (self.completion && activeReview == self) activeReview = nil;
     [self completeRound:self.terminalReply];
+    if (ledgerDidClose) ledgerDidClose();
 }
 
 - (void)interrupt {
     if (self.interrupted) return;
     self.interrupted = YES;
+#ifdef OSHIOKI_SIMULATED_TOUCH
+    [self.simulatedTouch cancel];
+    self.simulatedTouch = nil;
+#endif
     self.evaluating = NO;
     self.visibleSince = 0;
     self.sawEnd = NO;
@@ -961,9 +975,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         [self showPhase:SealReady];
         __weak OshiokiReview *review = self;
         __weak LAContext *evaluatedContext = self.context;
-        [self.context evaluateAccessControl:(__bridge SecAccessControlRef)self.access operation:LAAccessControlOperationUseKeySign
-                             localizedReason:@"authorize this Oshioki request"
-                                       reply:^(BOOL success, NSError *error) {
+        void (^reply)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 OshiokiReview *current = review;
                 @try {
@@ -989,7 +1001,15 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
                     [current finish:ReviewUnavailable code:6];
                 }
             });
-        }];
+        };
+#ifdef OSHIOKI_SIMULATED_TOUCH
+        self.simulatedTouch = [[OshiokiSimulatedTouch alloc] initForHistory:NO];
+        [self.simulatedTouch evaluateInWindow:self.window reply:reply];
+#else
+        [self.context evaluateAccessControl:(__bridge SecAccessControlRef)self.access operation:LAAccessControlOperationUseKeySign
+                             localizedReason:@"authorize this Oshioki request"
+                                       reply:reply];
+#endif
     } @catch (NSException *exception) {
         (void)exception;
         [self finish:ReviewUnavailable code:6];
@@ -1004,7 +1024,8 @@ static NSArray<NSString *> *CopyFields(const char *const *fields, size_t fieldCo
     return copy;
 }
 
-static Class AuthenticationViewClass(void) {
+#ifndef OSHIOKI_SIMULATED_TOUCH
+Class OshiokiAuthenticationViewClass(void) {
     static Class viewClass;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1018,8 +1039,9 @@ static Class AuthenticationViewClass(void) {
     });
     return viewClass;
 }
+#endif
 
-static NSScreen *ActiveScreen(void) {
+NSScreen *OshiokiActiveScreen(void) {
     NSPoint pointer = NSEvent.mouseLocation;
     for (NSScreen *screen in NSScreen.screens) {
         if (NSPointInRect(pointer, screen.frame)) return screen;
@@ -1030,7 +1052,7 @@ static NSScreen *ActiveScreen(void) {
 int32_t oshioki_app_prepare(void) {
     @autoreleasepool {
         @try {
-            if (![NSThread isMainThread] || !ActiveScreen()) return 0;
+            if (![NSThread isMainThread] || !OshiokiActiveScreen()) return 0;
             NSApplication *app = NSApplication.sharedApplication;
             return app.activationPolicy == NSApplicationActivationPolicyAccessory ||
                 [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -1067,24 +1089,31 @@ void oshioki_close_review(uint64_t session) {
 ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, size_t fieldCount,
                                const uint8_t *logo, size_t logoSize, void *contextPointer, SecKeyRef key, int64_t expiresAt,
                                AttemptState attemptState, const void *attempt,
-                               VisibilityDecision visibilityDecision) {
+                               VisibilityDecision visibilityDecision, void (*beforeReview)(void), void (*afterReview)(void)) {
     @autoreleasepool {
         if ([NSThread isMainThread]) return (ReviewReply){ReviewUnavailable, 1};
         NSArray<NSString *> *copy;
         LAContext *context = (__bridge LAContext *)contextPointer;
+#ifndef OSHIOKI_SIMULATED_TOUCH
         id access;
+#endif
         @try {
             copy = CopyFields(fields, fieldCount);
             if (!copy) return (ReviewReply){ReviewFailed, 6};
+#ifndef OSHIOKI_SIMULATED_TOUCH
             NSDictionary *attributes = CFBridgingRelease(SecKeyCopyAttributes(key));
             access = attributes[(__bridge id)kSecAttrAccessControl];
             if (!access || CFGetTypeID((__bridge CFTypeRef)access) != SecAccessControlGetTypeID()) {
                 return (ReviewReply){ReviewUnavailable, 2};
             }
+#endif
         } @catch (NSException *exception) {
             (void)exception;
             return (ReviewReply){ReviewUnavailable, 6};
         }
+#ifdef OSHIOKI_SIMULATED_TOUCH
+        (void)key;
+#endif
         dispatch_semaphore_t finished = dispatch_semaphore_create(0);
         __block ReviewReply reply;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1113,12 +1142,13 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                 dispatch_semaphore_signal(finished);
             };
             @try {
-                Class viewClass = AuthenticationViewClass();
+                review.context = context;
+#ifndef OSHIOKI_SIMULATED_TOUCH
+                Class viewClass = OshiokiAuthenticationViewClass();
                 if (!viewClass) {
                     [review finish:ReviewUnavailable code:3];
                     return;
                 }
-                review.context = context;
                 context.localizedFallbackTitle = @"";
                 context.touchIDAuthenticationAllowableReuseDuration = 0;
                 NSError *error = nil;
@@ -1128,6 +1158,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                     return;
                 }
                 review.access = access;
+#endif
                 review.attempt = attempt;
                 review.attemptState = attemptState;
                 review.expiresAt = expiresAt;
@@ -1137,7 +1168,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                 NSScreen *screen = nil;
                 NSRect screenFrame = NSZeroRect;
                 if (!review.window) {
-                    screen = ActiveScreen();
+                    screen = OshiokiActiveScreen();
                     if (!screen) {
                         [review finish:ReviewUnavailable code:4];
                         return;
@@ -1153,9 +1184,14 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                         return;
                     }
                 }
+#ifdef OSHIOKI_SIMULATED_TOUCH
+                review.authView = [NSImageView imageViewWithImage:
+                    [NSImage imageWithSystemSymbolName:@"touchid" accessibilityDescription:@"Simulated Touch ID"]];
+#else
                 NSControlSize controlSize = review.surface.sealSize == 64 ? NSControlSizeSmall : NSControlSizeMini;
                 review.authView = (NSView *)[(id<OshiokiAuthenticationView>)[viewClass alloc]
                     initWithContext:context controlSize:controlSize];
+#endif
                 if (!review.authView) {
                     [review finish:ReviewUnavailable code:3];
                     return;
@@ -1208,6 +1244,8 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                     [review finish:state == 2 ? ReviewLocked : ReviewExpired code:0];
                     return;
                 }
+                review.ledgerDidClose = afterReview;
+                beforeReview();
                 [review.window makeKeyAndOrderFront:nil];
                 [review.window recalculateKeyViewLoop];
                 [review tick:nil];

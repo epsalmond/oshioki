@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ $# == 1 && "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || {
+  echo "usage on an arm64 Mac: $0 OUT" >&2
+  exit 2
+}
+mkdir -p "$1"
+out="$(cd "$1" && pwd -P)"
+cd "$(dirname "$0")/../.."
+target="${CARGO_TARGET_DIR:-target}"
+
+# The ordinary agent is also built to check that the adapter is absent.
+cargo build --locked -p oshioki-agent -p oshioki-hook -p oshioki-plugin
+bash scripts/mac/assert-no-simulated-touch "$target/debug/oshioki-agent"
+install -m 0755 "$target/debug/oshioki" "$out/oshioki"
+install -m 0755 "$target/debug/liboshioki_plugin.dylib" "$out/oshioki.dylib"
+codesign --force --sign - "$out/oshioki.dylib"
+
+simulated="$target/ledger-vm"
+cargo build --locked --target-dir "$simulated" -p oshioki-agent --features simulated-touch
+scripts/mac/bundle-agent --binary "$simulated/debug/oshioki-agent" --output "$out" >/dev/null
+codesign --force --sign - "$out/Oshioki.app"
+xcrun swiftc -swift-version 5 scripts/mac/ledger-vm/ui.swift -o "$out/vm-ui"
+install -m 0755 scripts/mac/ledger-vm/run "$out/run"
+install -m 0644 scripts/mac/ledger-vm/scenarios.py "$out/scenarios.py"
+install -m 0755 scripts/install-oshioki-hook "$out/install-oshioki-hook"
+(cd "$out" && shasum -a 256 oshioki oshioki.dylib > SHA256SUMS)

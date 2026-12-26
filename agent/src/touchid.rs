@@ -30,7 +30,10 @@ use anyhow::{Context as _, Result};
 use tokio::sync::{Mutex, MutexGuard};
 use tracing::info;
 
-use crate::remaining_until;
+use crate::{
+    ledger_gate::{ApprovalReady, PendingApproval},
+    remaining_until,
+};
 
 /// How often a waiting request re-checks a locked screen.
 const LOCK_POLL: Duration = Duration::from_secs(1);
@@ -69,6 +72,8 @@ pub enum AttemptError {
 pub enum Outcome<T> {
     Approved(T),
     Denied,
+    /// The viewer did not release this request for review.
+    Unreviewed,
     /// The deadline passed with no answer. Publish nothing.
     Expired,
 }
@@ -168,7 +173,7 @@ impl TouchIdPrompt {
         T: Send + 'static,
         F: FnOnce() -> Result<T, AttemptError> + Send + 'static,
     {
-        self.ask_attempt(permit, request_id, expires_at, move |_| sign())
+        self.ask_attempt(permit, request_id, expires_at, None, move |_| sign())
             .await
     }
 
@@ -183,10 +188,32 @@ impl TouchIdPrompt {
         T: Send + 'static,
         F: FnOnce(u64) -> Result<T, AttemptError> + Send + 'static,
     {
+        self.ask_gated(request_id, expires_at, None, sign).await
+    }
+
+    pub async fn ask_gated<T, F>(
+        &self,
+        request_id: &str,
+        expires_at: i64,
+        approval: Option<&PendingApproval>,
+        sign: F,
+    ) -> Result<Outcome<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(u64) -> Result<T, AttemptError> + Send + 'static,
+    {
+        if let Some(approval) = approval {
+            match approval.ready(expires_at).await {
+                ApprovalReady::Unreviewed => return Ok(Outcome::Unreviewed),
+                ApprovalReady::Expired => return Ok(Outcome::Expired),
+                ApprovalReady::Prompt => {}
+            }
+        }
         let permit = PromptPermit {
             _sheet: self.sheet.lock().await,
         };
-        self.ask_attempt(permit, request_id, expires_at, sign).await
+        self.ask_attempt(permit, request_id, expires_at, approval, sign)
+            .await
     }
 
     async fn ask_attempt<T, F>(
@@ -194,6 +221,7 @@ impl TouchIdPrompt {
         _permit: PromptPermit<'_>,
         request_id: &str,
         expires_at: i64,
+        approval: Option<&PendingApproval>,
         sign: F,
     ) -> Result<Outcome<T>>
     where
@@ -233,6 +261,13 @@ impl TouchIdPrompt {
         // The sheet blocks a thread that cannot see the clock, so the deadline
         // arrives from here: invalidating the context tears the sheet down.
         let expired = Arc::new(AtomicBool::new(false));
+        if let Some(approval) = approval {
+            match approval.ready(expires_at).await {
+                ApprovalReady::Unreviewed => return Ok(Outcome::Unreviewed),
+                ApprovalReady::Expired => return Ok(Outcome::Expired),
+                ApprovalReady::Prompt => {}
+            }
+        }
         let attempt = self.canceller.begin();
         let mut prompt_attempt = PromptAttempt::new(Arc::clone(&self.canceller), attempt);
         let deadline_at = tokio::time::Instant::now() + remaining;
@@ -354,6 +389,50 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, Outcome::Approved(vec![1, 2, 3]));
         assert_eq!(canceller.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn with_no_viewer_the_gate_preserves_the_prompt_call_order() {
+        use crate::ledger_gate::Gate;
+        use std::sync::Mutex;
+
+        struct Trace(Arc<Mutex<Vec<&'static str>>>);
+        impl ScreenLock for Trace {
+            fn is_locked(&self) -> bool {
+                self.0.lock().unwrap().push("screen");
+                false
+            }
+        }
+        impl PromptCancel for Trace {
+            fn begin(&self) -> u64 {
+                self.0.lock().unwrap().push("begin");
+                7
+            }
+            fn cancel(&self, _attempt: u64) {
+                self.0.lock().unwrap().push("cancel");
+            }
+        }
+
+        let gate = Arc::new(Gate::default());
+        let pending = gate.register();
+        for gate in [None, Some(&pending)] {
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let prompt = TouchIdPrompt::new(
+                Box::new(Trace(trace.clone())),
+                Arc::new(Trace(trace.clone())),
+            );
+            let signing = trace.clone();
+            let outcome = prompt
+                .ask_gated("ordinary", now() + 30, gate, move |attempt| {
+                    assert_eq!(attempt, 7);
+                    signing.lock().unwrap().push("sign");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(outcome, Outcome::Approved(()));
+            assert_eq!(*trace.lock().unwrap(), ["screen", "begin", "sign"]);
+        }
     }
 
     #[tokio::test]

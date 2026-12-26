@@ -9,6 +9,14 @@
 #![forbid(unsafe_code)]
 
 pub mod approval_view;
+pub mod ledger;
+pub mod ledger_gate;
+pub mod ledger_terminal;
+pub mod ledger_ui;
+pub mod ledger_view;
+#[cfg(target_os = "macos")]
+pub mod ledger_window;
+pub mod prompt_lock;
 pub mod secret_store;
 pub mod touchid;
 
@@ -158,7 +166,10 @@ pub enum SignerKind {
 /// Secure Enclave signing backend for browser-relay approvals. It loads only
 /// the signing blob from an identity file; the agent box secret and its
 /// Keychain entry are intentionally not touched.
-pub struct BrowserRelaySigner(Box<dyn Signer + Send + Sync>);
+pub struct BrowserRelaySigner {
+    signer: Box<dyn Signer + Send + Sync>,
+    identity_path: std::path::PathBuf,
+}
 
 impl BrowserRelaySigner {
     pub fn load(path: &Path) -> Result<Self> {
@@ -174,19 +185,26 @@ impl BrowserRelaySigner {
             matches!(file.signing, SigningFileV1::Enclave { .. }),
             "browser relay approval requires a Secure Enclave identity"
         );
-        Ok(Self(signer_from_file(&file.signing)?))
+        Ok(Self {
+            signer: signer_from_file(&file.signing)?,
+            identity_path: path.to_owned(),
+        })
+    }
+
+    pub fn identity_path(&self) -> &Path {
+        &self.identity_path
     }
 
     pub fn begin_prompt(&self) -> u64 {
-        self.0.begin_prompt()
+        self.signer.begin_prompt()
     }
 
     pub fn cancel_prompt(&self, attempt: u64) {
-        self.0.cancel_prompt(attempt);
+        self.signer.cancel_prompt(attempt);
     }
 
     pub fn sign_browser_relay(&self, challenge: &[u8], reason: &str) -> Result<Vec<u8>> {
-        self.0.sign_der(
+        self.signer.sign_der(
             &oshioki_protocol::browser_relay_signature_payload(challenge),
             reason,
         )
@@ -639,7 +657,15 @@ impl Identity {
         {
             bail!("sealed request does not match its envelope");
         }
-        Ok(Some(OpenedRequest { request, raw }))
+        Ok(Some(OpenedRequest {
+            request,
+            raw,
+            recipients: envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.clone())
+                .collect(),
+        }))
     }
 
     /// Signs an approval over the retained raw bytes of an opened request.
@@ -787,6 +813,9 @@ impl Identity {
 pub struct OpenedRequest {
     pub request: RequestV1,
     pub raw: Vec<u8>,
+    /// Fingerprint of every device the envelope was sealed to, this one
+    /// included. Unsigned routing data: a record of what the host sent.
+    pub recipients: Vec<String>,
 }
 
 /// Parses the enrollment URL printed by `oshioki enroll`:
@@ -1042,6 +1071,47 @@ mod tests {
         };
         assert!(error.to_string().contains("Secure Enclave"));
         let _ = fs::remove_file(path);
+    }
+
+    /// The real key and the real window checks, for an approval that is over
+    /// before it starts. It ends as expired, and never reaches the window or
+    /// the fallback sheet.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_approval_that_is_over_expires_without_a_prompt() {
+        use oshioki_enclave::SignError;
+
+        let Ok((signer, signing)) = new_enclave_signer() else {
+            eprintln!("skipping: this machine has no usable Secure Enclave");
+            return;
+        };
+        let identity = Identity {
+            signer,
+            signing,
+            ..identity()
+        };
+        let request = request();
+        let opened = OpenedRequest {
+            raw: serde_json::to_vec(&request).unwrap(),
+            request,
+            recipients: vec![],
+        };
+        let stale = identity.begin_prompt();
+        let current = identity.begin_prompt();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        for (attempt, expires_at) in [(current, now - 1), (stale, now + 60)] {
+            let prompt = MacApproval {
+                view: approval_view::ApprovalView::command(&opened.request),
+                sheet_reason: "test",
+                expires_at,
+                attempt,
+            };
+            let error = identity.approve_mac(&opened, prompt).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<SignError>(),
+                Some(SignError::Expired)
+            ));
+        }
     }
 
     fn request() -> RequestV1 {

@@ -1,7 +1,7 @@
 //! `Security.framework` and `LocalAuthentication` bindings.
 //!
-//! The workspace denies `unsafe_code`; this module is the one place that lifts
-//! it, because every call here is a raw framework call. Each `unsafe` block
+//! The workspace denies `unsafe_code`; this module and `history` are the places
+//! that lift it, because every call here is a raw framework call. Each `unsafe` block
 //! names the invariant it relies on.
 //!
 //! The design comes from the issue #9 spike:
@@ -27,33 +27,43 @@ use crate::window::{Review, ReviewSession, ReviewText, show_review};
 use anyhow::{Context as _, Result, anyhow, bail};
 use core_foundation::base::{CFType, TCFType as _};
 use core_foundation::boolean::CFBoolean;
+#[cfg(not(feature = "simulated-touch"))]
 use core_foundation::data::CFData;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::error::CFError;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_foundation_sys::dictionary::CFDictionaryRef;
+#[cfg(not(feature = "simulated-touch"))]
 use core_foundation_sys::error::CFErrorRef;
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use objc2_local_authentication::LAContext;
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
-use security_framework::key::{Algorithm, GenerateKeyOptions, KeyType, SecKey, Token};
+use security_framework::key::{Algorithm, SecKey};
+#[cfg(not(feature = "simulated-touch"))]
+use security_framework::key::{GenerateKeyOptions, KeyType, Token};
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework_sys::access_control::{
     kSecAccessControlBiometryCurrentSet, kSecAccessControlPrivateKeyUsage,
 };
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework_sys::item::{
     kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom,
     kSecAttrTokenID, kSecAttrTokenIDSecureEnclave, kSecUseAuthenticationContext,
 };
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework_sys::key::SecKeyCreateWithData;
 
 /// The attribute holding the enclave-encrypted key blob, `kSecAttrTokenOID`.
 /// Undocumented, and load-bearing in both directions: it is where the blob is
 /// read from, and where it must be supplied again to reattach the key.
+#[cfg(not(feature = "simulated-touch"))]
 const TOKEN_OID: &str = "toid";
 
 /// The label the enclave key carries. Cosmetic; the key is never in a keychain.
+#[cfg(not(feature = "simulated-touch"))]
 const LABEL: &str = "oshioki agent approval key";
 
 /// `CGSSessionCopyCurrentDictionary` reports the screen lock under this key.
@@ -114,6 +124,23 @@ impl EnclaveSigner {
     /// Creates a key in the enclave. No Touch ID sheet appears: the access
     /// control is checked when the key is used, not when it is made.
     pub fn create() -> Result<Self> {
+        let key = Self::create_key()?;
+        let blob = key_blob(&key)?;
+        let public_key_sec1 = public_key_sec1(&key)?;
+        Ok(Self {
+            blob,
+            public_key_sec1,
+            canceller: PromptCanceller::default(),
+        })
+    }
+
+    #[cfg(feature = "simulated-touch")]
+    fn create_key() -> Result<SecKey> {
+        crate::simulated_touch::create_key()
+    }
+
+    #[cfg(not(feature = "simulated-touch"))]
+    fn create_key() -> Result<SecKey> {
         let access = SecAccessControl::create_with_protection(
             Some(ProtectionMode::AccessibleWhenPasscodeSetThisDeviceOnly),
             // Biometry as enrolled right now, and only for signing. Adding or
@@ -130,15 +157,7 @@ impl EnclaveSigner {
             .set_token(Token::SecureEnclave)
             .set_label(LABEL)
             .set_access_control(access);
-        let key = SecKey::new(&options)
-            .map_err(|error| anyhow!("SecKeyCreateRandomKey failed: {error}"))?;
-        let blob = key_blob(&key)?;
-        let public_key_sec1 = public_key_sec1(&key)?;
-        Ok(Self {
-            blob,
-            public_key_sec1,
-            canceller: PromptCanceller::default(),
-        })
+        SecKey::new(&options).map_err(|error| anyhow!("SecKeyCreateRandomKey failed: {error}"))
     }
 
     /// Reattaches a stored blob and reads back its public key. No sheet: only
@@ -193,6 +212,23 @@ impl EnclaveSigner {
         } else {
             self.canceller.arm(context.clone());
         }
+        #[cfg(feature = "simulated-touch")]
+        let touch = crate::simulated_touch::sheet(false, || self.canceller.lock().cancelled);
+        #[cfg(feature = "simulated-touch")]
+        let signed = match touch {
+            crate::simulated_touch::Touch::Yes => {
+                key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message)
+            }
+            _ => {
+                if let Some(attempt) = attempt {
+                    self.canceller.disarm_attempt(attempt);
+                } else {
+                    self.canceller.disarm();
+                }
+                return Err(SignError::Canceled);
+            }
+        };
+        #[cfg(not(feature = "simulated-touch"))]
         let signed = key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message);
         if let Some(attempt) = attempt {
             self.canceller.disarm_attempt(attempt);
@@ -456,7 +492,11 @@ fn is_true(value: &CFType) -> bool {
 }
 
 /// The enclave-encrypted key blob from a live key's attributes.
-fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
+#[cfg(feature = "simulated-touch")]
+pub(crate) use crate::simulated_touch::key_blob;
+
+#[cfg(not(feature = "simulated-touch"))]
+pub(crate) fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
     let attributes = key.attributes();
     let (keys, values) = attributes.get_keys_and_values();
     for (name, value) in keys.iter().zip(values.iter()) {
@@ -472,7 +512,7 @@ fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
 }
 
 /// The 65-byte SEC1 uncompressed public point of an enclave key.
-fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
+pub(crate) fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
     let public = key
         .public_key()
         .context("SecKeyCopyPublicKey returned no public key")?;
@@ -482,15 +522,31 @@ fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
     Ok(sec1.to_vec())
 }
 
+/// Why the framework would not take a blob, for callers that sort the codes.
+#[derive(Debug)]
+pub(crate) struct BlobRefused {
+    message: String,
+    pub(crate) domain: String,
+    pub(crate) code: isize,
+}
+
+impl std::fmt::Display for BlobRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BlobRefused {}
+
 /// Rebuilds a usable `SecKey` from a stored blob, with an `LAContext` carrying
 /// the reason the sheet will show. The context is returned so the caller can
 /// invalidate it at a deadline.
-fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContext>)> {
+pub(crate) fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContext>)> {
     let context = fresh_context(reason);
     Ok((key_with_context(blob, &context)?, context))
 }
 
-fn fresh_context(reason: &str) -> Retained<LAContext> {
+pub(crate) fn fresh_context(reason: &str) -> Retained<LAContext> {
     // SAFETY: -[LAContext new] and -setLocalizedReason: take no unusual
     // arguments and have no thread affinity.
     unsafe {
@@ -509,7 +565,13 @@ impl Drop for Invalidate<'_> {
     }
 }
 
-fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
+#[cfg(feature = "simulated-touch")]
+pub(crate) fn key_with_context(blob: &[u8], _: &LAContext) -> Result<SecKey> {
+    crate::simulated_touch::restore_key(blob)
+}
+
+#[cfg(not(feature = "simulated-touch"))]
+pub(crate) fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
     let context_pointer = &raw const *context;
 
     // SAFETY: every constant here is a framework CFString the process does not
@@ -555,7 +617,12 @@ fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
     if key.is_null() {
         // SAFETY: a NULL return means the framework wrote an error we own.
         let error = unsafe { CFError::wrap_under_create_rule(error) };
-        bail!("SecKeyCreateWithData failed: {error}");
+        return Err(BlobRefused {
+            message: format!("SecKeyCreateWithData failed: {error}"),
+            domain: error.domain().to_string(),
+            code: error.code(),
+        }
+        .into());
     }
     // SAFETY: SecKeyCreateWithData follows the create rule.
     Ok(unsafe { SecKey::wrap_under_create_rule(key) })
@@ -619,6 +686,56 @@ mod tests {
         );
         canceller.cancel(second);
         assert!(canceller.0.lock().unwrap().cancelled);
+    }
+
+    /// The history key and an armed approval have a context each. Neither one's
+    /// ending reaches the other, so neither touch can stand in for the other.
+    /// No sheet can appear: every context here forbids interaction.
+    #[test]
+    fn history_and_approvals_share_no_context() {
+        use crate::{HistoryCanceller, HistoryKey, HistoryKeyError, Interaction};
+
+        let (Ok(signer), Ok(history)) = (EnclaveSigner::create(), HistoryKey::create()) else {
+            eprintln!("skipping: this machine has no usable Secure Enclave");
+            return;
+        };
+        let wrapped = history.encrypt(&[7; 32]).unwrap();
+        let unlock = |canceller: &HistoryCanceller| {
+            history.decrypt(&wrapped, "test", Interaction::NotAllowed, canceller)
+        };
+
+        let attempt = signer.canceller.begin();
+        let context = super::fresh_context("test");
+        // SAFETY: a plain property setter on a context this test owns.
+        unsafe { context.setInteractionNotAllowed(true) };
+        assert!(signer.canceller.arm_attempt(attempt, context.clone()));
+        let sign = || {
+            let key = signer.checked_key(&context).unwrap();
+            let refused =
+                key.create_signature(super::Algorithm::ECDSASignatureMessageX962SHA256, b"test");
+            refused.unwrap_err().code()
+        };
+        // `LAErrorNotInteractive`: valid, and asking for its own touch.
+        assert_eq!(sign(), -1004);
+
+        // One history attempt ends and another is cancelled.
+        assert_eq!(
+            unlock(&HistoryCanceller::default()),
+            Err(HistoryKeyError::NotInteractive)
+        );
+        let cancelled = HistoryCanceller::default();
+        cancelled.cancel();
+        assert_eq!(unlock(&cancelled), Err(HistoryKeyError::Cancelled));
+        assert!(signer.canceller.is_current(attempt));
+        assert_eq!(sign(), -1004);
+
+        // The approval is torn down, and history still asks for its own touch.
+        signer.canceller.cancel(attempt);
+        assert_ne!(sign(), -1004);
+        assert_eq!(
+            unlock(&HistoryCanceller::default()),
+            Err(HistoryKeyError::NotInteractive)
+        );
     }
 
     /// Reading the lock state must not panic or hang, whatever the session is.
