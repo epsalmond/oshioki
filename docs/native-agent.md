@@ -87,27 +87,37 @@ See [configuration](configuration.md).
 
 ## Open Ledger
 
-On a Mac with a Secure Enclave identity, run `oshioki-agent ui` in a focused
-local terminal. Use the same Oshioki installation and state directory as the
-running agent. Ledger needs a terminal that answers the focus-mode query and
-reports focus changes. It asks for Touch ID once on opening and locks on focus
-loss, screen lock, sleep, user switch, a live approval, or after 60 seconds
-without input. After a relock or a cancelled touch, press Return to unlock.
+On a Mac with a Secure Enclave identity, select **Oshioki Ledger** in the
+menu bar. To open the terminal viewer on that Mac, run `oshioki-agent ui`
+with the same installation and state directory as the running agent.
+Ledger allows one viewer at a time. Close the Mac window or quit the
+terminal viewer before switching between them. The menu bar item requires
+the agent's Mac approval window mode.
 
-If an approval interrupts an unlock, Ledger covers the history while it
-cancels the touch. Press Ctrl-R to review the approval once cancellation ends.
-If you leave Ledger open, the approval opens on its own after ten seconds.
-If you close or suspend Ledger, the approval opens once cancellation and
-any recent-touch grace have ended. Ctrl-S skips the requests shown on the
-cover. Each skipped request ends without an answer from this Mac, and a
-local `sudo` may be refused at once. Each approval keeps its original deadline.
+Ledger asks for Touch ID once on opening. After a relock or cancelled touch,
+use **Unlock with Touch ID** in the window or Return in the terminal. Ledger
+locks when you close it, switch away, lock the screen, switch users, put
+the Mac or its display to sleep, turn recording off, or leave it idle for
+60 seconds. A live approval also covers Ledger.
+
+If a request interrupts an unlock, Ledger cancels the unlock and shows how
+many requests are waiting. Choose **Review request** in the window or press
+Ctrl-R in the terminal to open the approval window once cancellation ends.
+The approval opens on its own after ten seconds. If you leave Ledger first,
+it opens once cancellation and any recent-touch grace have ended.
+**Skip on this Mac** in the window or Ctrl-S in the terminal ends the
+requests shown without an answer from this Mac. A local `sudo` may be
+refused at once. Each request keeps its original deadline.
 
 Recording starts off. Ledger keeps the receipts this Mac can gather after you
-enable it. The Connections view shows devices as reported by the requesting
+enable it. Large histories show the newest receipts that fit and keep all
+saved receipts subject to the configured retention. The Connections view shows devices as reported by the requesting
 host. Use `sudo oshioki status` on the host to confirm its enrolled devices and
 labels.
 
-Ledger refuses SSH, mosh, screen, redirects, and terminals it cannot verify.
+The terminal viewer needs a terminal that answers the focus-mode query and
+reports focus changes. It refuses SSH, mosh, screen, redirects, and
+terminals it cannot verify.
 To allow tmux, unlock Ledger outside tmux and enable it in Settings. It then
 requires one local client attached to the active pane, focus events, and no
 `pipe-pane` logging. A second client or an attachment change can expose up to
@@ -115,7 +125,9 @@ about a second of pane text before the next check. Tmux scrollback and capture
 plugins can retain pane text. Restoring an older settings file can restore
 its permission for tmux.
 
-A process running as your user can forge or delete local receipts. Ledger is
+The Mac window disables restoration and capture where macOS honors the
+window’s sharing setting. A process running as your user can forge or
+delete local receipts. Ledger is
 a convenience record. Code injected into the viewer or terminal app can read
 the content those processes receive. A process started directly by a GUI app
 can also host a private terminal if the process has no controlling terminal

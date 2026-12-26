@@ -35,6 +35,29 @@ impl Snapshot {
         self.entries.truncate(keep);
     }
 
+    /// Bound the synchronous `AppKit` update by rows as well as by bytes.
+    #[cfg(target_os = "macos")]
+    pub fn limit_for_window(&mut self) {
+        const MAX_ROWS: usize = 100;
+        const MAX_BYTES: usize = 256 * 1024;
+        let mut remaining = MAX_BYTES;
+        let keep = self
+            .entries
+            .iter()
+            .take(MAX_ROWS)
+            .take_while(|entry| {
+                let cost = super::wire::measure(entry).unwrap_or(usize::MAX);
+                let Some(left) = remaining.checked_sub(cost) else {
+                    return false;
+                };
+                remaining = left;
+                true
+            })
+            .count();
+        self.truncated |= keep < self.entries.len();
+        self.entries.truncate(keep);
+    }
+
     pub fn view(&self) -> view::LedgerView {
         let facts = view::LedgerFacts {
             this_mac: view::ThisMac {

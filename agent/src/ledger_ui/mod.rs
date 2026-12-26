@@ -6,10 +6,19 @@ use std::path::Path;
 mod client;
 #[cfg(target_os = "macos")]
 mod inspect;
+#[cfg(target_os = "macos")]
+mod mac_window;
+#[cfg(any(target_os = "macos", test))]
+mod window_host;
+#[cfg(target_os = "macos")]
+pub use mac_window::{WindowTask, start as start_window};
+
 #[cfg(any(target_os = "macos", test))]
 mod policy;
 #[cfg(any(target_os = "macos", test))]
 mod server;
+#[cfg(any(target_os = "macos", test))]
+mod session;
 #[cfg(any(target_os = "macos", test))]
 mod snapshot;
 #[cfg(any(target_os = "macos", test))]
@@ -17,6 +26,8 @@ mod wire;
 
 #[cfg(target_os = "macos")]
 pub use server::serve;
+#[cfg(target_os = "macos")]
+pub use session::Agent;
 
 #[cfg(any(target_os = "macos", test))]
 fn unix_now() -> i64 {

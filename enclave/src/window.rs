@@ -187,6 +187,7 @@ pub(crate) fn show_review(
             attempt_state,
             (&raw const attempt).cast(),
             visibility_action,
+            crate::ledger::before_review,
         )
     };
     match reply.result {
@@ -329,6 +330,7 @@ unsafe extern "C" {
         attempt_state: extern "C" fn(*const c_void) -> i32,
         attempt: *const c_void,
         visibility_action: extern "C" fn(bool, bool, bool, bool) -> VisibilityAction,
+        before_review: extern "C" fn(),
     ) -> Reply;
     fn oshioki_render_review(
         fields: *const *const c_char,

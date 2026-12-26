@@ -31,7 +31,7 @@ pub struct Peer {
     sleep: u64,
 }
 
-use super::server::{PeerChecks, Terminal};
+use super::{server::PeerChecks, session::Terminal};
 
 impl Peer {
     pub fn read(socket: &UnixStream) -> Check<Self> {

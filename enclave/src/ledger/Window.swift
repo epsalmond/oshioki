@@ -15,6 +15,7 @@ final class LedgerWindow: NSWindow {
     override var undoManager: UndoManager? { nil }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown { controller?.recordMouseDown(event.timestamp) }
         switch event.type {
         case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: controller?.userIsActive()
         default: break
@@ -126,6 +127,12 @@ final class RootView: FlippedView {
     /// the keyboard.
     var needsKeyboard = false
     private var lastActive: TimeInterval = 0
+    private var handoff: UInt64?
+    private var handoffSince: TimeInterval = 0
+    private var mouseDown: TimeInterval = 0
+    private var isOpen = false
+    private var openingPending = false
+    private var deferredOpenActivation = false
     /// Set only by the offscreen renderer; otherwise the system decides.
     var forcesReducedMotion = false
 
@@ -179,18 +186,118 @@ final class RootView: FlippedView {
         window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
     }
 
-    func addMenuBarItem() {
+    func addMenuBarItem() -> Bool {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = menuBarImage()
-        item.button?.toolTip = window.title
-        item.button?.setAccessibilityLabel(window.title)
-        item.button?.target = self
-        item.button?.action = #selector(open)
+        guard let button = item.button else {
+            NSStatusBar.system.removeStatusItem(item)
+            return false
+        }
+        button.image = menuBarImage()
+        button.toolTip = window.title
+        button.setAccessibilityLabel(window.title)
+        button.target = self
+        button.action = #selector(open)
         statusItem = item
         needsKeyboard = true
+        observeSession()
+        return true
+    }
+
+    private func observeSession() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(otherAppActivated(_:)),
+                              name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(sleep(_:)),
+                              name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(displaySleep(_:)),
+                              name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(userSwitch(_:)),
+                              name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(didBecomeActive(_:)),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didBecomeActive(_:)),
+                              name: NSWorkspace.screensDidWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didBecomeActive(_:)),
+                              name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(shutdown(_:)),
+                                               name: NSApplication.willTerminateNotification, object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLocked(_:)),
+            name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(didBecomeActive(_:)),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+    }
+
+    @objc func didBecomeActive(_ notice: Notification) {
+        refreshFocus()
+        consumeOpening()
+    }
+
+    private func refreshFocus() {
+        ask(OSHIOKI_LEDGER_FOCUS, NSApp.isActive && window.isKeyWindow && window.isVisible ? 1 : 0)
+    }
+
+    func readyAfterOpening() {
+        openingPending = isOpen && (phase == .locked || phase == .refused) && mayTakeKeyboard
+        let activate = deferredOpenActivation && openingPending
+        deferredOpenActivation = false
+        if activate {
+            // A closed window may still have the old approval cover. Only
+            // retry activation for the original menu click, after its owner
+            // has supplied the current screen.
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            refreshFocus()
+        }
+        consumeOpening()
+    }
+
+    private func consumeOpening() {
+        guard openingPending, NSApp.isActive, window.isKeyWindow else { return }
+        openingPending = false
+        askAfterOpening()
+    }
+
+    @objc func otherAppActivated(_ notice: Notification) {
+        guard let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        openingPending = false
+        deferredOpenActivation = false
+        if phase == .unlocked || phase == .handoff { lockNow(OSHIOKI_LEDGER_LOCK_FOCUS) }
+    }
+
+    @objc func sleep(_ notice: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_SLEEP) }
+    @objc func displaySleep(_ notice: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_DISPLAY_SLEEP) }
+    @objc func userSwitch(_ notice: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_USER_SWITCH) }
+    @objc func screenLocked(_ notice: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_SCREEN) }
+    @objc func shutdown(_ notice: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_SHUTDOWN) }
+
+    func recordMouseDown(_ timestamp: TimeInterval) { mouseDown = timestamp }
+
+    func handoffAction(_ token: UInt64, skip: Bool, timestamp: TimeInterval, mouse: Bool) {
+        guard handoff == token, timestamp > handoffSince,
+              !mouse || mouseDown > handoffSince else { return }
+        let low = Int32(bitPattern: UInt32(truncatingIfNeeded: token))
+        let high = Int32(bitPattern: UInt32(truncatingIfNeeded: token >> 32))
+        callbacks.request(Int32(skip ? OSHIOKI_LEDGER_REQUEST_SKIP : OSHIOKI_LEDGER_REQUEST_REVIEW), low, high)
+    }
+
+    private func pressHandoff(_ token: UInt64, skip: Bool) {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .keyDown && event.isARepeat { return }
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp:
+            handoffAction(token, skip: skip, timestamp: event.timestamp, mouse: true)
+        case .keyDown, .keyUp:
+            handoffAction(token, skip: skip, timestamp: event.timestamp, mouse: false)
+        default: break
+        }
     }
 
     func remove() {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+        ask(OSHIOKI_LEDGER_FOCUS, 0)
         clear()
         phase = .locked
         window.delegate = nil
@@ -207,6 +314,7 @@ final class RootView: FlippedView {
     func apply(_ raw: OshiokiLedgerScreen) {
         let next = Phase(raw.state, hasContents: raw.contents != nil)
         let previous = phase
+        if needsKeyboard && approvalIsOnScreen() && next != .approval { return }
         hasAsked = false
         if next == .unlocked, let new = raw.contents {
             guard phase == .unlocked || !needsKeyboard || window.isKeyWindow else { return hold(Contents(new.pointee)) }
@@ -219,9 +327,15 @@ final class RootView: FlippedView {
             clear()
             cover = raw.message.title == nil ? copy.lockedMessage : Message(raw.message)
             action = optionalText(raw.action)
+            if next == .handoff {
+                handoff = raw.handoff
+                handoffSince = .infinity
+            }
         }
         phase = next
+        if next != .locked && next != .refused { openingPending = false }
         rebuild()
+        if next == .handoff { handoffSince = ProcessInfo.processInfo.systemUptime }
         if previous != next { announce() }
     }
 
@@ -241,6 +355,10 @@ final class RootView: FlippedView {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        if needsKeyboard {
+            refreshFocus()
+            consumeOpening()
+        }
         guard let ready = held else { return }
         held = nil
         contents = ready
@@ -252,6 +370,7 @@ final class RootView: FlippedView {
     /// Removes every receipt, search and selection from the views and from
     /// this object. It runs before any state but unlocked is shown.
     private func clear() {
+        handoff = nil
         contents = nil
         held = nil
         search = Search()
@@ -274,16 +393,40 @@ final class RootView: FlippedView {
     /// Locks what is on screen first, then says so. The owner decides what
     /// comes next.
     func lockNow(_ reason: Int) {
-        // An unlock may be on its way before the owner has said so.
-        guard phase == .unlocked || phase == .unlocking || hasAsked || held != nil else { return }
+        openingPending = false
+        deferredOpenActivation = false
+        if needsKeyboard && reason != OSHIOKI_LEDGER_LOCK_BUTTON {
+            ask(OSHIOKI_LEDGER_FOCUS, 0)
+        }
+        let sensitive = phase == .unlocked || phase == .unlocking || hasAsked || held != nil
+        if sensitive {
+            clear()
+            phase = .locked
+            hasAsked = false
+            cover = copy.lockedMessage
+            action = copy.unlock
+            rebuild()
+            announce()
+        }
+        if sensitive || (isOpen && reason != OSHIOKI_LEDGER_LOCK_BUTTON) {
+            ask(OSHIOKI_LEDGER_REQUEST_LOCK, reason)
+        }
+        if reason == OSHIOKI_LEDGER_LOCK_CLOSED || reason == OSHIOKI_LEDGER_LOCK_SHUTDOWN {
+            isOpen = false
+        }
+    }
+
+    /// The Seal panel calls this before taking focus, including when the
+    /// agent's asynchronous cover has not reached the window yet.
+    func approvalWillShow() {
         clear()
-        phase = .locked
+        phase = .approval
+        openingPending = false
+        deferredOpenActivation = false
         hasAsked = false
-        cover = copy.lockedMessage
-        action = copy.unlock
+        cover = copy.approvalWaiting
+        action = nil
         rebuild()
-        announce()
-        callbacks.request(Int32(OSHIOKI_LEDGER_REQUEST_LOCK), Int32(reason), 0)
     }
 
     private func ask(_ kind: Int, _ a: Int = 0, _ b: Int = 0) {
@@ -293,6 +436,7 @@ final class RootView: FlippedView {
     private func askToUnlock() {
         guard !hasAsked, held == nil, phase == .locked || phase == .refused || phase == .unreadable else { return }
         hasAsked = true
+        if needsKeyboard { refreshFocus() }
         ask(OSHIOKI_LEDGER_REQUEST_UNLOCK)
     }
 
@@ -309,15 +453,20 @@ final class RootView: FlippedView {
     /// approval. Opening a locked Ledger goes straight to the unlock.
     @objc func open() {
         guard statusItem != nil else { return }
+        isOpen = true
+        deferredOpenActivation = false
         if !window.isVisible { window.center() }
         guard mayTakeKeyboard else {
-            // Say why without activating the app or moving the keyboard.
+            // Say why without taking the keyboard from a live approval.
+            deferredOpenActivation = !approvalIsOnScreen()
             window.orderFront(nil)
+            ask(OSHIOKI_LEDGER_REQUEST_OPEN)
             return
         }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        askAfterOpening()
+        refreshFocus()
+        ask(OSHIOKI_LEDGER_REQUEST_OPEN)
     }
 
     func askAfterOpening() {
@@ -326,7 +475,16 @@ final class RootView: FlippedView {
 
     func windowWillClose(_ notification: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_CLOSED) }
 
+    func windowDidMiniaturize(_ notification: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_CLOSED) }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if isOpen && !window.occlusionState.contains(.visible) && (phase == .unlocked || phase == .handoff) {
+            lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
+        }
+    }
+
     func windowDidResignKey(_ notification: Notification) {
+        if needsKeyboard { ask(OSHIOKI_LEDGER_FOCUS, 0) }
         // The system's own unlock sheet takes the keyboard too, so losing it
         // counts only once unlocked.
         if phase == .unlocked { lockNow(OSHIOKI_LEDGER_LOCK_FOCUS) }
@@ -447,6 +605,11 @@ final class RootView: FlippedView {
         var buttons: [Button] = []
         if phase == .unlocking {
             buttons.append(Button(copy.cancel) { [weak self] in self?.lockNow(OSHIOKI_LEDGER_LOCK_BUTTON) })
+        } else if let handoff = handoff, phase == .handoff {
+            buttons.append(Button("Review request", kind: .primary) { [weak self] in
+                self?.pressHandoff(handoff, skip: false)
+            })
+            buttons.append(Button("Skip on this Mac") { [weak self] in self?.pressHandoff(handoff, skip: true) })
         } else if let action = action, phase != .approval {
             let button = Button(action, kind: .primary) { [weak self] in
                 guard let self = self else { return }
@@ -458,7 +621,7 @@ final class RootView: FlippedView {
             }
             buttons.append(button)
         }
-        let symbols: [Phase: String] = [.approval: "hand.raised", .unreadable: "exclamationmark.triangle"]
+        let symbols: [Phase: String] = [.approval: "hand.raised", .handoff: "hand.raised", .unreadable: "exclamationmark.triangle"]
         let still = forcesReducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         return MessageView(cover, symbol: symbols[phase] ?? "lock", busy: phase == .unlocking && !still, buttons: buttons)
     }

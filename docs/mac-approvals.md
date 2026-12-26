@@ -88,6 +88,17 @@ that graphical session. Run setup in a Terminal window on the Mac.
 
 For bundle signing and release checks, see [contributing](../CONTRIBUTING.md).
 
+## Ledger
+
+Select **Oshioki Ledger** in the menu bar to unlock this Mac’s recorded
+history. While an approval is showing, Ledger covers that history and gives
+the approval window the keyboard. If the request arrived during a Ledger
+unlock, **Review request** opens the regular approval window after the
+unlock ends. The approval also opens on its own after a short wait. Use
+the approval window to review and sign the request.
+
+[Open Ledger and manage recording](native-agent.md#open-ledger).
+
 ## Manual demo
 
 Run this on a Mac with Touch ID from the source checkout. The demo uses a

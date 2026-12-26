@@ -1067,7 +1067,7 @@ void oshioki_close_review(uint64_t session) {
 ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, size_t fieldCount,
                                const uint8_t *logo, size_t logoSize, void *contextPointer, SecKeyRef key, int64_t expiresAt,
                                AttemptState attemptState, const void *attempt,
-                               VisibilityDecision visibilityDecision) {
+                               VisibilityDecision visibilityDecision, void (*beforeReview)(void)) {
     @autoreleasepool {
         if ([NSThread isMainThread]) return (ReviewReply){ReviewUnavailable, 1};
         NSArray<NSString *> *copy;
@@ -1208,6 +1208,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                     [review finish:state == 2 ? ReviewLocked : ReviewExpired code:0];
                     return;
                 }
+                beforeReview();
                 [review.window makeKeyAndOrderFront:nil];
                 [review.window recalculateKeyViewLoop];
                 [review tick:nil];

@@ -8,6 +8,17 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UnlockAttempt(u64);
 
+#[cfg(target_os = "macos")]
+impl UnlockAttempt {
+    pub fn number(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_number(number: u64) -> Self {
+        Self(number)
+    }
+}
+
 /// One screen waiting to be shown.
 pub enum Pending<T, U> {
     /// Nothing private.
@@ -72,6 +83,12 @@ impl<T, U> Session<T, U> {
             self.pending = None;
         }
         std::mem::take(&mut self.live)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn discard(&mut self) {
+        self.live = false;
+        self.pending = None;
     }
 
     /// Always shown, and ends whatever attempt there is.

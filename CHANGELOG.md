@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sudo session authentication. The system sheet remains available on older
   Macs and through `OSHIOKI_APPROVAL_UI=sheet`.
 
+- Open Ledger from the Oshioki menu bar or with `oshioki-agent ui`. Use Touch
+  ID to view this Mac’s encrypted approval history, see devices reported by
+  requesting hosts, and manage recording and retention.
+
 ## [0.5.2] - 2026-12-21
 
 ### Debian and Ubuntu sudo activation

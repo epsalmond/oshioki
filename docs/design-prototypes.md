@@ -15,12 +15,12 @@ scripts/prototype ledger-terminal
 
 | Name | Shows | Runs on |
 | --- | --- | --- |
-| `ledger-terminal` | The proposed Ledger, in a terminal | macOS and Linux |
-| `ledger-mac` | The proposed Ledger, as a Mac window | macOS |
+| `ledger-terminal` | Ledger with sample history in a terminal | macOS and Linux |
+| `ledger-mac` | Ledger with sample history in a Mac window | macOS |
 | `approval-window` | The [Touch ID approval window](mac-approvals.md) | macOS with Touch ID |
 
-The live terminal Ledger opens with `oshioki-agent ui`. The Mac Ledger window
-is available as a prototype while its agent integration is in progress.
+Open live Ledger from the Oshioki menu bar item or with `oshioki-agent ui`.
+The prototypes below run the same interfaces with sample history.
 
 The two Ledger prototypes simulate every unlock and request. They use no Touch
 ID, keys, agent, socket, network or saved history, and forget every change on
@@ -36,8 +36,8 @@ other data, for example `scripts/prototype ledger-terminal difficult`:
 
 ### Mac Ledger
 
-The Ledger window and its menu bar item are the design. The separate panel
-marked as a prototype is not: its buttons end the simulated Touch ID prompt,
+The window and menu bar use the shipping interface. The separate prototype
+controls end the simulated Touch ID prompt,
 make a request arrive, lock the screen, or switch scenario.
 
 ### Terminal Ledger

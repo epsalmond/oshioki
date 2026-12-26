@@ -206,6 +206,7 @@ mod interactive {
         // The unlock being answered, and the last one, for the late touch.
         let mut attempt: Option<UnlockAttempt> = None;
         let mut last = None;
+        let mut revision = 0u64;
         let (text, enabled) = status(&prototype, false, false);
         panel.update(text, enabled);
         println!("Showing sample data. Close the controls or press Command-Q to quit.");
@@ -226,6 +227,22 @@ mod interactive {
             };
             if let Some(input) = input {
                 match input {
+                    Input::Window(Request::Opened) => {
+                        window.ready_to_unlock();
+                        continue;
+                    }
+                    Input::Window(Request::InstallFailed) => {
+                        anyhow::bail!("Ledger window unavailable")
+                    }
+                    Input::Window(Request::Handoff { token, skip }) => {
+                        if token == revision && prototype.review_is_waiting() {
+                            prototype.event(if skip {
+                                Event::SkipRequest
+                            } else {
+                                Event::ReviewRequest
+                            });
+                        }
+                    }
                     Input::Window(Request::Active) => continue,
                     Input::Window(Request::Unlock(new)) => {
                         attempt = Some(new);
@@ -259,7 +276,12 @@ mod interactive {
             }
             // After a lock in the window this names the ended attempt, so it
             // cannot cancel an unlock the user has asked for since.
-            if !window.show(prototype.view(), attempt) {
+            revision = revision.wrapping_add(1);
+            let shown = match prototype.view() {
+                LedgerView::Handoff(count) => window.show_handoff(count, revision),
+                view => window.show(view, attempt),
+            };
+            if !shown {
                 // The user has already left that unlock.
                 prototype.lock();
             }

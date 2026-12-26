@@ -161,13 +161,14 @@ struct Contents {
 }
 
 enum Phase: Equatable {
-    case locked, unlocking, approval, refused, unreadable, unlocked
+    case locked, unlocking, approval, refused, unreadable, unlocked, handoff
 
     /// An unknown state shows nothing private.
     init(_ raw: Int32, hasContents: Bool) {
         switch raw {
         case Int32(OSHIOKI_LEDGER_UNLOCKING): self = .unlocking
         case Int32(OSHIOKI_LEDGER_APPROVAL): self = .approval
+        case Int32(OSHIOKI_LEDGER_HANDOFF): self = .handoff
         case Int32(OSHIOKI_LEDGER_REFUSED): self = .refused
         case Int32(OSHIOKI_LEDGER_UNREADABLE): self = .unreadable
         case Int32(OSHIOKI_LEDGER_UNLOCKED) where hasContents: self = .unlocked
@@ -188,6 +189,7 @@ struct Copy {
     let services: [String]
     let noMatches: Message
     let lockedMessage: Message
+    let approvalWaiting: Message
     let unlock: String
     let deleteLabel: String
     let deleteHelp: String
@@ -206,6 +208,7 @@ struct Copy {
         services = texts(raw.services, raw.service_count)
         noMatches = Message(raw.no_matches)
         lockedMessage = Message(raw.locked_message)
+        approvalWaiting = Message(raw.approval_waiting)
         unlock = text(raw.unlock)
         deleteLabel = text(raw.delete_label)
         deleteHelp = text(raw.delete_help)

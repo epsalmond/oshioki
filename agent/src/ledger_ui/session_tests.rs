@@ -4,10 +4,19 @@ use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
 use zeroize::Zeroizing;
 
-use super::*;
+use super::{
+    super::{
+        session::cancel_with,
+        window_host::{self, Input, Window, install_if_eligible},
+    },
+    *,
+};
+use crate::ledger::{Fault, Ledger, UnlockCanceller, UnlockError};
 use crate::ledger::{HistoryKeyBackend, ProtectedSecret};
 use crate::ledger_gate::ApprovalReady;
-use crate::ledger_terminal::LockReason;
+use crate::ledger_terminal::{Attempt, LockReason, Request};
+use std::path::PathBuf;
+use tokio::{task::JoinHandle, time::Instant};
 
 const LOCAL: u8 = 0;
 const TMUX: u8 = 1;
@@ -97,6 +106,19 @@ impl HistoryKeyBackend for Controls {
     }
 }
 
+static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn session_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ledger-view-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
 struct Fixture {
     controls: Arc<Controls>,
     gate: Arc<Gate>,
@@ -119,24 +141,16 @@ impl Fixture {
     async fn start(server: UnixStream, socket: UnixStream, fingerprint: String) -> Self {
         // Each fixture is a separate agent. Keep them from competing for
         // the same process-wide worker slots as libtest runs in parallel.
-        static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+
         let isolated = SESSION.lock().await;
-        let path = std::env::temp_dir().join(format!(
-            "ledger-view-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir(&path).unwrap();
+        let path = session_dir();
         let gate = Arc::new(Gate::default());
         let controls = Arc::new(Controls::default());
         let ledger = Ledger::start_with_backend(&path, controls.clone()).unwrap();
         let task = tokio::spawn(run_session(
             server,
-            gate.clone(),
+            Agent::new(gate.clone(), path.join("agent.json"), fingerprint),
             ledger,
-            (path.join("agent.json"), fingerprint),
-            Arc::new(PromptReservation::default()),
             controls.clone(),
             controls.clone(),
         ));
@@ -503,11 +517,8 @@ async fn a_software_agent_refuses_before_terminal_inspection() {
     let gate = Arc::new(Gate::default());
     connect(
         server,
-        gate.clone(),
+        Agent::new(gate.clone(), PathBuf::new(), String::new()),
         None,
-        PathBuf::new(),
-        String::new(),
-        Arc::new(PromptReservation::default()),
     )
     .await
     .unwrap();
@@ -520,4 +531,334 @@ async fn a_software_agent_refuses_before_terminal_inspection() {
         Screen::Refused(Refusal::TouchIdUnavailable, None)
     ));
     assert!(gate.connect().is_some());
+}
+
+struct ScriptWindow {
+    screens: mpsc::UnboundedSender<Screen>,
+    events: mpsc::UnboundedSender<Input>,
+    controls: Arc<Controls>,
+    next: AtomicU64,
+    can_open: AtomicBool,
+    wanted: AtomicU64,
+}
+
+impl Window for ScriptWindow {
+    fn focused(&self) -> bool {
+        self.controls.terminal.load(Ordering::SeqCst) != UNFOCUSED
+    }
+    fn awake(&self) -> bool {
+        self.controls.terminal.load(Ordering::SeqCst) != SLEEPING
+    }
+    fn record_wake(&self) {}
+    fn available(&self) -> bool {
+        self.controls.terminal.load(Ordering::SeqCst) != SCREEN_LOCKED
+    }
+
+    fn opened(&self) {
+        if self.can_open.load(Ordering::SeqCst) {
+            let number = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+            self.wanted.store(number, Ordering::SeqCst);
+            self.events
+                .send(Input::Request(Command::Request(Request::Unlock(Attempt(
+                    number,
+                )))))
+                .unwrap();
+        }
+    }
+
+    fn show(&self, screen: Screen) -> bool {
+        match &screen {
+            Screen::Unlocking(number) | Screen::Unlocked(number, _)
+                if self.wanted.load(Ordering::SeqCst) != *number =>
+            {
+                return false;
+            }
+            Screen::Waiting | Screen::Handoff(..) | Screen::Locked => {
+                self.wanted.store(0, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        self.can_open
+            .store(matches!(screen, Screen::Locked), Ordering::SeqCst);
+        self.screens.send(screen).is_ok()
+    }
+}
+
+struct WindowFixture {
+    agent: Agent,
+    ledger: Ledger,
+    controls: Arc<Controls>,
+    window: Arc<ScriptWindow>,
+    output: mpsc::UnboundedReceiver<Screen>,
+    host: JoinHandle<()>,
+    _isolated: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl WindowFixture {
+    async fn new() -> Self {
+        let isolated = SESSION.lock().await;
+        let path = session_dir();
+        let controls = Arc::new(Controls::default());
+        let ledger = Ledger::start_with_backend(&path, controls.clone()).unwrap();
+        let agent = Agent::new(
+            Arc::new(Gate::default()),
+            path.join("agent.json"),
+            "test".into(),
+        );
+        let (screens, output) = mpsc::unbounded_channel();
+        let (events, input) = mpsc::unbounded_channel();
+        let window = Arc::new(ScriptWindow {
+            screens,
+            events,
+            controls: controls.clone(),
+            next: AtomicU64::new(0),
+            wanted: AtomicU64::new(0),
+            can_open: AtomicBool::new(false),
+        });
+        let host = tokio::spawn(window_host::run(
+            window.clone(),
+            agent.clone(),
+            ledger.clone(),
+            controls.clone(),
+            input,
+        ));
+        Self {
+            agent,
+            ledger,
+            controls,
+            window,
+            output,
+            host,
+            _isolated: isolated,
+        }
+    }
+
+    fn input(&self, input: Input) {
+        self.window.events.send(input).unwrap();
+    }
+
+    async fn screen(&mut self) -> Screen {
+        soon(self.output.recv()).await.unwrap()
+    }
+
+    async fn open(&mut self) {
+        self.input(Input::Open);
+        assert!(matches!(self.screen().await, Screen::Locked));
+        assert!(matches!(self.screen().await, Screen::Unlocking(1)));
+    }
+
+    async fn terminal(&self) -> (UnixStream, JoinHandle<io::Result<()>>) {
+        let (server, mut socket) = UnixStream::pair().unwrap();
+        let worker = tokio::spawn(run_session(
+            server,
+            self.agent.clone(),
+            self.ledger.clone(),
+            self.controls.clone(),
+            self.controls.clone(),
+        ));
+        let Screen::Challenge(nonce) = read_screen(&mut socket).await else {
+            panic!("missing terminal challenge")
+        };
+        socket
+            .write_all(&wire::encode(&Command::Answer(nonce), wire::COMMAND_LIMIT).unwrap())
+            .await
+            .unwrap();
+        (socket, worker)
+    }
+}
+
+async fn read_screen(socket: &mut UnixStream) -> Screen {
+    let size = soon(socket.read_u32()).await.unwrap() as usize;
+    let mut body = vec![0; size];
+    soon(socket.read_exact(&mut body)).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+impl Drop for WindowFixture {
+    fn drop(&mut self) {
+        self.controls.stalled.store(false, Ordering::SeqCst);
+        let _ = self.window.events.send(Input::Shutdown);
+    }
+}
+
+#[tokio::test]
+async fn window_opens_once_and_does_not_reopen_after_relock() {
+    let mut f = WindowFixture::new().await;
+    f.open().await;
+    assert!(matches!(f.screen().await, Screen::Unlocked(1, _)));
+    f.input(Input::Request(Command::Request(Request::Lock(
+        LockReason::Key,
+    ))));
+    assert!(matches!(f.screen().await, Screen::Locked));
+    assert_eq!(f.window.next.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn window_relocks_for_notifications_idle_polling_and_recording_off() {
+    for scenario in 0..8 {
+        let mut f = WindowFixture::new().await;
+        f.open().await;
+        assert!(matches!(f.screen().await, Screen::Unlocked(1, _)));
+        match scenario {
+            0 => f.input(Input::Request(Command::Request(Request::Lock(
+                LockReason::FocusLost,
+            )))),
+            1 => f.input(Input::Request(Command::Request(Request::Lock(
+                LockReason::Suspended,
+            )))),
+            2 => f.controls.offset.store(61, Ordering::SeqCst),
+            3 => f.controls.terminal.store(SCREEN_LOCKED, Ordering::SeqCst),
+            4 => f.controls.terminal.store(SLEEPING, Ordering::SeqCst),
+            5 => f.controls.terminal.store(UNFOCUSED, Ordering::SeqCst),
+            6 => f.input(Input::Request(Command::Request(Request::Change(
+                crate::ledger_view::Change::Recording(false),
+            )))),
+            _ => f.input(Input::Shutdown),
+        }
+        assert!(matches!(f.screen().await, Screen::Locked));
+    }
+}
+
+#[tokio::test]
+async fn approval_first_and_unlock_first_use_the_window_handoff_without_draining_views() {
+    let mut f = WindowFixture::new().await;
+    let pending = f.agent.gate.register();
+    f.input(Input::Open);
+    assert!(matches!(f.screen().await, Screen::Waiting));
+    assert_eq!(f.controls.calls.load(Ordering::SeqCst), 0);
+    drop(pending);
+    assert!(matches!(f.screen().await, Screen::Locked));
+    f.input(Input::Close);
+    f.controls.stalled.store(true, Ordering::SeqCst);
+    f.open().await;
+    soon(f.controls.key_entered.notified()).await;
+    let pending = f.agent.gate.register();
+    f.input(Input::Request(Command::HandoffAction {
+        token: 0,
+        skip: true,
+    }));
+    // No one reads the Handoff cover. The request can still be released by
+    // the gate when the user goes away.
+    soon(f.controls.key_cancelled.notified()).await;
+    assert!(!pending.skipped());
+    f.input(Input::Request(Command::Request(Request::Lock(
+        LockReason::FocusLost,
+    ))));
+    assert_eq!(
+        soon(pending.ready(super::super::unix_now() + 60)).await,
+        ApprovalReady::Prompt
+    );
+}
+
+#[tokio::test]
+async fn window_handoff_review_and_skip_reach_the_same_gate_as_terminal_actions() {
+    for (skip, expected) in [
+        (false, ApprovalReady::Prompt),
+        (true, ApprovalReady::Unreviewed),
+    ] {
+        let mut f = WindowFixture::new().await;
+        f.controls.stalled.store(true, Ordering::SeqCst);
+        f.open().await;
+        soon(f.controls.key_entered.notified()).await;
+        let pending = f.agent.gate.register();
+        let Screen::Handoff(token, 1) = f.screen().await else {
+            panic!("missing handoff cover")
+        };
+        soon(f.controls.key_cancelled.notified()).await;
+        f.input(Input::Request(Command::HandoffAction { token, skip }));
+        assert_eq!(
+            soon(pending.ready(super::super::unix_now() + 60)).await,
+            expected
+        );
+        assert!(matches!(f.screen().await, Screen::Waiting));
+    }
+}
+
+#[tokio::test]
+async fn an_unread_window_does_not_delay_an_ordinary_approval() {
+    let mut f = WindowFixture::new().await;
+    f.open().await;
+    assert!(matches!(f.screen().await, Screen::Unlocked(1, _)));
+    f.agent.gate.age_touch_for_test();
+    let pending = f.agent.gate.register();
+    // Leave the approval cover unread, and require readiness well below
+    // the cancellation and review limits.
+    let ready = tokio::time::timeout(
+        Duration::from_millis(200),
+        pending.ready(super::super::unix_now() + 60),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ready, ApprovalReady::Prompt);
+}
+
+#[tokio::test]
+async fn only_one_window_or_terminal_can_connect_in_either_order() {
+    let mut f = WindowFixture::new().await;
+    f.open().await;
+    let (mut socket, _) = f.terminal().await;
+    assert!(matches!(
+        read_screen(&mut socket).await,
+        Screen::Refused(Refusal::OpenInWindow, None)
+    ));
+    drop(socket);
+    f.input(Input::Shutdown);
+    soon(&mut f.host).await.unwrap();
+    drop(f);
+
+    let mut f = WindowFixture::new().await;
+    let (mut socket, _) = f.terminal().await;
+    assert!(matches!(read_screen(&mut socket).await, Screen::Locked));
+    f.input(Input::Open);
+    assert!(matches!(
+        f.screen().await,
+        Screen::Refused(Refusal::OpenInTerminal, None)
+    ));
+    assert_eq!(f.controls.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn close_reopen_rejects_the_old_attempt() {
+    let mut f = WindowFixture::new().await;
+    f.open().await;
+    assert!(matches!(f.screen().await, Screen::Unlocked(1, _)));
+    f.window.wanted.store(0, Ordering::SeqCst);
+    f.input(Input::Close);
+    f.input(Input::Open);
+    assert!(matches!(f.screen().await, Screen::Locked));
+    assert!(matches!(f.screen().await, Screen::Unlocking(2)));
+    assert!(!f.window.show(Screen::Unlocking(1)));
+    assert!(matches!(f.screen().await, Screen::Unlocked(2, _)));
+}
+
+#[tokio::test]
+async fn install_failure_leaves_approvals_available() {
+    let mut f = WindowFixture::new().await;
+    f.input(Input::Failed);
+    soon(&mut f.host).await.unwrap();
+    let pending = f.agent.gate.register();
+    assert_eq!(
+        soon(pending.ready(super::super::unix_now() + 60)).await,
+        ApprovalReady::Prompt
+    );
+    assert!(f.agent.gate.connect().is_some());
+}
+
+#[test]
+fn software_auto_and_sheet_do_not_install_a_window() {
+    use crate::SignerKind;
+    assert_eq!(
+        install_if_eligible(SignerKind::Enclave, false, true, || 42),
+        Some(42)
+    );
+    for (signer, auto, app) in [
+        (SignerKind::Software, false, true),
+        (SignerKind::Enclave, true, true),
+        (SignerKind::Enclave, false, false),
+    ] {
+        assert_eq!(
+            install_if_eligible(signer, auto, app, || panic!("installed a window")),
+            None::<()>
+        );
+    }
 }

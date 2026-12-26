@@ -46,10 +46,19 @@ struct Touch {
     skipped: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ViewerKind {
+    #[default]
+    Terminal,
+    #[cfg(any(target_os = "macos", test))]
+    Window,
+}
+
 #[derive(Default)]
 struct State {
     next: u64,
     viewer: Option<u64>,
+    viewer_kind: ViewerKind,
     viewer_available: bool,
     running: Option<u64>,
     abandon_at: Option<Instant>,
@@ -235,14 +244,19 @@ impl Gate {
     }
 
     pub fn connect(self: &Arc<Self>) -> Option<Viewer> {
+        self.connect_viewer(ViewerKind::Terminal).ok()
+    }
+
+    pub(crate) fn connect_viewer(self: &Arc<Self>, kind: ViewerKind) -> Result<Viewer, ViewerKind> {
         let mut state = self.state();
         if state.viewer.is_some() {
-            return None;
+            return Err(state.viewer_kind);
         }
         let id = state.number();
         state.viewer = Some(id);
+        state.viewer_kind = kind;
         state.viewer_available = true;
-        Some(Viewer {
+        Ok(Viewer {
             gate: Arc::clone(self),
             id,
         })
@@ -337,6 +351,7 @@ impl Viewer {
         let mut state = self.gate.state();
         if state.viewer == Some(self.id) {
             state.phase = None;
+            state.approval_epoch += 1;
         }
         drop(state);
         self.gate.changed.notify_waiters();

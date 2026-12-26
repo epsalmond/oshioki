@@ -260,6 +260,9 @@ pub enum Refusal {
     TouchIdUnavailable,
     NoAppLoop,
     OtherViewer,
+    OpenInTerminal,
+    OpenInWindow,
+    WindowUnavailable,
     OtherPrompt,
     Unavailable,
     /// Terminal only: remote, shared, redirected or unverifiable.
@@ -271,13 +274,16 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::Cancelled,
         Self::Failed,
         Self::TimedOut,
         Self::TouchIdUnavailable,
         Self::NoAppLoop,
         Self::OtherViewer,
+        Self::OpenInTerminal,
+        Self::OpenInWindow,
+        Self::WindowUnavailable,
         Self::OtherPrompt,
         Self::Unavailable,
         Self::NotLocalTerminal,
@@ -391,8 +397,23 @@ impl Refusal {
                 true,
             ),
             Self::OtherViewer => (
-                "Ledger is open somewhere else",
-                "Lock the other window or terminal first. Only one can be open at a time.",
+                "Ledger is already open",
+                "Close the other Ledger viewer to continue.",
+                true,
+            ),
+            Self::OpenInWindow => (
+                "Ledger is open in the Mac window",
+                "Close the Ledger window to open it in this terminal.",
+                true,
+            ),
+            Self::OpenInTerminal => (
+                "Ledger is open in a terminal",
+                "Quit Ledger in the terminal to open it here.",
+                true,
+            ),
+            Self::WindowUnavailable => (
+                "Ledger is locked",
+                "Bring this window to the front on the active Mac to unlock.",
                 true,
             ),
             Self::OtherPrompt => (

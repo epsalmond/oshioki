@@ -19,6 +19,7 @@ enum {
     OSHIOKI_LEDGER_REFUSED,
     OSHIOKI_LEDGER_UNREADABLE,
     OSHIOKI_LEDGER_UNLOCKED,
+    OSHIOKI_LEDGER_HANDOFF,
 };
 
 // Requests to the owner of the state. None of them changes what is shown,
@@ -30,12 +31,22 @@ enum {
     OSHIOKI_LEDGER_REQUEST_DELETE,  // already confirmed
     OSHIOKI_LEDGER_REQUEST_RESET,   // already confirmed
     OSHIOKI_LEDGER_REQUEST_ACTIVE,  // the user is still reading
+    OSHIOKI_LEDGER_REQUEST_OPEN,
+    OSHIOKI_LEDGER_REQUEST_REVIEW,  // a and b: low and high token bits
+    OSHIOKI_LEDGER_REQUEST_SKIP,
+    OSHIOKI_LEDGER_INSTALL_FAILED,
+    OSHIOKI_LEDGER_FOCUS,
 };
 
 enum {
     OSHIOKI_LEDGER_LOCK_BUTTON,
     OSHIOKI_LEDGER_LOCK_CLOSED,
     OSHIOKI_LEDGER_LOCK_FOCUS,
+    OSHIOKI_LEDGER_LOCK_SCREEN,
+    OSHIOKI_LEDGER_LOCK_SLEEP,
+    OSHIOKI_LEDGER_LOCK_DISPLAY_SLEEP,
+    OSHIOKI_LEDGER_LOCK_USER_SWITCH,
+    OSHIOKI_LEDGER_LOCK_SHUTDOWN,
 };
 
 enum {
@@ -131,6 +142,7 @@ typedef struct {
     const char *action;
     // Present only when unlocked.
     const OshiokiLedgerContents *contents;
+    uint64_t handoff;
 } OshiokiLedgerScreen;
 
 // Copy that never changes and is never private.
@@ -149,6 +161,7 @@ typedef struct {
     OshiokiLedgerMessage no_matches;
     // What the window shows once it has locked itself.
     OshiokiLedgerMessage locked_message;
+    OshiokiLedgerMessage approval_waiting;
     const char *unlock;
     const char *delete_label;
     const char *delete_help;
@@ -189,16 +202,18 @@ _Static_assert(sizeof(OshiokiLedgerReceipt) == 104, "receipt layout");
 _Static_assert(sizeof(OshiokiLedgerChoice) == 40, "choice layout");
 _Static_assert(sizeof(OshiokiLedgerSetting) == 40, "setting layout");
 _Static_assert(sizeof(OshiokiLedgerContents) == 104, "contents layout");
-_Static_assert(sizeof(OshiokiLedgerScreen) == 40, "screen layout");
-_Static_assert(sizeof(OshiokiLedgerCopy) == 216, "copy layout");
+_Static_assert(sizeof(OshiokiLedgerScreen) == 48, "screen layout");
+_Static_assert(sizeof(OshiokiLedgerCopy) == 232, "copy layout");
 _Static_assert(sizeof(OshiokiLedgerRender) == 48, "render layout");
 
 // Without `on_screen` there is no menu bar item and the window stays hidden,
 // for tests.
-void oshioki_ledger_install(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks, bool on_screen);
+bool oshioki_ledger_install(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks, bool on_screen);
 void oshioki_ledger_remove(void);
 void oshioki_ledger_apply(const OshiokiLedgerScreen *screen);
 void oshioki_ledger_open(void);
+void oshioki_ledger_open_ready(void);
+void oshioki_ledger_approval_waiting(void);
 bool oshioki_ledger_render(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks,
                            const OshiokiLedgerScreen *screen, OshiokiLedgerRender options, const char *path);
 bool oshioki_ledger_render_menu_bar(const char *path, bool dark);

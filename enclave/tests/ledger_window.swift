@@ -52,6 +52,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
             raw.service_count = serviceCount
             raw.no_matches = OshiokiLedgerMessage(title: s("No matches"), message: s("Try again"))
             raw.locked_message = OshiokiLedgerMessage(title: s("Ledger is locked"), message: s("Unlock"))
+            raw.approval_waiting = OshiokiLedgerMessage(title: s("Approval waiting"), message: s("Answer first"))
             raw.unlock = s("Unlock with Touch ID")
             raw.delete_label = s("Delete history…")
             raw.delete_help = s("Deletes everything")
@@ -61,7 +62,11 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
         }
     }
     let callbacks = OshiokiLedgerCallbacks(
-        request: { kind, a, b in MainActor.assumeIsolated { requests.append([kind, a, b]) } },
+        request: { kind, a, b in
+            MainActor.assumeIsolated {
+                if kind != Int32(OSHIOKI_LEDGER_FOCUS) { requests.append([kind, a, b]) }
+            }
+        },
         matches: { index, text, outcome, _ in
             let typed = String(cString: text!)
             return (typed.isEmpty || typed == "\(index)") && outcome == 0
@@ -133,7 +138,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
 @MainActor private func cover(_ controller: LedgerController, _ state: Int, action: String? = nil) {
     let s = Strings()
     controller.apply(OshiokiLedgerScreen(state: Int32(state), message: OshiokiLedgerMessage(title: s("Cover"), message: s("Words")),
-                                         action: action.map { s($0) }, contents: nil))
+                                         action: action.map { s($0) }, contents: nil, handoff: 0))
 }
 
 @MainActor private func views(_ root: NSView?) -> [NSView] {
@@ -333,6 +338,63 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     controller.remove()
 }
 
+@MainActor private func touchSheetCanTakeFocusWithoutCancellingUnlock() {
+    let controller = makeController()
+    cover(controller, OSHIOKI_LEDGER_UNLOCKING)
+    requests = []
+    controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+    require(controller.phase == .unlocking && requests.isEmpty, "focus loss cancelled an in-flight touch")
+    controller.remove()
+}
+
+@MainActor private func handoffNeedsFreshInputAndTheCurrentToken() {
+    let controller = makeController()
+    let strings = Strings()
+    let copy = OshiokiLedgerMessage(title: strings("2 requests waiting"), message: strings("Skip ends these requests"))
+    let earlier = ProcessInfo.processInfo.systemUptime - 1
+    controller.recordMouseDown(earlier)
+    controller.apply(OshiokiLedgerScreen(state: Int32(OSHIOKI_LEDGER_HANDOFF), message: copy,
+                                         action: nil, contents: nil, handoff: 8))
+    requests = []
+    let later = ProcessInfo.processInfo.systemUptime + 1
+    controller.handoffAction(8, skip: true, timestamp: earlier, mouse: false)
+    controller.handoffAction(8, skip: true, timestamp: later, mouse: true)
+    controller.handoffAction(7, skip: true, timestamp: later, mouse: false)
+    require(requests.isEmpty, "an old key, mouse-down or handoff could skip a request")
+    require(views(controller.root.body).contains { ($0 as? NSButton)?.title == "Review request" }, "review button missing")
+    require(views(controller.root.body).contains { ($0 as? NSButton)?.title == "Skip on this Mac" }, "skip button missing")
+    controller.handoffAction(8, skip: false, timestamp: later, mouse: false)
+    controller.recordMouseDown(later)
+    controller.handoffAction(8, skip: true, timestamp: later, mouse: true)
+    require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_REVIEW), 8, 0],
+                         [Int32(OSHIOKI_LEDGER_REQUEST_SKIP), 8, 0]], "fresh actions lost their token")
+    controller.remove()
+}
+
+@MainActor private func sessionNotificationsWipeAndReportTheirReason() {
+    let controller = makeController()
+    let notice = Notification(name: Notification.Name("test"))
+    let cases: [(Int, (Notification) -> Void)] = [
+        (OSHIOKI_LEDGER_LOCK_SCREEN, controller.screenLocked),
+        (OSHIOKI_LEDGER_LOCK_SLEEP, controller.sleep),
+        (OSHIOKI_LEDGER_LOCK_DISPLAY_SLEEP, controller.displaySleep),
+        (OSHIOKI_LEDGER_LOCK_USER_SWITCH, controller.userSwitch),
+        (OSHIOKI_LEDGER_LOCK_SHUTDOWN, controller.shutdown),
+    ]
+    for (reason, send) in cases {
+        unlock(controller)
+        requests = []
+        send(notice)
+        require(controller.phase == .locked && controller.contents == nil, "a session change kept receipts")
+        require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_LOCK), Int32(reason), 0]], "wrong lock reason")
+    }
+    unlock(controller)
+    controller.approvalWillShow()
+    require(controller.phase == .approval && controller.contents == nil && !controller.window.canBecomeKey,
+            "the Seal cover did not clear receipts and give up focus")
+    controller.remove()
+}
+
 @MainActor private func approvalsKeepTheKeyboard() {
     let controller = makeController()
     unlock(controller)
@@ -498,6 +560,9 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         contentsWaitForTheKeyboard()
         theWindowOnlyAsks()
         reopeningAfterARefusalAsksOnce()
+        touchSheetCanTakeFocusWithoutCancellingUnlock()
+        handoffNeedsFreshInputAndTheCurrentToken()
+        sessionNotificationsWipeAndReportTheirReason()
         approvalsKeepTheKeyboard()
         nothingIsKept()
         theKeyboardReachesEverything()

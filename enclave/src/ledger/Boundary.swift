@@ -5,11 +5,15 @@ import AppKit
 
 @_cdecl("oshioki_ledger_install")
 @MainActor public func install(_ copy: UnsafePointer<OshiokiLedgerCopy>?, _ callbacks: OshiokiLedgerCallbacks,
-                               _ onScreen: Bool) {
-    guard Thread.isMainThread, let copy = copy, LedgerController.shared == nil else { return }
+                               _ onScreen: Bool) -> Bool {
+    guard Thread.isMainThread, let copy = copy, LedgerController.shared == nil else { return false }
     let controller = LedgerController(copy: Copy(copy.pointee), callbacks: callbacks)
-    if onScreen { controller.addMenuBarItem() }
+    if onScreen && !controller.addMenuBarItem() {
+        controller.remove()
+        return false
+    }
     LedgerController.shared = controller
+    return true
 }
 
 @_cdecl("oshioki_ledger_remove")
@@ -30,6 +34,18 @@ import AppKit
 @MainActor public func open() {
     guard Thread.isMainThread else { return }
     LedgerController.shared?.open()
+}
+
+@_cdecl("oshioki_ledger_open_ready")
+@MainActor public func openReady() {
+    guard Thread.isMainThread else { return }
+    LedgerController.shared?.readyAfterOpening()
+}
+
+@_cdecl("oshioki_ledger_approval_waiting")
+@MainActor public func approvalWaiting() {
+    guard Thread.isMainThread else { return }
+    LedgerController.shared?.approvalWillShow()
 }
 
 @_cdecl("oshioki_ledger_render")

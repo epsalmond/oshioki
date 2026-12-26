@@ -142,6 +142,7 @@ pub enum LedgerState {
     Approval,
     Refused,
     Unreadable,
+    Handoff = 6,
 }
 
 const UNLOCKED: i32 = 5;
@@ -151,6 +152,7 @@ pub struct LedgerCover {
     pub message: LedgerMessage,
     /// The label of the one button, if there is something to ask for.
     pub action: Option<LedgerText>,
+    pub handoff: Option<u64>,
 }
 
 /// Copy that is the same in every state and never private.
@@ -166,6 +168,7 @@ pub struct LedgerCopy {
     pub services: Vec<LedgerText>,
     pub no_matches: LedgerMessage,
     pub locked_message: LedgerMessage,
+    pub approval_waiting: LedgerMessage,
     pub unlock: LedgerText,
     pub delete_label: LedgerText,
     pub delete_help: LedgerText,
@@ -180,12 +183,23 @@ pub enum LedgerLock {
     Closed,
     /// The window lost the keyboard while unlocked.
     FocusLost,
+    ScreenLocked,
+    Sleep,
+    DisplaySleep,
+    UserSwitch,
+    Shutdown,
 }
 
 /// Something the user asked for. The window shows no result until it is sent
 /// one, except that it has already cleared itself when it reports a lock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LedgerRequest {
+    Opened,
+    InstallFailed,
+    Handoff {
+        token: u64,
+        skip: bool,
+    },
     Unlock(UnlockAttempt),
     Lock(LedgerLock),
     /// The setting's index and its new value.
@@ -202,8 +216,15 @@ type Handler = Arc<dyn Fn(LedgerRequest) + Send + Sync>;
 
 struct Shared {
     handler: Handler,
-    session: Session<LedgerCover, LedgerContents>,
+    session: Session<LedgerCover, GuardedContents>,
 }
+
+struct GuardedContents {
+    contents: LedgerContents,
+    valid: Box<dyn Fn() -> bool + Send>,
+}
+
+static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 /// Answers searches in the contents now on screen. Present only while
@@ -236,7 +257,9 @@ impl Ledger {
         on_main(move || {
             with_copy(&copy, |copy| {
                 // SAFETY: main thread; Swift copies everything it keeps.
-                unsafe { oshioki_ledger_install(copy, CALLBACKS, on_screen()) };
+                if !unsafe { oshioki_ledger_install_safely(copy, CALLBACKS, on_screen()) } {
+                    request(9, 0, 0);
+                }
             });
         });
         Ok(Self(()))
@@ -254,7 +277,7 @@ impl Ledger {
             match (cover.state, attempt) {
                 (LedgerState::Unlocking, None) => false,
                 (LedgerState::Unlocking, Some(attempt)) => session.unlocking(attempt, cover),
-                (LedgerState::Approval, _) | (_, None) => {
+                (LedgerState::Approval | LedgerState::Handoff, _) | (_, None) => {
                     session.cover(cover);
                     true
                 }
@@ -270,13 +293,43 @@ impl Ledger {
     /// Shows contents, or drops them and returns false when `attempt` is no
     /// longer the unlock the user is waiting for or reading under.
     pub fn unlocked(&self, attempt: UnlockAttempt, contents: LedgerContents) -> bool {
-        let accepted = lock(&SHARED)
-            .as_mut()
-            .is_some_and(|shared| shared.session.unlocked(attempt, contents));
+        self.unlocked_when(attempt, contents, || true)
+    }
+
+    /// Rechecks the owning gate when the main queue is ready to display it.
+    pub fn unlocked_when(
+        &self,
+        attempt: UnlockAttempt,
+        contents: LedgerContents,
+        valid: impl Fn() -> bool + Send + 'static,
+    ) -> bool {
+        if !valid() {
+            return false;
+        }
+        let accepted = lock(&SHARED).as_mut().is_some_and(|shared| {
+            shared.session.unlocked(
+                attempt,
+                GuardedContents {
+                    contents,
+                    valid: Box::new(valid),
+                },
+            )
+        });
         if accepted {
             on_main(show_pending);
         }
         accepted
+    }
+
+    pub fn is_focused(&self) -> bool {
+        FOCUSED.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn ready_to_unlock(&self) {
+        on_main(|| {
+            // SAFETY: called on the main thread.
+            unsafe { oshioki_ledger_open_ready() };
+        });
     }
 
     /// Does what the menu bar item does. Call it only for a user's own action,
@@ -301,6 +354,24 @@ impl Drop for Ledger {
     }
 }
 
+/// Called by the Seal panel on the main thread before it takes the keyboard.
+/// Drop pending private content and cover synchronously without waiting for the
+/// Ledger worker. If Ledger was never installed this has no work to do.
+pub(crate) extern "C" fn before_review() {
+    let installed = {
+        let mut shared = lock(&SHARED);
+        shared.as_mut().is_some_and(|shared| {
+            shared.session.discard();
+            true
+        })
+    };
+    if installed {
+        *lock(&MATCHER) = None;
+        // SAFETY: the Seal panel invokes this on the main thread.
+        unsafe { oshioki_ledger_approval_waiting() };
+    }
+}
+
 /// Only the prototype feature can hide the window, for tests.
 fn on_screen() -> bool {
     #[cfg(feature = "prototype")]
@@ -317,7 +388,6 @@ fn show_pending() {
         .as_mut()
         .and_then(|shared| shared.session.take());
     match pending {
-        None => {}
         Some(Pending::Covered(cover) | Pending::Unlocking(cover)) => {
             *lock(&MATCHER) = None;
             with_cover(&cover, |screen| {
@@ -325,10 +395,15 @@ fn show_pending() {
                 unsafe { oshioki_ledger_apply(screen) };
             });
         }
-        Some(Pending::Unlocked(contents)) => with_contents(contents, |screen| {
-            // SAFETY: as above.
-            unsafe { oshioki_ledger_apply(screen) };
+        Some(Pending::Unlocked(item)) if (item.valid)() => with_contents(item.contents, |screen| {
+            if (item.valid)() {
+                // SAFETY: as above.
+                unsafe { oshioki_ledger_apply(screen) };
+            } else {
+                *lock(&MATCHER) = None;
+            }
         }),
+        None | Some(Pending::Unlocked(_)) => {}
     }
 }
 
@@ -414,6 +489,10 @@ pub fn render_ledger_menu_bar(path: &Path, dark: bool) -> Result<()> {
 const CALLBACKS: RawCallbacks = RawCallbacks { request, matches };
 
 extern "C" fn request(kind: i32, a: i32, b: i32) {
+    if kind == 10 {
+        FOCUSED.store(a != 0, std::sync::atomic::Ordering::Release);
+        return;
+    }
     let (handler, request) = {
         let mut shared = lock(&SHARED);
         let Some(shared) = shared.as_mut() else {
@@ -427,12 +506,15 @@ extern "C" fn request(kind: i32, a: i32, b: i32) {
             },
             (1, reason) => {
                 *lock(&MATCHER) = None;
-                if !session.locked() {
-                    return;
-                }
+                session.locked();
                 LedgerRequest::Lock(match reason {
                     1 => LedgerLock::Closed,
                     2 => LedgerLock::FocusLost,
+                    3 => LedgerLock::ScreenLocked,
+                    4 => LedgerLock::Sleep,
+                    5 => LedgerLock::DisplaySleep,
+                    6 => LedgerLock::UserSwitch,
+                    7 => LedgerLock::Shutdown,
                     _ => LedgerLock::Button,
                 })
             }
@@ -446,6 +528,16 @@ extern "C" fn request(kind: i32, a: i32, b: i32) {
             (3, _) => LedgerRequest::Delete,
             (4, _) => LedgerRequest::Reset,
             (5, _) => LedgerRequest::Active,
+            (6, _) => LedgerRequest::Opened,
+            (7 | 8, _) if !session.is_covering() => {
+                let low = u32::from_ne_bytes(a.to_ne_bytes());
+                let high = u32::from_ne_bytes(b.to_ne_bytes());
+                LedgerRequest::Handoff {
+                    token: u64::from(high) << 32 | u64::from(low),
+                    skip: kind == 8,
+                }
+            }
+            (9, _) => LedgerRequest::InstallFailed,
             _ => return,
         };
         (Arc::clone(&shared.handler), request)
@@ -564,6 +656,7 @@ fn with_copy(copy: &LedgerCopy, call: impl FnOnce(&RawCopy)) {
         service_count: services.len(),
         no_matches: copy.no_matches.raw(),
         locked_message: copy.locked_message.raw(),
+        approval_waiting: copy.approval_waiting.raw(),
         unlock: copy.unlock.0.as_ptr(),
         delete_label: copy.delete_label.0.as_ptr(),
         delete_help: copy.delete_help.0.as_ptr(),
@@ -580,6 +673,7 @@ fn with_cover(cover: &LedgerCover, call: impl FnOnce(&RawScreen)) {
         message: cover.message.raw(),
         action: optional(cover.action.as_ref()),
         contents: ptr::null(),
+        handoff: cover.handoff.unwrap_or_default(),
     });
 }
 
@@ -695,6 +789,7 @@ fn with_contents(contents: LedgerContents, call: impl FnOnce(&RawScreen)) {
         message: NO_MESSAGE,
         action: ptr::null(),
         contents: &raw const raw,
+        handoff: 0,
     });
 }
 
@@ -795,6 +890,7 @@ struct RawScreen {
     message: RawMessage,
     action: *const c_char,
     contents: *const RawContents,
+    handoff: u64,
 }
 
 #[repr(C)]
@@ -811,6 +907,7 @@ struct RawCopy {
     service_count: usize,
     no_matches: RawMessage,
     locked_message: RawMessage,
+    approval_waiting: RawMessage,
     unlock: *const c_char,
     delete_label: *const c_char,
     delete_help: *const c_char,
@@ -854,8 +951,8 @@ const _: () = {
     assert!(size_of::<RawChoice>() == 40);
     assert!(size_of::<RawSetting>() == 40);
     assert!(size_of::<RawContents>() == 104);
-    assert!(size_of::<RawScreen>() == 40);
-    assert!(size_of::<RawCopy>() == 216);
+    assert!(size_of::<RawScreen>() == 48);
+    assert!(size_of::<RawCopy>() == 232);
     assert!(size_of::<RawRender>() == 48);
 };
 
@@ -866,10 +963,16 @@ unsafe extern "C" {
         context: *mut c_void,
         work: extern "C" fn(*mut c_void),
     );
-    fn oshioki_ledger_install(copy: *const RawCopy, callbacks: RawCallbacks, on_screen: bool);
+    fn oshioki_ledger_install_safely(
+        copy: *const RawCopy,
+        callbacks: RawCallbacks,
+        on_screen: bool,
+    ) -> bool;
     fn oshioki_ledger_remove();
     fn oshioki_ledger_apply(screen: *const RawScreen);
     fn oshioki_ledger_open();
+    fn oshioki_ledger_open_ready();
+    fn oshioki_ledger_approval_waiting();
     fn oshioki_ledger_render(
         copy: *const RawCopy,
         callbacks: RawCallbacks,

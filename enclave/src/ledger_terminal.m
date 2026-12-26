@@ -12,6 +12,17 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "ledger/boundary.h"
+
+bool oshioki_ledger_install_safely(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks, bool on_screen) {
+    @try {
+        return oshioki_ledger_install(copy, callbacks, on_screen);
+    } @catch (NSException *exception) {
+        (void)exception;
+        return false;
+    }
+}
+
 struct LedgerProcess {
     uint64_t started_sec;
     uint64_t started_usec;
@@ -87,6 +98,16 @@ bool oshioki_ledger_peer_version(int fd, pid_t peer, uint32_t *version) {
     return true;
 }
 
+bool oshioki_ledger_console_active(void) {
+    @autoreleasepool {
+        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        NSNumber *console = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+        NSNumber *uid = session[(__bridge NSString *)kCGSessionUserIDKey];
+        NSNumber *loggedIn = session[(__bridge NSString *)kCGSessionLoginDoneKey];
+        return console.boolValue && loggedIn.boolValue && uid && uid.unsignedIntValue == geteuid();
+    }
+}
+
 bool oshioki_ledger_console(int fd, pid_t peer) {
     audit_token_t self_token, peer_token;
     mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
@@ -103,14 +124,9 @@ bool oshioki_ledger_console(int fd, pid_t peer) {
         || self_token.val[6] != peer_token.val[6]) {
         return false;
     }
-    @autoreleasepool {
-        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-        NSNumber *console = session[(__bridge NSString *)kCGSessionOnConsoleKey];
-        NSNumber *uid = session[(__bridge NSString *)kCGSessionUserIDKey];
-        NSNumber *loggedIn = session[(__bridge NSString *)kCGSessionLoginDoneKey];
-        return console.boolValue && loggedIn.boolValue && uid && uid.unsignedIntValue == geteuid();
-    }
+    return oshioki_ledger_console_active();
 }
+
 
 pid_t oshioki_ledger_frontmost(void) {
     @autoreleasepool {

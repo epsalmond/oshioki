@@ -22,6 +22,12 @@ use crate::ledger_view::{
 /// Something the user asked for in the window.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Request {
+    Opened,
+    InstallFailed,
+    Handoff {
+        token: u64,
+        skip: bool,
+    },
     /// Every answer to this names the attempt. See [`LedgerWindow::show`].
     Unlock(UnlockAttempt),
     /// The window has cleared itself and ended the newest attempt. Cancel its
@@ -46,6 +52,9 @@ impl LedgerWindow {
     pub fn install(handler: impl Fn(Request) + Send + Sync + 'static) -> Result<Self> {
         Ledger::install(copy(), move |request| {
             handler(match request {
+                LedgerRequest::Opened => Request::Opened,
+                LedgerRequest::InstallFailed => Request::InstallFailed,
+                LedgerRequest::Handoff { token, skip } => Request::Handoff { token, skip },
                 LedgerRequest::Unlock(attempt) => Request::Unlock(attempt),
                 LedgerRequest::Lock(reason) => Request::Lock(reason),
                 LedgerRequest::Change(index, value) => {
@@ -91,6 +100,32 @@ impl LedgerWindow {
     /// already cleared the window.
     pub fn lock(&self) {
         self.show(LedgerView::Locked, None);
+    }
+
+    pub fn show_private(
+        &self,
+        view: LedgerView,
+        attempt: UnlockAttempt,
+        valid: impl Fn() -> bool + Send + 'static,
+    ) -> bool {
+        match screen(view) {
+            Ok(contents) => self.0.unlocked_when(attempt, contents, valid),
+            Err(_) => false,
+        }
+    }
+
+    pub fn show_handoff(&self, count: usize, token: u64) -> bool {
+        let mut cover = cover(&LedgerView::Handoff(count));
+        cover.handoff = Some(token);
+        self.0.cover(cover, None)
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.0.is_focused()
+    }
+
+    pub fn ready_to_unlock(&self) {
+        self.0.ready_to_unlock();
     }
 
     /// Does what the menu bar item does. Call it only for the user's own
@@ -184,6 +219,7 @@ fn copy() -> LedgerCopy {
             .collect(),
         no_matches: message(view::NO_MATCHES.title, view::NO_MATCHES.message),
         locked_message: locked.message,
+        approval_waiting: cover(&LedgerView::ApprovalWaiting).message,
         unlock: text(CoverAction::Unlock.label()),
         delete_label: text(view::DELETE_LABEL),
         delete_help: text(view::DELETE_HELP),
@@ -204,13 +240,15 @@ fn cover(view: &LedgerView) -> LedgerCover {
         // Unlocked views never get here; showing the lock is the safe answer.
         LedgerView::Locked | LedgerView::Unlocked(_) => LedgerState::Locked,
         LedgerView::Unlocking => LedgerState::Unlocking,
-        LedgerView::ApprovalWaiting | LedgerView::Handoff(_) => LedgerState::Approval,
+        LedgerView::ApprovalWaiting => LedgerState::Approval,
+        LedgerView::Handoff(_) => LedgerState::Handoff,
         LedgerView::Refused(_) => LedgerState::Refused,
         LedgerView::Unreadable => LedgerState::Unreadable,
     };
     let cover = view.cover();
     LedgerCover {
         state,
+        handoff: matches!(view, LedgerView::Handoff(_)).then_some(0),
         message: cover.as_ref().map_or_else(
             || message(view::LOCKED_LABEL, ""),
             |cover| message(&cover.title, cover.message),

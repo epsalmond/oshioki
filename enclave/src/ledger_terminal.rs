@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn oshioki_ledger_terminal(pid: i32, path: *mut std::ffi::c_char, len: usize) -> bool;
     fn oshioki_ledger_process(pid: i32, result: *mut NativeProcess) -> bool;
     fn oshioki_ledger_peer_version(fd: i32, pid: i32, version: *mut u32) -> bool;
+    fn oshioki_ledger_console_active() -> bool;
     fn oshioki_ledger_console(fd: i32, pid: i32) -> bool;
     fn oshioki_ledger_frontmost() -> i32;
     fn oshioki_ledger_sleep_ticks() -> u64;
@@ -97,6 +98,11 @@ pub fn peer_version(socket: &impl AsFd, pid: i32) -> Option<u32> {
     // SAFETY: the descriptor is borrowed and version is writable for the call.
     unsafe { oshioki_ledger_peer_version(socket.as_fd().as_raw_fd(), pid, &raw mut version) }
         .then_some(version)
+}
+
+pub fn console_active() -> bool {
+    // SAFETY: reads the console session dictionary for this process.
+    unsafe { oshioki_ledger_console_active() }
 }
 
 pub fn console_peer(socket: &impl AsFd, pid: i32) -> bool {
