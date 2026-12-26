@@ -63,23 +63,18 @@ const CHECK_RC_DENIED: i32 = 1;
 const CHECK_RC_UNAVAILABLE: i32 = 2;
 
 #[derive(Debug)]
-enum ApprovalUnavailable {
-    Host(String),
-    Unanswered(String),
-}
+struct ApprovalUnavailable(String);
 
 impl fmt::Display for ApprovalUnavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Host(detail) | Self::Unanswered(detail) => formatter.write_str(detail),
-        }
+        formatter.write_str(&self.0)
     }
 }
 
 impl StdError for ApprovalUnavailable {}
 
 fn approval_unavailable(detail: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(ApprovalUnavailable::Unanswered(detail.into()))
+    anyhow::Error::new(ApprovalUnavailable(detail.into()))
 }
 
 /// A decision that arrived and could not be authenticated for this request:
@@ -771,35 +766,30 @@ async fn cmd_check(plugin_protocol_version: Option<u8>) -> Result<()> {
     if plugin_protocol_version != Some(PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION) {
         bail!("plugin/hook protocol handshake failed");
     }
-    let values = parse_sudo_stdin().map_err(|error| host_fault("read the sudo command", &error))?;
-    let request =
-        build_request(&values).map_err(|error| host_fault("read the sudo command", &error))?;
-    let version = request.version;
-    let supports_hint = values
-        .iter()
-        .any(|(key, value)| key == "meta.execution_hint" && value == "1");
-    drop(values);
-    let result = execute_request_at(request, APPROVAL_TIMEOUT, check_config_dir(), true).await;
-    if supports_hint && needs_execution_hint(version, &result) {
-        // Only the plugin can tell whether the password prompt is still live.
-        let _ = io::stderr().write_all(&[oshioki_protocol::v1::PRIVATE_EXECUTION_HINT]);
-    }
-    result
-}
-
-fn needs_execution_hint(version: u8, result: &Result<()>) -> bool {
-    let Err(error) = result else { return false };
-    version == EXECUTION_VERSION
-        && check_error_exit_code(error) == CHECK_RC_UNAVAILABLE
-        && !matches!(
-            error.downcast_ref::<ApprovalUnavailable>(),
-            Some(ApprovalUnavailable::Host(_))
-        )
+    let request = parse_sudo_stdin()
+        .and_then(|values| build_request(&values))
+        .map_err(|error| host_fault("read the sudo command", &error))?;
+    execute_request_at(request, APPROVAL_TIMEOUT, check_config_dir(), true).await
 }
 
 async fn execute_request(request: RequestV1, timeout: Duration) -> Result<()> {
     let directory = config_dir();
     execute_request_at(request, timeout, &directory, true).await
+}
+
+fn command_announcement(request: &RequestV1, raw: &[u8]) -> String {
+    let command = escape_for_terminal(&request.command);
+    let code = request_digest(raw);
+    if let Some(context) = &request.execution
+        && request.version == EXECUTION_VERSION
+    {
+        return format!(
+            "Oshioki is trying: {command} ({}) [#{code}]\n\
+             This request needs an approver that shows execution details (Oshioki 0.6.1 or later).",
+            context.summary()
+        );
+    }
+    format!("Oshioki is trying: {command} [#{code}]")
 }
 
 // The transport state matrix is kept in one place so each outcome maps to a
@@ -824,13 +814,6 @@ async fn execute_request_at(
     let raw_request = request
         .raw_json()
         .map_err(|error| host_fault("serialize the approval request", &error.into()))?;
-    let _ = writeln!(
-        io::stderr(),
-        "Oshioki is trying: {} [#{}]",
-        escape_for_terminal(&request.command),
-        request_digest(&raw_request)
-    );
-    let _ = io::stderr().flush();
     let snapshot = registry::decision_snapshot(directory)
         .await
         .map_err(|error| host_fault("read the device registry", &error))?;
@@ -842,9 +825,9 @@ async fn execute_request_at(
         .cloned()
         .collect::<Vec<_>>();
     if active.is_empty() {
-        return Err(anyhow::Error::new(ApprovalUnavailable::Host(
-            "no active approval devices are enrolled on this host".into(),
-        )));
+        return Err(approval_unavailable(
+            "no active approval devices are enrolled on this host",
+        ));
     }
     // This is the hook's trusted capability decision. A server delivery
     // receipt may extend the short native liveness wait only when a pinned,
@@ -858,6 +841,12 @@ async fn execute_request_at(
     if payload.len() > oshioki_protocol::v1::MAX_ENVELOPE_BYTES {
         bail!("request envelope exceeds 3 MiB");
     }
+    let _ = writeln!(
+        io::stderr(),
+        "{}",
+        command_announcement(&request, &raw_request)
+    );
+    let _ = io::stderr().flush();
     let progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync> =
         std::sync::Arc::new(|event: HookProgress| match event {
             HookProgress::TransportFailed(error) => {
@@ -1907,7 +1896,7 @@ const NAME_LOOKUP_BUDGET: Duration = Duration::from_secs(5);
 /// leave the password path eligible instead. Only decision verification and
 /// an unresolvable identity may produce a hard failure on this lane.
 fn host_fault(context: &str, error: &anyhow::Error) -> anyhow::Error {
-    anyhow::Error::new(ApprovalUnavailable::Host(format!("{context}: {error:#}")))
+    approval_unavailable(format!("{context}: {error:#}"))
 }
 
 /// One identity as the PAM module sends it: a name, never a resolved id.
@@ -3606,6 +3595,45 @@ fn same_group_membership(actual: &[u32], defaults: &[u32]) -> bool {
     actual.iter().collect::<BTreeSet<_>>() == defaults.iter().collect()
 }
 
+fn working_folders(values: &[(String, String)], jailed: bool) -> (&str, Option<&str>) {
+    let mut fields = values.iter();
+    let first = fields.find_map(|(key, value)| {
+        (key == "info.cwd" && !value.is_empty()).then_some(value.as_str())
+    });
+    let mut caller = values.iter().find_map(|(key, value)| {
+        (key == "caller.cwd" && !value.is_empty()).then_some(value.as_str())
+    });
+    let mut execution = first;
+    if caller.is_none() && !values.iter().any(|(key, _)| key == "caller.uid") {
+        // v0.6.0 wrote policy fields before caller fields under the same
+        // prefix. A later policy key identifies a lone cwd as policy too.
+        caller = fields.clone().rev().find_map(|(key, value)| {
+            (key == "info.cwd" && !value.is_empty()).then_some(value.as_str())
+        });
+        if jailed
+            && caller.is_none()
+            && !fields.any(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "info.chroot" | "info.command" | "info.runas_uid" | "info.cwd_optional"
+                )
+            })
+        {
+            caller = execution.take();
+        }
+    }
+    // getcwd can fail for a deleted directory. Absolute cwd paths cannot
+    // be confused with this label on a previous reader.
+    let cwd = if jailed {
+        execution.unwrap_or("/")
+    } else {
+        execution
+            .or(caller)
+            .unwrap_or("[working folder unavailable]")
+    };
+    (cwd, caller.filter(|dir| jailed || *dir != cwd))
+}
+
 fn execution_context<'a>(
     values: &[(String, String)],
     get: impl Fn(&str) -> Option<&'a str>,
@@ -3621,16 +3649,7 @@ fn execution_context<'a>(
         Some("true" | "yes" | "1" | "on" | "") => Ok(true),
         _ => Err(approval_unavailable(format!("invalid sudo {key}"))),
     };
-    // The previous plugin wrote policy fields first and caller fields last.
-    let cwd = values
-        .iter()
-        .find_map(|(key, value)| (key == "info.cwd").then_some(value.as_str()))
-        .or_else(|| get("caller.cwd"))
-        .filter(|folder| !folder.is_empty())
-        .ok_or_else(|| approval_unavailable("sudo did not supply a working folder"))?;
-    let caller_cwd = get("caller.cwd")
-        .or_else(|| get("info.cwd"))
-        .filter(|dir| *dir != cwd);
+    let (cwd, caller_cwd) = working_folders(values, get("info.chroot").is_some());
     let uid = id("info.runas_uid")?
         .ok_or_else(|| approval_unavailable("sudo did not supply a target UID"))?;
     let gid = id("info.runas_gid")?;
@@ -4536,6 +4555,67 @@ mod tests {
     }
 
     #[test]
+    fn legacy_chroot_uses_root_unless_policy_supplied_a_folder() {
+        let jail = ("info.chroot", "/jail");
+        for (extra, expected, caller) in [
+            (vec![jail], "/", None),
+            (vec![jail, ("info.cwd", "/home/me")], "/", Some("/home/me")),
+            (vec![jail, ("info.cwd", "/")], "/", Some("/")),
+            (vec![("info.cwd", "/srv"), jail], "/srv", None),
+            (
+                vec![jail, ("info.cwd", "/srv"), ("info.cwd", "/home/me")],
+                "/srv",
+                Some("/home/me"),
+            ),
+            (
+                vec![jail, ("info.cwd", "/srv"), ("caller.uid", "12345")],
+                "/srv",
+                None,
+            ),
+        ] {
+            let request = build_request(&command_context(&extra)).unwrap();
+            let raw = request.raw_json().unwrap();
+            let signed: RequestV1 = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(signed.cwd, expected);
+            assert_eq!(signed.execution.unwrap().caller_cwd.as_deref(), caller);
+        }
+    }
+
+    #[test]
+    fn unavailable_folder_is_explicit_and_readable_by_v1() {
+        for extra in [vec![], vec![("caller.uid", "12345")]] {
+            let request = build_request(&command_context(&extra)).unwrap();
+            let signed: serde_json::Value =
+                serde_json::from_slice(&request.raw_json().unwrap()).unwrap();
+            assert_eq!(signed["version"], VERSION_V1);
+            assert_eq!(signed["cwd"], "[working folder unavailable]");
+            assert!(signed.get("execution").is_none());
+        }
+    }
+
+    #[test]
+    fn command_announcement_explains_execution_details_only_for_v4() {
+        let notice =
+            "This request needs an approver that shows execution details (Oshioki 0.6.1 or later).";
+        let ordinary = build_request(&command_context(&[("info.cwd", "/tmp")])).unwrap();
+        assert!(!command_announcement(&ordinary, &ordinary.raw_json().unwrap()).contains(notice));
+        let changed = build_request(&command_context(&[
+            ("info.cwd", "/srv"),
+            ("info.chroot", "/jail"),
+            ("info.runas_euid", "501"),
+            ("info.runas_gid", "0"),
+            ("info.runas_groups", "1,2"),
+        ]))
+        .unwrap();
+        let output = command_announcement(&changed, &changed.raw_json().unwrap());
+        assert_eq!(output.lines().filter(|line| *line == notice).count(), 1);
+        for marker in ["euid 501", "gid 0", "chroot", "groups changed"] {
+            assert!(output.lines().next().unwrap().contains(marker), "{output}");
+        }
+        assert!(!output.contains('\0'));
+    }
+
+    #[test]
     fn previous_plugin_binds_execution_folder_and_credentials() {
         let request = build_request(&command_context(&[
             ("info.cwd", "/srv"),
@@ -4563,19 +4643,6 @@ mod tests {
         assert_eq!(execution["selinux_role"], "staff_r");
         assert_eq!(execution["selinux_type"], "staff_t");
         assert_eq!(execution["apparmor_profile"], "restricted");
-    }
-
-    #[test]
-    fn only_unanswered_commands_can_trigger_password_advice() {
-        assert!(!needs_execution_hint(EXECUTION_VERSION, &Ok(())));
-        let denied = Err(anyhow::anyhow!("request explicitly denied"));
-        assert!(!needs_execution_hint(EXECUTION_VERSION, &denied));
-        let local = host_fault("read registry", &anyhow::anyhow!("permission denied"));
-        assert_eq!(check_error_exit_code(&local), CHECK_RC_UNAVAILABLE);
-        assert!(!needs_execution_hint(EXECUTION_VERSION, &Err(local)));
-        let unanswered = Err(approval_unavailable("no agent"));
-        assert!(!needs_execution_hint(VERSION_V1, &unanswered));
-        assert!(needs_execution_hint(EXECUTION_VERSION, &unanswered));
     }
 
     #[test]
@@ -4719,7 +4786,6 @@ mod tests {
     #[test]
     fn malformed_credentials_leave_password_available() {
         for extra in [
-            vec![],
             vec![("info.cwd", "/"), ("info.runas_euid", "invalid")],
             vec![("info.cwd", "/"), ("info.runas_groups", "1,bad")],
             vec![("info.cwd", "/"), ("info.preserve_groups", "unknown")],

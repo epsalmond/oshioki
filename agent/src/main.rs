@@ -1366,6 +1366,12 @@ fn authentication_reason_for_raw(request: &AuthRequestV1, raw: &[u8]) -> String 
         &format!("{head} {service} tty {tty}"),
         &escape_for_terminal(&invocation_label(&request.submitted.invocation)),
         None,
+        request.submitted.session.is_some()
+            || request.submitted.agent_label.is_some()
+            || !matches!(
+                request.submitted.invocation,
+                oshioki_protocol::AuthInvocationV1::Unavailable
+            ),
         raw,
     )
 }
@@ -1903,45 +1909,78 @@ enum Decider {
 
 /// The system sheet is a summary. Leave room for the comparison code
 /// even when a long command, environment or session cannot be shown.
-fn sheet_reason(head: &str, body: &str, session: Option<&str>, raw: &[u8]) -> String {
-    let suffix = format!(" … #{}", request_digest(raw));
+fn sheet_reason(
+    head: &str,
+    body: &str,
+    session: Option<&str>,
+    omitted: bool,
+    raw: &[u8],
+) -> String {
+    let suffix = format!(" #{}", request_digest(raw));
     let room = MAX_APPROVAL_REASON_CHARS - suffix.encode_utf16().count();
     let summary = format!("{head} {body}");
+    let mark = if omitted { " …" } else { "" };
     if let Some(name) = session {
-        let with_session = format!("{name}: {summary}");
+        let with_session = format!("{name}: {summary}{mark}");
         if with_session.encode_utf16().count() <= room {
             return format!("{with_session}{suffix}");
         }
+    } else if summary.encode_utf16().count() + mark.encode_utf16().count() <= room {
+        return format!("{summary}{mark}{suffix}");
     }
-    let shown = truncate_chars(&summary, room);
-    format!("{}{suffix}", shown.strip_suffix('…').unwrap_or(&shown))
+    let shown = truncate_chars(&summary, room - 2);
+    format!("{} …{suffix}", shown.strip_suffix('…').unwrap_or(&shown))
+}
+
+fn sheet_folder(path: &str, limit: usize) -> String {
+    let escaped = escape_for_terminal(path).replace('"', "\\\"");
+    format!("\"{}\"", truncate_chars(&escaped, limit))
+}
+
+fn command_head(request: &oshioki_protocol::RequestV1, compact: bool) -> String {
+    use std::fmt::Write as _;
+    let (user, host, folder) = if compact { (8, 10, 12) } else { (26, 22, 32) };
+    let mut head = format!(
+        "{}@{} sudo",
+        truncate_chars(&escape_for_terminal(&request.user), user),
+        truncate_chars(&escape_for_terminal(&request.host), host)
+    );
+    if request.runas_uid != 0 {
+        let _ = write!(head, " as uid {}", request.runas_uid);
+    }
+    if let Some(context) = &request.execution {
+        let summary = context.summary();
+        if !summary.is_empty() {
+            let _ = write!(
+                head,
+                " {}",
+                if compact {
+                    truncate_chars(&summary, 42)
+                } else {
+                    summary
+                }
+            );
+        }
+    }
+    let _ = write!(head, " in {}", sheet_folder(&request.cwd, folder));
+    if let Some(context) = &request.execution {
+        if let Some(caller) = context.caller_cwd.as_deref().filter(|_| !compact) {
+            let join = if context.cwd_optional { "or" } else { "from" };
+            let _ = write!(head, " {join} {}", sheet_folder(caller, 20));
+        } else if context.cwd_optional {
+            head.push_str(" or caller");
+        }
+    }
+    head
 }
 
 fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1, raw: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut target = format!(
-        "{}@{} sudo",
-        truncate_chars(&escape_for_terminal(&request.user), 26),
-        truncate_chars(&escape_for_terminal(&request.host), 22)
-    );
-    if request.runas_uid != 0 {
-        let _ = write!(target, " as uid {}", request.runas_uid);
-    }
-    if let Some(euid) = request.execution.as_ref().and_then(|ctx| ctx.runas_euid) {
-        let _ = write!(target, " euid {euid}");
-    }
-    let mut folder = truncate_chars(&escape_for_terminal(&request.cwd), 32);
-    if let Some(context) = &request.execution {
-        if context.cwd_optional {
-            folder.push_str(" (optional)");
-        }
-        if let Some(caller) = &context.caller_cwd {
-            let _ = write!(
-                folder,
-                " from {}",
-                truncate_chars(&escape_for_terminal(caller), 20)
-            );
-        }
+    // Keep at least 28 UTF-16 units for the executable after the comparison
+    // code and separators, even with long account names and both folders.
+    let mut head = command_head(request, false);
+    let compact = head.encode_utf16().count() > 114;
+    if compact {
+        head = command_head(request, true);
     }
     let argv = quote_argv(&request.argv);
     let command = if argv.is_empty() {
@@ -1951,10 +1990,22 @@ fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1, raw: &[u8]) ->
     } else {
         format!("{} (argv {argv})", request.command)
     };
+    let omitted = !request.env.is_empty()
+        || !request.pid_chain.is_empty()
+        || request.tty.is_some()
+        || request.execution.as_ref().is_some_and(|context| {
+            (compact && context.caller_cwd.is_some())
+                || context.runas_groups.is_some()
+                || context.chroot.is_some()
+                || context.selinux_role.is_some()
+                || context.selinux_type.is_some()
+                || context.apparmor_profile.is_some()
+        });
     sheet_reason(
-        &format!("{target} in {folder}"),
+        &head,
         &escape_for_terminal(&command),
         session_name_for(request).as_deref(),
+        omitted,
         raw,
     )
 }
@@ -3325,6 +3376,50 @@ mod tests {
     }
 
     #[test]
+    fn sheet_marks_credentials_and_isolation_before_the_folder() {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+        let mut request = request_for_reason();
+        assert!(!approval_reason(&request).contains('…'));
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            runas_gid: Some(0),
+            chroot: Some("/jail".into()),
+            runas_groups: Some(vec![20]),
+            ..ExecutionContext::default()
+        });
+        let reason = approval_reason(&request);
+        let (before, _) = reason.split_once(" in ").unwrap();
+        for marker in ["gid 0", "chroot", "groups changed"] {
+            assert!(before.contains(marker), "{reason}");
+        }
+    }
+
+    #[test]
+    fn sheet_delimits_folders_and_reserves_the_executable() {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+        let mut request = request_for_reason();
+        request.cwd = "/dir \"test\"".into();
+        assert!(approval_reason(&request).contains(r#"in "/dir \"test\"" /usr/bin/apt"#));
+        request.cwd = "/long folder ".repeat(80);
+        request.user = "u".repeat(100);
+        request.host = "h".repeat(100);
+        request.runas_uid = 1_000_000_001;
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            caller_cwd: Some("/caller".repeat(32)),
+            cwd_optional: true,
+            runas_euid: Some(1_000_000_002),
+            runas_gid: Some(1_000_000_003),
+            runas_egid: Some(1_000_000_004),
+            chroot: Some("/jail".into()),
+            ..ExecutionContext::default()
+        });
+        let reason = approval_reason(&request);
+        assert!(reason.contains("/usr/bin/apt"), "{reason}");
+        assert!(reason.contains('…') && reason.encode_utf16().count() <= MAX_APPROVAL_REASON_CHARS);
+    }
+
+    #[test]
     fn sheet_codes_cover_retained_bytes_even_when_the_display_is_full() {
         let mut command = request_for_reason();
         command.cwd = "🌱".repeat(128);
@@ -3357,7 +3452,7 @@ mod tests {
             ..ExecutionContext::default()
         });
         let view = oshioki_agent::approval_view::ApprovalView::command(&request);
-        assert!(approval_reason(&request).contains("in /home/eric from /home/me"));
+        assert!(approval_reason(&request).contains("in \"/home/eric\" from \"/home/me\""));
         assert_eq!(view.title, "Run as UID 42 on host.example");
         for display in [view.command, super::terminal_approval_summary(&request)] {
             for field in ["Effective UID 42", "[10, 20]", "/home/me", r"/jail\u{202e}"] {
@@ -3407,7 +3502,7 @@ mod tests {
         let request = request_for_reason();
         let reason = approval_reason(&request);
         assert!(reason.starts_with(
-            "eric@host.example sudo in /home/eric /usr/bin/apt (argv apt update) … #"
+            "eric@host.example sudo in \"/home/eric\" /usr/bin/apt (argv apt update) #"
         ));
         assert!(reason.chars().count() <= MAX_APPROVAL_REASON_CHARS);
     }
@@ -3424,7 +3519,7 @@ mod tests {
         }];
         assert!(
             approval_reason(&request)
-                .starts_with("oshioki-1b: eric@host.example sudo in /home/eric ")
+                .starts_with("oshioki-1b: eric@host.example sudo in \"/home/eric\" ")
         );
     }
 
@@ -3439,7 +3534,7 @@ mod tests {
         }];
         assert!(
             approval_reason(&request)
-                .starts_with("laptop-ghostty: eric@host.example sudo in /home/eric ")
+                .starts_with("laptop-ghostty: eric@host.example sudo in \"/home/eric\" ")
         );
     }
 
@@ -3496,8 +3591,9 @@ mod tests {
         request.tty = None;
         let reason = approval_reason(&request);
         assert!(!reason.contains(':') || reason.starts_with("eric@"));
+        // The sheet omits the shell from the process chain.
         assert!(reason.starts_with(
-            "eric@host.example sudo in /home/eric /usr/bin/apt (argv apt update) … #"
+            "eric@host.example sudo in \"/home/eric\" /usr/bin/apt (argv apt update) … #"
         ));
     }
 

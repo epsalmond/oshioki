@@ -435,10 +435,15 @@ unsafe fn gather_context(
             push_kv(&mut payload, "info.", k, v);
         }
     }
+    // Sudo changes to / inside the new root before applying a policy cwd.
     let has_cwd = info.iter().any(|(key, _)| key == "cwd");
+    let jailed = info.iter().any(|(key, _)| key == "chroot");
+    if jailed && !has_cwd {
+        push_kv(&mut payload, "info.", "cwd", "/");
+    }
     for (k, v) in user_info {
         push_kv(&mut payload, "caller.", k, v);
-        if matches!(k.as_str(), "user" | "uid" | "tty") || (k == "cwd" && !has_cwd) {
+        if matches!(k.as_str(), "user" | "uid" | "tty") || (k == "cwd" && !has_cwd && !jailed) {
             push_kv(&mut payload, "info.", k, v);
         }
     }
@@ -474,10 +479,6 @@ unsafe fn gather_context(
         "protocol_version",
         &PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION.to_string(),
     );
-    #[cfg(target_os = "linux")]
-    if !noninteractive {
-        push_kv(&mut payload, "meta.", "execution_hint", "1");
-    }
     push_kv(&mut payload, "meta.", "env_complete", "1");
     push_kv(&mut payload, "meta.", "env_count", &envp.len().to_string());
 
@@ -1188,11 +1189,8 @@ fn drain_password_ready(worker: Option<&mut PasswordWorker>) {
 }
 
 #[cfg(target_os = "linux")]
-fn redraw_password_prompt(worker: &mut PasswordWorker, execution_hint: bool) {
+fn redraw_password_prompt(worker: &mut PasswordWorker) {
     if worker.prompt_ready && worker.pid.is_some() && worker.ready.is_some() {
-        if execution_hint {
-            write_fd(worker.tty.as_raw_fd(), b"Execution details require an updated approver. Use your password if unavailable.\n");
-        }
         write_fd(worker.tty.as_raw_fd(), &worker.prompt);
     }
 }
@@ -1203,7 +1201,7 @@ fn drain_hook_stderr(
     #[cfg(not(target_os = "linux"))] _password: Option<&mut ()>,
 ) {
     #[cfg(target_os = "linux")]
-    let (mut output_seen, mut execution_hint) = (false, false);
+    let mut output_seen = false;
     let Some(stderr_fd) = hook.stderr.as_ref().map(std::os::fd::AsRawFd::as_raw_fd) else {
         return;
     };
@@ -1216,19 +1214,9 @@ fn drain_hook_stderr(
             let read = usize::try_from(read).unwrap_or(0);
             // The hook sanitizes its own diagnostics. Forward the bytes to the
             // original stderr only; command stdout remains untouched.
-            #[cfg(not(target_os = "linux"))]
             write_fd(libc::STDERR_FILENO, &bytes[..read]);
             #[cfg(target_os = "linux")]
             {
-                // The private display marker can arrive alongside ordinary
-                // text. Only the password worker knows if input is still open.
-                let mut parts =
-                    bytes[..read].split(|b| *b == oshioki_protocol::v1::PRIVATE_EXECUTION_HINT);
-                write_fd(libc::STDERR_FILENO, parts.next().unwrap_or_default());
-                for part in parts {
-                    execution_hint = true;
-                    write_fd(libc::STDERR_FILENO, part);
-                }
                 output_seen = true;
             }
             continue;
@@ -1247,7 +1235,7 @@ fn drain_hook_stderr(
     #[cfg(target_os = "linux")]
     if output_seen && let Some(worker) = password {
         drain_password_ready(Some(&mut *worker));
-        redraw_password_prompt(worker, execution_hint);
+        redraw_password_prompt(worker);
     }
 }
 
@@ -2349,11 +2337,6 @@ mod tests {
             gather_after_captured_identity(&[b"command=/usr/bin/true"], &[b"/usr/bin/true"], &[])
                 .unwrap();
         assert!(context.noninteractive);
-        assert!(
-            !String::from_utf8(context.payload)
-                .unwrap()
-                .contains("meta.execution_hint")
-        );
 
         assert_eq!(
             capture_test_open_with_settings(
@@ -2547,6 +2530,29 @@ mod tests {
     }
 
     #[test]
+    fn chroot_defaults_to_root_without_a_policy_folder() {
+        let _serial = identity_test();
+        for (policy, expected) in [
+            (vec![b"chroot=/jail".as_slice()], "/"),
+            (vec![b"chroot=/jail".as_slice(), b"cwd=/srv"], "/srv"),
+        ] {
+            assert!(capture_test_identity(&[
+                b"user=caller",
+                b"uid=12345",
+                b"cwd=/home/me"
+            ]));
+            let context = gather_after_captured_identity(&policy, &[b"/bin/pwd"], &[]).unwrap();
+            let payload = String::from_utf8(context.payload).unwrap();
+            let folders = payload
+                .lines()
+                .filter_map(|line| line.strip_prefix("info.cwd="))
+                .collect::<Vec<_>>();
+            assert_eq!(folders, [expected]);
+            assert!(payload.contains("caller.cwd=/home/me\n"));
+        }
+    }
+
+    #[test]
     fn separate_caller_and_execution_folders_even_for_an_older_hook() {
         let _serial = identity_test();
         assert!(capture_test_identity(&[
@@ -2569,50 +2575,6 @@ mod tests {
         assert_eq!(parsed.get("caller.cwd"), Some(&"/home/caller"));
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn execution_hint_only_accompanies_a_live_password_prompt() {
-        use std::io::Read as _;
-        let (reader, tty) = nix::unistd::pipe().unwrap();
-        let (ready, writer) = nix::unistd::pipe().unwrap();
-        let mut worker = PasswordWorker {
-            pid: Some(nix::unistd::Pid::this()),
-            tty,
-            // SAFETY: termios is a C struct of integers. No terminal is touched.
-            saved_termios: unsafe { core::mem::zeroed() },
-            terminal_needs_flush: false,
-            ready: Some(ready),
-            prompt: b"password: ".to_vec(),
-            prompt_ready: false,
-        };
-        set_nonblocking(worker.ready.as_ref().unwrap().as_raw_fd());
-        let (read, write) = nix::unistd::pipe().unwrap();
-        set_nonblocking(read.as_raw_fd());
-        let mut hook = HookChild {
-            pid: None,
-            stderr: Some(read),
-        };
-        let marker = [oshioki_protocol::v1::PRIVATE_EXECUTION_HINT];
-        let mut signal = || {
-            write_fd(write.as_raw_fd(), &marker);
-            drain_hook_stderr(&mut hook, Some(&mut worker));
-        };
-        signal();
-        write_fd(writer.as_raw_fd(), &[1]);
-        signal();
-        write_fd(writer.as_raw_fd(), &[0]);
-        signal();
-        drop(worker);
-        let mut output = String::new();
-        std::fs::File::from(reader)
-            .read_to_string(&mut output)
-            .unwrap();
-        assert_eq!(
-            output,
-            "Execution details require an updated approver. Use your password if unavailable.\npassword: "
-        );
-    }
-
     #[test]
     fn gather_context_preserves_positional_argv() {
         let context = gather_test_context(
@@ -2622,13 +2584,8 @@ mod tests {
         )
         .unwrap();
 
-        let payload = String::from_utf8(context.payload).unwrap();
         assert_eq!(
-            payload.contains("meta.execution_hint=1\n"),
-            cfg!(target_os = "linux")
-        );
-        assert_eq!(
-            payload.replace("meta.execution_hint=1\n", ""),
+            String::from_utf8(context.payload).unwrap(),
             concat!(
                 "info.command=/usr/bin/echo\n",
                 "caller.user=approvalcaller\n",

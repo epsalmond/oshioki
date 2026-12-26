@@ -5,7 +5,8 @@ with Touch ID built in. Review the target account, the complete command,
 the requester, the working folder, the caller chain, and the requester’s
 label. The working folder is where sudo intends to run the command. If
 sudo changes folders, the command pane also shows the caller’s folder.
-Check this pane for an optional folder change, different user or group
+If the change is optional and the folder is unavailable, sudo runs the
+command in the caller’s folder. Check this pane for different user or group
 IDs, preserved groups, a changed root folder or a security profile.
 The command wraps, scrolls, and can be selected. Expand **Environment**
 to see every entry in execution order. The countdown shows how long the
@@ -77,11 +78,14 @@ command approval fails closed.
 On macOS 11 or when embedded authentication cannot be presented, the agent
 uses the system Touch ID sheet. Set
 `OSHIOKI_APPROVAL_UI=sheet` in the agent's environment to force the sheet.
-The sheet summarizes the caller, host, command and working folder. It names
-non-root targets by UID. For sudo authentication it shows the account,
+The sheet summarizes the caller, host and command. It names non-root
+targets by UID and marks changes such as `gid 0`, `chroot` or `groups changed`
+before the quoted working folder. The requesting terminal shows the same
+markers. For sudo authentication the sheet shows the account,
 invoker when different, service, terminal and submitted invocation.
 
-The ellipsis marks a summary. Compare the 12 digits and letters after
+An ellipsis means text was shortened or details were left out.
+Compare the 12 digits and letters after
 `#` with the code printed by the requesting hook. This code identifies
 the exact request, including details that do not fit on the sheet. It does
 not tell you what those details are. If you cannot confirm the request,
@@ -102,7 +106,8 @@ For bundle signing and release checks, see [contributing](../CONTRIBUTING.md).
 ## Approval history
 
 Select the Oshioki icon in the menu bar to unlock this Mac’s recorded
-history. While an approval is showing, Oshioki covers that history and gives
+history. New command records show the effective user when the real and
+effective users differ. While an approval is showing, Oshioki covers that history and gives
 the approval window the keyboard. If the request arrived during an
 unlock, **Review request** opens the regular approval window after the
 unlock ends. The approval also opens on its own after a short wait. Use

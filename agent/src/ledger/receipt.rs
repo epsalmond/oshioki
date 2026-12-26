@@ -225,7 +225,11 @@ impl ClaimedRequest<'_> {
                     },
                     target: Account {
                         name: None,
-                        uid: request.runas_uid,
+                        uid: request
+                            .execution
+                            .as_ref()
+                            .and_then(|ctx| ctx.runas_euid)
+                            .unwrap_or(request.runas_uid),
                     },
                     outcome,
                     transport,

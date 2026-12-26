@@ -526,11 +526,14 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   }
   await vm.runInContext("approval()", h.sandbox);
   assert.equal(elements.get("host").textContent, "second-host");
+  if (execution?.runas_euid === 0) {
+    assert.equal(elements.get("runas").textContent, "root (uid 0) (real uid 501)");
+  }
   if (execution) {
     assert.equal(elements.get("execution").hidden, false);
     const details = elements.get("execution").textContent;
     assert.ok(details.includes('Caller folder: "/home/me"'));
-    const expected = version === 1 ? ["Working folder change is optional"] :
+    const expected = version === 1 ? ["If this folder is unavailable, runs in the caller's folder"] :
       ["Effective UID: 0", "GID: 42", "Effective GID: 43", "Supplementary groups: [42, 44]",
         'Root folder: "/jail"', "staff_r", "staff_t", "restricted"];
     for (const field of expected) assert.ok(details.includes(field), details);

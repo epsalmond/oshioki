@@ -95,7 +95,7 @@ pub fn execution_details(request: &RequestV1) -> Vec<String> {
     };
     let mut lines = Vec::new();
     if context.cwd_optional {
-        lines.push("Working folder change is optional".to_owned());
+        lines.push("If this folder is unavailable, runs in the caller's folder".to_owned());
     }
     for (label, value) in [
         ("Effective UID", context.runas_euid),

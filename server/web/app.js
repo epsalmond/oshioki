@@ -577,7 +577,7 @@ function commandVersion(context) {
 function executionDetails(context) {
   const lines = [];
   if (context.caller_cwd != null) lines.push(`Caller folder: ${quoteReviewString(context.caller_cwd)}`);
-  if (context.cwd_optional) lines.push("Working folder change is optional");
+  if (context.cwd_optional) lines.push("If this folder is unavailable, runs in the caller's folder");
   for (const [key, label] of [["runas_euid", "Effective UID"], ["runas_gid", "GID"], ["runas_egid", "Effective GID"]]) {
     if (context[key] != null) lines.push(`${label}: ${context[key]}`);
   }
@@ -604,7 +604,10 @@ async function approval() {
   if (request.version !== commandVersion(request.execution) || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  text("host", request.host); text("user", `${request.user} / ${request.uid}`); text("runas", runAsLabel(request.runas_uid));
+  text("host", request.host); text("user", `${request.user} / ${request.uid}`);
+  const effective = request.execution?.runas_euid;
+  text("runas", effective == null ? runAsLabel(request.runas_uid) :
+    `${runAsLabel(effective)} (real uid ${request.runas_uid})`);
   if (request.session) { text("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
   text("command", request.command);
   text("argv", request.argv.map(quoteArgument).join("\n")); text("cwd", request.cwd); text("process-chain", request.pid_chain.join("\n"));

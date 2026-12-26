@@ -309,6 +309,28 @@ fn nothing_is_kept_or_created_until_the_user_opts_in() {
 }
 
 #[test]
+fn command_receipt_records_the_effective_target() {
+    use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+    let mut opened = command("req-effective");
+    opened.request.version = EXECUTION_VERSION;
+    opened.request.runas_uid = 501;
+    opened.request.execution = Some(ExecutionContext {
+        runas_euid: Some(0),
+        ..ExecutionContext::default()
+    });
+    opened.raw = serde_json::to_vec(&opened.request).unwrap();
+    let claimed = ClaimedRequest::Command(&opened);
+    let receipt = claimed.receipt(
+        claimed.claim_key(&hash(&opened.raw)),
+        NOON,
+        SIGNED,
+        Transport::Socket,
+        false,
+    );
+    assert_eq!(receipt.target.uid, 0);
+}
+
+#[test]
 fn a_receipt_has_the_default_fields_and_no_secrets() {
     let fixture = Fixture::recording();
     fixture.sign("req-1");

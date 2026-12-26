@@ -21,10 +21,6 @@ pub const VERSION_V1: u8 = 1;
 /// hook child. It is deliberately separate from the public `RequestV1` wire
 /// version so an artifact mix cannot silently accept a partial context.
 pub const PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION: u8 = 2;
-/// On the private stderr pipe only, an opted-in plugin can replace this
-/// byte with advice next to a live password prompt. Diagnostics escape NUL.
-/// This has no bearing on the hook's exit status or on authentication.
-pub const PRIVATE_EXECUTION_HINT: u8 = 0;
 pub const MAX_DEVICES: usize = 8;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 3 * 1024 * 1024;
@@ -133,6 +129,36 @@ pub struct ExecutionContext {
 }
 
 impl ExecutionContext {
+    /// Short, trusted labels shared by the submitting terminal and the sheet.
+    /// Group lists, paths and profile names appear in the full review.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        for (label, id) in [
+            ("euid", self.runas_euid),
+            ("gid", self.runas_gid),
+            ("egid", self.runas_egid),
+        ] {
+            if let Some(id) = id {
+                parts.push(format!("{label} {id}"));
+            }
+        }
+        if self.chroot.is_some() {
+            parts.push("chroot".into());
+        }
+        if self.preserve_groups {
+            parts.push("groups preserved".into());
+        } else if self.runas_groups.is_some() {
+            parts.push("groups changed".into());
+        }
+        if self.selinux_role.is_some() || self.selinux_type.is_some() {
+            parts.push("SELinux".into());
+        }
+        if self.apparmor_profile.is_some() {
+            parts.push("AppArmor".into());
+        }
+        parts.join(", ")
+    }
+
     /// Previous readers already show the intended working folder. Credentials
     /// and isolation settings require a reader that displays those fields.
     pub fn request_version(context: Option<&Self>) -> u8 {
