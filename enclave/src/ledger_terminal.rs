@@ -19,12 +19,14 @@ struct NativeProcess {
     parent: i32,
     uid: u32,
     gui: i32,
+    tty: i32,
     executable: [std::ffi::c_char; PATH_CAPACITY],
 }
 
 unsafe extern "C" {
     fn oshioki_ledger_terminal(pid: i32, path: *mut std::ffi::c_char, len: usize) -> bool;
     fn oshioki_ledger_process(pid: i32, result: *mut NativeProcess) -> bool;
+    fn oshioki_ledger_peer_version(fd: i32, pid: i32, version: *mut u32) -> bool;
     fn oshioki_ledger_console(fd: i32, pid: i32) -> bool;
     fn oshioki_ledger_frontmost() -> i32;
     fn oshioki_ledger_sleep_ticks() -> u64;
@@ -36,6 +38,7 @@ pub struct Process {
     pub parent: i32,
     pub uid: u32,
     pub gui: bool,
+    pub tty: Option<i32>,
     pub executable: PathBuf,
 }
 
@@ -46,6 +49,7 @@ pub fn process(pid: i32) -> Option<Process> {
         parent: 0,
         uid: 0,
         gui: 0,
+        tty: -1,
         executable: [0; PATH_CAPACITY],
     };
     // SAFETY: raw has the C struct's layout and is writable for the whole call.
@@ -57,6 +61,7 @@ pub fn process(pid: i32) -> Option<Process> {
         parent: raw.parent,
         uid: raw.uid,
         gui: raw.gui != 0,
+        tty: (raw.tty != -1).then_some(raw.tty),
         executable: path(&raw.executable)?,
     })
 }
@@ -85,6 +90,13 @@ pub fn tmux_socket(pid: i32) -> Option<PathBuf> {
     unsafe { oshioki_ledger_tmux_socket(pid, buffer.as_mut_ptr(), buffer.len()) }
         .then(|| path(&buffer))
         .flatten()
+}
+
+pub fn peer_version(socket: &impl AsFd, pid: i32) -> Option<u32> {
+    let mut version = 0;
+    // SAFETY: the descriptor is borrowed and version is writable for the call.
+    unsafe { oshioki_ledger_peer_version(socket.as_fd().as_raw_fd(), pid, &raw mut version) }
+        .then_some(version)
 }
 
 pub fn console_peer(socket: &impl AsFd, pid: i32) -> bool {

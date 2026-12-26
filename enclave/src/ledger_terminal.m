@@ -8,6 +8,7 @@
 #include <sys/proc_info.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@ struct LedgerProcess {
     int32_t parent;
     uint32_t uid;
     int32_t gui;
+    int32_t tty;
     char executable[PROC_PIDPATHINFO_MAXSIZE];
 };
 
@@ -53,19 +55,35 @@ bool oshioki_ledger_terminal(pid_t pid, char *path, size_t len) {
 }
 
 bool oshioki_ledger_process(pid_t pid, struct LedgerProcess *result) {
-    struct proc_bsdinfo info = {0};
-    if (!process_info(pid, &info)
-        || proc_pidpath(pid, result->executable, sizeof(result->executable)) <= 0) {
-        return false;
-    }
-    result->started_sec = info.pbi_start_tvsec;
-    result->started_usec = info.pbi_start_tvusec;
-    result->parent = info.pbi_ppid;
-    result->uid = info.pbi_uid;
+    struct proc_bsdshortinfo info = {0};
+    struct kinfo_proc details = {0};
+    size_t length = sizeof(details);
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    if (pid <= 1
+        || proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)
+        || info.pbsi_pid != (uint32_t)pid || info.pbsi_status == SSTOP || info.pbsi_status == SZOMB
+        || (info.pbsi_flags & (PROC_FLAG_INEXIT | PROC_FLAG_TRACED))
+        || sysctl(mib, 4, &details, &length, NULL, 0) != 0 || length != sizeof(details)
+        || details.kp_proc.p_pid != pid || details.kp_eproc.e_ppid != (pid_t)info.pbsi_ppid
+        || proc_pidpath(pid, result->executable, sizeof(result->executable)) <= 0) return false;
+    result->started_sec = details.kp_proc.p_starttime.tv_sec;
+    result->started_usec = details.kp_proc.p_starttime.tv_usec;
+    result->parent = info.pbsi_ppid;
+    result->uid = info.pbsi_uid;
+    result->tty = details.kp_eproc.e_tdev;
     @autoreleasepool {
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         result->gui = app && !app.terminated && app.activationPolicy == NSApplicationActivationPolicyRegular;
     }
+    return true;
+}
+
+bool oshioki_ledger_peer_version(int fd, pid_t peer, uint32_t *version) {
+    audit_token_t token;
+    socklen_t length = sizeof(token);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) != 0
+        || length != sizeof(token) || token.val[5] != (uint32_t)peer) return false;
+    *version = token.val[7];
     return true;
 }
 

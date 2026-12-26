@@ -173,6 +173,24 @@ impl TerminalSession {
     }
 
     /// Waits up to `timeout` for something to happen.
+    pub(super) fn discard_queued_keys(
+        keep: &mut std::collections::VecDeque<TerminalEvent>,
+    ) -> Result<()> {
+        for _ in 0..256 {
+            // With a zero timeout Crossterm's TTY source can skip polling
+            // stdin entirely, even when more bytes are waiting.
+            if !event::poll(Duration::from_millis(2))? {
+                return Ok(());
+            }
+            if let Some(event) = translate(event::read()?)
+                && !matches!(event, TerminalEvent::Key(_) | TerminalEvent::Paste(_))
+            {
+                keep.push_back(event);
+            }
+        }
+        anyhow::bail!("too much terminal input before showing an approval")
+    }
+
     pub fn next_event(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>> {
         let deadline = Instant::now() + timeout;
         loop {

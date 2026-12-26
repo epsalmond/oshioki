@@ -254,13 +254,11 @@ impl RequestPermit {
 }
 
 impl RequestLease {
-    async fn unreviewed(&self, expires_at: i64) -> bool {
-        if let Some(approval) = &self.approval
-            && approval.requires_review()
-        {
-            return approval.ready(expires_at).await == ApprovalReady::Unreviewed;
+    async fn readiness(&self, expires_at: i64) -> ApprovalReady {
+        match &self.approval {
+            Some(approval) => approval.ready(expires_at).await,
+            None => ApprovalReady::Prompt,
         }
-        false
     }
 
     /// Records this lane's answer. Anything waiting on another transport
@@ -273,12 +271,7 @@ impl RequestLease {
 impl Drop for RequestLease {
     fn drop(&mut self) {
         let unanswered = self.outcome.borrow().is_none();
-        if unanswered
-            && self
-                .approval
-                .as_ref()
-                .is_some_and(PendingApproval::requires_review)
-        {
+        if unanswered && self.approval.as_ref().is_some_and(PendingApproval::skipped) {
             self.answered(RequestOutcome::Unanswered);
         }
     }
@@ -1024,10 +1017,10 @@ async fn resolve_command_claim(
     if opened.request.expires_at <= now() {
         receipt.ended(ReceiptOutcome::Expired);
     }
-    let local = if lease.unreviewed(opened.request.expires_at).await {
-        LocalOutcome::Unreviewed
-    } else {
-        decide(identity, decider, opened, lease.approval.as_ref()).await?
+    let local = match lease.readiness(opened.request.expires_at).await {
+        ApprovalReady::Unreviewed => LocalOutcome::Unreviewed,
+        ApprovalReady::Expired => LocalOutcome::Expired,
+        ApprovalReady::Prompt => decide(identity, decider, opened, lease.approval.as_ref()).await?,
     };
     let outcome = (&local).into();
     let decision = local.into_signed();
@@ -1182,10 +1175,12 @@ async fn resolve_authentication_claim(
     if opened.request.expires_at <= now() {
         receipt.ended(ReceiptOutcome::Expired);
     }
-    let local = if lease.unreviewed(opened.request.expires_at).await {
-        LocalOutcome::Unreviewed
-    } else {
-        decide_authentication(identity, decider, opened, lease.approval.as_ref()).await?
+    let local = match lease.readiness(opened.request.expires_at).await {
+        ApprovalReady::Unreviewed => LocalOutcome::Unreviewed,
+        ApprovalReady::Expired => LocalOutcome::Expired,
+        ApprovalReady::Prompt => {
+            decide_authentication(identity, decider, opened, lease.approval.as_ref()).await?
+        }
     };
     let outcome = (&local).into();
     let decision = local.into_signed();
@@ -2473,7 +2468,10 @@ mod tests {
 
     use clap::Parser as _;
     use oshioki_agent::secret_store::MemoryStore;
-    use oshioki_agent::{SignerKind, ledger_gate::Gate};
+    use oshioki_agent::{
+        SignerKind,
+        ledger_gate::{ApprovalReady, Gate},
+    };
     use oshioki_protocol::{
         EnvEntryV1, RequestEnvelopeV1, RequestV1, VERSION_V1, encode_base64url,
     };
@@ -2538,14 +2536,17 @@ mod tests {
         let Claim::Attach(mut retry) = admission.reserve().unwrap().claim("held", body) else {
             panic!("second transport must attach");
         };
-        viewer.disconnect();
-        assert!(lease.unreviewed(now() + 30).await);
+        let oshioki_agent::ledger_gate::Phase::Handoff(token) = viewer.phase() else {
+            panic!("the request must be held");
+        };
+        viewer.handoff_action(token, true);
+        assert_eq!(lease.readiness(now() + 30).await, ApprovalReady::Unreviewed);
         // A transport that dies before normal resolution must also consume
         // a held claim, so a redelivery cannot raise an unreviewed prompt.
         drop(lease);
         assert!(matches!(retry.wait(now() + 30).await, Relay::Answer(result)
             if matches!(*result, RequestOutcome::Unanswered)));
-        assert!(!gate.finish_unlock(attempt, true));
+        assert!(!gate.finish_unlock(attempt, true, true));
         assert!(matches!(
             admission.reserve().unwrap().claim("held", body),
             Claim::Duplicate

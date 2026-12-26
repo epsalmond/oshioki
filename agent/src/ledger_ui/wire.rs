@@ -20,6 +20,8 @@ pub const VERSION: u8 = 1;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Command {
     FocusReporting(u8),
+    Answer([u8; 32]),
+    HandoffAction { token: u64, skip: bool },
     Active,
     Request(Request),
 }
@@ -29,7 +31,9 @@ pub enum Screen {
     Locked,
     Unlocking(u64),
     Waiting,
-    Handoff,
+    Handoff(u64),
+    Challenge([u8; 32]),
+    Wake(u64),
     Refused(Refusal, Option<u64>),
     Unreadable(Option<u64>),
     Unlocked(u64, Box<Snapshot>),
@@ -54,15 +58,32 @@ impl Write for Frame {
     }
 }
 
+pub fn measure(value: &impl Serialize) -> io::Result<usize> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_err(|_| invalid())?;
+    Ok(count.0)
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Ledger message")
 }
 
 pub fn encode(value: &impl Serialize, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut frame = Frame {
-        bytes: Zeroizing::new(vec![0; 4]),
+        bytes: Zeroizing::new(Vec::with_capacity(limit + 4)),
         limit: limit + 4,
     };
+    frame.bytes.resize(4, 0);
     serde_json::to_writer(&mut frame, value).map_err(|_| invalid())?;
     let length = u32::try_from(frame.bytes.len() - 4).map_err(|_| invalid())?;
     frame.bytes[..4].copy_from_slice(&length.to_be_bytes());
@@ -127,24 +148,6 @@ mod tests {
         let size = u32::try_from(COMMAND_LIMIT + 1).unwrap().to_be_bytes();
         let error = read_command(&mut size.as_slice()).await.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[tokio::test]
-    async fn a_viewer_that_stops_reading_cannot_hold_an_approval() {
-        use crate::ledger_gate::{ApprovalReady, Gate};
-        use std::{sync::Arc, time::Duration};
-        let (mut writer, _unread) = tokio::io::duplex(1);
-        let gate = Arc::new(Gate::default());
-        let _viewer = gate.connect().unwrap();
-        let write = tokio::spawn(async move { write_screen(&mut writer, &Screen::Locked).await });
-        tokio::task::yield_now().await;
-        assert!(!write.is_finished(), "the viewer is not reading its frame");
-        let approval = gate.register();
-        let expiry = time::OffsetDateTime::now_utc().unix_timestamp() + 30;
-        let ready = tokio::time::timeout(Duration::from_millis(100), approval.ready(expiry)).await;
-        assert_eq!(ready.unwrap(), ApprovalReady::Prompt);
-        assert!(!write.is_finished());
-        write.abort();
     }
 
     #[test]

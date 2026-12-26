@@ -298,10 +298,14 @@ impl Host for Simulator {
             Request::Change(change) => self.agent.change(change),
             Request::Lock(reason) => {
                 // A viewer that stops or leaves can no longer review anything.
-                if matches!(reason, LockReason::Suspended | LockReason::Closed) {
-                    self.agent.event(Event::SkipRequest);
+                if matches!(
+                    reason,
+                    LockReason::Suspended | LockReason::Closed | LockReason::FocusLost
+                ) {
+                    self.agent.away();
+                } else {
+                    self.agent.lock();
                 }
-                self.agent.lock();
             }
         }
         self.changed = true;
@@ -309,6 +313,7 @@ impl Host for Simulator {
     }
 
     fn news(&mut self) -> Result<Option<(LedgerView, Option<Attempt>)>> {
+        self.changed |= self.agent.tick();
         if std::mem::take(&mut self.late_touch) {
             // The Ledger must ignore this. The true view follows it.
             let late = LedgerView::unlocked(&self.agent.scenario().facts());

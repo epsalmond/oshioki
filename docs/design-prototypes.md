@@ -48,6 +48,9 @@ arrive, lock the screen, switch scenario, or preview a narrow terminal.
 Switching to another window locks the Ledger if your terminal reports it. The
 strip says "focus reports work" once it has.
 
+An interrupted simulated unlock opens the approval after ten seconds unless
+you review or explicitly skip it first.
+
 The terminal Ledger is used from the keyboard only. Its own keys:
 
 | Key | Does |

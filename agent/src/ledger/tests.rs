@@ -460,16 +460,57 @@ fn a_waiter_never_makes_a_receipt() {
 }
 
 #[test]
+fn the_key_call_reports_completion_while_the_recorder_state_is_stalled() {
+    let fixture = Fixture::new();
+    let prepared = fixture.ledger.prepare_unlock().unwrap();
+    let held = fixture.ledger.0.inner.state();
+    let (completed, reported) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        prepared.open("test", &UnlockCanceller::default(), |success, touched| {
+            completed.send((success, touched)).unwrap();
+            true
+        })
+    });
+    assert_eq!(reported.recv_timeout(SETTLE).unwrap(), (true, true));
+    assert!(
+        !worker.is_finished(),
+        "post-touch recorder access is still stalled"
+    );
+    drop(held);
+    assert!(worker.join().unwrap().is_ok());
+}
+
+#[test]
+fn cancellation_cannot_turn_a_completed_touch_into_a_no_touch_event() {
+    let fixture = Fixture::new();
+    let prepared = fixture.ledger.prepare_unlock().unwrap();
+    fixture.backend.cancel_late.store(true, Ordering::SeqCst);
+    let result = prepared.open("test", &UnlockCanceller::default(), |success, touched| {
+        assert!(!success && touched);
+        true
+    });
+    assert!(matches!(result, Err(UnlockError::Cancelled)));
+}
+
+#[test]
 fn the_viewer_budget_bounds_history_reading() {
     let fixture = Fixture::recording();
-    fixture.sign("before-budget");
+    fixture.sign("old");
+    assert!(fixture.ledger.settle(SETTLE));
+    fixture.now.fetch_add(DAY, Ordering::SeqCst);
+    fixture.sign("new");
     assert!(fixture.ledger.settle(SETTLE));
     let unlocked = fixture.unlock();
-    assert!(matches!(
-        unlocked.activity_with_limit(1),
-        Err(Fault::TooLarge)
-    ));
-    assert_eq!(unlocked.activity().unwrap().entries.len(), 1);
+    let limited = unlocked.activity_with_limit(1).unwrap();
+    assert!(limited.truncated && limited.entries.is_empty());
+    let day = super::store::Day::of(NOON + DAY);
+    let newest_day = Store::new(fixture.dir.ledger()).read_day(day).unwrap();
+    let bytes = newest_day.iter().map(Vec::len).sum();
+    let limited = unlocked.activity_with_limit(bytes).unwrap();
+    assert!(limited.truncated);
+    assert_eq!(limited.entries.len(), 1);
+    assert_eq!(limited.entries[0].receipt.at, NOON + DAY);
+    assert_eq!(unlocked.activity().unwrap().entries.len(), 2);
 }
 
 #[test]

@@ -2,9 +2,7 @@
 //! evidence. Tmux metadata is queried only on the ancestor server's socket.
 
 use std::{
-    fs::{File, OpenOptions},
-    io::{BufRead as _, BufReader},
-    os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _},
+    os::unix::fs::{FileTypeExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -28,15 +26,12 @@ use super::policy::{self, Check, Client, Endpoint, UNVERIFIED, pane_session, sin
 pub struct Peer {
     pid: i32,
     started: (u64, u64),
+    version: u32,
     executable: PathBuf,
     sleep: u64,
 }
 
-#[derive(Clone, Copy)]
-pub struct Terminal {
-    pub tmux: bool,
-    pub focused: bool,
-}
+use super::server::{PeerChecks, Terminal};
 
 impl Peer {
     pub fn read(socket: &UnixStream) -> Check<Self> {
@@ -50,36 +45,43 @@ impl Peer {
             .ok_or(UNVERIFIED)?;
         // Only the running agent's binary can attest its terminal capability
         // probe. A raw socket client does not get to claim focus reporting.
-        if !same_binary(&process.executable, &own.executable).unwrap_or(false) {
+        if process.executable != own.executable {
             return Err(UNVERIFIED);
         }
         Ok(Self {
             pid,
             started: process.started,
+            version: mac::peer_version(socket, pid).ok_or(UNVERIFIED)?,
             executable: process.executable,
             sleep: mac::sleep_ticks(),
         })
     }
+}
 
-    pub fn awake(&self) -> bool {
+impl PeerChecks for Peer {
+    fn awake(&self) -> bool {
         // Darwin's continuous clock ticks through sleep and uptime does not.
         // Allow measurement skew, which can include a scheduling interruption.
         mac::sleep_ticks().abs_diff(self.sleep) < 100_000_000
     }
 
-    pub fn record_wake(&mut self) {
+    fn record_wake(&mut self) {
         self.sleep = mac::sleep_ticks();
     }
 
-    pub fn session_available(&self, socket: &UnixStream) -> bool {
+    fn session_available(&self, socket: &UnixStream) -> bool {
         mac::console_peer(socket, self.pid) && !oshioki_enclave::screen_is_locked()
     }
 
-    pub async fn inspect(&self, socket: &UnixStream, tmux_allowed: bool) -> Check<Terminal> {
-        if mac::process(self.pid).is_none_or(|process| {
-            process.started != self.started || process.executable != self.executable
-        }) || !self.session_available(socket)
-        {
+    fn same_peer(&self, socket: &UnixStream) -> bool {
+        mac::peer_version(socket, self.pid) == Some(self.version)
+            && mac::process(self.pid).is_some_and(|process| {
+                process.started == self.started && process.executable == self.executable
+            })
+    }
+
+    async fn inspect(&self, socket: &UnixStream, tmux_allowed: bool) -> Check<Terminal> {
+        if !self.same_peer(socket) || !self.session_available(socket) {
             return Err(UNVERIFIED);
         }
         let tty = mac::controlling_terminal(self.pid).ok_or(UNVERIFIED)?;
@@ -109,67 +111,21 @@ impl Peer {
     }
 }
 
-fn same_binary(peer: &Path, agent: &Path) -> std::io::Result<bool> {
-    if peer == agent {
-        return Ok(true);
-    }
-    // Release bundles and CLI installs are byte-identical copies. Keep
-    // reads bounded and reject synthetic files and symbolic links.
-    let open = |path: &Path| {
-        let flags = nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOFOLLOW;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(flags.bits())
-            .open(path)
-    };
-    let (peer, agent) = (open(peer)?, open(agent)?);
-    let (peer_info, agent_info) = (peer.metadata()?, agent.metadata()?);
-    let size = agent_info.len();
-    if !peer_info.is_file()
-        || !agent_info.is_file()
-        || size != peer_info.len()
-        || size > 64 * 1024 * 1024
-    {
-        return Ok(false);
-    }
-    compare(BufReader::new(peer), BufReader::new(agent), size)
-}
-
-fn compare(
-    mut peer: BufReader<File>,
-    mut agent: BufReader<File>,
-    mut size: u64,
-) -> std::io::Result<bool> {
-    while size > 0 {
-        let ours = agent.fill_buf()?;
-        let theirs = peer.fill_buf()?;
-        let count = ours
-            .len()
-            .min(theirs.len())
-            .min(usize::try_from(size).unwrap_or(usize::MAX));
-        if count == 0 || ours[..count] != theirs[..count] {
-            return Ok(false);
-        }
-        peer.consume(count);
-        agent.consume(count);
-        size -= count as u64;
-    }
-    Ok(peer.fill_buf()?.is_empty() && agent.fill_buf()?.is_empty())
-}
-
 fn ancestry(pid: i32) -> Check<Endpoint> {
-    policy::ancestry(pid, geteuid().as_raw(), |pid| {
+    let tty = mac::process(pid).ok_or(UNVERIFIED)?.tty;
+    policy::ancestry(pid, geteuid().as_raw(), tty, |pid| {
         let process = mac::process(pid)?;
         let tmux_server = process
             .executable
             .file_name()
             .is_some_and(|name| name == "tmux")
-            && mac::controlling_terminal(pid).is_none();
+            && process.tty.is_none();
         Some(policy::Process {
             parent: process.parent,
             uid: process.uid,
             gui: process.gui,
             executable: process.executable,
+            tty: process.tty,
             tmux_server,
         })
     })

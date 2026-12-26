@@ -243,8 +243,7 @@ pub enum LedgerView {
     Unlocking,
     /// A live approval has the user's attention.
     ApprovalWaiting,
-    /// A request interrupted an unlock. No signing prompt may rise until the
-    /// user deliberately reviews it.
+    /// A request interrupted an unlock. The approval opens on review or after a short wait.
     Handoff,
     Refused(Refusal),
     /// The history key no longer works, so nothing saved can be read.
@@ -259,6 +258,7 @@ pub enum Refusal {
     Failed,
     TimedOut,
     TouchIdUnavailable,
+    NoAppLoop,
     OtherViewer,
     OtherPrompt,
     Unavailable,
@@ -271,11 +271,12 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Cancelled,
         Self::Failed,
         Self::TimedOut,
         Self::TouchIdUnavailable,
+        Self::NoAppLoop,
         Self::OtherViewer,
         Self::OtherPrompt,
         Self::Unavailable,
@@ -341,9 +342,8 @@ impl LedgerView {
                 &[],
             ),
             Self::Handoff => (
-                "Review the request first",
-                "A request arrived while you were unlocking Ledger. The unlock has ended and \
-                 nothing was signed.",
+                "Review the request",
+                "Review the approval now or let it open on its own shortly.",
                 &[CoverAction::Review, CoverAction::Skip],
             ),
             Self::Unreadable => (
@@ -375,6 +375,11 @@ impl Refusal {
                 "The unlock timed out",
                 "Nobody used Touch ID within 30 seconds.",
                 true,
+            ),
+            Self::NoAppLoop => (
+                "Ledger needs the Mac approval window",
+                "Start the agent with its Mac approval window enabled to use Ledger.",
+                false,
             ),
             Self::TouchIdUnavailable => (
                 "Touch ID isn’t available",

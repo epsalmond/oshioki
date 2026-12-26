@@ -11,9 +11,30 @@ pub struct Snapshot {
     pub unreadable: u64,
     pub dated_ahead: u64,
     pub deletion_paused: bool,
+    pub truncated: bool,
 }
 
 impl Snapshot {
+    pub fn fit(&mut self) {
+        let mut available = super::wire::VIEW_LIMIT - 4096;
+        let keep = self
+            .entries
+            .iter()
+            .take_while(|entry| {
+                let Ok(bytes) = super::wire::measure(entry) else {
+                    return false;
+                };
+                let Some(left) = available.checked_sub(bytes + 1) else {
+                    return false;
+                };
+                available = left;
+                true
+            })
+            .count();
+        self.truncated |= keep < self.entries.len();
+        self.entries.truncate(keep);
+    }
+
     pub fn view(&self) -> view::LedgerView {
         let facts = view::LedgerFacts {
             this_mac: view::ThisMac {
@@ -34,6 +55,14 @@ impl Snapshot {
                 "{} saved requests have dates more than a day ahead and are hidden.",
                 self.dated_ahead
             ));
+        }
+        if self.truncated
+            && let view::LedgerView::Unlocked(contents) = &mut view
+        {
+            contents.notices.push(
+                "Older receipts are not shown because this history exceeds the viewer limit."
+                    .to_owned(),
+            );
         }
         view
     }
@@ -133,6 +162,7 @@ mod tests {
             unreadable: 0,
             dated_ahead: 1,
             deletion_paused: false,
+            truncated: false,
         };
         let view::LedgerView::Unlocked(contents) = model.view() else {
             panic!("snapshot remained locked")

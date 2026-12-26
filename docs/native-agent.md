@@ -94,11 +94,12 @@ reports focus changes. It asks for Touch ID once on opening and locks on focus
 loss, screen lock, sleep, user switch, a live approval, or after 60 seconds
 without input. After a relock or a cancelled touch, press Return to unlock.
 
-If an approval interrupts an unlock, Ledger covers the history and asks you
-to choose Ctrl-R to review the pending approvals or Ctrl-S to skip them on
-this Mac. Closing Ledger ends an unreviewed handoff. Each approval retains
-its original expiry. A local hook can fall back when its socket closes. A
-request delivered over NATS keeps its usual host-side deadline.
+If an approval interrupts an unlock, Ledger covers the history while it
+cancels the touch. Press Ctrl-R to review the approval once cancellation ends.
+If you leave Ledger open, the approval opens on its own after ten seconds.
+If you close or suspend Ledger, the approval opens once cancellation and
+any recent-touch grace have ended. Ctrl-S skips the approval on this Mac.
+Each approval keeps its original deadline.
 
 Recording starts off. Ledger keeps the receipts this Mac can gather after you
 enable it. The Connections view shows devices as reported by the requesting
@@ -114,4 +115,5 @@ plugins can retain pane text. Restoring an older settings file can restore
 its permission for tmux.
 
 A process running as your user can forge or delete local receipts. Ledger is
-a convenience record.
+a convenience record. Code injected into the viewer or terminal app can read
+the content those processes receive.

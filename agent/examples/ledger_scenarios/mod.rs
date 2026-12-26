@@ -323,6 +323,8 @@ pub struct Prototype {
     facts: LedgerFacts,
     unreadable: bool,
     state: State,
+    handoff_until: Option<std::time::Instant>,
+    away_until: Option<std::time::Instant>,
     /// Seconds added to the sample clock, one minute for each new request.
     elapsed: i64,
     next_id: u64,
@@ -346,6 +348,8 @@ impl Prototype {
             facts: scenario.facts(),
             unreadable: scenario == Scenario::Unreadable,
             state: State::Locked,
+            handoff_until: None,
+            away_until: None,
             elapsed: 0,
             next_id: 10_000,
         }
@@ -402,6 +406,29 @@ impl Prototype {
     pub fn lock(&mut self) {
         if !matches!(self.state, State::ApprovalWaiting | State::Handoff) {
             self.state = State::Locked;
+        }
+    }
+
+    pub fn away(&mut self) {
+        if self.review_is_waiting() {
+            self.handoff_until = self.away_until.or_else(|| Some(std::time::Instant::now()));
+            self.tick();
+        } else {
+            self.lock();
+        }
+    }
+
+    pub fn wait_for_review(&self) -> Option<std::time::Duration> {
+        self.handoff_until
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    pub fn tick(&mut self) -> bool {
+        if self.review_is_waiting() && self.wait_for_review().is_some_and(|left| left.is_zero()) {
+            self.event(Event::ReviewRequest);
+            true
+        } else {
+            false
         }
     }
 
@@ -464,12 +491,19 @@ impl Prototype {
             (Event::RequestArrives { .. }, State::ApprovalWaiting | State::Handoff) => {}
             (Event::RequestArrives { soon }, state) => {
                 self.state = if soon || state == State::Unlocking {
+                    let now = std::time::Instant::now();
+                    self.handoff_until = Some(now + std::time::Duration::from_secs(10));
+                    self.away_until = soon.then(|| now + std::time::Duration::from_secs(3));
                     State::Handoff
                 } else {
                     State::ApprovalWaiting
                 };
             }
-            (Event::ReviewRequest, State::Handoff) => self.state = State::ApprovalWaiting,
+            (Event::ReviewRequest, State::Handoff) => {
+                self.handoff_until = None;
+                self.away_until = None;
+                self.state = State::ApprovalWaiting;
+            }
             (Event::SkipRequest, State::Handoff) => self.end_request(Outcome::NoDecision),
             (Event::RequestEnds(outcome), State::ApprovalWaiting) => self.end_request(outcome),
             (Event::Relock, _) => self.lock(),
@@ -480,6 +514,8 @@ impl Prototype {
 
     fn end_request(&mut self, outcome: Outcome) {
         self.state = State::Locked;
+        self.handoff_until = None;
+        self.away_until = None;
         self.elapsed += MINUTE;
         if !self.facts.settings.recording || self.unreadable {
             return;

@@ -72,6 +72,7 @@ pub enum HistoryKeyError {
     /// Refused or failed with this code, for a reason that can pass. The key
     /// may still work.
     Denied(isize),
+    TouchFailed,
     /// The key is gone, or the blob yields a different one. Only an error known
     /// to mean this may be reported as it: the way out is to delete history.
     Unusable,
@@ -88,6 +89,7 @@ impl fmt::Display for HistoryKeyError {
         match self {
             Self::Cancelled => formatter.write_str("cancelled"),
             Self::NotInteractive => formatter.write_str("a Touch ID sheet was not allowed"),
+            Self::TouchFailed => write!(formatter, "fingerprint did not match"),
             Self::Denied(code) => write!(formatter, "refused for now ({code})"),
             Self::Unusable => formatter.write_str("the history key is gone or changed"),
             Self::Unknown { domain, code } => {
@@ -193,6 +195,7 @@ impl HistoryKey {
         // The error for a cancelled attempt does not always say so, and calling
         // a good key unusable would invite the user to delete their history.
         match opened {
+            Err(HistoryKeyError::TouchFailed) => Err(HistoryKeyError::TouchFailed),
             Err(_) if canceller.lock().cancelled => Err(HistoryKeyError::Cancelled),
             opened => opened,
         }
@@ -330,10 +333,8 @@ fn classify_code(domain: &str, code: isize) -> HistoryKeyError {
         LA_ERROR_DOMAIN => match code {
             LA_USER_CANCEL | LA_SYSTEM_CANCEL | LA_APP_CANCEL | LA_INVALID_CONTEXT => Cancelled,
             LA_NOT_INTERACTIVE => NotInteractive,
-            LA_AUTHENTICATION_FAILED
-            | LA_USER_FALLBACK
-            | LA_BIOMETRY_NOT_AVAILABLE
-            | LA_BIOMETRY_LOCKOUT => Denied(code),
+            LA_AUTHENTICATION_FAILED => HistoryKeyError::TouchFailed,
+            LA_USER_FALLBACK | LA_BIOMETRY_NOT_AVAILABLE | LA_BIOMETRY_LOCKOUT => Denied(code),
             _ => Unknown {
                 domain: LA_ERROR_DOMAIN,
                 code,
@@ -341,9 +342,8 @@ fn classify_code(domain: &str, code: isize) -> HistoryKeyError {
         },
         TOKEN_ERROR_DOMAIN => match code {
             TOKEN_CANCELLED_BY_USER => Cancelled,
-            TOKEN_COMMUNICATION_ERROR
-            | TOKEN_AUTHENTICATION_FAILED
-            | TOKEN_AUTHENTICATION_NEEDED => Denied(code),
+            TOKEN_AUTHENTICATION_FAILED => HistoryKeyError::TouchFailed,
+            TOKEN_COMMUNICATION_ERROR | TOKEN_AUTHENTICATION_NEEDED => Denied(code),
             TOKEN_OBJECT_NOT_FOUND => Unusable,
             _ => Unknown {
                 domain: TOKEN_ERROR_DOMAIN,
@@ -423,16 +423,22 @@ mod tests {
         }
         // Failed touches, a lockout, no Touch ID for now, a locked screen.
         for (domain, code) in [
-            (LA_ERROR_DOMAIN, -1),
             (LA_ERROR_DOMAIN, -6),
             (LA_ERROR_DOMAIN, -8),
-            (TOKEN_ERROR_DOMAIN, -5),
             (TOKEN_ERROR_DOMAIN, -9),
             (OS_STATUS_DOMAIN, -25293),
             (OS_STATUS_DOMAIN, -25308),
         ] {
             assert_eq!(classify_code(domain, code), HistoryKeyError::Denied(code));
         }
+        assert_eq!(
+            classify_code(LA_ERROR_DOMAIN, -1),
+            HistoryKeyError::TouchFailed
+        );
+        assert_eq!(
+            classify_code(TOKEN_ERROR_DOMAIN, -5),
+            HistoryKeyError::TouchFailed
+        );
         for domain in [LA_ERROR_DOMAIN, TOKEN_ERROR_DOMAIN, OS_STATUS_DOMAIN] {
             assert_eq!(
                 classify_code(domain, -4242),

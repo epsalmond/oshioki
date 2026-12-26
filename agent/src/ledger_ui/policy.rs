@@ -24,6 +24,7 @@ pub(super) struct Process {
     pub parent: i32,
     pub uid: u32,
     pub gui: bool,
+    pub tty: Option<i32>,
     pub executable: PathBuf,
     pub tmux_server: bool,
 }
@@ -36,6 +37,7 @@ pub(super) enum Endpoint {
 pub(super) fn ancestry(
     mut pid: i32,
     uid: u32,
+    tty: Option<i32>,
     mut read_process: impl FnMut(i32) -> Option<Process>,
 ) -> Check<Endpoint> {
     for _ in 0..64 {
@@ -45,7 +47,11 @@ pub(super) fn ancestry(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(UNVERIFIED)?;
-        if remote_or_shared(name) {
+        if (process.uid != uid
+            && !(process.uid == 0 && process.executable == Path::new("/usr/bin/login")))
+            || process.tty.is_some_and(|device| Some(device) != tty)
+            || remote_or_shared(name)
+        {
             return Err(UNVERIFIED);
         }
         if process.tmux_server && name == "tmux" {
@@ -114,9 +120,50 @@ pub(super) fn single_client(clients: &str) -> Check<Client> {
     })
 }
 
+pub(super) fn use_agent_binary(
+    viewer: &Path,
+    agent: &Path,
+    file_uid: u32,
+    uid: u32,
+    regular: bool,
+    already_reexeced: bool,
+) -> Check<bool> {
+    if viewer == agent {
+        return Ok(false);
+    }
+    if !already_reexeced
+        && regular
+        && agent.is_absolute()
+        && agent
+            .file_name()
+            .is_some_and(|name| name == "oshioki-agent")
+        && (file_uid == uid || file_uid == 0)
+    {
+        return Ok(true);
+    }
+    Err(UNVERIFIED)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flat_cli_switches_once_to_the_kernel_peers_owned_bundle() {
+        let flat = Path::new("/opt/homebrew/bin/oshioki-agent");
+        let bundled = Path::new("/Applications/Oshioki.app/Contents/MacOS/oshioki-agent");
+        assert_eq!(
+            use_agent_binary(flat, bundled, 0, 501, true, false),
+            Ok(true)
+        );
+        assert_eq!(
+            use_agent_binary(bundled, bundled, 0, 501, true, true),
+            Ok(false)
+        );
+        assert!(use_agent_binary(flat, bundled, 0, 501, true, true).is_err());
+        assert!(use_agent_binary(flat, bundled, 502, 501, true, false).is_err());
+        assert!(use_agent_binary(flat, Path::new("/unrelated"), 501, 501, true, false).is_err());
+    }
 
     #[test]
     fn remote_and_shared_ancestors_are_refused_even_with_a_pty() {
@@ -132,11 +179,12 @@ mod tests {
             // A PTY user starts inside a shell. Its parent, if inspectable,
             // must lead to the local terminal app. This also models a tmux
             // client's own process chain independently of the pane.
-            let result = ancestry(42, 501, |pid| match pid {
+            let result = ancestry(42, 501, Some(4), |pid| match pid {
                 42 => Some(Process {
                     parent: 41,
                     uid: 501,
                     gui: false,
+                    tty: Some(4),
                     executable: "zsh".into(),
                     tmux_server: false,
                 }),
@@ -144,6 +192,7 @@ mod tests {
                     parent: 1,
                     uid: 501,
                     gui,
+                    tty: None,
                     executable: parent.into(),
                     tmux_server: false,
                 }),
@@ -154,12 +203,44 @@ mod tests {
     }
 
     #[test]
+    fn root_login_and_a_matching_tty_are_required() {
+        for (login, tty, allowed) in [
+            ("/usr/bin/login", Some(4), true),
+            ("/usr/bin/login", None, true),
+            ("/usr/bin/login", Some(5), false),
+            ("/usr/bin/script", Some(4), false),
+        ] {
+            let result = ancestry(42, 501, Some(4), |pid| match pid {
+                42 => Some(Process {
+                    uid: 0,
+                    parent: 41,
+                    executable: login.into(),
+                    gui: false,
+                    tty,
+                    tmux_server: false,
+                }),
+                41 => Some(Process {
+                    uid: 501,
+                    parent: 1,
+                    executable: "/app/Terminal".into(),
+                    gui: true,
+                    tty: None,
+                    tmux_server: false,
+                }),
+                _ => None,
+            });
+            assert_eq!(result.is_ok(), allowed);
+        }
+    }
+
+    #[test]
     fn the_tmux_endpoint_names_the_kernel_ancestor_server() {
-        let endpoint = ancestry(42, 501, |_| {
+        let endpoint = ancestry(42, 501, Some(4), |_| {
             Some(Process {
                 parent: 1,
                 uid: 501,
                 gui: false,
+                tty: None,
                 executable: "/opt/homebrew/bin/tmux".into(),
                 tmux_server: true,
             })
@@ -195,7 +276,7 @@ mod tests {
         assert_eq!(client.tty, Path::new("/dev/ttys001"));
         for clients in [
             "",
-            "42|/dev/ttys001|1",
+            "42|/dev/ttys001|1|focus",
             "42|/dev/ttys001|0|256,focus\n43|/dev/ttys002|0|focus",
         ] {
             assert!(single_client(clients).is_err());

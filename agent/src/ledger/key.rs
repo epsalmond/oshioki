@@ -23,6 +23,8 @@ pub enum UnlockError {
     NotInteractive,
     /// Touch ID refused or is unavailable for now. Trying again may work.
     Denied,
+    /// The framework reported a failed biometric match.
+    TouchFailed,
     /// The history key is known to be gone or changed, so existing receipts
     /// cannot be read. Offer [`super::Ledger::reset`]. No other error is a
     /// reason to.
@@ -50,39 +52,38 @@ impl From<Fault> for UnlockError {
 /// Stops one unlock attempt. Make a new one for each attempt: cancelling is
 /// permanent, so a late cancellation cannot reach a later attempt.
 #[derive(Clone, Default)]
-pub struct UnlockCanceller(Arc<Mutex<CancelState>>);
+pub struct UnlockCanceller(
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<Mutex<Option<Dismiss>>>,
+);
 
-#[derive(Default)]
-struct CancelState {
-    cancelled: bool,
-    dismiss: Option<Box<dyn Fn() + Send>>,
-}
+type Dismiss = Box<dyn FnOnce() + Send>;
 
 impl UnlockCanceller {
-    /// Dismisses the sheet now, or as soon as it would appear. The unlock call
-    /// then returns [`UnlockError::Cancelled`], even if a touch got there first.
+    pub(crate) fn request_cancellation(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn cancel(&self) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.cancelled = true;
-        if let Some(dismiss) = &state.dismiss {
+        self.request_cancellation();
+        let dismiss = self.1.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(dismiss) = dismiss {
             dismiss();
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cancelled
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Registers how a backend dismisses its sheet.
-    pub fn on_cancel(&self, dismiss: impl Fn() + Send + 'static) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.cancelled {
+    pub fn on_cancel(&self, dismiss: impl FnOnce() + Send + 'static) {
+        let mut callback = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_cancelled() {
+            drop(callback);
             dismiss();
+        } else {
+            *callback = Some(Box::new(dismiss));
         }
-        state.dismiss = Some(Box::new(dismiss));
     }
 }
 
@@ -170,6 +171,7 @@ impl From<oshioki_enclave::HistoryKeyError> for UnlockError {
             HistoryKeyError::Cancelled => Self::Cancelled,
             HistoryKeyError::NotInteractive => Self::NotInteractive,
             HistoryKeyError::Denied(_) => Self::Denied,
+            HistoryKeyError::TouchFailed => Self::TouchFailed,
             HistoryKeyError::Unusable => Self::Unusable,
             HistoryKeyError::Unknown { domain, code } => Self::Unknown { domain, code },
         }
@@ -250,14 +252,18 @@ impl HistoryKeypair {
         backend: &dyn HistoryKeyBackend,
         reason: &str,
         canceller: &UnlockCanceller,
-    ) -> Result<HistorySecret, UnlockError> {
-        let opened = backend.open(&self.protected, reason, canceller)?;
-        if canceller.is_cancelled() {
-            return Err(UnlockError::Cancelled);
-        }
-        HistorySecret::from_bytes(&opened)
-            .filter(|secret| secret.public() == self.public)
-            .ok_or(UnlockError::Unusable)
+    ) -> (Result<HistorySecret, UnlockError>, bool) {
+        let opened = backend.open(&self.protected, reason, canceller);
+        let touched = opened.is_ok() || matches!(opened, Err(UnlockError::TouchFailed));
+        let secret = opened.and_then(|bytes| {
+            if canceller.is_cancelled() {
+                return Err(UnlockError::Cancelled);
+            }
+            HistorySecret::from_bytes(&bytes)
+                .filter(|secret| secret.public() == self.public)
+                .ok_or(UnlockError::Unusable)
+        });
+        (secret, touched)
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>, Fault> {

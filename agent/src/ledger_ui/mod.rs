@@ -8,7 +8,7 @@ mod client;
 mod inspect;
 #[cfg(any(target_os = "macos", test))]
 mod policy;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod server;
 #[cfg(any(target_os = "macos", test))]
 mod snapshot;
@@ -18,7 +18,7 @@ mod wire;
 #[cfg(target_os = "macos")]
 pub use server::serve;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn unix_now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -29,7 +29,7 @@ pub const SOCKET: &str = "ledger.sock";
 pub fn run(identity_path: &Path) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        client::run(&identity_path.with_file_name(SOCKET))
+        client::run(identity_path)
     }
     #[cfg(not(target_os = "macos"))]
     {

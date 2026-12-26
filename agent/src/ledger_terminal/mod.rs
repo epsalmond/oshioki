@@ -88,8 +88,16 @@ pub fn run(host: &mut impl Host) -> Result<()> {
     let mut stale = true;
     let mut opening = true;
     let mut sent_activity = Instant::now();
+    let mut pending_events = std::collections::VecDeque::new();
     loop {
+        let mut new_handoff = false;
         if let Some((view, attempt)) = host.news()? {
+            new_handoff = matches!(view, LedgerView::Handoff);
+            if new_handoff {
+                // Key presses already queued for the previous screen cannot
+                // count as consent for the handoff the user has yet to see.
+                TerminalSession::discard_queued_keys(&mut pending_events)?;
+            }
             if screen.show(view, attempt, Instant::now()) == Shown::Cleared {
                 session.wipe()?;
             }
@@ -101,6 +109,9 @@ pub fn run(host: &mut impl Host) -> Result<()> {
             continue;
         }
         if stale {
+            if new_handoff {
+                TerminalSession::discard_queued_keys(&mut pending_events)?;
+            }
             session.draw(|frame| {
                 let area = host.surround(frame);
                 screen.draw(frame, area, theme);
@@ -111,7 +122,10 @@ pub fn run(host: &mut impl Host) -> Result<()> {
         {
             host.ask(unlock)?;
         }
-        let event = session.next_event(TICK)?;
+        let event = match pending_events.pop_front() {
+            Some(event) => Some(event),
+            None => session.next_event(TICK)?,
+        };
         stale = event.is_some();
         let Some(event) = event else {
             continue;
@@ -139,11 +153,7 @@ pub fn run(host: &mut impl Host) -> Result<()> {
                 }
             },
             TerminalEvent::Paste(text) => screen.paste(&text, now),
-            TerminalEvent::FocusLost => {
-                if let Some(Request::Lock(reason)) = screen.focus(false, now) {
-                    lock(&mut session, &mut screen, host, reason)?;
-                }
-            }
+            TerminalEvent::FocusLost => lose_focus(&mut session, &mut screen, host, now)?,
             TerminalEvent::FocusGained => {
                 screen.focus(true, now);
             }
@@ -168,6 +178,20 @@ pub fn run(host: &mut impl Host) -> Result<()> {
             }
         }
     }
+}
+
+fn lose_focus(
+    session: &mut TerminalSession,
+    screen: &mut LedgerScreen,
+    host: &mut impl Host,
+    now: Instant,
+) -> Result<()> {
+    if let Some(Request::Lock(reason)) = screen.focus(false, now) {
+        lock(session, screen, host, reason)?;
+    } else if matches!(screen.view, LedgerView::Handoff) {
+        host.ask(Request::Lock(LockReason::FocusLost))?;
+    }
+    Ok(())
 }
 
 /// Hides the content first, then tells the host, which must hear about it even

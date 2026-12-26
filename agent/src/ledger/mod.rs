@@ -232,30 +232,18 @@ impl Ledger {
         reason: &str,
         canceller: &UnlockCanceller,
     ) -> Result<UnlockedLedger, UnlockError> {
-        self.prepare()?;
-        self.unlock_prepared(reason, canceller)
+        self.prepare_unlock()?.open(reason, canceller, |_, _| true)
     }
 
-    /// Opens a key already prepared without interaction.
-    pub fn unlock_prepared(
-        &self,
-        reason: &str,
-        canceller: &UnlockCanceller,
-    ) -> Result<UnlockedLedger, UnlockError> {
-        let inner = &self.0.inner;
-        let KeySlot::Ready(key) = inner.state().key.clone() else {
+    /// Captures the key before reserving a biometric attempt.
+    pub(crate) fn prepare_unlock(&self) -> Result<PreparedUnlock, UnlockError> {
+        self.prepare()?;
+        let KeySlot::Ready(key) = self.0.inner.state().key.clone() else {
             return Err(UnlockError::Unusable);
         };
-        let secret = key.open(inner.backend.as_ref(), reason, canceller)?;
-        // A reset during the touch replaced the key this secret belongs to.
-        let current = matches!(&inner.state().key, KeySlot::Ready(now) if *now == key);
-        // Checked last, because waiting for the state can take a while.
-        if !current || canceller.is_cancelled() {
-            return Err(UnlockError::Cancelled);
-        }
-        Ok(UnlockedLedger {
+        Ok(PreparedUnlock {
             ledger: self.clone(),
-            secret: Mutex::new(Some(secret)),
+            key,
         })
     }
 
@@ -299,6 +287,37 @@ impl Ledger {
     }
 }
 
+pub(crate) struct PreparedUnlock {
+    ledger: Ledger,
+    key: HistoryKeypair,
+}
+
+impl PreparedUnlock {
+    pub(crate) fn open(
+        self,
+        reason: &str,
+        canceller: &UnlockCanceller,
+        ended: impl FnOnce(bool, bool) -> bool,
+    ) -> Result<UnlockedLedger, UnlockError> {
+        let inner = &self.ledger.0.inner;
+        let (result, touched) = self.key.open(inner.backend.as_ref(), reason, canceller);
+        // The context is gone. Release the prompt gate before checking the
+        // key against shared recorder state, which can be stalled on disk.
+        if !ended(result.is_ok(), touched) {
+            return Err(UnlockError::Cancelled);
+        }
+        let secret = result?;
+        let current = matches!(&inner.state().key, KeySlot::Ready(now) if *now == self.key);
+        if !current || canceller.is_cancelled() {
+            return Err(UnlockError::Cancelled);
+        }
+        Ok(UnlockedLedger {
+            ledger: self.ledger,
+            secret: Mutex::new(Some(secret)),
+        })
+    }
+}
+
 /// Everything an unlocked viewer lists.
 #[derive(Debug)]
 pub struct Activity {
@@ -310,6 +329,7 @@ pub struct Activity {
     /// Stored records that did not open with this key or made no sense, and
     /// whole days that could not be read, each counted once.
     pub unreadable: usize,
+    pub truncated: bool,
 }
 
 /// The unlocked Ledger. Dropping it wipes the history secret; the receipts it
@@ -345,15 +365,20 @@ impl UnlockedLedger {
         // Read without the lock, so a long history does not stall the writer.
         let mut records = Vec::new();
         let mut unreadable = 0;
-        for day in store.days()? {
+        let mut days = store.days()?;
+        days.sort_unstable_by(|left, right| right.cmp(left));
+        let mut truncated = false;
+        'days: for day in days {
             let Ok(day) = store.read_day(day) else {
                 unreadable += 1;
                 continue;
             };
-            for sealed in day {
-                bytes_left = bytes_left
-                    .checked_sub(sealed.len())
-                    .ok_or(Fault::TooLarge)?;
+            for sealed in day.into_iter().rev() {
+                let Some(left) = bytes_left.checked_sub(sealed.len()) else {
+                    truncated = true;
+                    break 'days;
+                };
+                bytes_left = left;
                 if self
                     .secret
                     .lock()
@@ -368,11 +393,15 @@ impl UnlockedLedger {
                 }
             }
         }
+        // Merge equal-ranked replacement records in chronological append
+        // order even though the viewer collected the newest frames first.
+        records.reverse();
         let (entries, dated_ahead) = merge(records, window);
         Ok(Activity {
             entries,
             dated_ahead,
             unreadable,
+            truncated,
         })
     }
 

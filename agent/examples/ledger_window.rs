@@ -153,7 +153,7 @@ mod interactive {
                     "Unlocked. Clicking another app or closing Ledger locks it."
                 }
                 LedgerView::Handoff => {
-                    "A request interrupted the unlock. Nothing can be signed until it’s reviewed."
+                    "A request interrupted the unlock. Review it now or let it open shortly."
                 }
                 LedgerView::ApprovalWaiting => {
                     "A simulated approval is on screen. Choose how it ends."
@@ -213,36 +213,51 @@ mod interactive {
         println!("Showing sample data. Close the controls or press Command-Q to quit.");
         // Running this program is the user's request to see the window.
         window.open();
-        while let Ok(input) = inputs.recv() {
+        loop {
             let mut dropped = false;
-            match input {
-                Input::Window(Request::Active) => continue,
-                Input::Window(Request::Unlock(new)) => {
-                    attempt = Some(new);
-                    last = attempt;
-                    prototype.request_unlock();
-                }
-                Input::Window(Request::Lock(_)) => prototype.lock(),
-                Input::Window(Request::Change(change)) => prototype.change(change),
-                Input::Window(Request::DeleteHistory) => prototype.delete_history(),
-                Input::Window(Request::ResetHistory) => prototype.reset_history(),
-                Input::Pressed(None) => break,
-                Input::Pressed(Some(index)) => match controls.get(index) {
-                    Some(Control::Simulate(event)) => prototype.event(*event),
-                    Some(Control::LateTouch) => {
-                        let late = LedgerView::unlocked(&prototype.scenario().facts());
-                        dropped = !window.show(late, last);
-                    }
-                    Some(Control::Load(scenario)) => {
-                        let reading = prototype.is_unlocked();
-                        prototype = Prototype::new(*scenario);
-                        if reading {
-                            prototype.request_unlock();
-                            prototype.event(Event::TouchAccepted);
-                        }
-                    }
-                    None => {}
+            let input = match prototype.wait_for_review() {
+                Some(wait) => match inputs.recv_timeout(wait) {
+                    Ok(input) => Some(input),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 },
+                None => match inputs.recv() {
+                    Ok(input) => Some(input),
+                    Err(_) => break,
+                },
+            };
+            if let Some(input) = input {
+                match input {
+                    Input::Window(Request::Active) => continue,
+                    Input::Window(Request::Unlock(new)) => {
+                        attempt = Some(new);
+                        last = attempt;
+                        prototype.request_unlock();
+                    }
+                    Input::Window(Request::Lock(_)) => prototype.away(),
+                    Input::Window(Request::Change(change)) => prototype.change(change),
+                    Input::Window(Request::DeleteHistory) => prototype.delete_history(),
+                    Input::Window(Request::ResetHistory) => prototype.reset_history(),
+                    Input::Pressed(None) => break,
+                    Input::Pressed(Some(index)) => match controls.get(index) {
+                        Some(Control::Simulate(event)) => prototype.event(*event),
+                        Some(Control::LateTouch) => {
+                            let late = LedgerView::unlocked(&prototype.scenario().facts());
+                            dropped = !window.show(late, last);
+                        }
+                        Some(Control::Load(scenario)) => {
+                            let reading = prototype.is_unlocked();
+                            prototype = Prototype::new(*scenario);
+                            if reading {
+                                prototype.request_unlock();
+                                prototype.event(Event::TouchAccepted);
+                            }
+                        }
+                        None => {}
+                    },
+                }
+            } else {
+                prototype.tick();
             }
             // After a lock in the window this names the ended attempt, so it
             // cannot cancel an unlock the user has asked for since.

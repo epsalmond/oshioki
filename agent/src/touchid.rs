@@ -202,10 +202,12 @@ impl TouchIdPrompt {
         T: Send + 'static,
         F: FnOnce(u64) -> Result<T, AttemptError> + Send + 'static,
     {
-        if let Some(approval) = approval
-            && approval.ready(expires_at).await == ApprovalReady::Unreviewed
-        {
-            return Ok(Outcome::Unreviewed);
+        if let Some(approval) = approval {
+            match approval.ready(expires_at).await {
+                ApprovalReady::Unreviewed => return Ok(Outcome::Unreviewed),
+                ApprovalReady::Expired => return Ok(Outcome::Expired),
+                ApprovalReady::Prompt => {}
+            }
         }
         let permit = PromptPermit {
             _sheet: self.sheet.lock().await,
@@ -259,10 +261,12 @@ impl TouchIdPrompt {
         // The sheet blocks a thread that cannot see the clock, so the deadline
         // arrives from here: invalidating the context tears the sheet down.
         let expired = Arc::new(AtomicBool::new(false));
-        if let Some(approval) = approval
-            && approval.ready(expires_at).await == ApprovalReady::Unreviewed
-        {
-            return Ok(Outcome::Unreviewed);
+        if let Some(approval) = approval {
+            match approval.ready(expires_at).await {
+                ApprovalReady::Unreviewed => return Ok(Outcome::Unreviewed),
+                ApprovalReady::Expired => return Ok(Outcome::Expired),
+                ApprovalReady::Prompt => {}
+            }
         }
         let attempt = self.canceller.begin();
         let mut prompt_attempt = PromptAttempt::new(Arc::clone(&self.canceller), attempt);

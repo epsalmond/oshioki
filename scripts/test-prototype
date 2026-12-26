@@ -168,8 +168,8 @@ class Ledger:
         self.screen.feed(data)
         return bool(data)
 
-    def expect(self, *wanted: str, gone: str = "\0") -> None:
-        deadline = time.monotonic() + 10
+    def expect(self, *wanted: str, gone: str = "\0", timeout: float = 10) -> None:
+        deadline = time.monotonic() + timeout
         while gone in self.screen.text() or not all(
             text in self.screen.text() for text in wanted
         ):
@@ -358,8 +358,18 @@ def check_relock(binary: Path) -> None:
         ledger.assert_locked()
     ledger.expect("Unlock cancelled")
     ledger.send(b"\r", "Touch the sensor")
-    ledger.send(CONTROL + b"r", "Review the request first")
+    ledger.send(CONTROL + b"r", "Review the request")
     ledger.send(b"\x12", "Approval waiting")
+    ledger.send(CONTROL + b"a", LOCKED)
+    ledger.quit()
+
+
+def check_handoff_timeout(binary: Path) -> None:
+    ledger = Ledger(binary)
+    # A Skip key already in the terminal queue belongs to the old screen.
+    ledger.send(CONTROL + b"r\x13", "Review the request")
+    # The approval opens by itself even with no review key.
+    ledger.expect("Approval waiting", gone="Review the request", timeout=13)
     ledger.send(CONTROL + b"a", LOCKED)
     ledger.quit()
 
@@ -483,6 +493,7 @@ def main() -> None:
     check_color(binary)
     check_opening_asks_once(binary)
     check_relock(binary)
+    check_handoff_timeout(binary)
     check_suspend(binary)
     check_no_shell(binary)
     check_crash(binary)
