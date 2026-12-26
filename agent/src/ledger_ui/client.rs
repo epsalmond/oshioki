@@ -142,6 +142,10 @@ impl Host for Client {
         true
     }
 
+    fn focus_changed(&mut self, focused: bool) -> Result<()> {
+        self.send(Command::Focus(focused))
+    }
+
     fn focus_reporting(&mut self) -> Result<()> {
         self.send(Command::FocusReporting(wire::VERSION))
     }

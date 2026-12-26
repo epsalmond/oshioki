@@ -43,6 +43,12 @@ pub(super) trait Frontend: Send + Sync {
     fn record_wake(&mut self);
     fn session_available(&self) -> bool;
     fn inspect(&self, allow_tmux: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send;
+    fn unfocused_reason(&self) -> Refusal {
+        Refusal::NotLocalTerminal
+    }
+    fn unlock_screen(&mut self, attempt: u64) -> impl Future<Output = io::Result<bool>> + Send {
+        async move { self.send(Screen::Unlocking(attempt)).await.map(|()| true) }
+    }
     fn send(&mut self, screen: Screen) -> impl Future<Output = io::Result<()>> + Send;
     fn send_private(
         &mut self,
@@ -271,6 +277,25 @@ impl Drop for Reading {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusReports {
+    Unknown,
+    Focused,
+    Unfocused,
+}
+
+impl FocusReports {
+    fn update(&mut self, focused: bool) {
+        if *self != Self::Unknown {
+            *self = if focused {
+                Self::Focused
+            } else {
+                Self::Unfocused
+            };
+        }
+    }
+}
+
 pub(super) struct Session<F, H, C> {
     viewer: Arc<Viewer>,
     gate: Arc<Gate>,
@@ -281,11 +306,12 @@ pub(super) struct Session<F, H, C> {
     fingerprint: String,
     frontend: F,
     allow_tmux: bool,
-    focus_protocol: bool,
+    focus_reports: FocusReports,
     unreadable: bool,
     running: Option<Unlock>,
     reading: Option<Reading>,
     seen: Option<Phase>,
+    handoff_since: Option<Instant>,
     last_input: Instant,
 }
 
@@ -310,11 +336,16 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             clock,
             frontend,
             allow_tmux,
-            focus_protocol,
+            focus_reports: if focus_protocol {
+                FocusReports::Focused
+            } else {
+                FocusReports::Unknown
+            },
             unreadable: false,
             running: None,
             reading: None,
             seen: None,
+            handoff_since: None,
             last_input,
         }
     }
@@ -410,8 +441,19 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
 
     async fn command(&mut self, command: Command) -> io::Result<()> {
         match command {
-            Command::FocusReporting(wire::VERSION) => self.focus_protocol = true,
+            Command::FocusReporting(wire::VERSION) => self.focus_reports = FocusReports::Focused,
             Command::FocusReporting(_) => return Err(io::Error::other("Ledger versions differ")),
+            Command::OpenWindow => {
+                self.sync().await?;
+                self.frontend.opened();
+            }
+            Command::ApprovalClosed => {
+                self.seen = None;
+                if let Some(reading) = &mut self.reading {
+                    reading.needs_view = true;
+                }
+            }
+            Command::Focus(focused) => self.focus_reports.update(focused),
             Command::Active => self.last_input = self.clock.now(),
             Command::Request(Request::Unlock(attempt)) => self.unlock(attempt).await?,
             Command::HandoffAction { token, skip } => {
@@ -458,13 +500,19 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
     }
 
     async fn valid_terminal(&self) -> Result<Terminal, Refusal> {
-        if !self.focus_protocol {
+        if self.focus_reports == FocusReports::Unknown {
             return Err(Refusal::NoFocusReports);
         }
         if !self.frontend.awake() {
-            return Err(Refusal::NotLocalTerminal);
+            return Err(self.frontend.unfocused_reason());
         }
-        self.frontend.inspect(self.allow_tmux).await
+        self.frontend
+            .inspect(self.allow_tmux)
+            .await
+            .map(|mut terminal| {
+                terminal.focused &= self.focus_reports == FocusReports::Focused;
+                terminal
+            })
     }
 
     async fn unlock(&mut self, Attempt(display): Attempt) -> io::Result<()> {
@@ -489,7 +537,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         let terminal = self.valid_terminal().await;
         if !terminal.is_ok_and(|terminal| terminal.focused) {
             let reason =
-                terminal.map_or_else(std::convert::identity, |_| Refusal::NotLocalTerminal);
+                terminal.map_or_else(std::convert::identity, |_| self.frontend.unfocused_reason());
             return self.send(Screen::Refused(reason, Some(display))).await;
         }
         let prepared = tokio::time::timeout(
@@ -527,12 +575,19 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         let terminal = self.valid_terminal().await;
         if !terminal.is_ok_and(|terminal| terminal.focused) {
             let reason =
-                terminal.map_or_else(std::convert::identity, |_| Refusal::NotLocalTerminal);
+                terminal.map_or_else(std::convert::identity, |_| self.frontend.unfocused_reason());
             return self.send(Screen::Refused(reason, Some(display))).await;
         }
         let Some(id) = self.viewer.begin_unlock(epoch) else {
             return self.unlock_blocked(display).await;
         };
+        let shown = self.frontend.unlock_screen(display).await;
+        if !matches!(shown, Ok(true)) {
+            self.viewer.lock();
+            self.gate.finish_unlock(id, false, false);
+            self.seen = None;
+            return shown.map(|_| ());
+        }
         let (cancel, result) = start_key_call(&self.gate, id, prepared, lock);
         self.running = Some(Unlock {
             id,
@@ -542,7 +597,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             result,
         });
         self.seen = Some(Phase::Unlocking(id));
-        self.send(Screen::Unlocking(display)).await
+        Ok(())
     }
 
     async fn unlock_blocked(&mut self, display: u64) -> io::Result<()> {
@@ -589,6 +644,21 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             self.lock();
             self.frontend.record_wake();
             return self.sync().await;
+        }
+        if matches!(self.viewer.phase(), Phase::Handoff(..)) {
+            let since = *self.handoff_since.get_or_insert(now);
+            if now.duration_since(since) >= FOCUS_GRACE
+                && !self
+                    .valid_terminal()
+                    .await
+                    .is_ok_and(|terminal| terminal.focused)
+            {
+                self.viewer.away();
+                self.lock();
+                return self.sync().await;
+            }
+        } else {
+            self.handoff_since = None;
         }
         let Some(reading) = &self.reading else {
             return Ok(());

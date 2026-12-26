@@ -12,17 +12,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include "ledger/boundary.h"
-
-bool oshioki_ledger_install_safely(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks, bool on_screen) {
-    @try {
-        return oshioki_ledger_install(copy, callbacks, on_screen);
-    } @catch (NSException *exception) {
-        (void)exception;
-        return false;
-    }
-}
-
 struct LedgerProcess {
     uint64_t started_sec;
     uint64_t started_usec;

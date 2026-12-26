@@ -195,6 +195,7 @@ pub enum LedgerLock {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LedgerRequest {
     Opened,
+    ApprovalClosed,
     InstallFailed,
     Handoff {
         token: u64,
@@ -225,6 +226,8 @@ struct GuardedContents {
 }
 
 static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 /// Answers searches in the contents now on screen. Present only while
@@ -321,6 +324,20 @@ impl Ledger {
         accepted
     }
 
+    pub fn set_attached(&self, attached: bool) {
+        ATTACHED.store(attached, std::sync::atomic::Ordering::Release);
+        if !attached {
+            on_main(|| {
+                // SAFETY: main thread. A new viewer's screen takes precedence.
+                if !ATTACHED.load(std::sync::atomic::Ordering::Acquire)
+                    && !unsafe { oshioki_ledger_restore_detached_safely() }
+                {
+                    native_failed();
+                }
+            });
+        }
+    }
+
     pub fn is_focused(&self) -> bool {
         FOCUSED.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -328,7 +345,9 @@ impl Ledger {
     pub fn ready_to_unlock(&self) {
         on_main(|| {
             // SAFETY: called on the main thread.
-            unsafe { oshioki_ledger_open_ready() };
+            if !unsafe { oshioki_ledger_open_ready_safely() } {
+                native_failed();
+            }
         });
     }
 
@@ -338,7 +357,9 @@ impl Ledger {
         on_main(|| {
             // SAFETY: main thread; without an installed window this does
             // nothing.
-            unsafe { oshioki_ledger_open() };
+            if !unsafe { oshioki_ledger_open_safely() } {
+                native_failed();
+            }
         });
     }
 }
@@ -349,7 +370,7 @@ impl Drop for Ledger {
         on_main(|| {
             *lock(&MATCHER) = None;
             // SAFETY: main thread.
-            unsafe { oshioki_ledger_remove() };
+            unsafe { oshioki_ledger_remove_safely() };
         });
     }
 }
@@ -368,8 +389,29 @@ pub(crate) extern "C" fn before_review() {
     if installed {
         *lock(&MATCHER) = None;
         // SAFETY: the Seal panel invokes this on the main thread.
-        unsafe { oshioki_ledger_approval_waiting() };
+        if !unsafe { oshioki_ledger_approval_waiting_safely() } {
+            native_failed();
+        }
     }
+}
+
+/// Called once the Seal panel is gone. Restore a local cover immediately
+/// and then ask the owner for its current phase, even if it observed no
+/// transition while the panel was visible.
+pub(crate) extern "C" fn after_review() {
+    // SAFETY: the Seal panel invokes this on the main thread after closing.
+    if unsafe {
+        oshioki_ledger_approval_closed_safely(ATTACHED.load(std::sync::atomic::Ordering::Acquire))
+    } {
+        request(11, 0, 0);
+    } else {
+        native_failed();
+    }
+}
+
+fn native_failed() {
+    FOCUSED.store(false, std::sync::atomic::Ordering::Release);
+    request(1, 1, 0);
 }
 
 /// Only the prototype feature can hide the window, for tests.
@@ -392,13 +434,17 @@ fn show_pending() {
             *lock(&MATCHER) = None;
             with_cover(&cover, |screen| {
                 // SAFETY: main thread; Swift copies everything it keeps.
-                unsafe { oshioki_ledger_apply(screen) };
+                if !unsafe { oshioki_ledger_apply_safely(screen) } {
+                    native_failed();
+                }
             });
         }
         Some(Pending::Unlocked(item)) if (item.valid)() => with_contents(item.contents, |screen| {
             if (item.valid)() {
                 // SAFETY: as above.
-                unsafe { oshioki_ledger_apply(screen) };
+                if !unsafe { oshioki_ledger_apply_safely(screen) } {
+                    native_failed();
+                }
             } else {
                 *lock(&MATCHER) = None;
             }
@@ -538,6 +584,7 @@ extern "C" fn request(kind: i32, a: i32, b: i32) {
                 }
             }
             (9, _) => LedgerRequest::InstallFailed,
+            (11, _) => LedgerRequest::ApprovalClosed,
             _ => return,
         };
         (Arc::clone(&shared.handler), request)
@@ -968,11 +1015,13 @@ unsafe extern "C" {
         callbacks: RawCallbacks,
         on_screen: bool,
     ) -> bool;
-    fn oshioki_ledger_remove();
-    fn oshioki_ledger_apply(screen: *const RawScreen);
-    fn oshioki_ledger_open();
-    fn oshioki_ledger_open_ready();
-    fn oshioki_ledger_approval_waiting();
+    fn oshioki_ledger_remove_safely() -> bool;
+    fn oshioki_ledger_apply_safely(screen: *const RawScreen) -> bool;
+    fn oshioki_ledger_open_safely() -> bool;
+    fn oshioki_ledger_open_ready_safely() -> bool;
+    fn oshioki_ledger_approval_waiting_safely() -> bool;
+    fn oshioki_ledger_approval_closed_safely(has_viewer: bool) -> bool;
+    fn oshioki_ledger_restore_detached_safely() -> bool;
     fn oshioki_ledger_render(
         copy: *const RawCopy,
         callbacks: RawCallbacks,

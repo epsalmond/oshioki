@@ -243,7 +243,7 @@ mod interactive {
                             });
                         }
                     }
-                    Input::Window(Request::Active) => continue,
+                    Input::Window(Request::Active | Request::ApprovalClosed) => continue,
                     Input::Window(Request::Unlock(new)) => {
                         attempt = Some(new);
                         last = attempt;

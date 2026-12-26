@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
     ledger::Ledger,
     ledger_gate::Gate,
     ledger_terminal::{Attempt, LockReason as SessionLock, Request as SessionRequest},
-    ledger_view::LedgerView,
+    ledger_view::{LedgerView, Refusal},
     ledger_window::{LedgerWindow, LockReason, Request, UnlockAttempt},
 };
 
@@ -24,25 +24,8 @@ use super::{
     wire::{Command, Screen},
 };
 
-pub struct WindowTask {
-    events: mpsc::UnboundedSender<Input>,
-    task: JoinHandle<()>,
-}
-
-impl WindowTask {
-    pub async fn stop(self) {
-        let _ = self.events.send(Input::Shutdown);
-        let _ = self.task.await;
-    }
-}
-
-pub fn start(
-    agent: Agent,
-    ledger: Option<Ledger>,
-    signer: SignerKind,
-    auto: bool,
-) -> Option<WindowTask> {
-    let ledger = ledger?;
+pub fn start(agent: Agent, ledger: Option<Ledger>, signer: SignerKind, auto: bool) {
+    let Some(ledger) = ledger else { return };
     install_if_eligible(signer, auto, oshioki_enclave::app_running(), || {
         let (events, inbox) = mpsc::unbounded_channel();
         let input = events.clone();
@@ -50,24 +33,22 @@ pub fn start(
             let _ = input.send(convert(request));
         }) else {
             warn!(kind = "window-install", "Ledger window unavailable");
-            return None;
+            return;
         };
         let window = Arc::new(NativeWindow {
             window,
             sleep: AtomicU64::new(oshioki_enclave::ledger_terminal::sleep_ticks()),
         });
-        let task = tokio::spawn(window_host::run(window, agent, ledger, SystemClock, inbox));
-        Some(WindowTask { events, task })
-    })
-    .flatten()
+        tokio::spawn(window_host::run(window, agent, ledger, SystemClock, inbox));
+    });
 }
 
 fn convert(event: Request) -> Input {
     let request = match event {
         Request::Opened => return Input::Open,
         Request::InstallFailed => return Input::Failed,
-        Request::Lock(LockReason::Closed) => return Input::Close,
-        Request::Lock(LockReason::Shutdown) => return Input::Shutdown,
+        Request::Lock(LockReason::Closed | LockReason::Shutdown) => return Input::Close,
+        Request::ApprovalClosed => return Input::ApprovalClosed,
         Request::Handoff { token, skip } => {
             return Input::Request(Command::HandoffAction { token, skip });
         }
@@ -111,34 +92,121 @@ impl Window for NativeWindow {
         oshioki_enclave::ledger_terminal::console_active() && !oshioki_enclave::screen_is_locked()
     }
 
+    fn set_attached(&self, attached: bool) {
+        self.window.set_attached(attached);
+    }
+
     fn opened(&self) {
         self.window.ready_to_unlock();
     }
 
     fn show(&self, screen: Screen) -> bool {
-        let (view, attempt) = match screen {
-            Screen::Challenge(_) | Screen::Unlocked(..) => return false,
-            Screen::Locked => (LedgerView::Locked, None),
-            Screen::Waiting => (LedgerView::ApprovalWaiting, None),
-            Screen::Wake(attempt) => (LedgerView::ApprovalWaiting, Some(attempt)),
-            Screen::Unlocking(attempt) => (LedgerView::Unlocking, Some(attempt)),
-            Screen::Handoff(token, count) => return self.window.show_handoff(count, token),
-            Screen::Refused(reason, attempt) => (LedgerView::Refused(reason), attempt),
-            Screen::Unreadable(attempt) => (LedgerView::Unreadable, attempt),
-        };
-        self.window
-            .show(view, attempt.map(UnlockAttempt::from_number))
+        match presentation(&screen) {
+            Some(Presentation::Cover(view, attempt)) => self.window.show(view, attempt),
+            Some(Presentation::Handoff { token, count }) => self.window.show_handoff(count, token),
+            None => false,
+        }
     }
+
     fn show_private(&self, screen: Screen, gate: &Arc<Gate>, attempt: u64) -> bool {
-        let Screen::Unlocked(display, mut snapshot) = screen else {
+        let Screen::Unlocked(display, snapshot) = screen else {
             return false;
         };
         let gate = gate.clone();
-        snapshot.limit_for_window();
         self.window.show_private(
-            snapshot.view(),
+            snapshot.limit_for_window(),
             UnlockAttempt::from_number(display),
             move || gate.is_unlocked(attempt),
         )
+    }
+}
+
+enum Presentation {
+    Cover(LedgerView, Option<UnlockAttempt>),
+    Handoff { token: u64, count: usize },
+}
+
+fn presentation(screen: &Screen) -> Option<Presentation> {
+    let (view, attempt) = match screen {
+        Screen::Challenge(_) | Screen::Unlocked(..) => return None,
+        Screen::Locked => (LedgerView::Locked, None),
+        Screen::Waiting => (LedgerView::ApprovalWaiting, None),
+        Screen::Wake(attempt) => (LedgerView::ApprovalWaiting, Some(*attempt)),
+        Screen::Unlocking(attempt) => (LedgerView::Unlocking, Some(*attempt)),
+        Screen::Handoff(token, count) => {
+            return Some(Presentation::Handoff {
+                token: *token,
+                count: *count,
+            });
+        }
+        Screen::Refused(reason, attempt) => {
+            let reason = match reason {
+                Refusal::NotLocalTerminal | Refusal::TmuxNotAllowed | Refusal::NoFocusReports => {
+                    Refusal::WindowUnavailable
+                }
+                other => *other,
+            };
+            (LedgerView::Refused(reason), *attempt)
+        }
+        Screen::Unreadable(attempt) => (LedgerView::Unreadable, *attempt),
+    };
+    Some(Presentation::Cover(
+        view,
+        attempt.map(UnlockAttempt::from_number),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversion_preserves_numbered_attempts_and_handoff_tokens() {
+        assert!(matches!(
+            convert(Request::Unlock(UnlockAttempt::from_number(42))),
+            Input::Request(Command::Request(SessionRequest::Unlock(Attempt(42))))
+        ));
+        assert!(matches!(
+            convert(Request::ApprovalClosed),
+            Input::ApprovalClosed
+        ));
+        assert!(matches!(
+            convert(Request::Handoff {
+                token: u64::MAX,
+                skip: true
+            }),
+            Input::Request(Command::HandoffAction {
+                token: u64::MAX,
+                skip: true
+            })
+        ));
+        assert!(matches!(
+            presentation(&Screen::Handoff(u64::MAX, 2)),
+            Some(Presentation::Handoff {
+                token: u64::MAX,
+                count: 2
+            })
+        ));
+        assert!(matches!(presentation(&Screen::Wake(42)),
+            Some(Presentation::Cover(LedgerView::ApprovalWaiting, Some(attempt))) if attempt.number() == 42));
+    }
+
+    #[test]
+    fn the_window_uses_retryable_window_copy_for_terminal_refusals() {
+        use crate::ledger_view::CoverAction;
+        for reason in [
+            Refusal::NotLocalTerminal,
+            Refusal::TmuxNotAllowed,
+            Refusal::NoFocusReports,
+        ] {
+            let Some(Presentation::Cover(
+                view @ LedgerView::Refused(Refusal::WindowUnavailable),
+                _,
+            )) = presentation(&Screen::Refused(reason, None))
+            else {
+                panic!("expected window refusal")
+            };
+            assert!(view.cover().unwrap().actions == [CoverAction::Unlock]);
+        }
     }
 }

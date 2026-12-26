@@ -11,7 +11,7 @@ mod mac_window;
 #[cfg(any(target_os = "macos", test))]
 mod window_host;
 #[cfg(target_os = "macos")]
-pub use mac_window::{WindowTask, start as start_window};
+pub use mac_window::start as start_window;
 
 #[cfg(any(target_os = "macos", test))]
 mod policy;

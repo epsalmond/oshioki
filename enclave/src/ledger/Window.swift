@@ -7,7 +7,7 @@ import AppKit
     return NSApp.windows.contains { $0.isKind(of: approval) && $0.isVisible }
 }
 
-final class LedgerWindow: NSWindow {
+@objc(OshiokiLedgerWindow) final class LedgerWindow: NSWindow {
     weak var controller: LedgerController?
 
     override var canBecomeKey: Bool { controller?.mayTakeKeyboard ?? false }
@@ -129,6 +129,9 @@ final class RootView: FlippedView {
     private var lastActive: TimeInterval = 0
     private var handoff: UInt64?
     private var handoffSince: TimeInterval = 0
+    private var handoffGeneration: UInt64 = 0
+    private var panelVisible = false
+    private var panelCover: (phase: Phase, message: Message, action: String?)?
     private var mouseDown: TimeInterval = 0
     private var isOpen = false
     private var openingPending = false
@@ -196,7 +199,7 @@ final class RootView: FlippedView {
         button.toolTip = window.title
         button.setAccessibilityLabel(window.title)
         button.target = self
-        button.action = #selector(open)
+        button.action = #selector(openFromMenu)
         statusItem = item
         needsKeyboard = true
         observeSession()
@@ -237,7 +240,7 @@ final class RootView: FlippedView {
     }
 
     func readyAfterOpening() {
-        openingPending = isOpen && (phase == .locked || phase == .refused) && mayTakeKeyboard
+        openingPending = isOpen && mayTakeKeyboard && retryAvailable
         let activate = deferredOpenActivation && openingPending
         deferredOpenActivation = false
         if activate {
@@ -252,7 +255,7 @@ final class RootView: FlippedView {
     }
 
     private func consumeOpening() {
-        guard openingPending, NSApp.isActive, window.isKeyWindow else { return }
+        guard openingPending, !needsKeyboard || (NSApp.isActive && window.isKeyWindow) else { return }
         openingPending = false
         askAfterOpening()
     }
@@ -262,7 +265,11 @@ final class RootView: FlippedView {
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         openingPending = false
         deferredOpenActivation = false
-        if phase == .unlocked || phase == .handoff { lockNow(OSHIOKI_LEDGER_LOCK_FOCUS) }
+        if phase == .unlocking {
+            ask(OSHIOKI_LEDGER_FOCUS, 0)
+        } else {
+            lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
+        }
     }
 
     @objc func sleep(_ notice: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_SLEEP) }
@@ -314,7 +321,8 @@ final class RootView: FlippedView {
     func apply(_ raw: OshiokiLedgerScreen) {
         let next = Phase(raw.state, hasContents: raw.contents != nil)
         let previous = phase
-        if needsKeyboard && approvalIsOnScreen() && next != .approval { return }
+        if panelVisible || (needsKeyboard && approvalIsOnScreen() && next != .approval) { return }
+        panelCover = nil
         hasAsked = false
         if next == .unlocked, let new = raw.contents {
             guard phase == .unlocked || !needsKeyboard || window.isKeyWindow else { return hold(Contents(new.pointee)) }
@@ -329,6 +337,7 @@ final class RootView: FlippedView {
             action = optionalText(raw.action)
             if next == .handoff {
                 handoff = raw.handoff
+                handoffGeneration &+= 1
                 handoffSince = .infinity
             }
         }
@@ -393,6 +402,13 @@ final class RootView: FlippedView {
     /// Locks what is on screen first, then says so. The owner decides what
     /// comes next.
     func lockNow(_ reason: Int) {
+        if !oshioki_ledger_lock_safely(Unmanaged.passUnretained(self).toOpaque(), Int32(reason)) {
+            ask(OSHIOKI_LEDGER_FOCUS, 0)
+            ask(OSHIOKI_LEDGER_REQUEST_LOCK, OSHIOKI_LEDGER_LOCK_CLOSED)
+        }
+    }
+
+    func performLock(_ reason: Int) {
         openingPending = false
         deferredOpenActivation = false
         if needsKeyboard && reason != OSHIOKI_LEDGER_LOCK_BUTTON {
@@ -419,6 +435,14 @@ final class RootView: FlippedView {
     /// The Seal panel calls this before taking focus, including when the
     /// agent's asynchronous cover has not reached the window yet.
     func approvalWillShow() {
+        panelVisible = true
+        if panelCover == nil {
+            if phase == .locked || phase == .refused || phase == .unreadable {
+                panelCover = (phase, cover, action)
+            } else {
+                panelCover = (.locked, copy.lockedMessage, copy.unlock)
+            }
+        }
         clear()
         phase = .approval
         openingPending = false
@@ -428,6 +452,22 @@ final class RootView: FlippedView {
         action = nil
         rebuild()
     }
+
+    func approvalDidClose(hasViewer: Bool = false) {
+        panelVisible = false
+        if !hasViewer { restoreDetachedCover() }
+    }
+
+    func restoreDetachedCover() {
+        guard !panelVisible, let previous = panelCover else { return }
+        panelCover = nil
+        phase = previous.phase
+        cover = previous.message
+        action = previous.action
+        rebuild()
+    }
+
+    private var retryAvailable: Bool { phase == .locked || (phase == .refused && action != nil) }
 
     private func ask(_ kind: Int, _ a: Int = 0, _ b: Int = 0) {
         callbacks.request(Int32(kind), Int32(clamping: a), Int32(clamping: b))
@@ -451,10 +491,21 @@ final class RootView: FlippedView {
 
     /// The user's own click, so this may take the keyboard, but never from an
     /// approval. Opening a locked Ledger goes straight to the unlock.
-    @objc func open() {
-        guard statusItem != nil else { return }
+    @objc private func openFromMenu() {
+        if !oshioki_ledger_open_safely() {
+            ask(OSHIOKI_LEDGER_FOCUS, 0)
+            ask(OSHIOKI_LEDGER_REQUEST_LOCK, OSHIOKI_LEDGER_LOCK_CLOSED)
+        }
+    }
+
+    func beginOpening() {
         isOpen = true
         deferredOpenActivation = false
+    }
+
+    func open() {
+        guard statusItem != nil else { return }
+        beginOpening()
         if !window.isVisible { window.center() }
         guard mayTakeKeyboard else {
             // Say why without taking the keyboard from a live approval.
@@ -470,7 +521,7 @@ final class RootView: FlippedView {
     }
 
     func askAfterOpening() {
-        if mayTakeKeyboard && (phase == .locked || phase == .refused) { askToUnlock() }
+        if mayTakeKeyboard && retryAvailable { askToUnlock() }
     }
 
     func windowWillClose(_ notification: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_CLOSED) }
@@ -606,10 +657,8 @@ final class RootView: FlippedView {
         if phase == .unlocking {
             buttons.append(Button(copy.cancel) { [weak self] in self?.lockNow(OSHIOKI_LEDGER_LOCK_BUTTON) })
         } else if let handoff = handoff, phase == .handoff {
-            buttons.append(Button("Review request", kind: .primary) { [weak self] in
-                self?.pressHandoff(handoff, skip: false)
-            })
-            buttons.append(Button("Skip on this Mac") { [weak self] in self?.pressHandoff(handoff, skip: true) })
+            buttons.append(handoffButton("Review request", token: handoff, skip: false))
+            buttons.append(handoffButton("Skip on this Mac", token: handoff, skip: true))
         } else if let action = action, phase != .approval {
             let button = Button(action, kind: .primary) { [weak self] in
                 guard let self = self else { return }
@@ -624,6 +673,23 @@ final class RootView: FlippedView {
         let symbols: [Phase: String] = [.approval: "hand.raised", .handoff: "hand.raised", .unreadable: "exclamationmark.triangle"]
         let still = forcesReducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         return MessageView(cover, symbol: symbols[phase] ?? "lock", busy: phase == .unlocking && !still, buttons: buttons)
+    }
+
+    private func handoffButton(_ title: String, token: UInt64, skip: Bool) -> Button {
+        let generation = handoffGeneration
+        let button = Button(title, kind: skip ? .normal : .primary) { [weak self] in
+            guard let self = self, self.handoffGeneration == generation else { return }
+            self.pressHandoff(token, skip: skip)
+        }
+        // VoiceOver addresses this specific element. Accept presses only
+        // from the current cover, even if a redraw used the same token.
+        button.accessibilityPress = { [weak self] in
+            guard let self = self, self.handoffGeneration == generation, self.handoff == token,
+                  ProcessInfo.processInfo.systemUptime > self.handoffSince else { return false }
+            self.handoffAction(token, skip: skip, timestamp: ProcessInfo.processInfo.systemUptime, mouse: false)
+            return true
+        }
+        return button
     }
 
     private func connections(_ contents: Contents) -> Column {

@@ -51,6 +51,10 @@ pub trait Host {
         Ok(())
     }
 
+    fn focus_changed(&mut self, _focused: bool) -> Result<()> {
+        Ok(())
+    }
+
     fn active(&mut self) -> Result<()> {
         Ok(())
     }
@@ -80,10 +84,7 @@ pub trait Host {
 pub fn run(host: &mut impl Host) -> Result<()> {
     let mut session = TerminalSession::open()?;
     let mut screen = LedgerScreen::new(Instant::now());
-    if host.needs_focus_probe() {
-        screen.focus(TerminalSession::verify_focus_reporting()?, Instant::now());
-        host.focus_reporting()?;
-    }
+    probe_focus(host, &mut screen)?;
     let theme = Theme::from_env();
     let mut stale = true;
     let mut opening = true;
@@ -156,6 +157,7 @@ pub fn run(host: &mut impl Host) -> Result<()> {
             TerminalEvent::FocusLost => lose_focus(&mut session, &mut screen, host, now)?,
             TerminalEvent::FocusGained => {
                 screen.focus(true, now);
+                host.focus_changed(true)?;
             }
             // Drawing again is all a new size needs.
             TerminalEvent::Resized => {}
@@ -180,6 +182,18 @@ pub fn run(host: &mut impl Host) -> Result<()> {
     }
 }
 
+fn probe_focus(host: &mut impl Host, screen: &mut LedgerScreen) -> Result<()> {
+    if host.needs_focus_probe() {
+        let focused = TerminalSession::verify_focus_reporting()?;
+        screen.focus(focused, Instant::now());
+        host.focus_reporting()?;
+        if !focused {
+            host.focus_changed(false)?;
+        }
+    }
+    Ok(())
+}
+
 fn lose_focus(
     session: &mut TerminalSession,
     screen: &mut LedgerScreen,
@@ -191,7 +205,7 @@ fn lose_focus(
     } else if matches!(screen.view, LedgerView::Handoff(_)) {
         host.ask(Request::Lock(LockReason::FocusLost))?;
     }
-    Ok(())
+    host.focus_changed(false)
 }
 
 /// Hides the content first, then tells the host, which must hear about it even

@@ -22,5 +22,7 @@ if nm -u "$out/ledger.o" | grep -E '_OBJC_CLASS_\$_LA|_SecKey|_SecItem|_LAContex
   exit 1
 fi
 
-"${build[@]}" enclave/src/ledger/*.swift enclave/tests/ledger_window.swift -o "$out/ledger-window"
+xcrun --sdk macosx clang -fobjc-arc -DOSHIOKI_LEDGER_TEST -target "$(uname -m)-apple-macosx11.0" \
+  -c enclave/src/ledger/safety.m -o "$out/safety.o"
+"${build[@]}" enclave/src/ledger/*.swift enclave/tests/ledger_window.swift "$out/safety.o" -o "$out/ledger-window"
 "$out/ledger-window"

@@ -746,9 +746,9 @@ async fn cmd_run(
         .map_or_else(Recorder::disabled, Ledger::recorder);
     let admission = RequestAdmission::with_recorder(recorder);
     #[cfg(target_os = "macos")]
-    let (admission, ledger_window) = {
-        let (gate, window) = start_ledger_views(&identity, identity_path, ledger, auto.is_some());
-        (RequestAdmission { gate, ..admission }, window)
+    let admission = RequestAdmission {
+        gate: start_ledger_views(&identity, identity_path, ledger, auto.is_some()),
+        ..admission
     };
     let admission = Arc::new(admission);
     tokio::spawn(serve_socket(
@@ -757,11 +757,8 @@ async fn cmd_run(
         Arc::clone(&decider),
         Arc::clone(&admission),
     ));
-    let shutdown = agent_shutdown_signal();
-    tokio::pin!(shutdown);
     loop {
         let message = tokio::select! {
-            () = &mut shutdown => break,
             () = &mut stdin_closed => bail!(
                 "stdin is closed, so no approval prompt can be answered and every request \
                  would wait out its deadline; run the agent on a terminal"
@@ -781,26 +778,6 @@ async fn cmd_run(
             &admission,
         );
     }
-    #[cfg(target_os = "macos")]
-    if let Some(window) = ledger_window {
-        window.stop().await;
-    }
-    Ok(())
-}
-
-async fn agent_shutdown_signal() {
-    #[cfg(target_os = "macos")]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let (Ok(mut term), Ok(mut interrupt)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
-            tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
 }
 
 #[cfg(target_os = "macos")]
@@ -809,10 +786,7 @@ fn start_ledger_views(
     identity_path: &std::path::Path,
     ledger: Option<Ledger>,
     auto: bool,
-) -> (
-    Option<Arc<Gate>>,
-    Option<oshioki_agent::ledger_ui::WindowTask>,
-) {
+) -> Option<Arc<Gate>> {
     let gate = Arc::new(Gate::default());
     let supported = identity.signer_kind() == SignerKind::Enclave && !auto;
     let agent = oshioki_agent::ledger_ui::Agent::new(
@@ -822,9 +796,8 @@ fn start_ledger_views(
     );
     let ledger = supported.then_some(ledger).flatten();
     start_ledger_socket(identity_path.to_owned(), agent.clone(), ledger.clone());
-    let window =
-        oshioki_agent::ledger_ui::start_window(agent, ledger, identity.signer_kind(), auto);
-    (supported.then_some(gate), window)
+    oshioki_agent::ledger_ui::start_window(agent, ledger, identity.signer_kind(), auto);
+    supported.then_some(gate)
 }
 
 #[cfg(target_os = "macos")]

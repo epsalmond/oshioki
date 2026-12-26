@@ -23,6 +23,7 @@ use crate::ledger_view::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Opened,
+    ApprovalClosed,
     InstallFailed,
     Handoff {
         token: u64,
@@ -53,6 +54,7 @@ impl LedgerWindow {
         Ledger::install(copy(), move |request| {
             handler(match request {
                 LedgerRequest::Opened => Request::Opened,
+                LedgerRequest::ApprovalClosed => Request::ApprovalClosed,
                 LedgerRequest::InstallFailed => Request::InstallFailed,
                 LedgerRequest::Handoff { token, skip } => Request::Handoff { token, skip },
                 LedgerRequest::Unlock(attempt) => Request::Unlock(attempt),
@@ -118,6 +120,10 @@ impl LedgerWindow {
         let mut cover = cover(&LedgerView::Handoff(count));
         cover.handoff = Some(token);
         self.0.cover(cover, None)
+    }
+
+    pub fn set_attached(&self, attached: bool) {
+        self.0.set_attached(attached);
     }
 
     pub fn is_focused(&self) -> bool {

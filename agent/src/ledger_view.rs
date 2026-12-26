@@ -325,7 +325,11 @@ pub struct Cover {
 
 impl LedgerView {
     pub fn unlocked(facts: &LedgerFacts) -> Self {
-        Self::Unlocked(Box::new(Contents::new(facts)))
+        Self::unlocked_with_activity_limit(facts, usize::MAX)
+    }
+
+    pub(crate) fn unlocked_with_activity_limit(facts: &LedgerFacts, limit: usize) -> Self {
+        Self::Unlocked(Box::new(Contents::new(facts, limit)))
     }
 
     /// The copy for every view but the unlocked one.
@@ -479,7 +483,7 @@ pub struct Contents {
 }
 
 impl Contents {
-    fn new(facts: &LedgerFacts) -> Self {
+    fn new(facts: &LedgerFacts, activity_limit: usize) -> Self {
         let mut notices = Vec::new();
         if !facts.settings.recording && !facts.receipts.is_empty() {
             notices
@@ -507,7 +511,7 @@ impl Contents {
             );
         }
         Self {
-            activity: Activity::new(&facts.receipts, facts.settings.recording),
+            activity: Activity::new(&facts.receipts, facts.settings.recording, activity_limit),
             connections: Connections::new(&facts.this_mac, &facts.receipts),
             settings: facts.settings,
             notices,
@@ -560,7 +564,7 @@ pub struct Day<'a> {
 }
 
 impl Activity {
-    fn new(facts: &[ReceiptFacts], recording: bool) -> Self {
+    fn new(facts: &[ReceiptFacts], recording: bool, limit: usize) -> Self {
         let mut order: Vec<_> = facts.iter().collect();
         order.sort_by_key(|facts| std::cmp::Reverse(facts.at.unix));
         let empty = facts.is_empty().then_some(if recording {
@@ -576,7 +580,7 @@ impl Activity {
             }
         });
         Self {
-            receipts: order.into_iter().map(Receipt::new).collect(),
+            receipts: order.into_iter().take(limit).map(Receipt::new).collect(),
             empty,
         }
     }
@@ -1206,17 +1210,20 @@ mod tests {
     }
 
     fn view(receipts: Vec<ReceiptFacts>, settings: Settings) -> Contents {
-        Contents::new(&LedgerFacts {
-            this_mac: ThisMac {
-                name: "mbp".into(),
-                fingerprint: "mac".into(),
+        Contents::new(
+            &LedgerFacts {
+                this_mac: ThisMac {
+                    name: "mbp".into(),
+                    fingerprint: "mac".into(),
+                },
+                receipts,
+                settings,
+                unsaved: 0,
+                unreadable: 0,
+                deletion_paused: false,
             },
-            receipts,
-            settings,
-            unsaved: 0,
-            unreadable: 0,
-            deletion_paused: false,
-        })
+            usize::MAX,
+        )
     }
 
     fn on() -> Settings {
@@ -1460,17 +1467,20 @@ mod tests {
         assert!(kept.activity.empty.is_none());
         assert!(kept.notices[0].starts_with("Recording is off."));
 
-        let incomplete = Contents::new(&LedgerFacts {
-            this_mac: ThisMac {
-                name: "mbp".into(),
-                fingerprint: "mac".into(),
+        let incomplete = Contents::new(
+            &LedgerFacts {
+                this_mac: ThisMac {
+                    name: "mbp".into(),
+                    fingerprint: "mac".into(),
+                },
+                receipts: vec![facts(1, NOW, "nas")],
+                settings: on(),
+                unsaved: 3,
+                unreadable: 1,
+                deletion_paused: true,
             },
-            receipts: vec![facts(1, NOW, "nas")],
-            settings: on(),
-            unsaved: 3,
-            unreadable: 1,
-            deletion_paused: true,
-        });
+            usize::MAX,
+        );
         assert_eq!(
             incomplete.notices,
             [

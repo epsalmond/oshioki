@@ -28,10 +28,10 @@ pub(super) fn install_if_eligible<T>(
 
 pub(super) enum Input {
     Open,
+    ApprovalClosed,
     Close,
     Request(Command),
     Failed,
-    Shutdown,
 }
 
 pub(super) trait Window: Send + Sync + 'static {
@@ -40,6 +40,7 @@ pub(super) trait Window: Send + Sync + 'static {
     fn record_wake(&self);
     fn available(&self) -> bool;
     fn opened(&self);
+    fn set_attached(&self, _attached: bool) {}
     fn show(&self, screen: Screen) -> bool;
 
     fn show_private(&self, screen: Screen, gate: &Arc<Gate>, attempt: u64) -> bool {
@@ -73,6 +74,14 @@ impl<W: Window> Frontend for WindowFrontend<W> {
         })
     }
 
+    fn unfocused_reason(&self) -> Refusal {
+        Refusal::WindowUnavailable
+    }
+
+    fn unlock_screen(&mut self, attempt: u64) -> impl Future<Output = io::Result<bool>> + Send {
+        std::future::ready(Ok(self.0.show(Screen::Unlocking(attempt))))
+    }
+
     fn send(&mut self, screen: Screen) -> impl Future<Output = io::Result<()>> + Send {
         self.0.show(screen);
         std::future::ready(Ok(()))
@@ -92,16 +101,18 @@ impl<W: Window> Frontend for WindowFrontend<W> {
     }
 }
 
-struct OpenSession {
+struct OpenSession<W: Window> {
+    window: Arc<W>,
     viewer: Arc<Viewer>,
     commands: mpsc::UnboundedSender<Command>,
     worker: JoinHandle<io::Result<()>>,
 }
 
-impl Drop for OpenSession {
+impl<W: Window> Drop for OpenSession<W> {
     fn drop(&mut self) {
         self.viewer.disconnect();
         self.worker.abort();
+        self.window.set_attached(false);
     }
 }
 
@@ -111,7 +122,7 @@ fn start<W: Window, H: History, C: Clock + Clone + Send + 'static>(
     history: &H,
     clock: &C,
     launch: Launch,
-) -> Option<OpenSession> {
+) -> Option<OpenSession<W>> {
     let viewer = match agent.gate.connect_viewer(ViewerKind::Window) {
         Ok(viewer) => viewer,
         Err(kind) => {
@@ -138,8 +149,10 @@ fn start<W: Window, H: History, C: Clock + Clone + Send + 'static>(
         true,
     );
     let (commands, mut inbox) = mpsc::unbounded_channel();
+    window.set_attached(true);
     let worker = tokio::spawn(async move { session.run(&mut inbox, launch).await });
     Some(OpenSession {
+        window: window.clone(),
         viewer,
         commands,
         worker,
@@ -153,19 +166,26 @@ pub(super) async fn run<W: Window, H: History, C: Clock + Clone + Send + 'static
     clock: C,
     mut events: mpsc::UnboundedReceiver<Input>,
 ) {
-    let mut active: Option<OpenSession> = None;
+    let mut active: Option<OpenSession<W>> = None;
     loop {
         tokio::select! {
             biased;
             event = events.recv() => match event {
-                None | Some(Input::Shutdown) => break,
+                None => break,
                 Some(Input::Failed) => {
                     warn!(kind = "window-install", "Ledger window unavailable");
                     break;
                 }
                 Some(Input::Open) => {
-                    if active.is_none() {
+                    if let Some(open) = &active {
+                        let _ = open.commands.send(Command::OpenWindow);
+                    } else {
                         active = start(&window, &agent, &history, &clock, Launch::Open);
+                    }
+                }
+                Some(Input::ApprovalClosed) => {
+                    if let Some(open) = &active {
+                        let _ = open.commands.send(Command::ApprovalClosed);
                     }
                 }
                 Some(Input::Close) => {

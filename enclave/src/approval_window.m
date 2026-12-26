@@ -396,6 +396,7 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic) uint64_t session;
 @property(nonatomic) AttemptState attemptState;
 @property(nonatomic) VisibilityDecision visibilityDecision;
+@property(nonatomic) void (*ledgerDidClose)(void);
 @property(nonatomic) BOOL wasVisible;
 @property(nonatomic) BOOL interrupted;
 @property(nonatomic) BOOL screensAsleep;
@@ -751,6 +752,10 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         result = ReviewFailed;
         code = 2;
     }
+    if (self.ledgerDidClose) {
+        self.ledgerDidClose();
+        self.ledgerDidClose = NULL;
+    }
     self.terminalReply = (ReviewReply){result, code};
     // While between rounds there is no waiting worker. Remember denial so
     // the next round receives it instead of reopening.
@@ -1067,7 +1072,7 @@ void oshioki_close_review(uint64_t session) {
 ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, size_t fieldCount,
                                const uint8_t *logo, size_t logoSize, void *contextPointer, SecKeyRef key, int64_t expiresAt,
                                AttemptState attemptState, const void *attempt,
-                               VisibilityDecision visibilityDecision, void (*beforeReview)(void)) {
+                               VisibilityDecision visibilityDecision, void (*beforeReview)(void), void (*afterReview)(void)) {
     @autoreleasepool {
         if ([NSThread isMainThread]) return (ReviewReply){ReviewUnavailable, 1};
         NSArray<NSString *> *copy;
@@ -1208,6 +1213,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                     [review finish:state == 2 ? ReviewLocked : ReviewExpired code:0];
                     return;
                 }
+                review.ledgerDidClose = afterReview;
                 beforeReview();
                 [review.window makeKeyAndOrderFront:nil];
                 [review.window recalculateKeyViewLoop];

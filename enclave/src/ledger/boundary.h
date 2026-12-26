@@ -36,6 +36,7 @@ enum {
     OSHIOKI_LEDGER_REQUEST_SKIP,
     OSHIOKI_LEDGER_INSTALL_FAILED,
     OSHIOKI_LEDGER_FOCUS,
+    OSHIOKI_LEDGER_APPROVAL_CLOSED,
 };
 
 enum {
@@ -214,6 +215,22 @@ void oshioki_ledger_apply(const OshiokiLedgerScreen *screen);
 void oshioki_ledger_open(void);
 void oshioki_ledger_open_ready(void);
 void oshioki_ledger_approval_waiting(void);
+void oshioki_ledger_approval_closed(bool has_viewer);
+void oshioki_ledger_restore_detached(void);
+void oshioki_ledger_lock(void *controller, int32_t reason);
+bool oshioki_ledger_install_safely(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks, bool on_screen);
+bool oshioki_ledger_apply_safely(const OshiokiLedgerScreen *screen);
+bool oshioki_ledger_open_safely(void);
+bool oshioki_ledger_open_ready_safely(void);
+bool oshioki_ledger_approval_waiting_safely(void);
+bool oshioki_ledger_approval_closed_safely(bool has_viewer);
+bool oshioki_ledger_restore_detached_safely(void);
+bool oshioki_ledger_lock_safely(void *controller, int32_t reason);
+bool oshioki_ledger_remove_safely(void);
+
+// Implemented only in the offscreen test build.
+bool oshioki_ledger_catches_test_exception(void);
+
 bool oshioki_ledger_render(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks,
                            const OshiokiLedgerScreen *screen, OshiokiLedgerRender options, const char *path);
 bool oshioki_ledger_render_menu_bar(const char *path, bool dark);

@@ -14,6 +14,7 @@ fn main() {
         cc::Build::new()
             .file("src/approval_window.m")
             .file("src/ledger_terminal.m")
+            .file("src/ledger/safety.m")
             .flag("-fobjc-arc")
             .flag("-mmacosx-version-min=11.0")
             .warnings_into_errors(true)

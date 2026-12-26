@@ -48,6 +48,24 @@ import AppKit
     LedgerController.shared?.approvalWillShow()
 }
 
+@_cdecl("oshioki_ledger_approval_closed")
+@MainActor public func approvalClosed(_ hasViewer: Bool) {
+    guard Thread.isMainThread else { return }
+    LedgerController.shared?.approvalDidClose(hasViewer: hasViewer)
+}
+
+@_cdecl("oshioki_ledger_restore_detached")
+@MainActor public func restoreDetached() {
+    guard Thread.isMainThread else { return }
+    LedgerController.shared?.restoreDetachedCover()
+}
+
+@_cdecl("oshioki_ledger_lock")
+@MainActor public func lock(_ controller: UnsafeMutableRawPointer?, _ reason: Int32) {
+    guard Thread.isMainThread, let controller = controller else { return }
+    Unmanaged<LedgerController>.fromOpaque(controller).takeUnretainedValue().performLock(Int(reason))
+}
+
 @_cdecl("oshioki_ledger_render")
 @MainActor public func render(_ copy: UnsafePointer<OshiokiLedgerCopy>?, _ callbacks: OshiokiLedgerCallbacks,
                               _ screen: UnsafePointer<OshiokiLedgerScreen>?, _ options: OshiokiLedgerRender,

@@ -35,9 +35,12 @@ impl Snapshot {
         self.entries.truncate(keep);
     }
 
-    /// Bound the synchronous `AppKit` update by rows as well as by bytes.
-    #[cfg(target_os = "macos")]
-    pub fn limit_for_window(&mut self) {
+    /// Bound the activity sent to `AppKit` while still showing Connections
+    /// from all the receipts that made it into the snapshot.
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn limit_for_window(&self) -> view::LedgerView {
+        // Use the largest measured size whose upper samples stayed near
+        // 50 ms. The 500- and 1,000-row updates repeatedly exceeded it.
         const MAX_ROWS: usize = 100;
         const MAX_BYTES: usize = 256 * 1024;
         let mut remaining = MAX_BYTES;
@@ -54,11 +57,14 @@ impl Snapshot {
                 true
             })
             .count();
-        self.truncated |= keep < self.entries.len();
-        self.entries.truncate(keep);
+        self.make_view(keep, true)
     }
 
     pub fn view(&self) -> view::LedgerView {
+        self.make_view(usize::MAX, false)
+    }
+
+    fn make_view(&self, activity_limit: usize, window: bool) -> view::LedgerView {
         let facts = view::LedgerFacts {
             this_mac: view::ThisMac {
                 name: view::THIS_MAC.to_owned(),
@@ -70,7 +76,7 @@ impl Snapshot {
             unreadable: self.unreadable,
             deletion_paused: self.deletion_paused,
         };
-        let mut view = view::LedgerView::unlocked(&facts);
+        let mut view = view::LedgerView::unlocked_with_activity_limit(&facts, activity_limit);
         if self.dated_ahead > 0
             && let view::LedgerView::Unlocked(contents) = &mut view
         {
@@ -79,13 +85,15 @@ impl Snapshot {
                 self.dated_ahead
             ));
         }
-        if self.truncated
+        if (self.truncated || activity_limit < self.entries.len())
             && let view::LedgerView::Unlocked(contents) = &mut view
         {
-            contents.notices.push(
+            let notice = if window {
+                "Older receipts are not shown. Search covers only the receipts shown here. Run oshioki-agent ui to see more."
+            } else {
                 "Older receipts are not shown because this history exceeds the viewer limit."
-                    .to_owned(),
-            );
+            };
+            contents.notices.push(notice.to_owned());
         }
         view
     }
@@ -154,6 +162,77 @@ fn account(account: &ledger::Account) -> view::Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limiting_window_activity_keeps_connections_from_older_receipts() {
+        let model = Snapshot {
+            fingerprint: "local".into(),
+            entries: (0..1_001)
+                .rev()
+                .map(|index| {
+                    let account = ledger::Account {
+                        name: None,
+                        uid: 501,
+                    };
+                    ledger::ActivityEntry {
+                        receipt: ledger::Receipt {
+                            key: ledger::ClaimKey::new(
+                                ledger::Lane::Command,
+                                &index.to_string(),
+                                &[0; 32],
+                            ),
+                            at: index,
+                            lane: ledger::Lane::Command,
+                            service: None,
+                            host: if index == 0 { "older" } else { "recent" }.into(),
+                            requester: account.clone(),
+                            target: account,
+                            outcome: ledger::ReceiptOutcome::NoDecision,
+                            transport: ledger::Transport::Socket,
+                            executable: ledger::Executable::NotKnown,
+                            recipients: vec!["local".into()],
+                            captured: None,
+                        },
+                        delivery: ledger::Delivery::NotRecorded,
+                    }
+                })
+                .collect(),
+            settings: view::Settings::default(),
+            dropped: 0,
+            unreadable: 0,
+            dated_ahead: 0,
+            deletion_paused: false,
+            truncated: false,
+        };
+        let view::LedgerView::Unlocked(window) = model.limit_for_window() else {
+            panic!("expected unlocked view")
+        };
+        assert_eq!(window.activity.receipts.len(), 100);
+        assert!(
+            window
+                .connections
+                .hosts
+                .iter()
+                .any(|host| host.name == "older")
+        );
+        assert!(
+            window.notices.iter().any(
+                |note| note.contains("Search covers only") && note.contains("oshioki-agent ui")
+            )
+        );
+        let view::LedgerView::Unlocked(terminal) = model.view() else {
+            panic!("expected unlocked terminal view")
+        };
+        assert_eq!(terminal.activity.receipts.len(), 1_001);
+        assert!(
+            window
+                .activity
+                .receipts
+                .iter()
+                .zip(&terminal.activity.receipts)
+                .all(|(window, terminal)| window.id == terminal.id)
+        );
+    }
 
     #[test]
     fn live_facts_use_the_shared_escaped_receipt_and_host_views() {

@@ -20,9 +20,17 @@ pub const VERSION: u8 = 1;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Command {
     FocusReporting(u8),
+    Focus(bool),
     Answer([u8; 32]),
-    HandoffAction { token: u64, skip: bool },
+    HandoffAction {
+        token: u64,
+        skip: bool,
+    },
     Active,
+    #[serde(skip)]
+    OpenWindow,
+    #[serde(skip)]
+    ApprovalClosed,
     Request(Request),
 }
 

@@ -162,6 +162,12 @@ final class Button: NSButton {
     }
     required init?(coder: NSCoder) { nil }
 
+    var accessibilityPress: (() -> Bool)?
+
+    override func accessibilityPerformPress() -> Bool {
+        accessibilityPress?() ?? super.accessibilityPerformPress()
+    }
+
     @objc private func press() { onPress() }
 
     override var isFlipped: Bool { true }

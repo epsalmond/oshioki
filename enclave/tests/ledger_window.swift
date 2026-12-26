@@ -75,7 +75,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
 }
 
 /// Every private string contains the canary, so one left anywhere is found.
-@MainActor private func unlock(_ controller: LedgerController, receipts count: Int = 3, long: Bool = false) {
+@MainActor private func unlock(_ controller: LedgerController, receipts count: Int = 3, long: Bool = false, measure: ((Double) -> Void)? = nil) {
     let s = Strings()
     let tail = long ? String(repeating: "Wمx-", count: 900) : ""
     let row = OshiokiLedgerRow(label: s("Host"), value: s("\(canary) host\(tail)"), note: s("\(canary) note"), symbol: s("display"))
@@ -124,7 +124,12 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
                                     var screen = OshiokiLedgerScreen()
                                     screen.state = Int32(OSHIOKI_LEDGER_UNLOCKED)
                                     screen.contents = contents
+                                    let start = DispatchTime.now().uptimeNanoseconds
                                     controller.apply(screen)
+                                    if let measure = measure {
+                                        controller.root.layoutSubtreeIfNeeded()
+                                        measure(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+                                    }
                                 }
                             }
                         }
@@ -324,9 +329,10 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     let unlockRequest = [Int32(OSHIOKI_LEDGER_REQUEST_UNLOCK), 0, 0]
     for phase in [OSHIOKI_LEDGER_LOCKED, OSHIOKI_LEDGER_REFUSED] {
         requests = []
-        cover(controller, phase)
-        controller.askAfterOpening()
-        controller.askAfterOpening()
+        cover(controller, phase, action: "Unlock with Touch ID")
+        controller.beginOpening()
+        controller.readyAfterOpening()
+        controller.readyAfterOpening()
         require(requests == [unlockRequest], "reopening did not ask once")
     }
     for phase in [OSHIOKI_LEDGER_UNREADABLE, OSHIOKI_LEDGER_APPROVAL] {
@@ -335,6 +341,31 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         controller.askAfterOpening()
         require(requests.isEmpty, "reopening asked for an unavailable unlock")
     }
+    controller.remove()
+}
+
+@MainActor private func approvalCloseRestoresThePreviousCover() {
+    let controller = makeController()
+    let s = Strings()
+    controller.apply(OshiokiLedgerScreen(state: Int32(OSHIOKI_LEDGER_REFUSED),
+        message: OshiokiLedgerMessage(title: s("Ledger is open in a terminal"), message: s("Quit it there first.")),
+        action: s("Unlock with Touch ID"), contents: nil, handoff: 0))
+    controller.approvalWillShow()
+    require(controller.phase == .approval, "approval did not take over Ledger")
+    cover(controller, OSHIOKI_LEDGER_LOCKED)
+    require(controller.phase == .approval, "an update displaced the live approval cover")
+    controller.approvalDidClose()
+    require(controller.phase == .refused && words(controller).contains("Ledger is open in a terminal"),
+            "lost the previous terminal-owner refusal")
+    controller.approvalWillShow()
+    controller.approvalDidClose(hasViewer: true)
+    require(controller.phase == .approval, "a fallback displaced the active viewer's approval cover")
+    cover(controller, OSHIOKI_LEDGER_LOCKED)
+    require(controller.phase == .locked, "the resync did not replace the forced cover")
+    controller.beginOpening()
+    requests = []
+    controller.readyAfterOpening()
+    require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_UNLOCK), 0, 0]], "the restored menu action did not ask")
     controller.remove()
 }
 
@@ -368,6 +399,16 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     controller.handoffAction(8, skip: true, timestamp: later, mouse: true)
     require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_REVIEW), 8, 0],
                          [Int32(OSHIOKI_LEDGER_REQUEST_SKIP), 8, 0]], "fresh actions lost their token")
+    let old = views(controller.root.body).compactMap { $0 as? Button }.first { $0.title == "Skip on this Mac" }!
+    controller.apply(OshiokiLedgerScreen(state: Int32(OSHIOKI_LEDGER_HANDOFF), message: copy,
+                                         action: nil, contents: nil, handoff: 8))
+    let buttons = views(controller.root.body).compactMap { $0 as? Button }
+    requests = []
+    require(!old.accessibilityPerformPress(), "a queued VoiceOver action skipped a redrawn cover")
+    require(buttons.first { $0.title == "Review request" }!.accessibilityPerformPress(), "VoiceOver review failed")
+    require(buttons.first { $0.title == "Skip on this Mac" }!.accessibilityPerformPress(), "VoiceOver skip failed")
+    require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_REVIEW), 8, 0],
+                         [Int32(OSHIOKI_LEDGER_REQUEST_SKIP), 8, 0]], "VoiceOver did not send the current token")
     controller.remove()
 }
 
@@ -551,6 +592,22 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     controller.remove()
 }
 
+@MainActor private func measureReceiptUpdates() -> String {
+    let report = [100, 500, 1_000].map { rows -> String in
+        let controller = makeController()
+        unlock(controller, receipts: rows) { _ in }
+        var samples: [Double] = []
+        for _ in 0..<11 {
+            cover(controller, OSHIOKI_LEDGER_LOCKED)
+            autoreleasepool { unlock(controller, receipts: rows) { samples.append($0) } }
+        }
+        controller.remove()
+        samples.sort()
+        return String(format: "%d rows %.2f/%.2f ms", rows, samples[samples.count / 2], samples.last!)
+    }
+    return report.joined(separator: ", ")
+}
+
 @main struct LedgerWindowTest {
     @MainActor static func main() {
         // Never activated and never given a Dock icon or a visible window.
@@ -560,6 +617,8 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         contentsWaitForTheKeyboard()
         theWindowOnlyAsks()
         reopeningAfterARefusalAsksOnce()
+        require(oshioki_ledger_catches_test_exception(), "an AppKit exception escaped the Ledger boundary")
+        approvalCloseRestoresThePreviousCover()
         touchSheetCanTakeFocusWithoutCancellingUnlock()
         handoffNeedsFreshInputAndTheCurrentToken()
         sessionNotificationsWipeAndReportTheirReason()
@@ -568,6 +627,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         theKeyboardReachesEverything()
         hostileTextFitsEverySize()
         require(!NSApp.windows.contains { $0.isVisible }, "a window reached the screen")
-        print("ledger window: \(checks) checks passed")
+        let timings = measureReceiptUpdates()
+        print("ledger window: \(checks) checks passed. Offscreen apply + layout, median/max of 11: \(timings)")
     }
 }
