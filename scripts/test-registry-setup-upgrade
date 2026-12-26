@@ -5,6 +5,7 @@ The Cargo integration test supplies its freshly built hook executable. All
 writes are to a temporary owned tree; no sudo, services, broker or devices.
 """
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -95,8 +96,9 @@ def main() -> None:
             encoding="utf-8",
         )
         staging.chmod(0o600)
+        digest = hashlib.sha256(staging.read_bytes()).hexdigest()
         for _ in range(2):  # Reconfiguration must remain idempotent.
-            phone._install_config(staging, config)
+            phone._install_config(staging, config, digest)
             assert stat.S_IMODE(config.stat().st_mode) == 0o700
             assert registry.read_bytes() == before
             assert identities == [
@@ -125,7 +127,7 @@ def main() -> None:
 
         def refused(path: Path) -> None:
             try:
-                phone._install_config(staging, path)
+                phone._install_config(staging, path, digest)
             except phone.SetupError:
                 return
             raise AssertionError("unsafe config directory accepted")

@@ -110,8 +110,8 @@ fi
 # oshioki-laptop-setup. Without this the keg probe below would look for
 # /opt/homebrew/libexec/SHA256SUMS, miss it, and leave the installer to fall
 # back on a repo-relative build path that does not exist (issue #91). It is
-# also the path the privileged phase re-invokes under sudo, where a bare
-# name would not resolve. macOS ships no `readlink -f`, hence the loop.
+# also the source of the private copy verified under sudo. macOS ships no
+# `readlink -f`, hence the loop.
 resolve_script_path() {
   local path="$1" target dir hops=0
   while [ -L "$path" ]; do
@@ -145,20 +145,26 @@ AGENT_BIN="${AGENT_BIN:-$SCRIPT_DIR/oshioki-agent}"
 if [ ! -x "$AGENT_BIN" ] && [ -x "$PARENT_DIR/target/release/oshioki-agent" ]; then
   AGENT_BIN="$PARENT_DIR/target/release/oshioki-agent"
 fi
-# Brew layout keeps binaries next to this script and data one level up in
-# libexec. HOOK_BIN and friends stay empty outside that layout so the
-# installer falls back to its own repo defaults.
-HOOK_BIN=""
-PLUGIN_BIN=""
-OSHIOKI_CHECKSUMS=""
-if [ -x "$SCRIPT_DIR/oshioki" ] && [ -f "$PARENT_DIR/libexec/SHA256SUMS" ]; then
-  HOOK_BIN="${HOOK_BIN:-$SCRIPT_DIR/oshioki}"
-  PLUGIN_BIN="${PLUGIN_BIN:-$PARENT_DIR/libexec/oshioki.dylib}"
-  OSHIOKI_CHECKSUMS="${OSHIOKI_CHECKSUMS:-$PARENT_DIR/libexec/SHA256SUMS}"
+# Select the input layout before elevation. The privileged phase already
+# has explicit paths inside its private directory.
+if [ "$PRIVILEGED" -eq 0 ]; then
+  if [ -x "$SCRIPT_DIR/oshioki" ] && [ -f "$PARENT_DIR/libexec/SHA256SUMS" ]; then
+    HOOK_BIN="$SCRIPT_DIR/oshioki"
+    PLUGIN_BIN="$PARENT_DIR/libexec/oshioki.dylib"
+    OSHIOKI_CHECKSUMS="$PARENT_DIR/libexec/SHA256SUMS"
+  else
+    artifacts="$PARENT_DIR/target/release"
+    if [ -f "$SCRIPT_DIR/SHA256SUMS" ]; then artifacts="$SCRIPT_DIR"; fi
+    suffix=so
+    [ "$(uname -s)" != Darwin ] || suffix=dylib
+    HOOK_BIN="$artifacts/oshioki"
+    PLUGIN_BIN="$artifacts/liboshioki_plugin.$suffix"
+    if [ ! -f "$PLUGIN_BIN" ] && [ -f "$artifacts/oshioki.$suffix" ]; then
+      PLUGIN_BIN="$artifacts/oshioki.$suffix"
+    fi
+    OSHIOKI_CHECKSUMS="$artifacts/SHA256SUMS"
+  fi
 fi
-HOOK_BIN="${HOOK_BIN:-}"
-PLUGIN_BIN="${PLUGIN_BIN:-}"
-OSHIOKI_CHECKSUMS="${OSHIOKI_CHECKSUMS:-}"
 # A bare binary makes the Touch ID sheet show a file name and the generic
 # executable badge; the same bytes inside Oshioki.app make it show the Oshioki
 # name and logo. Releases from 0.1.12 ship the bundle in the keg root beside
@@ -181,7 +187,7 @@ checksum_status() {
   [ "$want" = "$have" ]
 }
 AGENT_BUNDLE_REL="Oshioki.app/Contents/MacOS/oshioki-agent"
-if [ -z "$AGENT_BIN_EXPLICIT" ] && [ "$(uname -s)" = Darwin ] \
+if [ "$PRIVILEGED" -eq 0 ] && [ -z "$AGENT_BIN_EXPLICIT" ] && [ "$(uname -s)" = Darwin ] \
   && [ -n "$OSHIOKI_CHECKSUMS" ] && [ -f "$OSHIOKI_CHECKSUMS" ]; then
   bundle_bin="$PARENT_DIR/$AGENT_BUNDLE_REL"
   if [ -x "$bundle_bin" ]; then
@@ -546,20 +552,106 @@ check_config() {
   esac
 }
 
+# Send this function as code in sudo's argv. No script from the package
+# runs until the system shell has verified the private copies.
+verified_setup() {
+  set -euo pipefail
+  export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  unset BASH_ENV ENV CDPATH
+  umask 077
+  local plugin pam listed
+  # The EXIT trap also runs after this function has returned.
+  base="$(mktemp -d /tmp/oshioki-setup.XXXXXXXX)"
+  work="$base/bin"
+  trap 'rm -f "$work"/*; rmdir "$work" "$base"' EXIT
+  trap 'exit 1' HUP INT TERM
+  mkdir "$work"
+  export TMPDIR="$base"
+
+  copy_checked() {
+    [ -f "$1" ] && [ ! -L "$1" ] || die "expected a regular file: $1"
+    cat < "$1" > "$work/$2"
+    local actual
+    actual="$(sha256_of "$work/$2")"
+    [ "${#actual}" -eq 64 ] && [ "$actual" = "$3" ] || die "checksum mismatch for $2"
+  }
+  manifest_hash() {
+    awk -v name="$1" '$2 == name {print $1}' "$OSHIOKI_CHECKSUMS"
+  }
+
+  copy_checked "$1" oshioki-laptop-setup "$2"
+  copy_checked "$3" install-oshioki-hook "$4"
+  copy_checked "$5" SHA256SUMS "$6"
+  export OSHIOKI_CHECKSUMS="$work/SHA256SUMS"
+  # Source manifests need only cover binaries. Check packaged scripts too
+  # when the release includes them in its manifest.
+  listed="$(manifest_hash oshioki-laptop-setup)"
+  [ -z "$listed" ] || [ "$listed" = "$2" ] || die "setup script checksum mismatch"
+  listed="$(manifest_hash install-oshioki-hook)"
+  [ -z "$listed" ] || [ "$listed" = "$4" ] || die "installer checksum mismatch"
+  shift 6
+  plugin="${2##*/}"
+  case "$plugin" in
+    oshioki.so|oshioki.dylib|liboshioki_plugin.so|liboshioki_plugin.dylib) ;;
+    *) die "unexpected plugin name" ;;
+  esac
+  copy_checked "$1" oshioki "$(manifest_hash oshioki)"
+  copy_checked "$2" "$plugin" "$(manifest_hash "$plugin")"
+  export HOOK_BIN="$work/oshioki" PLUGIN_BIN="$work/$plugin" PAM_MODULE_BIN=""
+  if [ -n "$3" ]; then
+    pam="${3##*/}"
+    case "$pam" in liboshioki_pam.so|liboshioki_pam.dylib) ;; *) die "unexpected PAM module name" ;; esac
+    copy_checked "$3" "$pam" "$(manifest_hash "$pam")"
+    PAM_MODULE_BIN="$work/$pam"
+  fi
+  export INSTALLER="$work/install-oshioki-hook" OSHIOKI_SUDO_USER="$4" OSHIOKI_INSTALL_ENV="$5"
+  chmod 0700 "$INSTALLER" "$HOOK_BIN"
+  shift 5
+  case "$1" in
+    --local)
+      [ -x "$HOOK_BIN" ] || die "cannot execute the private hook copy in $work"
+      copy_checked "$2" values "$3"
+      copy_checked "$4" record "$5"
+      export OSHIOKI_RECORD="$work/record" OSHIOKI_FINGERPRINT="$6" INSTALLED_HOOK="$7"
+      shift 7
+      /bin/bash "$work/oshioki-laptop-setup" --privileged-phase --local --values-file "$work/values" "$@"
+      ;;
+    --install-env)
+      copy_checked "$2" values "$3"
+      mkdir -p "$(dirname "$OSHIOKI_INSTALL_ENV")"
+      install -m 0600 "$work/values" "$OSHIOKI_INSTALL_ENV.new"
+      mv -f "$OSHIOKI_INSTALL_ENV.new" "$OSHIOKI_INSTALL_ENV"
+      ;;
+    *) /bin/bash "$INSTALLER" "$@" --config-file "$OSHIOKI_INSTALL_ENV" ;;
+  esac
+}
+
+# Pin these once, before the first sudo, including for the separate
+# installer calls around server enrollment. Never refresh a digest on retry.
+prepare_setup() {
+  setup_digest="$(sha256_of "$SCRIPT_PATH")"
+  installer_digest="$(sha256_of "$INSTALLER")"
+  manifest_digest="$(sha256_of "$OSHIOKI_CHECKSUMS")"
+  staged_pam=""
+  if [ "$CONTEXTUAL_PAM" -eq 1 ]; then
+    [ -n "$PAM_MODULE_BIN" ] || die "no $pam_module_name found next to this script (set PAM_MODULE_BIN)"
+    staged_pam="$PAM_MODULE_BIN"
+  fi
+  bootstrap="$(declare -f die sha256_of verified_setup)"$'\n''verified_setup "$@"'
+}
+
+sudo_setup() {
+  "$SUDO" /bin/bash -p -c "$bootstrap" oshioki-laptop-setup \
+    "$SCRIPT_PATH" "$setup_digest" "$INSTALLER" "$installer_digest" \
+    "$OSHIOKI_CHECKSUMS" "$manifest_digest" "$HOOK_BIN" "$PLUGIN_BIN" "$staged_pam" \
+    "${OSHIOKI_SUDO_USER:-$LAPTOP_USER}" "$INSTALL_ENV" "$@"
+}
+
 run_installer() {
-  # A bare `$SUDO` prefix breaks on the stock macOS bash 3.2 when SUDO is
-  # empty (it tries to run the first VAR= as a command), so the unprivileged
-  # call spells its environment out instead of prefixing nothing.
   if [ -n "${SUDO:-}" ]; then
-    $SUDO HOOK_BIN="$HOOK_BIN" PLUGIN_BIN="$PLUGIN_BIN" OSHIOKI_CHECKSUMS="$OSHIOKI_CHECKSUMS" \
-      PAM_MODULE_BIN="$PAM_MODULE_BIN" \
-      OSHIOKI_SUDO_USER="${OSHIOKI_SUDO_USER:-$LAPTOP_USER}" \
-      "$INSTALLER" "$@" --config-file "$INSTALL_ENV"
+    sudo_setup "$@"
   else
-    HOOK_BIN="$HOOK_BIN" PLUGIN_BIN="$PLUGIN_BIN" OSHIOKI_CHECKSUMS="$OSHIOKI_CHECKSUMS" \
-      PAM_MODULE_BIN="$PAM_MODULE_BIN" \
-      OSHIOKI_SUDO_USER="${OSHIOKI_SUDO_USER:-$LAPTOP_USER}" \
-      "$INSTALLER" "$@" --config-file "$INSTALL_ENV"
+    /bin/bash "$INSTALLER" "$@" --config-file "$INSTALL_ENV"
   fi
 }
 
@@ -713,6 +805,29 @@ nats_probe_reachable() {
   fi || { echo "NATS probe: cannot reach $host:$port" >&2; return 1; }
 }
 
+# Migrate only after installation, pairing and plugin verification.
+migrate_pam() {
+  info "contextual PAM migration requested (--contextual-pam):"
+  info "  - installs $PAM_MODULE_BIN into this host's PAM security directory"
+  info "  - adds one oshioki auth entry to the sudo PAM stack"
+  info "  - removes the approval plugin block and the NOPASSWD sudoers rule"
+  info "  - roll back with: install-oshioki-hook --disable-contextual-pam"
+  info "  - inspect with:   install-oshioki-hook --contextual-pam-status"
+  info "Keep a second root shell open until the status above reads all OK."
+  run_installer --contextual-pam --dry-run
+  if [ "$YES" -eq 0 ]; then
+    printf 'Apply the PAM migration above? [y/N]: ' >&2
+    IFS= read -r answer || true
+    [ "$answer" = "y" ] || [ "$answer" = "Y" ] || die "aborted; sudo is unchanged on the plugin lane"
+  fi
+  run_installer --contextual-pam
+  # Status is the verdict, not a formality: it exits non-zero unless all
+  # eight lines read OK, and this is the last moment the second root shell
+  # is still open.
+  run_installer --contextual-pam-status ||
+    info "status reported a problem above; roll back with: install-oshioki-hook --disable-contextual-pam"
+}
+
 # The single privileged step of --local, run once under sudo by the outer
 # flow. Writes install.env from the values file (or reuses it), shows the
 # installer's dry-run plan, asks once, then installs, pins, enables, and
@@ -789,9 +904,9 @@ privileged_phase_local() {
   fi
   SUDO="" run_prelaunch >&2
   [ -x "$INSTALLED_HOOK" ] || die "installed hook not found: $INSTALLED_HOOK (set INSTALLED_HOOK)"
-  # The outer run exported the record and answers the confirmation itself,
-  # so pinning never types the fingerprint.
-  printf '%s\n' "${OSHIOKI_FINGERPRINT:-}" | "$INSTALLED_HOOK" pin-record "$OSHIOKI_RECORD" >&2
+  # Pin with the same verified copy the installer used. The outer run
+  # supplies the confirmation for the record it exported.
+  printf '%s\n' "${OSHIOKI_FINGERPRINT:-}" | "$HOOK_BIN" pin-record "$OSHIOKI_RECORD" >&2
   rm -f "$OSHIOKI_RECORD"
   info "device paired locally"
   if ! SUDO="" run_installer --prelaunch-status >&2; then
@@ -806,6 +921,7 @@ privileged_phase_local() {
   else
     SUDO="" run_installer --prelaunch-status >&2 || die "plugin is not enabled after install"
   fi
+  if [ "$CONTEXTUAL_PAM" -eq 1 ]; then SUDO="" migrate_pam >&2; fi
   printf '%s\n' 'OSHIOKI_SETUP_VALUES_BEGIN'
   printf 'OSHIOKI_ORIGIN=%s\n' "$PHASE_ORIGIN"
   printf 'OSHIOKI_RP_ID=%s\n' "${PHASE_RP_ID:-localhost}"
@@ -843,6 +959,7 @@ probe_agent_identity() {
   fi
 }
 
+prepare_setup
 if [ "$LOCAL" -eq 1 ]; then
   info "step 1/$TOTAL_STEPS: agent identity and configuration"
   [ -x "$AGENT_BIN" ] || die "agent not found: $AGENT_BIN (set AGENT_BIN)"
@@ -857,7 +974,7 @@ if [ "$LOCAL" -eq 1 ]; then
   # Exported here, pinned by the privileged phase: the record crosses the
   # boundary as a file, never as arguments.
   record="$(run_tmp oshioki-record)"
-  "$AGENT_BIN" device-record --label "$(hostname -s 2>/dev/null || hostname)" > "$record"
+  record_digest="$("$AGENT_BIN" device-record --label "$(hostname -s 2>/dev/null || hostname)" | tee "$record" | sha256_of -)"
   fingerprint="$(grep '"fingerprint":' "$record" | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/".*$//' || true)"
   [ -n "$fingerprint" ] || { rm -f "$record"; die "device record has no fingerprint"; }
   info "pinning device $fingerprint"
@@ -895,7 +1012,7 @@ if [ "$LOCAL" -eq 1 ]; then
   # Staged for the privileged phase, which writes install.env itself (or
   # reuses it) and reports the effective values back.
   values="$(run_tmp oshioki-values)"
-  {
+  values_digest="$({
     printf 'OSHIOKI_ORIGIN=%s\n' "${OSHIOKI_ORIGIN:-https://localhost}"
     printf 'OSHIOKI_RP_ID=%s\n' "${OSHIOKI_RP_ID:-localhost}"
     if [ -n "$NATS_URL" ]; then
@@ -904,12 +1021,11 @@ if [ "$LOCAL" -eq 1 ]; then
       printf 'NATS_PASS=%s\n' "$NATS_PASS"
     fi
     printf 'OSHIOKI_AGENT_SOCKET=%s\n' "${OSHIOKI_AGENT_SOCKET:-$DEFAULT_SOCKET}"
-  } > "$values"
+  } | tee "$values" | sha256_of -)"
 fi
 if [ "$LOCAL" -eq 0 ]; then
 if [ "$(uname -s)" = Darwin ]; then probe_agent_identity; fi
 info "step 1/$TOTAL_STEPS: installer configuration in $INSTALL_ENV"
-$SUDO mkdir -p "$(dirname "$INSTALL_ENV")"
 if ! install_env_exists || [ "$RECONFIGURE" -eq 1 ]; then
   prompt "WebAuthn origin" "${OSHIOKI_ORIGIN:-}" ORIGIN 0
   prompt "WebAuthn RP ID" "${OSHIOKI_RP_ID:-}" RP_ID 0
@@ -941,7 +1057,7 @@ if ! install_env_exists || [ "$RECONFIGURE" -eq 1 ]; then
     AGENT_NATS_USER_V=""
   fi
   env_tmp="$(run_tmp oshioki-install-env)"
-  {
+  env_digest="$({
     printf 'OSHIOKI_ORIGIN=%s\n' "$ORIGIN"
     printf 'OSHIOKI_RP_ID=%s\n' "$RP_ID"
     printf 'NATS_URL=%s\n' "$NATS_URL_V"
@@ -951,7 +1067,7 @@ if ! install_env_exists || [ "$RECONFIGURE" -eq 1 ]; then
     printf 'OSHIOKI_AGENT_NATS_URL=%s\n' "$AGENT_NATS_URL_V"
     printf 'OSHIOKI_AGENT_NATS_USER=%s\n' "$AGENT_NATS_USER_V"
     printf 'OSHIOKI_AGENT_NATS_PASS=%s\n' "$AGENT_NATS_PASS_V"
-  } > "$env_tmp"
+  } | tee "$env_tmp" | sha256_of -)"
   # Staged through a 0600 temp file rather than piped into `$SUDO tee`: sudo
   # on the far side of a pipeline is forked from this shell like any other
   # pipeline element, and keeping every sudo a plain top-level command is what
@@ -963,8 +1079,7 @@ if ! install_env_exists || [ "$RECONFIGURE" -eq 1 ]; then
   # next sudo reads. `mv` within the same directory is atomic, and `install`
   # creates the sibling root-owned at 0600 in one step rather than leaving a
   # readable window before a separate chmod.
-  $SUDO install -m 0600 "$env_tmp" "$INSTALL_ENV.new"
-  $SUDO mv -f "$INSTALL_ENV.new" "$INSTALL_ENV"
+  sudo_setup --install-env "$env_tmp" "$env_digest"
   rm -f "$env_tmp"
 else
   info "reusing existing $INSTALL_ENV (pass --reconfigure to redo it)"
@@ -1009,6 +1124,7 @@ if [ "$LOCAL" -eq 1 ]; then
   # enable. Flags forward; the empty expansion vanishes.
   phase_flags=""
   if [ "$YES" -eq 1 ]; then phase_flags="--yes"; fi
+  if [ "$CONTEXTUAL_PAM" -eq 1 ]; then phase_flags="$phase_flags --contextual-pam"; fi
   if [ "$RECONFIGURE" -eq 1 ]; then phase_flags="$phase_flags --reconfigure"; fi
   # The phase's value block comes back through a file, not a command
   # substitution: `$(...)` runs its body in a forked subshell, and a sudo
@@ -1018,11 +1134,8 @@ if [ "$LOCAL" -eq 1 ]; then
   phase_file="$(run_tmp oshioki-phase)"
   # phase_flags intentionally splits on word boundaries.
   # shellcheck disable=SC2086
-  $SUDO HOOK_BIN="$HOOK_BIN" PLUGIN_BIN="$PLUGIN_BIN" OSHIOKI_CHECKSUMS="$OSHIOKI_CHECKSUMS" \
-    OSHIOKI_SUDO_USER="$LAPTOP_USER" OSHIOKI_INSTALL_ENV="$INSTALL_ENV" \
-    INSTALLER="$INSTALLER" INSTALLED_HOOK="$INSTALLED_HOOK" OSHIOKI_RECORD="$record" \
-    OSHIOKI_FINGERPRINT="$fingerprint" \
-    "$SCRIPT_PATH" --privileged-phase --local --values-file "$values" $phase_flags > "$phase_file"
+  sudo_setup --local "$values" "$values_digest" "$record" "$record_digest" \
+    "$fingerprint" "$INSTALLED_HOOK" $phase_flags > "$phase_file"
   phase_out="$(cat "$phase_file")"
   rm -f "$values" "$record" "$phase_file"
   read_markers "$phase_out"
@@ -1344,33 +1457,7 @@ if [ "$LOCAL" -eq 0 ]; then
   fi
 fi
 
-# The opt-in migration, last: it only makes sense once the plugin lane is
-# installed, a device is paired, and the hook has been proven, which is
-# exactly the state reached above. It is not part of the default flow --
-# everything before this point leaves sudo on the plugin lane.
-if [ "$CONTEXTUAL_PAM" -eq 1 ]; then
-  [ -n "$PAM_MODULE_BIN" ] ||
-    die "no $pam_module_name found next to this script (set PAM_MODULE_BIN)"
-  info "contextual PAM migration requested (--contextual-pam):"
-  info "  - installs $PAM_MODULE_BIN into this host's PAM security directory"
-  info "  - adds one oshioki auth entry to the sudo PAM stack"
-  info "  - removes the approval plugin block and the NOPASSWD sudoers rule"
-  info "  - roll back with: $INSTALLER --disable-contextual-pam"
-  info "  - inspect with:   $INSTALLER --contextual-pam-status"
-  info "Keep a second root shell open until the status above reads all OK."
-  run_installer --contextual-pam --dry-run
-  if [ "$YES" -eq 0 ]; then
-    printf 'Apply the PAM migration above? [y/N]: ' >&2
-    IFS= read -r answer || true
-    [ "$answer" = "y" ] || [ "$answer" = "Y" ] || die "aborted; sudo is unchanged on the plugin lane"
-  fi
-  run_installer --contextual-pam
-  # Status is the verdict, not a formality: it exits non-zero unless all
-  # eight lines read OK, and this is the last moment the second root shell
-  # is still open.
-  run_installer --contextual-pam-status ||
-    info "status reported a problem above; roll back with: $INSTALLER --disable-contextual-pam"
-fi
+if [ "$LOCAL" -eq 0 ] && [ "$CONTEXTUAL_PAM" -eq 1 ]; then migrate_pam; fi
 # Linux has no autostart, so a live socket only happens when the agent is
 # already running on a terminal. That is the finished state, not a
 # precondition: without it the install is still complete and sudo starts

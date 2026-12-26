@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Focused path and ownership regressions for the laptop fixture, without sockets/sudo."""
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,9 +26,9 @@ LAUNCHCTL = re.search(r'cat > "\$TEST_ROOT/fake-bin/launchctl" <<\x27SH\x27\n(.*
                      SOURCE, re.S).group(1)
 FIXTURE_ROOT = ("# Under /tmp:" + SOURCE.split("# Under /tmp:", 1)[1].split("# Every bootstrap", 1)[0])
 # Keep the actual B2 assertions: accepting an alias must not accept another keg.
-KEG_ASSERTIONS = SOURCE.split('grep -Fq "installed $KEG/bin/oshioki"', 1)[1].split(
+KEG_ASSERTIONS = SOURCE.split('grep -Fq " $KEG/bin/oshioki "', 1)[1].split(
     "\n# ... and a readlink", 1)[0]
-KEG_ASSERTIONS = 'grep -Fq "installed $KEG/bin/oshioki"' + KEG_ASSERTIONS
+KEG_ASSERTIONS = 'grep -Fq " $KEG/bin/oshioki "' + KEG_ASSERTIONS
 CLEANUP = re.search(r'(stop_holders\(\) \{.*?\n\})', SOURCE, re.S).group(1)
 LOCAL_PREPARATION = SOURCE.split("# Scenario E:", 1)[1].split("reset_sudo_ticket", 1)[0]
 LOCAL_PREPARATION = "# Scenario E:" + LOCAL_PREPARATION
@@ -166,8 +167,8 @@ fi
                         hook = fixture / "keg/brew-bin/oshioki"
                     if wrong == "manifest":
                         manifest = fixture / "keg/0.1.9/libexec/SHA256SUMS"
-                    (fixture / "keg.log").write_text("installed " + str(hook.resolve()) + "\n")
-                    (fixture / "seen-checksums").write_text(str(manifest.resolve()))
+                    (fixture / "keg-args").write_text(f" {hook.resolve()} {manifest.resolve()} ")
+                    (fixture / "seen-checksums").write_text(str(fixture / "private/SHA256SUMS"))
                     # Intercept only mktemp so the committed initialization
                     # receives an existing fixture through its lexical alias.
                     script = ('set -euo pipefail\nmktemp() { printf "%s\\n" "$LEXICAL_ROOT"; }\n'
@@ -182,6 +183,85 @@ fi
                         self.assertIn("HOOK_BIN" if wrong == "hook" else "manifest", result.stderr)
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class ApprovalTests(unittest.TestCase):
+    def test_inputs_are_fixed_at_approval(self):
+        for change in ("server", "setup", "installer", "manifest", "hook", "plugin", "pam", "values", "record", "none"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                direct = root / "keg with spaces/bin"
+                direct.mkdir(parents=True)
+                lib = direct.parent / "libexec"
+                lib.mkdir()
+                setup = direct / "oshioki-laptop-setup"
+                setup.write_text(SETUP_SOURCE)
+                agent = direct / "oshioki-agent"
+                agent.write_text("""#!/bin/bash
+if [ "$1" = device-record ]; then echo '{"fingerprint":"test"}'; fi
+""")
+                installer = direct / "install-oshioki-hook"
+                installer.write_text("""#!/bin/bash
+printf '%s\\n' "$0" "$HOOK_BIN" "$PLUGIN_BIN" "$OSHIOKI_CHECKSUMS" >> "$HOME/installed"
+""")
+                hook = direct / "oshioki"
+                hook.write_text("#!/bin/bash\nprintf '%s\\n' \"$0\" >> \"$HOME/installed\"\n")
+                plugin = lib / "oshioki.dylib"
+                plugin.write_bytes(b"plugin")
+                pam = lib / "liboshioki_pam.so"
+                pam.write_bytes(b"pam")
+                manifest = lib / "SHA256SUMS"
+                manifest.write_text("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "  " + f.name + "\n"
+                                            for f in (hook, plugin, pam, installer, setup)))
+                sudo = root / "fake-sudo"
+                sudo.write_text("""#!/bin/bash
+set -eu
+while [[ "$1" == *=* ]]; do export "$1"; shift; done
+echo approved >> "$HOME/approvals"
+case "$CHANGE" in
+  server)
+    # Stop before network probes even if an unchecked install succeeds.
+    [ "$1" != cat ] || exit 1
+    for stage in "$HOME"/oshioki-run.*/oshioki-install-env.*; do
+      if [ -f "$stage" ]; then printf 'NATS_USER=other\\n' >> "$stage"; fi
+    done ;;
+  values|record) printf '\\n' >> "$HOME"/oshioki-run.*/oshioki-"$CHANGE".* ;;
+  none) ;;
+  *) printf '\\n' >> "$CHANGE" ;;
+esac
+exec "$@"
+""")
+                for path in (setup, agent, installer, hook, sudo):
+                    path.chmod(0o755)
+                target = dict(setup=setup, installer=installer, manifest=manifest, hook=hook, plugin=plugin, pam=pam)
+                # Model a Linux terminal install even on a Mac, without a live socket.
+                uname = root / "uname"
+                uname.write_text("#!/bin/bash\necho Linux\n")
+                uname.chmod(0o755)
+                config = root / "install.env"
+                env = dict(PATH=tmp + ":/usr/bin:/bin", HOME=tmp, TMPDIR=tmp,
+                           CHANGE=str(target.get(change, change)), OSHIOKI_INSTALL_ENV=str(config),
+                           SUDO=str(sudo), INSTALLED_HOOK=str(hook), SYSTEMCTL="/bin/true", LAUNCHCTL="/bin/true")
+                flags = ["--local", "--contextual-pam"]
+                if change == "server":
+                    env.update(OSHIOKI_ORIGIN="https://host.test", OSHIOKI_RP_ID="host.test",
+                               NATS_PASS="private-broker-password")
+                    flags = ["--reconfigure"]
+                run = subprocess.run([str(setup), "--yes", *flags], text=True, capture_output=True,
+                                     timeout=10, env=env)
+                installed = root / "installed"
+                if change == "none":
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual((root / "approvals").read_text(), "approved\n")
+                    self.assertTrue(installed.exists(), run.stderr)
+                    paths = [Path(line) for line in installed.read_text().splitlines()]
+                    self.assertEqual(len({path.parent for path in paths}), 1)
+                    self.assertFalse(paths[0].parent.exists())
+                else:
+                    self.assertNotEqual(run.returncode, 0, run.stderr)
+                    self.assertFalse(installed.exists(), run.stderr)
+                    self.assertFalse(config.exists())
+                    self.assertIn("mismatch", run.stderr)
 
 
 class CleanupTests(unittest.TestCase):

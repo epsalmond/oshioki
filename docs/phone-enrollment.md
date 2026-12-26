@@ -23,6 +23,12 @@ PHONE_SETUP=/usr/sbin/oshioki-phone-setup
 For Homebrew, use `PHONE_SETUP=oshioki-phone-setup`. From the root of a
 source checkout, use `PHONE_SETUP="$PWD/scripts/oshioki-phone-setup"`.
 
+Both modes use the system Python 3 at `/usr/bin/python3` for the final
+administrator step. On macOS, install the Command Line Tools if needed.
+The [setup check](install.md#what-setup-verifies) covers the script and the
+exact configuration prepared for this run. The broker password stays out
+of the command line.
+
 For Tailscale, install NATS if needed (on macOS, `brew install nats-server`).
 Check the prerequisites and review the proposed configuration.
 

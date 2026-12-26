@@ -416,6 +416,18 @@ with open(path, "w") as f:
 SH
 chmod 0755 "$TEST_ROOT/fake-bin"/*
 
+sha256_line() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+# A flat release has the same manifest checks as the keg and source builds.
+cp "$TEST_ROOT/fake-bin/oshioki" "$TEST_ROOT/stage/oshioki"
+(
+  cd "$TEST_ROOT/stage"
+  : > oshioki.dylib
+  : > oshioki.so
+  : > liboshioki_pam.so
+  sha256_line oshioki oshioki.dylib oshioki.so liboshioki_pam.so > SHA256SUMS
+)
 export APPLIED_CONFIG="$TEST_ROOT/applied-config.env"
 export PLUGIN_ENABLED_FILE="$TEST_ROOT/plugin-enabled"
 export CALL_LOG="$TEST_ROOT/calls.log"
@@ -979,19 +991,25 @@ mkdir -p "$KEG/bin" "$KEG/libexec" "$TEST_ROOT/keg/brew-bin"
 cp "$SCRIPT_DIR/oshioki-laptop-setup" "$KEG/bin/"
 cp "$TEST_ROOT/fake-bin/oshioki" "$KEG/bin/oshioki"
 chmod 0755 "$KEG/bin/oshioki-laptop-setup" "$KEG/bin/oshioki"
-: > "$KEG/libexec/SHA256SUMS"
 : > "$KEG/libexec/oshioki.dylib"
+( cd "$KEG/bin" && sha256_line oshioki > ../libexec/SHA256SUMS )
+( cd "$KEG/libexec" && sha256_line oshioki.dylib >> SHA256SUMS )
 # Relative, like Homebrew's own bin links, so the walk has to join it to the
 # link's own directory instead of treating it as absolute.
 ln -s "../0.1.8/bin/oshioki-laptop-setup" "$TEST_ROOT/keg/brew-bin/oshioki-laptop-setup"
 : > "$CALL_LOG"
 SETUP_CMD="$TEST_ROOT/keg/brew-bin/oshioki-laptop-setup" \
-  SEEN_CHECKSUMS="$TEST_ROOT/seen-checksums" \
+  SEEN_CHECKSUMS="$TEST_ROOT/seen-checksums" SUDO_CALL_LOG="$TEST_ROOT/keg-args" \
   run_setup --yes >"$TEST_ROOT/keg.log" 2>&1 || { cat "$TEST_ROOT/keg.log" >&2; fail "keg symlink run failed"; }
-grep -Fq "installed $KEG/bin/oshioki" "$TEST_ROOT/keg.log" ||
+# Verify both inputs to the private copy and the installer's private path.
+grep -Fq " $KEG/bin/oshioki " "$TEST_ROOT/keg-args" ||
   fail "keg symlink run did not point HOOK_BIN at the keg"
-[ "$(cat "$TEST_ROOT/seen-checksums")" = "$KEG/libexec/SHA256SUMS" ] ||
-  fail "keg symlink run did not pass the keg manifest: $(cat "$TEST_ROOT/seen-checksums")"
+grep -Fq " $KEG/libexec/SHA256SUMS " "$TEST_ROOT/keg-args" ||
+  fail "keg symlink run did not pass the keg manifest"
+private_manifest="$(cat "$TEST_ROOT/seen-checksums")"
+if [ "${private_manifest##*/}" != SHA256SUMS ] || [ -e "$private_manifest" ]; then
+  fail "installer did not use a temporary manifest"
+fi
 
 # ... and a readlink that cannot answer is a hard stop, not a silent
 # fallback to the link's own directory: that would put the script back on
@@ -1639,9 +1657,6 @@ grep -F "could not update $plist_s" "$TEST_ROOT/plutil-fail.log" | grep -Fq -- '
 # hashed in libexec/SHA256SUMS under its bundle-relative name. These
 # scenarios drop AGENT_BIN entirely (SETUP_AGENT_BIN=) so the script picks
 # the agent binary the way a brew install does.
-sha256_line() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
-}
 BREW="$TEST_ROOT/brew"
 CELLAR_KEG="$BREW/Cellar/oshioki/0.1.12"
 BUNDLE_REL="Oshioki.app/Contents/MacOS/oshioki-agent"
@@ -1658,7 +1673,8 @@ chmod 0755 "$CELLAR_KEG/bin/oshioki-laptop-setup" "$CELLAR_KEG/bin/oshioki" \
 # SHA256SUMS is the release manifest, so the flat binary is listed under the
 # staging-root name the artifact gives it, not under bin/.
 ( cd "$CELLAR_KEG" && sha256_line "$BUNDLE_REL" > libexec/SHA256SUMS )
-( cd "$CELLAR_KEG/bin" && sha256_line oshioki-agent >> ../libexec/SHA256SUMS )
+( cd "$CELLAR_KEG/bin" && sha256_line oshioki-agent oshioki >> ../libexec/SHA256SUMS )
+( cd "$CELLAR_KEG/libexec" && sha256_line oshioki.dylib >> SHA256SUMS )
 ln -sfn "../Cellar/oshioki/0.1.12" "$BREW/opt/oshioki"
 # Homebrew's own bin link, relative and through opt.
 ln -sfn "../opt/oshioki/bin/oshioki-laptop-setup" "$BREW/bin/oshioki-laptop-setup"
@@ -1776,8 +1792,8 @@ chmod 0755 "$CELLAR_KEG/bin/oshioki-agent"
 keg_reset
 # Neither oshioki-agent nor the bundle is named here, which is what a
 # manifest from before either entry existed looks like.
-printf '%s  oshioki\n' "0000000000000000000000000000000000000000000000000000000000000000" \
-  > "$CELLAR_KEG/libexec/SHA256SUMS"
+( cd "$CELLAR_KEG/bin" && sha256_line oshioki > ../libexec/SHA256SUMS )
+( cd "$CELLAR_KEG/libexec" && sha256_line oshioki.dylib >> SHA256SUMS )
 FAKE_UNAME=Darwin DEVICES_ACTIVE=1 SETUP_AGENT_BIN='' \
   SETUP_CMD="$BREW/bin/oshioki-laptop-setup" \
   run_setup --yes >"$TEST_ROOT/keg-nomanifest.log" 2>&1 ||
@@ -1788,7 +1804,7 @@ prog_y="$(plist_program "$plist_t")"
 mv "$TEST_ROOT/Oshioki.app.stash" "$CELLAR_KEG/Oshioki.app"
 
 # Source installs must preserve the workspace build's entire manifest.
-# The installer, not setup, decides whether each artifact still matches.
+# Setup must reject changed artifacts before invoking the installer.
 source_root="$TEST_ROOT/source"
 release="$source_root/target/release"
 mkdir -p "$source_root/scripts" "$release"
@@ -1829,7 +1845,8 @@ source_setup
 cmp "$TEST_ROOT/build.sums" "$release/SHA256SUMS" || fail "setup discarded the PAM checksum"
 printf 'changed' > "$release/liboshioki_pam.so"
 printf 'changed' > "$release/liboshioki_plugin.so"
-source_setup
+if run_source_setup; then fail "setup accepted a changed source plugin"; fi
+grep -Fq 'checksum mismatch' "$TEST_ROOT/source.log" || fail "missing source checksum error"
 cmp "$TEST_ROOT/build.sums" "$release/SHA256SUMS" || fail "setup blessed changed artifacts"
 
 # Self-policing teardown: check every tracked helper, including delayed
