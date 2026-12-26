@@ -7,11 +7,29 @@ const MINIMUM_MACOS: &str = "11.0";
 
 fn main() {
     println!("cargo:rerun-if-changed=src/approval_window.m");
+    println!("cargo:rerun-if-changed=src/simulated_touch.h");
+    println!("cargo:rerun-if-changed=src/simulated_touch.m");
     println!("cargo:rerun-if-changed=src/ledger_terminal.m");
     println!("cargo:rerun-if-changed=src/ledger");
     println!("cargo:rerun-if-changed=prototype");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        cc::Build::new()
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let simulated = std::env::var_os("CARGO_FEATURE_SIMULATED_TOUCH").is_some();
+    if simulated {
+        assert!(macos, "simulated-touch requires macOS");
+        assert_eq!(
+            std::env::var("PROFILE").as_deref(),
+            Ok("debug"),
+            "simulated-touch is only allowed in a debug VM test build"
+        );
+    }
+    if macos {
+        let mut native = cc::Build::new();
+        if simulated {
+            native
+                .define("OSHIOKI_SIMULATED_TOUCH", None)
+                .file("src/simulated_touch.m");
+        }
+        native
             .file("src/approval_window.m")
             .file("src/ledger_terminal.m")
             .file("src/ledger/safety.m")

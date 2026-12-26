@@ -206,6 +206,10 @@ impl Store {
             .open(&staging)?;
         file.write_all(contents)?;
         file.sync_all()?;
+        #[cfg(all(feature = "simulated-touch", target_os = "macos"))]
+        if name == SETTINGS_FILE {
+            oshioki_enclave::simulated_touch::settings_write_staged();
+        }
         fs::rename(&staging, self.dir.join(name))?;
         File::open(&self.dir)?.sync_all()?;
         Ok(())

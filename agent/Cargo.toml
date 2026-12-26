@@ -16,6 +16,7 @@ path = "src/main.rs"
 # `run --auto approve|deny` decides every request without a prompt. Only the
 # E2E build turns this on; a release agent has no such flag to reach for.
 unattended = []
+simulated-touch = ["oshioki-enclave/simulated-touch"]
 
 [dependencies]
 oshioki-protocol = { path = "../protocol" }

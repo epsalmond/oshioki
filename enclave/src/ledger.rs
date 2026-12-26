@@ -598,6 +598,10 @@ extern "C" fn request(kind: i32, a: i32, b: i32) {
         (Arc::clone(&shared.handler), request)
     };
     // Called without the lock, so the handler may send a new screen.
+    #[cfg(feature = "simulated-touch")]
+    if let LedgerRequest::Lock(reason) = request {
+        eprintln!("VM Ledger cleared its view: {reason:?}");
+    }
     handler(request);
 }
 

@@ -269,6 +269,12 @@ final class Switch: NSButton {
 
     @objc private func press() { onAsk(!isOn) }
 
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        press()
+        return true
+    }
+
     override var acceptsFirstResponder: Bool { acceptsKeyboardFocus() }
     override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor }
     override var focusRingMaskBounds: NSRect { bounds }

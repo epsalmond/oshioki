@@ -13,6 +13,7 @@ description = "Secure Enclave signing backend for the macOS approval agent"
 # of the real window. Only examples and tests turn this on, through a
 # dev-dependency.
 prototype = []
+simulated-touch = []
 
 [dependencies]
 anyhow = { workspace = true }

@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+marker=/private/var/run/oshioki-ledger-vm
+[[ "$(uname -sm)" == "Darwin arm64" && "$(sysctl -n kern.hv_vmm_present)" == 1 ]] || {
+  echo "the Ledger kit must run inside a throwaway arm64 macOS VM" >&2
+  exit 2
+}
+
+if [[ "${1:-}" != --local-copy ]]; then
+  kit="$(cd "$(dirname "$0")" && pwd -P)"
+  local_runner="$(mktemp /private/tmp/oshioki-ledger-run.XXXXXXXX)"
+  cp "$0" "$local_runner"
+  /bin/bash -n "$local_runner"
+  exec /bin/bash "$local_runner" --local-copy "$kit" "$@"
+fi
+[[ "$0" == /private/tmp/oshioki-ledger-run.* ]] || exit 2
+kit="$2"
+shift 2
+
+if [[ "${1:-}" == --setup-plugin && "$(id -u)" == 0 ]]; then
+  run="$2"
+  owner="$3"
+  [[ "$run" == /private/tmp/oshioki-ledger-vm.* && "$(cat "$marker")" == "$run" ]]
+  trap 'rm -f "$marker"' EXIT
+  [[ ! -e /etc/oshioki && ! -e /usr/local/sbin/oshioki && ! -e /usr/local/libexec/sudo/oshioki.dylib ]]
+  ! grep -Fq '# BEGIN oshioki' /etc/sudo.conf 2>/dev/null
+  cleanup_plugin() {
+    /bin/bash "$kit/install-oshioki-hook" --disable-prelaunch
+    rm -f /usr/local/sbin/oshioki /usr/local/libexec/sudo/oshioki.dylib
+    rm -f /etc/oshioki/devices.json /etc/oshioki/config.env /etc/oshioki/hook.json "$marker"
+    rmdir /etc/oshioki 2>/dev/null || true
+    touch "$run/plugin-removed"
+  }
+  trap cleanup_plugin EXIT
+  trap 'exit 1' HUP INT TERM
+  install -d -o root -g wheel -m 0700 /etc/oshioki
+  install -o root -g wheel -m 0600 "$run/devices.json" /etc/oshioki/devices.json
+  OSHIOKI_AGENT_SOCKET="$run/state/agent.sock" OSHIOKI_ORIGIN=https://ledger.test OSHIOKI_RP_ID=ledger.test \
+    /bin/bash "$kit/install-oshioki-hook" --standalone-e2e
+  touch "$run/plugin-installed"
+  until [[ -e "$run/stop-plugin" ]] || ! kill -0 "$owner" 2>/dev/null; do sleep 0.2; done
+  exit
+fi
+
+[[ "$(id -u)" != 0 && "$(stat -f %Su /dev/console)" == "$(id -un)" ]] || {
+  echo "run as the desktop user of the throwaway VM" >&2
+  exit 2
+}
+[[ ! -e "$marker" ]] || { echo "a VM run already owns $marker" >&2; exit 2; }
+mkdir -p "$kit/results"
+results="$(mktemp -d "$kit/results/run.XXXXXXXX")"
+exec > >(tee "$results/runner.log") 2>&1
+work="$(mktemp -d /private/tmp/oshioki-ledger-vm.XXXXXXXX)"
+mkdir -m 0700 "$work/state"
+export OSHIOKI_VM_TOUCH_DIR="$work" OSHIOKI_VM_UI="$kit/vm-ui"
+unset NATS_URL NATS_USER NATS_PASS OSHIOKI_APPROVAL_UI OSHIOKI_AGENT_SOCKET
+
+plugin_pid=
+scenario_status=1
+finish() {
+  status=$?
+  trap - EXIT
+  [[ "$scenario_status" == 0 ]] || status=1
+  if [[ -n "$plugin_pid" ]]; then
+    touch "$work/stop-plugin"
+    wait "$plugin_pid" || status=1
+    [[ -e "$work/plugin-removed" ]] || status=1
+  elif [[ -e "$marker" ]]; then
+    sudo -n /bin/rm -f "$marker"
+  fi
+  if [[ -f "$work/touch.tsv" ]]; then cp "$work/touch.tsv" "$results/touch.tsv"; fi
+  rm -f "$0"
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+"$kit/vm-ui" trusted
+printf '%s\n' "$work" > "$work/vm-marker"
+sudo -n /usr/bin/install -o root -g wheel -m 0644 "$work/vm-marker" "$marker"
+agent="$kit/Oshioki.app/Contents/MacOS/oshioki-agent"
+"$agent" --state "$work/state" init
+"$agent" --state "$work/state" device-record --label 'Ledger VM' > "$work/device.json"
+python3 - "$work" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+work = Path(sys.argv[1])
+device = json.loads((work / "device.json").read_text())
+(work / "devices.json").write_text(json.dumps({"version": 1, "devices": [device]}))
+PY
+sudo -n /bin/bash "$0" --local-copy "$kit" --setup-plugin "$work" "$$" >"$results/plugin.log" 2>&1 &
+plugin_pid=$!
+for (( attempt = 0; attempt < 100; attempt++ )); do
+  [[ ! -e "$work/plugin-installed" ]] || break
+  if ! kill -0 "$plugin_pid" 2>/dev/null; then cat "$results/plugin.log"; exit 1; fi
+  sleep 0.1
+done
+[[ -e "$work/plugin-installed" ]] || { cat "$results/plugin.log"; exit 1; }
+python3 "$kit/scenarios.py" "$kit" "$work" "$results" "$@"
+scenario_status=0

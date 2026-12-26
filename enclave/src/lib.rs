@@ -13,6 +13,11 @@ mod history;
 #[cfg(target_os = "macos")]
 mod mac;
 
+#[cfg(all(feature = "simulated-touch", not(debug_assertions)))]
+compile_error!("simulated-touch requires debug assertions");
+#[cfg(all(target_os = "macos", feature = "simulated-touch"))]
+pub mod simulated_touch;
+
 #[cfg(target_os = "macos")]
 pub use history::{HistoryCanceller, HistoryKey, HistoryKeyError, Interaction};
 #[cfg(target_os = "macos")]

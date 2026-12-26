@@ -434,6 +434,8 @@ fn requested_signer_kind(flag: Option<SignerArg>) -> Option<SignerKind> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "simulated-touch"))]
+    oshioki_enclave::simulated_touch::prepare()?;
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if terminal_logo::is_top_level_help(&arguments) {
         terminal_logo::maybe_print_for_arguments(&arguments);
@@ -450,6 +452,10 @@ fn main() -> Result<()> {
         .with_writer(io::stderr)
         .init();
     let cli = Cli::parse();
+    #[cfg(all(target_os = "macos", feature = "simulated-touch"))]
+    if matches!(cli.verb, Verb::Pair { .. }) || std::env::var_os("NATS_URL").is_some() {
+        bail!("Simulated Touch ID requires a local-only VM identity");
+    }
     #[cfg(target_os = "macos")]
     if matches!(cli.verb, Verb::Run { .. })
         && std::env::var_os("OSHIOKI_APPROVAL_UI").as_deref() != Some("sheet".as_ref())
@@ -462,6 +468,8 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn run_cli(cli: Cli) -> Result<()> {
     let identity_path = state_dir(cli.state)?.join("agent.json");
+    #[cfg(all(target_os = "macos", feature = "simulated-touch"))]
+    oshioki_enclave::simulated_touch::check_state(&identity_path)?;
     match cli.verb {
         Verb::Pair {
             enrollment_url,

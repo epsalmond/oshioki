@@ -359,6 +359,9 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     toggle.performClick(nil)
     require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_CHANGE), 0, 0]], "the switch did not ask to turn off")
     require(toggle.accessibilityValue() as? Int == 1, "the switch showed a value it was not given")
+    requests = []
+    require(toggle.accessibilityPerformPress(), "the switch refused Accessibility press")
+    require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_CHANGE), 0, 0]], "Accessibility press did not ask to turn off")
 
     requests = []
     let pick = { (index: Int) in
@@ -393,6 +396,19 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     require(requests.isEmpty, "reset skipped its confirmation")
     press(controller, "Reset history")
     require(requests == [[Int32(OSHIOKI_LEDGER_REQUEST_RESET), 0, 0]], "reset was not sent once")
+    controller.remove()
+}
+
+@MainActor private func accessibilitySearchFiltersReceipts() {
+    let controller = makeController()
+    unlock(controller)
+    guard let activity = controller.root.body as? ActivityPane else {
+        require(false, "Ledger did not show Activity")
+        return
+    }
+    activity.field.setAccessibilityValue("no matching receipt")
+    require(activity.search.text == "no matching receipt" && activity.table.numberOfRows == 0,
+            "Accessibility changed the field without applying its search")
     controller.remove()
 }
 
@@ -762,6 +778,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         lockingItselfClearsFirst()
         contentsWaitForTheKeyboard()
         theWindowOnlyAsks()
+        accessibilitySearchFiltersReceipts()
         reopeningAfterARefusalAsksOnce()
         approvalCloseRestoresThePreviousCover()
         touchSheetCanTakeFocusWithoutCancellingUnlock()

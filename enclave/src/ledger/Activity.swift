@@ -160,8 +160,20 @@ final class ReceiptTable: NSTableView {
 }
 
 /// The search field in a box like the approval window's command box.
+final class ActivitySearchField: NSSearchField {
+    override func setAccessibilityValue(_ accessibilityValue: Any?) {
+        guard let text = accessibilityValue as? String else {
+            super.setAccessibilityValue(accessibilityValue)
+            return
+        }
+        stringValue = text
+        currentEditor()?.string = text
+        delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: self))
+    }
+}
+
 final class SearchBox: FlippedView {
-    let field = NSSearchField()
+    let field = ActivitySearchField()
 
     init() {
         super.init(frame: .zero)

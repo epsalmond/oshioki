@@ -17,8 +17,12 @@ use anyhow::{Result, anyhow};
 use core_foundation::error::CFError;
 use objc2::rc::Retained;
 use objc2_local_authentication::LAContext;
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
-use security_framework::key::{Algorithm, GenerateKeyOptions, KeyType, SecKey, Token};
+use security_framework::key::{Algorithm, SecKey};
+#[cfg(not(feature = "simulated-touch"))]
+use security_framework::key::{GenerateKeyOptions, KeyType, Token};
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework_sys::access_control::{
     kSecAccessControlBiometryCurrentSet, kSecAccessControlPrivateKeyUsage,
 };
@@ -26,6 +30,7 @@ use security_framework_sys::access_control::{
 use crate::mac::{BlobRefused, key_blob, key_from_blob, public_key_sec1};
 
 /// Cosmetic, like the approval key's label. The key is never in a keychain.
+#[cfg(not(feature = "simulated-touch"))]
 const LABEL: &str = "oshioki ledger history key";
 const ALGORITHM: Algorithm = Algorithm::ECIESEncryptionCofactorVariableIVX963SHA256AESGCM;
 /// Reattaching needs a reason even where no sheet can appear.
@@ -118,6 +123,18 @@ pub struct HistoryKey {
 impl HistoryKey {
     /// Creates a key. No sheet appears, and nothing is put in a keychain.
     pub fn create() -> Result<Self> {
+        let key = Self::create_key()?;
+        // Reattaching here proves the blob works before anything depends on it.
+        Ok(Self::reattach(key_blob(&key)?, public_key_sec1(&key)?)?)
+    }
+
+    #[cfg(feature = "simulated-touch")]
+    fn create_key() -> Result<SecKey> {
+        crate::simulated_touch::create_key()
+    }
+
+    #[cfg(not(feature = "simulated-touch"))]
+    fn create_key() -> Result<SecKey> {
         let access = SecAccessControl::create_with_protection(
             Some(ProtectionMode::AccessibleWhenPasscodeSetThisDeviceOnly),
             kSecAccessControlBiometryCurrentSet | kSecAccessControlPrivateKeyUsage,
@@ -130,10 +147,7 @@ impl HistoryKey {
             .set_token(Token::SecureEnclave)
             .set_label(LABEL)
             .set_access_control(access);
-        let key = SecKey::new(&options)
-            .map_err(|error| anyhow!("SecKeyCreateRandomKey failed: {error}"))?;
-        // Reattaching here proves the blob works before anything depends on it.
-        Ok(Self::reattach(key_blob(&key)?, public_key_sec1(&key)?)?)
+        SecKey::new(&options).map_err(|error| anyhow!("SecKeyCreateRandomKey failed: {error}"))
     }
 
     /// Reattaches a stored key. No sheet appears. Fails unless the blob still
@@ -183,6 +197,21 @@ impl HistoryKey {
         let opened = self
             .attach(reason, interaction, Some(canceller))
             .and_then(|attached| {
+                #[cfg(feature = "simulated-touch")]
+                {
+                    use crate::simulated_touch::{Touch, sheet};
+                    if canceller.lock().cancelled {
+                        return Err(HistoryKeyError::Cancelled);
+                    }
+                    if interaction == Interaction::NotAllowed {
+                        return Err(HistoryKeyError::NotInteractive);
+                    }
+                    match sheet(true, || canceller.lock().cancelled) {
+                        Touch::Yes => {}
+                        Touch::No => return Err(HistoryKeyError::TouchFailed),
+                        Touch::Cancel => return Err(HistoryKeyError::Cancelled),
+                    }
+                }
                 let opened = attached
                     .key
                     .decrypt_data(ALGORITHM, ciphertext)

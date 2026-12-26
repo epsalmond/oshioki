@@ -27,33 +27,43 @@ use crate::window::{Review, ReviewSession, ReviewText, show_review};
 use anyhow::{Context as _, Result, anyhow, bail};
 use core_foundation::base::{CFType, TCFType as _};
 use core_foundation::boolean::CFBoolean;
+#[cfg(not(feature = "simulated-touch"))]
 use core_foundation::data::CFData;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::error::CFError;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_foundation_sys::dictionary::CFDictionaryRef;
+#[cfg(not(feature = "simulated-touch"))]
 use core_foundation_sys::error::CFErrorRef;
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use objc2_local_authentication::LAContext;
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
-use security_framework::key::{Algorithm, GenerateKeyOptions, KeyType, SecKey, Token};
+use security_framework::key::{Algorithm, SecKey};
+#[cfg(not(feature = "simulated-touch"))]
+use security_framework::key::{GenerateKeyOptions, KeyType, Token};
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework_sys::access_control::{
     kSecAccessControlBiometryCurrentSet, kSecAccessControlPrivateKeyUsage,
 };
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework_sys::item::{
     kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom,
     kSecAttrTokenID, kSecAttrTokenIDSecureEnclave, kSecUseAuthenticationContext,
 };
+#[cfg(not(feature = "simulated-touch"))]
 use security_framework_sys::key::SecKeyCreateWithData;
 
 /// The attribute holding the enclave-encrypted key blob, `kSecAttrTokenOID`.
 /// Undocumented, and load-bearing in both directions: it is where the blob is
 /// read from, and where it must be supplied again to reattach the key.
+#[cfg(not(feature = "simulated-touch"))]
 const TOKEN_OID: &str = "toid";
 
 /// The label the enclave key carries. Cosmetic; the key is never in a keychain.
+#[cfg(not(feature = "simulated-touch"))]
 const LABEL: &str = "oshioki agent approval key";
 
 /// `CGSSessionCopyCurrentDictionary` reports the screen lock under this key.
@@ -114,6 +124,23 @@ impl EnclaveSigner {
     /// Creates a key in the enclave. No Touch ID sheet appears: the access
     /// control is checked when the key is used, not when it is made.
     pub fn create() -> Result<Self> {
+        let key = Self::create_key()?;
+        let blob = key_blob(&key)?;
+        let public_key_sec1 = public_key_sec1(&key)?;
+        Ok(Self {
+            blob,
+            public_key_sec1,
+            canceller: PromptCanceller::default(),
+        })
+    }
+
+    #[cfg(feature = "simulated-touch")]
+    fn create_key() -> Result<SecKey> {
+        crate::simulated_touch::create_key()
+    }
+
+    #[cfg(not(feature = "simulated-touch"))]
+    fn create_key() -> Result<SecKey> {
         let access = SecAccessControl::create_with_protection(
             Some(ProtectionMode::AccessibleWhenPasscodeSetThisDeviceOnly),
             // Biometry as enrolled right now, and only for signing. Adding or
@@ -130,15 +157,7 @@ impl EnclaveSigner {
             .set_token(Token::SecureEnclave)
             .set_label(LABEL)
             .set_access_control(access);
-        let key = SecKey::new(&options)
-            .map_err(|error| anyhow!("SecKeyCreateRandomKey failed: {error}"))?;
-        let blob = key_blob(&key)?;
-        let public_key_sec1 = public_key_sec1(&key)?;
-        Ok(Self {
-            blob,
-            public_key_sec1,
-            canceller: PromptCanceller::default(),
-        })
+        SecKey::new(&options).map_err(|error| anyhow!("SecKeyCreateRandomKey failed: {error}"))
     }
 
     /// Reattaches a stored blob and reads back its public key. No sheet: only
@@ -193,6 +212,23 @@ impl EnclaveSigner {
         } else {
             self.canceller.arm(context.clone());
         }
+        #[cfg(feature = "simulated-touch")]
+        let touch = crate::simulated_touch::sheet(false, || self.canceller.lock().cancelled);
+        #[cfg(feature = "simulated-touch")]
+        let signed = match touch {
+            crate::simulated_touch::Touch::Yes => {
+                key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message)
+            }
+            _ => {
+                if let Some(attempt) = attempt {
+                    self.canceller.disarm_attempt(attempt);
+                } else {
+                    self.canceller.disarm();
+                }
+                return Err(SignError::Canceled);
+            }
+        };
+        #[cfg(not(feature = "simulated-touch"))]
         let signed = key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message);
         if let Some(attempt) = attempt {
             self.canceller.disarm_attempt(attempt);
@@ -456,6 +492,10 @@ fn is_true(value: &CFType) -> bool {
 }
 
 /// The enclave-encrypted key blob from a live key's attributes.
+#[cfg(feature = "simulated-touch")]
+pub(crate) use crate::simulated_touch::key_blob;
+
+#[cfg(not(feature = "simulated-touch"))]
 pub(crate) fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
     let attributes = key.attributes();
     let (keys, values) = attributes.get_keys_and_values();
@@ -525,6 +565,12 @@ impl Drop for Invalidate<'_> {
     }
 }
 
+#[cfg(feature = "simulated-touch")]
+fn key_with_context(blob: &[u8], _: &LAContext) -> Result<SecKey> {
+    crate::simulated_touch::restore_key(blob)
+}
+
+#[cfg(not(feature = "simulated-touch"))]
 fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
     let context_pointer = &raw const *context;
 
