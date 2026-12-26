@@ -61,9 +61,13 @@ server records. The hook still checks each approval against local pins.
 
 A shared hook login lets publishers fabricate prompts and read request
 metadata including host, user and request ID. Native agents admit at most
-two network requests per claimed host across command and authentication
-requests. Six of eight slots are available to the network, leaving two for
-local sockets. Changing claimed names can fill all six and delay prompts.
+four concurrent network requests per claimed host across command and
+authentication requests. Six of eight slots are available to the network,
+leaving two for local sockets. When a limit is reached, the agent holds up
+to six additional requests for one retry after 250 milliseconds. If the
+retry fails or the waiting list is full, the agent sends no acknowledgement
+and the hook can fall back to a password. Changing claimed names can fill
+all six network slots and delay prompts.
 Enforcing sender identity at the broker requires per-host logins and
 subject permissions.
 

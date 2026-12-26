@@ -48,9 +48,11 @@ mod terminal_logo;
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum number of request handlers, across both transports, that may be
-/// waiting on a prompt or doing request work at once. Admission is
-/// nonblocking: a flood is discarded instead of queued behind Touch ID.
+/// waiting on a prompt or doing request work at once.
 const MAX_IN_FLIGHT_REQUESTS: usize = 8;
+const MAX_NETWORK_REQUESTS: usize = MAX_IN_FLIGHT_REQUESTS - 2;
+const MAX_PER_HOST: usize = 4;
+const NETWORK_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Keep accepted request IDs for at least the complete protocol validity
 /// window, while bounding memory if a publisher sends many unique IDs.
 const MAX_SEEN_REQUEST_IDS: usize = 1024;
@@ -69,6 +71,7 @@ const SOCKET_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 struct RequestAdmission {
     permits: Arc<Semaphore>,
     network: Arc<StdMutex<Vec<String>>>,
+    retry_slots: Option<Arc<Semaphore>>,
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
     /// Carried here only to reach both transports. Admission never waits on
     /// it or asks it anything.
@@ -183,6 +186,7 @@ impl RequestAdmission {
         Self {
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             network: Arc::default(),
+            retry_slots: Some(Arc::new(Semaphore::new(MAX_NETWORK_REQUESTS))),
             request_ids: Arc::new(StdMutex::new(HashMap::new())),
             recorder,
             gate: None,
@@ -194,8 +198,8 @@ impl RequestAdmission {
         let mut hosts = self.network.lock().ok()?;
         if host.is_empty()
             || host.len() > 255
-            || hosts.len() >= MAX_IN_FLIGHT_REQUESTS - 2
-            || hosts.iter().filter(|name| name.as_str() == host).count() >= 2
+            || hosts.len() >= MAX_NETWORK_REQUESTS
+            || hosts.iter().filter(|name| name.as_str() == host).count() >= MAX_PER_HOST
         {
             return None;
         }
@@ -208,6 +212,41 @@ impl RequestAdmission {
                 host: host.to_owned(),
             },
         ))
+    }
+
+    // Keep receiving other hosts while a burst clears. Retain at most six
+    // bounded envelopes, each for one retry inside the hook's three-second
+    // acknowledgement window. Waiting consumes no socket or network permit.
+    fn defer_network(
+        &self,
+        payload: &[u8],
+        identity: &Arc<Identity>,
+        decider: &Arc<Decider>,
+        nats: Option<async_nats::Client>,
+    ) {
+        let Some(slot) = self
+            .retry_slots
+            .as_ref()
+            .and_then(|slots| Arc::clone(slots).try_acquire_owned().ok())
+        else {
+            warn!("discarding request while agent work is at capacity");
+            return;
+        };
+        let retry = Self {
+            retry_slots: None,
+            ..self.clone()
+        };
+        let payload = payload.to_vec();
+        let identity = Arc::clone(identity);
+        let decider = Arc::clone(decider);
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            let _slot = slot;
+            tokio::time::sleep_until(started + NETWORK_RETRY_DELAY).await;
+            if started.elapsed() < Duration::from_secs(1) {
+                dispatch_nats_request(&payload, &identity, &decider, nats, &retry);
+            }
+        });
     }
 
     fn reserve(&self) -> Option<RequestPermit> {
@@ -899,6 +938,9 @@ fn dispatch_nats_request(
     nats: Option<async_nats::Client>,
     admission: &RequestAdmission,
 ) {
+    if payload.len() > oshioki_protocol::v1::MAX_ENVELOPE_BYTES {
+        return;
+    }
     match serde_json::from_slice::<EnvelopeTypeV1>(payload) {
         Ok(EnvelopeTypeV1 { message_type: None }) => {}
         Ok(EnvelopeTypeV1 {
@@ -926,7 +968,7 @@ fn dispatch_nats_request(
 }
 
 /// Decodes and admits one NATS delivery. Admission happens before opening the
-/// sealed body, so capacity drops do not spend crypto work or create tasks.
+/// sealed body, so a deferred delivery does no crypto work until admitted.
 fn dispatch_nats_command(
     payload: &[u8],
     identity: &Arc<Identity>,
@@ -945,7 +987,7 @@ fn dispatch_nats_command(
         }
     };
     let Some((permit, slot)) = admission.reserve_network(&envelope.host) else {
-        warn!("discarding request while agent work is at capacity");
+        admission.defer_network(payload, identity, decider, nats);
         return;
     };
     let opened = match identity.open_request(&envelope) {
@@ -1117,7 +1159,7 @@ fn dispatch_nats_authentication(
         return;
     }
     let Some((permit, slot)) = admission.reserve_network(&envelope.host) else {
-        warn!("discarding authentication request while agent work is at capacity");
+        admission.defer_network(payload, identity, decider, nats);
         return;
     };
     let opened = match identity.open_auth_request(&envelope) {
@@ -2857,9 +2899,53 @@ mod tests {
         for _ in 0..20 {
             let _command = admission.reserve_network("host").unwrap();
             let _authentication = admission.reserve_network("host").unwrap();
+            let _third = admission.reserve_network("host").unwrap();
+            let _fourth = admission.reserve_network("host").unwrap();
             assert!(admission.reserve_network("host").is_none());
         }
         assert!(admission.network.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn network_delivery_survives_a_brief_burst() {
+        let dir = socket_test_dir("burst");
+        let identity = std::sync::Arc::new(
+            oshioki_agent::Identity::generate_to_with(
+                &dir.join("agent.json"),
+                SignerKind::Software,
+                &MemoryStore::new(),
+            )
+            .unwrap(),
+        );
+        let (_sender, receiver) = mpsc::channel(1);
+        let decider = std::sync::Arc::new(Decider::Prompt(Prompter::new(receiver)));
+        let admission = RequestAdmission::new();
+        let mut request = request_for_log_probe();
+        request.issued_at = now();
+        request.expires_at = request.issued_at + 60;
+        let held: Vec<_> = (0..4)
+            .map(|_| admission.reserve_network(&request.host).unwrap())
+            .collect();
+        let payload = sealed_envelope_bytes(&identity, &request);
+        dispatch_nats_request(&payload, &identity, &decider, None, &admission);
+        assert!(admission.request_ids.lock().unwrap().is_empty());
+        drop(held);
+        // Wait for the queued delivery to finish admission, independent of
+        // how long the prompt remains open.
+        let slots = admission.retry_slots.as_ref().unwrap();
+        let _drained =
+            tokio::time::timeout(std::time::Duration::from_secs(2), slots.acquire_many(6))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            admission
+                .request_ids
+                .lock()
+                .unwrap()
+                .contains_key(&request.request_id)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2885,7 +2971,11 @@ mod tests {
             let payload = sealed_envelope_bytes(&identity, &request);
             dispatch_nats_request(&payload, &identity, &decider, None, &admission);
         }
-        assert_eq!(admission.request_ids.lock().unwrap().len(), 2);
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 4);
+        assert_eq!(
+            admission.retry_slots.as_ref().unwrap().available_permits(),
+            0
+        );
         for index in 0..12 {
             let mut request = request_for_log_probe();
             request.host = format!("host-{index}");
@@ -2899,6 +2989,13 @@ mod tests {
         let _local_one = admission.reserve().unwrap();
         let _local_two = admission.reserve().unwrap();
         assert!(admission.reserve().is_none());
+        let slots = admission.retry_slots.as_ref().unwrap();
+        let _drained =
+            tokio::time::timeout(std::time::Duration::from_secs(2), slots.acquire_many(6))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

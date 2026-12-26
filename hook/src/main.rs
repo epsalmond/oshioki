@@ -2985,12 +2985,15 @@ async fn activate_device(
     );
     let deadline = tokio::time::Instant::now() + ACTIVATION_TIMEOUT;
     let mut last_error;
+    let mut label_hint = String::new();
     loop {
-        match server_device_matches(&url, device, curl).await {
-            Ok(true) => return Ok(()),
-            // A different record is settled state, not a missing message:
-            // restating the activation cannot change what is stored.
-            Ok(false) => last_error = "the server serves a different record".into(),
+        match served_device(&url, curl).await {
+            Ok(served) if served == *device && served.active => return Ok(()),
+            // Require the complete activated record, including the token and counter.
+            Ok(served) => {
+                label_hint = pairing_label_hint(device, &served);
+                last_error = "the server serves a different record".into();
+            }
             Err(error) => {
                 last_error = format!("{error:#}");
                 // The server only activates against the stored submission,
@@ -3011,14 +3014,16 @@ async fn activate_device(
     }
     let recovery = if device.kind == DeviceKindV1::Webauthn {
         "If the record was revoked or belongs to another host, enroll a fresh browser credential."
+    } else if label_hint.is_empty() {
+        "If the identity cannot be reactivated, use oshioki-agent pair --force with a fresh enrollment URL. Replacing the agent identity requires re-pairing every host."
     } else {
-        "Check the original label. If the identity cannot be reactivated, use oshioki-agent pair --force with a fresh enrollment URL. Replacing the agent identity requires re-pairing every host."
+        label_hint.as_str()
     };
     bail!(
         "device {} ({}) is pinned on this host and can approve sudo here, but the server did \
          not serve it within {} seconds ({}): the server state is unknown, not rejected. \
-         Check it with `curl {}`; if the record is missing, run `oshioki enroll` again for \
-         this device once the server is healthy. {recovery}",
+         Check it with `curl {}`. {recovery} If another enrollment is pending, wait up to \
+         five minutes for it to expire before running `oshioki enroll` again.",
         device.fingerprint,
         device.kind,
         ACTIVATION_TIMEOUT.as_secs(),
@@ -3027,7 +3032,6 @@ async fn activate_device(
     )
 }
 
-/// Whether the server serves exactly the record that was just enrolled.
 /// Whether the server's record authenticates an unsigned denial: the recorded
 /// verdict must be a denial for the same request from the same fingerprint.
 /// Only the authenticated API writes that record, so a directly forged NATS
@@ -3061,21 +3065,23 @@ async fn server_confirms_denial(server_base_url: &str, denial: &DenyV1) -> bool 
     denial_confirmed_by(&recorded, denial)
 }
 
-async fn server_device_matches(
-    url: &str,
-    device: &DevicePublicRecordV1,
-    curl: CurlConfig,
-) -> Result<bool> {
+fn pairing_label_hint(device: &DevicePublicRecordV1, served: &DevicePublicRecordV1) -> String {
+    if served.fingerprint == device.fingerprint && served.label != device.label {
+        format!(
+            "The server label is {:?}. Pair again with that label using `--label`.",
+            served.label
+        )
+    } else {
+        String::new()
+    }
+}
+
+async fn served_device(url: &str, curl: CurlConfig) -> Result<DevicePublicRecordV1> {
     let body = http_get(url, curl).await?;
     let served: DevicePublicRecordV1 =
         serde_json::from_slice(&body).context("decode device record")?;
     served.validate()?;
-    // Every field, not the identifying ones alone: the server stores the
-    // activation record verbatim and never advances the signature counter, so
-    // a served record that differs anywhere -- a rewritten label, another
-    // device's API token hash -- is not the record that was just enrolled.
-    // `active` is part of that: this record has to be servable right now.
-    Ok(served == *device && served.active)
+    Ok(served)
 }
 
 // Lifecycle operations hold only the independent management lock over network
@@ -3265,42 +3271,63 @@ async fn cmd_revoke(fingerprint: &str) -> Result<()> {
     )
     .await?;
     println!("Device disabled on this host: {fingerprint}");
-    match server_device_active(&directory, fingerprint).await {
-        Some(true) => eprintln!(
-            "Still active on the server. Another host enrolled this device or the original owner.json is missing. Revoke on the enrolling host with its original owner.json."
-        ),
-        Some(false) => println!("No active server record."),
-        None => {
-            eprintln!("Could not verify server status. Check the device on the enrolling host.");
-        }
-    }
-    Ok(())
+    report_revocation(
+        fingerprint,
+        server_device_active(&directory, fingerprint).await,
+    )
 }
 
-// A broker acknowledgement is compatible with local-only revocation. Distinguish
-// an authoritative 404 from transport failure without depending on curl diagnostics.
+fn report_revocation(fingerprint: &str, active: Option<bool>) -> Result<()> {
+    if active == Some(false) {
+        println!("No active server record.");
+    }
+    println!(
+        "For a lost device, run `sudo oshioki revoke {fingerprint}` on every host that \
+         enrolled or pinned it, even if the enrolling host or owner.json is gone."
+    );
+    match active {
+        Some(true) => bail!(
+            "Still active on the server. To disable server access, revoke on the enrolling host with its original owner.json."
+        ),
+        Some(false) => Ok(()),
+        None => bail!("Could not verify server status. Check server connectivity and retry."),
+    }
+}
+
 async fn server_device_active(directory: &Path, fingerprint: &str) -> Option<bool> {
     let config = load_hook_config_from(directory).ok()?;
     let url = format!("{}/api/v1/devices/{fingerprint}", config.server_base_url);
+    // Keep the response body even for 404. A proxy may have answered.
     let output = curl_command(&url, CurlConfig::for_directory(directory))
         .args([
+            "--no-fail",
             "--max-time",
             "3",
-            "--output",
-            "/dev/null",
+            "--max-filesize",
+            "262144",
             "--write-out",
-            "%{http_code}",
+            "\n%{http_code}",
         ])
         .output()
         .await
         .ok()?;
-    device_lookup_status(&output.stdout, output.status.code())
+    device_lookup_status(&output.stdout, fingerprint)
 }
 
-fn device_lookup_status(status: &[u8], exit: Option<i32>) -> Option<bool> {
-    match (status, exit) {
-        (b"200", Some(0)) => Some(true),
-        (b"404", Some(22)) => Some(false),
+fn device_lookup_status(output: &[u8], fingerprint: &str) -> Option<bool> {
+    let mut parts = output.rsplitn(2, |byte| *byte == b'\n');
+    let status = parts.next()?;
+    let body = parts.next()?;
+    match status {
+        b"200" => {
+            let device: DevicePublicRecordV1 = serde_json::from_slice(body).ok()?;
+            device.validate().ok()?;
+            (device.active && device.fingerprint == fingerprint).then_some(true)
+        }
+        b"404" => {
+            let error: serde_json::Value = serde_json::from_slice(body).ok()?;
+            (error == serde_json::json!({"error": "request rejected"})).then_some(false)
+        }
         _ => None,
     }
 }
@@ -5071,10 +5098,35 @@ mod tests {
 
     #[test]
     fn revoke_readback_distinguishes_absence_from_unavailability() {
-        assert_eq!(device_lookup_status(b"200", Some(0)), Some(true));
-        assert_eq!(device_lookup_status(b"404", Some(22)), Some(false));
-        assert_eq!(device_lookup_status(b"500", Some(22)), None);
-        assert_eq!(device_lookup_status(b"200", Some(28)), None);
+        let (device, _) = deny_test_device();
+        let active = format!("{}\n200", serde_json::to_string(&device).unwrap());
+        let lookup = |body: &[u8]| device_lookup_status(body, &device.fingerprint);
+        assert_eq!(lookup(active.as_bytes()), Some(true));
+        assert_eq!(device_lookup_status(active.as_bytes(), "other"), None);
+        assert_eq!(lookup(b"\n404"), None);
+        assert_eq!(lookup(b"<html>proxy</html>\n404"), None);
+        assert_eq!(lookup(b"{\"error\":\"backend unavailable\"}\n404"), None);
+        assert_eq!(lookup(b"{\"error\":\"request rejected\"}\n500"), None);
+        assert_eq!(
+            lookup(b"{\"error\":\"request rejected\"}\n404"),
+            Some(false)
+        );
+        assert!(report_revocation(&device.fingerprint, Some(true)).is_err());
+        assert!(report_revocation(&device.fingerprint, None).is_err());
+        report_revocation(&device.fingerprint, Some(false)).unwrap();
+    }
+
+    #[test]
+    fn pairing_reports_the_original_label_safely() {
+        let (device, _) = deny_test_device();
+        let mut served = device.clone();
+        assert!(pairing_label_hint(&device, &served).is_empty());
+        served.label = "work mac\n\x1b".into();
+        let hint = pairing_label_hint(&device, &served);
+        assert!(hint.contains("work mac"));
+        assert!(!hint.contains(['\n', '\x1b']));
+        served.fingerprint = "other".into();
+        assert!(pairing_label_hint(&device, &served).is_empty());
     }
 
     #[test]

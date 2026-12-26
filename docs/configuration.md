@@ -32,7 +32,10 @@ The hook removes its inactive record after the server acknowledges the request.
 Without an acknowledgement, retry the command to finish. The inactive record
 blocks pinning or enrolling that fingerprint until cleanup. You can retry even
 if the record is absent. The hook checks server status over HTTPS when possible.
-An acknowledgement alone does not establish that the server disabled the device.
+After cleanup, the command exits with status 0 only when the server reports
+no active record. It exits with status 1 if the record is still active or
+the hook cannot verify its status. The local device remains disabled in
+both cases. A proxy error page cannot confirm revocation.
 
 The first host to enroll a new identity with an updated hook and server owns
 its server record. Only that host can change its label, reactivate it or
@@ -40,7 +43,9 @@ disable server access and push. Other hosts can pair with the same active
 record using the same label. They can still disable their own pins.
 Keep `owner.json` in protected backups and never clone it to another host.
 If the file is lost, restore it and retry revocation. A newly generated file
-cannot manage the old server record.
+cannot manage the old server record. If the enrolling host or its original
+file is gone, local revocation on every remaining host still protects
+those hosts even while server access and notifications remain active.
 
 Existing devices remain usable. An older, unowned record can still be
 revoked by any hook on the broker, but the updated server refuses changes

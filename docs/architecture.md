@@ -106,9 +106,15 @@ A separate host secret controls changes to newly enrolled server records.
 Only the private enrollment intent and revocation request carry that secret.
 The server stores its hash and checks it before changing a record. It cannot
 verify the invitation HMAC itself. For a new record, the earliest pending
-submission for a credential has priority until its intent expires (at most
-five minutes). This limits conflicting registrations without proving possession
-to the server. A shared broker publisher can still disrupt enrollment.
+submission for a credential ID or API token hash has priority until its
+intent expires (at most five minutes). The same owner can retry immediately.
+Two legacy intents without owner secrets have to wait for the first to expire.
+
+When the server has no record of a known identity, for example after database
+loss, it has no ownership history to check. Another publisher with the public
+record could register it first and block re-enrollment. Existing local pins
+still require genuine device signatures. Restore a trusted backup to recover
+ownership or pair a fresh identity on each host.
 See [broker permissions](requirements.md#network-and-roles).
 
 Native pairing publishes its signed proof through NATS. Native agents do not

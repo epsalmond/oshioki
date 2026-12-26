@@ -607,7 +607,7 @@ impl Store {
                 )?;
             }
         } else {
-            check_submission_order(&transaction, id, &device.credential_id, now)?;
+            check_submission_order(&transaction, id, device, owner.as_deref(), now)?;
             transaction.execute(
                 "INSERT INTO devices(fingerprint, credential_id, api_token_hash, public_record_json, active, updated_at)
                  VALUES (?1, ?2, ?3, ?4, 1, unixepoch())",
@@ -638,32 +638,43 @@ impl Store {
 fn check_submission_order(
     tx: &Transaction<'_>,
     id: &str,
-    credential: &str,
+    device: &DevicePublicRecordV1,
+    owner: Option<&[u8]>,
     now: i64,
 ) -> Result<()> {
     let mut earlier = tx.prepare(
-        "SELECT e.submission_json FROM enrollments e
+        "SELECT e.submission_json, prior.owner_hash FROM enrollments e
+         LEFT JOIN enrollment_owners prior ON prior.id=e.id
          JOIN outbox o ON o.kind='enrollment_submission' AND o.dedupe_key=e.id
          WHERE e.status='pending' AND e.expires_at>?1
            AND o.id < (SELECT id FROM outbox WHERE kind='enrollment_submission' AND dedupe_key=?2)",
     )?;
     let mut rows = earlier.query(params![now, id])?;
     while let Some(row) = rows.next()? {
+        // Only a known owner can resume immediately. Two legacy intents
+        // with no owner may belong to different hosts.
+        if same_owner(row.get::<_, Option<Vec<u8>>>(1)?.as_deref(), owner) {
+            continue;
+        }
         let submission: EnrollmentSubmissionV1 =
             serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
-        let earlier_id = match submission {
-            EnrollmentSubmissionV1::Webauthn(web) => web.credential_id,
+        let (credential, token) = match submission {
+            EnrollmentSubmissionV1::Webauthn(web) => (web.credential_id, web.api_token_hash),
             EnrollmentSubmissionV1::Software(native)
             | EnrollmentSubmissionV1::SecureEnclave(native) => {
                 let Ok(key) = oshioki_protocol::decode_base64url(&native.credential_public_key)
                 else {
                     continue;
                 };
-                oshioki_protocol::encode_base64url(&native_credential_id(&key))
+                (
+                    oshioki_protocol::encode_base64url(&native_credential_id(&key)),
+                    native.api_token_hash,
+                )
             }
         };
-        if earlier_id == credential {
-            bail!("credential has an earlier pending enrollment");
+        // Both columns have independent uniqueness constraints in devices.
+        if credential == device.credential_id || token == device.api_token_hash {
+            bail!("an earlier enrollment is pending for up to five minutes");
         }
     }
     Ok(())
@@ -3709,13 +3720,60 @@ mod tests {
         pending_with_owner(&store, "later", 300, Some(&[1; 32]));
         pending_with_owner(&store, "first", 150, Some(&[2; 32]));
         for id in ["first", "later"] {
-            let (submission, _) = native_pair(id, 9, b"token", "laptop");
+            let (submission, _) = native_pair(id, 9, id.as_bytes(), "laptop");
             submit(&store, id, &submission, 100);
         }
-        let (_, device) = native_pair("later", 9, b"token", "laptop");
+        let (_, device) = native_pair("later", 9, b"later", "laptop");
         assert!(store.activate_enrollment("later", &device, 100).is_err());
         assert!(store.active_device(&device.fingerprint).unwrap().is_none());
         store.activate_enrollment("later", &device, 150).unwrap();
+    }
+
+    fn browser_submission(id: &str, device: &DevicePublicRecordV1) -> EnrollmentSubmissionV1 {
+        EnrollmentSubmissionV1::Webauthn(WebauthnEnrollmentSubmissionV1 {
+            version: VERSION_V1,
+            enrollment_id: id.into(),
+            registration_client_data_json: encode_base64url(b"{}"),
+            attestation_object: encode_base64url(&[0]),
+            proof_authenticator_data: encode_base64url(&[0]),
+            proof_client_data_json: encode_base64url(b"{}"),
+            proof_signature: encode_base64url(&[0; 32]),
+            credential_id: device.credential_id.clone(),
+            box_public_key: device.box_public_key.clone(),
+            api_token_hash: device.api_token_hash.clone(),
+            label: device.label.clone(),
+            transcript_hmac: encode_base64url(&[0; 32]),
+        })
+    }
+
+    #[test]
+    fn pending_token_is_reserved_across_different_credentials() {
+        let store = Store::memory().unwrap();
+        let (first, original) = native_pair("first", 9, b"token", "laptop");
+        let browser = device(b"token");
+        assert_ne!(original.credential_id, browser.credential_id);
+        pending_with_owner(&store, "first", 150, Some(&[1; 32]));
+        submit(&store, "first", &first, 100);
+        pending_with_owner(&store, "other", 300, Some(&[2; 32]));
+        submit(&store, "other", &browser_submission("other", &browser), 100);
+        assert!(store.activate_enrollment("other", &browser, 100).is_err());
+        store.activate_enrollment("first", &original, 100).unwrap();
+    }
+
+    #[test]
+    fn only_a_matching_owner_can_retry_immediately() {
+        for owner in [None, Some([7_u8; 32])] {
+            let store = Store::memory().unwrap();
+            let browser = device(b"token");
+            for id in ["interrupted", "retry"] {
+                pending_with_owner(&store, id, 150, owner.as_ref().map(<[u8; 32]>::as_slice));
+                submit(&store, id, &browser_submission(id, &browser), 100);
+            }
+            assert_eq!(
+                store.activate_enrollment("retry", &browser, 101).is_ok(),
+                owner.is_some()
+            );
+        }
     }
 
     /// The bound device activates: the row is inserted and the enrollment
@@ -3909,20 +3967,7 @@ mod tests {
     fn activation_rejects_a_kind_mismatch() {
         let store = Store::memory().unwrap();
         let (_, device) = native_pair("enroll-1", 9, b"token-one", "laptop");
-        let submission = EnrollmentSubmissionV1::Webauthn(WebauthnEnrollmentSubmissionV1 {
-            version: VERSION_V1,
-            enrollment_id: "enroll-1".into(),
-            registration_client_data_json: encode_base64url(b"{}"),
-            attestation_object: encode_base64url(&[0]),
-            proof_authenticator_data: encode_base64url(&[0]),
-            proof_client_data_json: encode_base64url(b"{}"),
-            proof_signature: encode_base64url(&[0; 32]),
-            credential_id: device.credential_id.clone(),
-            box_public_key: device.box_public_key.clone(),
-            api_token_hash: device.api_token_hash.clone(),
-            label: device.label.clone(),
-            transcript_hmac: encode_base64url(&[0; 32]),
-        });
+        let submission = browser_submission("enroll-1", &device);
         pending_enrollment(&store, "enroll-1", 300);
         submit(&store, "enroll-1", &submission, 100);
         let error = store
