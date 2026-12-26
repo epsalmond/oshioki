@@ -623,7 +623,8 @@ impl LedgerScreen {
         }
         if !self.is_unlocked() {
             return match self.view {
-                LedgerView::Unlocking => vec![("Esc", CANCEL_LABEL), ("q", "Quit")],
+                // The touch panel has the keyboard and drops other keys.
+                LedgerView::Unlocking => vec![("Esc", CANCEL_LABEL)],
                 LedgerView::Handoff(_) => vec![("Ctrl-C", "Quit")],
                 _ => vec![("q", "Quit")],
             };

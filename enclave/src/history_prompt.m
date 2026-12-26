@@ -42,8 +42,10 @@ static SensorCoverage SensorCoverageForWindow(CGWindowID window, CGRect sensor, 
                 if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds],
                                                             &bounds) || !CGRectIntersectsRect(sensor, bounds)) continue;
                 // The Dock and brightness or color tools keep see-through
-                // surfaces over the whole display. An opaque one ends the
-                // window's own occlusion state. AppKit hit-tests the rest.
+                // surfaces over the whole display. A window declared opaque
+                // ends our occlusion state, and AppKit hit-tests one that takes
+                // clicks. Solid drawing in a click-through window passes: this
+                // touch only opens history and can sign nothing.
                 if (!CGRectContainsRect(bounds, display)) return SensorCovered;
                 coverage = SensorUnderOverlay;
             }
