@@ -24,6 +24,11 @@ const BLOB: &[u8] = b"OSHIOKI_VM_SOFTWARE_KEY_V1\0";
 const MARKER: &str = "/private/var/run/oshioki-ledger-vm";
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
+pub(crate) fn history_system_sheet() -> bool {
+    ROOT.get()
+        .is_some_and(|root| root.join("system-sheet").is_file())
+}
+
 pub(crate) fn record_lock(reason: crate::LedgerLock) {
     if let Some(root) = ROOT.get()
         && let Ok(mut log) = std::fs::OpenOptions::new()

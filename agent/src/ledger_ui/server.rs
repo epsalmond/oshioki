@@ -226,9 +226,6 @@ async fn connect(mut socket: UnixStream, agent: Agent, ledger: Option<Ledger>) -
         )
         .await;
     };
-    if !oshioki_enclave::app_running() {
-        return send(&mut socket, &Screen::Refused(Refusal::NoAppLoop, None)).await;
-    }
     let (mut socket, peer) = blocking(move || {
         let peer = super::inspect::Peer::read(&socket);
         (socket, peer)

@@ -89,7 +89,7 @@ import AppKit
         _ = NSApplication.shared
         let controller = LedgerController(copy: Copy(copy.pointee), callbacks: callbacks)
         controller.configureWindow()
-        controller.forcesReducedMotion = options.reduce_motion
+        controller.previewsHistoryTouch = true
         controller.window.appearance = NSAppearance(named: options.dark ? .darkAqua : .aqua)
         controller.window.setContentSize(NSSize(width: options.width, height: options.height))
         controller.apply(screen.pointee)

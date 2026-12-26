@@ -232,6 +232,13 @@ bool oshioki_ledger_restore_detached_safely(void);
 bool oshioki_ledger_lock_safely(void *controller, int32_t reason);
 bool oshioki_ledger_remove_safely(void);
 
+// The history worker supplies a view, never its authentication context or key.
+// A null screen mounts in Ledger. Otherwise the host is a new panel.
+typedef void (*OshiokiHistoryCancel)(void *state);
+void *oshioki_history_host(void *sensor, void *screen, const uint8_t *logo, size_t count,
+                           OshiokiHistoryCancel cancel, void *state);
+void oshioki_history_detach(void *sensor);
+
 // Implemented only in the offscreen test build.
 void oshioki_test_approval_after_ledger_failure(void);
 

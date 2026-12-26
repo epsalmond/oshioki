@@ -752,7 +752,6 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
 
 @MainActor private func hostileTextFitsEverySize() {
     let controller = makeController()
-    controller.forcesReducedMotion = true
     unlock(controller, receipts: 40, long: true)
     for size in [(460, 380), (560, 420), (759, 500), (760, 500), (940, 600), (2400, 1300)] {
         controller.window.setContentSize(NSSize(width: size.0, height: size.1))
@@ -770,9 +769,82 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         }
     }
     cover(controller, OSHIOKI_LEDGER_UNLOCKING)
-    require(!views(controller.root).contains { $0 is NSProgressIndicator }, "Reduce Motion still shows a spinner")
+    require(!views(controller.root).contains { $0 is NSProgressIndicator }, "history touch shows a spinner")
     require(!controller.root.lock.isHidden, "Lock is hidden while unlocking")
     controller.remove()
+}
+
+@MainActor private func historyTouchFitsAndCancels() {
+    for mode in [NSAppearance.Name.aqua, .darkAqua] {
+        let controller = makeController()
+        controller.window.appearance = NSAppearance(named: mode)
+        controller.window.setContentSize(controller.window.contentMinSize)
+        for action in ["Cancel", "Escape", "Switch", "Close"] {
+            cover(controller, OSHIOKI_LEDGER_UNLOCKING)
+            let touch = controller.root.body as! HistoryTouchView
+            let sensor = Icon("touchid", 46, Palette.muted)
+            var stopped = 0
+            require(controller.attachHistorySensor(sensor) {
+                stopped += 1
+                sensor.removeFromSuperview()
+            }, "sensor could not attach")
+            controller.root.layoutSubtreeIfNeeded()
+            touch.layoutSubtreeIfNeeded()
+            require(touch.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == mode, "sensor has wrong appearance")
+            require(sensor.accessibilityLabel() == "Touch ID to open Ledger. This opens this Mac’s history and approves nothing.",
+                    "sensor has the wrong VoiceOver label")
+            let parts = [touch.heading, touch.detail, touch.sensorSlot, touch.cancel] as [NSView]
+            for view in parts {
+                require(!view.frame.isEmpty && touch.bounds.contains(view.frame), "a history touch control was clipped")
+            }
+            for (first, second) in zip(parts, parts.dropFirst()) {
+                require(first.frame.maxY <= second.frame.minY, "history touch controls overlapped")
+            }
+            require(touch.detail.frame.height >= touch.detail.height(touch.detail.frame.width), "history copy was clipped")
+            require(touch.cancel.accessibilityLabel() == "Cancel", "Cancel has no VoiceOver label")
+            require(controller.window.firstResponder === touch.cancel, "Cancel does not have keyboard focus")
+            requests = []
+            let reason: Int
+            switch action {
+            case "Cancel":
+                press(controller, action)
+                reason = OSHIOKI_LEDGER_LOCK_BUTTON
+            case "Escape":
+                controller.escape()
+                reason = OSHIOKI_LEDGER_LOCK_BUTTON
+            case "Switch":
+                controller.otherAppCameForward()
+                reason = OSHIOKI_LEDGER_LOCK_FOCUS
+            default:
+                controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+                reason = OSHIOKI_LEDGER_LOCK_CLOSED
+            }
+            require(stopped == 1 && sensor.superview == nil, "\(action) left the history sensor attached")
+            require(controller.phase == .locked && requests == [[lockRequest, Int32(reason), 0]],
+                    "\(action) did not lock the active unlock")
+        }
+        controller.remove()
+
+        if let screen = NSScreen.main {
+            var cancelled = false
+            let panel = HistoryTouchPanel(screen: screen, logo: nil, sensor: Icon("touchid", 46, Palette.muted)) {
+                cancelled = true
+            }
+            panel.appearance = NSAppearance(named: mode)
+            let touch = panel.contentView as! HistoryTouchView
+            touch.layoutSubtreeIfNeeded()
+            require(!panel.canBecomeMain && !panel.canBecomeKey, "terminal panel can take the keyboard")
+            require(panel.level == .statusBar && panel.collectionBehavior.contains(.fullScreenAuxiliary),
+                    "terminal panel would sit below a full-screen terminal")
+            require(touch.bounds.contains(touch.cancel.frame) && touch.sensorSlot.frame.maxY <= touch.cancel.frame.minY,
+                    "terminal panel clipped or overlapped Cancel")
+            require(touch.sensorSlot.subviews.first?.accessibilityLabel()?.contains("This approves nothing.") == true,
+                    "terminal sensor did not explain the touch to VoiceOver")
+            touch.cancel.performClick(nil)
+            require(cancelled, "terminal panel did not pass on Cancel")
+            panel.close()
+        }
+    }
 }
 
 @MainActor private func measureReceiptUpdates() -> String {
@@ -887,6 +959,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         nothingIsKept()
         theKeyboardReachesEverything()
         hostileTextFitsEverySize()
+        historyTouchFitsAndCancels()
         menuBarMarkIsALeaningHash()
         require(!NSApp.windows.contains { $0.isVisible }, "a window reached the screen")
         let timings = measureReceiptUpdates()

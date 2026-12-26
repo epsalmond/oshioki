@@ -73,7 +73,7 @@ mod live {
         let first = unlock(&screen, &requests);
         assert!(!window.show(LedgerView::Unlocking, None), "needs one too");
         assert!(window.show(LedgerView::Unlocking, Some(first)));
-        assert!(screen.shows("Waiting for Touch ID"));
+        assert!(screen.shows("Touch ID to open Ledger"));
         assert!(window.show(contents(), Some(first)));
         assert!(screen.shows(PRIVATE));
 
@@ -91,7 +91,7 @@ mod live {
         assert!(window.show(LedgerView::Unlocking, Some(second)));
         assert!(!window.show(LedgerView::Locked, Some(first)));
         assert!(!window.show(LedgerView::Refused(Refusal::Cancelled), Some(first)));
-        assert!(screen.shows("Waiting for Touch ID"));
+        assert!(screen.shows("Touch ID to open Ledger"));
         assert!(window.show(contents(), Some(second)));
         assert!(screen.shows(PRIVATE));
 

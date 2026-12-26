@@ -66,13 +66,14 @@ mod interactive {
         Simulate(Event),
         /// The success of an unlock the user has since left.
         LateTouch,
+        TerminalTouch,
         Load(Scenario),
     }
 
     type Choice = (&'static str, char, Control);
 
     fn controls() -> Vec<(&'static str, Vec<Choice>)> {
-        use Control::{LateTouch, Load, Simulate};
+        use Control::{LateTouch, Load, Simulate, TerminalTouch};
         let refuse = |refusal| Simulate(Event::TouchRefused(refusal));
         let end = |outcome| Simulate(Event::RequestEnds(outcome));
         vec![
@@ -102,6 +103,7 @@ mod interactive {
                         'j',
                         Simulate(Event::RequestArrives { soon: true }),
                     ),
+                    ("Preview terminal Touch ID", 'h', TerminalTouch),
                     ("A late touch arrives", 'g', LateTouch),
                     ("Idle, sleep or screen lock", 'l', Simulate(Event::Relock)),
                 ],
@@ -176,6 +178,7 @@ mod interactive {
                     last && !prototype.is_unlocked() && !prototype.unlock_is_waiting()
                 }
                 Control::Load(_) => idle,
+                Control::TerminalTouch => true,
             })
             .collect();
         (text.to_owned(), enabled)
@@ -260,6 +263,7 @@ mod interactive {
                             let late = LedgerView::unlocked(&prototype.scenario().facts());
                             dropped = !window.show(late, last);
                         }
+                        Some(Control::TerminalTouch) => panel.preview_history_touch(true),
                         Some(Control::Load(scenario)) => {
                             let reading = prototype.is_unlocked();
                             prototype = Prototype::new(*scenario);

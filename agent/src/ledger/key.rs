@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{crypto::HistorySecret, fault::Fault};
+#[cfg(any(target_os = "macos", test))]
+use crate::ledger_gate::Sheet;
 
 const KEY_FILE_VERSION: u8 = 1;
 
@@ -52,37 +54,90 @@ impl From<Fault> for UnlockError {
 /// Stops one unlock attempt. Make a new one for each attempt: cancelling is
 /// permanent, so a late cancellation cannot reach a later attempt.
 #[derive(Clone, Default)]
-pub struct UnlockCanceller(
-    Arc<std::sync::atomic::AtomicBool>,
-    Arc<Mutex<Option<Dismiss>>>,
-);
+pub struct UnlockCanceller {
+    requested: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<Mutex<CancelState>>,
+    #[cfg(target_os = "macos")]
+    window: bool,
+}
+
+#[derive(Default)]
+struct CancelState {
+    dismiss: Option<Dismiss>,
+    #[cfg(any(target_os = "macos", test))]
+    outcome: Option<(Sheet, bool)>,
+    #[cfg(any(target_os = "macos", test))]
+    embedded_terminal: bool,
+}
 
 type Dismiss = Box<dyn FnOnce() + Send>;
 
 impl UnlockCanceller {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn for_window(window: bool) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
+        Self {
+            #[cfg(target_os = "macos")]
+            window,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn prompt_outcome(&self, touched: bool) -> (Sheet, bool) {
+        // Backends that simulate the whole key call keep the original contract.
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .outcome
+            .unwrap_or((
+                if touched {
+                    Sheet::Touched
+                } else {
+                    Sheet::Ended
+                },
+                true,
+            ))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn embedded_terminal(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .embedded_terminal
+    }
+
     pub(crate) fn request_cancellation(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn cancel(&self) {
         self.request_cancellation();
-        let dismiss = self.1.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let dismiss = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dismiss
+            .take();
         if let Some(dismiss) = dismiss {
             dismiss();
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn on_cancel(&self, dismiss: impl FnOnce() + Send + 'static) {
-        let mut callback = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut callback = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_cancelled() {
             drop(callback);
             dismiss();
         } else {
-            *callback = Some(Box::new(dismiss));
+            callback.dismiss = Some(Box::new(dismiss));
         }
     }
 }
@@ -140,7 +195,7 @@ pub struct EnclaveBackend {
 
 #[cfg(target_os = "macos")]
 impl EnclaveBackend {
-    /// The backend the agent uses: opening shows a Touch ID sheet.
+    /// The backend the agent uses for interactive history unlocks.
     pub fn new() -> Self {
         Self {
             interaction: oshioki_enclave::Interaction::Allowed,
@@ -196,18 +251,42 @@ impl HistoryKeyBackend for EnclaveBackend {
         reason: &str,
         canceller: &UnlockCanceller,
     ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
+        use oshioki_enclave::HistoryTouch;
+
+        canceller
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .outcome = Some((Sheet::NotShown, false));
         let key = oshioki_enclave::HistoryKey::reattach(
             protected.blob.clone(),
             protected.public_key.clone(),
         )?;
-        let sheet = oshioki_enclave::HistoryCanceller::default();
+        let prompt = oshioki_enclave::HistoryCanceller::for_window(canceller.window);
+        canceller
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .embedded_terminal = !canceller.window
+            && self.interaction == oshioki_enclave::Interaction::Allowed
+            && prompt.embedded();
         canceller.on_cancel({
-            let sheet = sheet.clone();
-            move || sheet.cancel()
+            let prompt = prompt.clone();
+            move || prompt.cancel()
         });
-        key.decrypt(&protected.wrapped, reason, self.interaction, &sheet)
-            .map(Zeroizing::new)
-            .map_err(UnlockError::from)
+        let result = key.decrypt(&protected.wrapped, reason, self.interaction, &prompt);
+        let (touch, system_sheet) = prompt.outcome();
+        let sheet = match touch {
+            HistoryTouch::NotShown => Sheet::NotShown,
+            HistoryTouch::Ended => Sheet::Ended,
+            HistoryTouch::Touched => Sheet::Touched,
+        };
+        canceller
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .outcome = Some((sheet, system_sheet));
+        result.map(Zeroizing::new).map_err(UnlockError::from)
     }
 }
 

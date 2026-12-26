@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Open Ledger from the Oshioki menu bar or with `oshioki-agent ui`. Use Touch
   ID to view this Mac’s encrypted approval history, see devices reported by
-  requesting hosts, and manage recording and retention.
+  requesting hosts, and manage recording and retention. On macOS 12 and later,
+  Touch ID appears in Ledger or in an Oshioki panel that leaves the terminal
+  focused. A history touch approves nothing.
 
 ## [0.5.2] - 2026-12-21
 

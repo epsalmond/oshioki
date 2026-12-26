@@ -9,11 +9,7 @@
 #import <dlfcn.h>
 #import <stdint.h>
 
-// Keep the EmbeddedUI framework out of the binary's load commands so macOS 11
-// can launch. This protocol declares only the initializer we use.
-@protocol OshiokiAuthenticationView
-- (instancetype)initWithContext:(LAContext *)context controlSize:(NSControlSize)controlSize;
-@end
+#import "embedded_touch.h"
 
 typedef int32_t (*AttemptState)(const void *);
 typedef NS_ENUM(int32_t, ReviewResult) {
@@ -1029,7 +1025,7 @@ static NSArray<NSString *> *CopyFields(const char *const *fields, size_t fieldCo
 }
 
 #ifndef OSHIOKI_SIMULATED_TOUCH
-static Class AuthenticationViewClass(void) {
+Class OshiokiAuthenticationViewClass(void) {
     static Class viewClass;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1045,7 +1041,7 @@ static Class AuthenticationViewClass(void) {
 }
 #endif
 
-static NSScreen *ActiveScreen(void) {
+NSScreen *OshiokiActiveScreen(void) {
     NSPoint pointer = NSEvent.mouseLocation;
     for (NSScreen *screen in NSScreen.screens) {
         if (NSPointInRect(pointer, screen.frame)) return screen;
@@ -1056,7 +1052,7 @@ static NSScreen *ActiveScreen(void) {
 int32_t oshioki_app_prepare(void) {
     @autoreleasepool {
         @try {
-            if (![NSThread isMainThread] || !ActiveScreen()) return 0;
+            if (![NSThread isMainThread] || !OshiokiActiveScreen()) return 0;
             NSApplication *app = NSApplication.sharedApplication;
             return app.activationPolicy == NSApplicationActivationPolicyAccessory ||
                 [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -1148,7 +1144,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
             @try {
                 review.context = context;
 #ifndef OSHIOKI_SIMULATED_TOUCH
-                Class viewClass = AuthenticationViewClass();
+                Class viewClass = OshiokiAuthenticationViewClass();
                 if (!viewClass) {
                     [review finish:ReviewUnavailable code:3];
                     return;
@@ -1172,7 +1168,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                 NSScreen *screen = nil;
                 NSRect screenFrame = NSZeroRect;
                 if (!review.window) {
-                    screen = ActiveScreen();
+                    screen = OshiokiActiveScreen();
                     if (!screen) {
                         [review finish:ReviewUnavailable code:4];
                         return;

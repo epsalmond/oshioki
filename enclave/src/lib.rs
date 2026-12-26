@@ -19,7 +19,7 @@ compile_error!("simulated-touch requires debug assertions");
 pub mod simulated_touch;
 
 #[cfg(target_os = "macos")]
-pub use history::{HistoryCanceller, HistoryKey, HistoryKeyError, Interaction};
+pub use history::{HistoryCanceller, HistoryKey, HistoryKeyError, HistoryTouch, Interaction};
 #[cfg(target_os = "macos")]
 pub use mac::{EnclaveSigner, PromptCanceller, SignError, screen_is_locked};
 

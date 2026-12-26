@@ -546,7 +546,7 @@ pub(crate) fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retain
     Ok((key_with_context(blob, &context)?, context))
 }
 
-fn fresh_context(reason: &str) -> Retained<LAContext> {
+pub(crate) fn fresh_context(reason: &str) -> Retained<LAContext> {
     // SAFETY: -[LAContext new] and -setLocalizedReason: take no unusual
     // arguments and have no thread affinity.
     unsafe {
@@ -566,12 +566,12 @@ impl Drop for Invalidate<'_> {
 }
 
 #[cfg(feature = "simulated-touch")]
-fn key_with_context(blob: &[u8], _: &LAContext) -> Result<SecKey> {
+pub(crate) fn key_with_context(blob: &[u8], _: &LAContext) -> Result<SecKey> {
     crate::simulated_touch::restore_key(blob)
 }
 
 #[cfg(not(feature = "simulated-touch"))]
-fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
+pub(crate) fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
     let context_pointer = &raw const *context;
 
     // SAFETY: every constant here is a framework CFString the process does not

@@ -318,17 +318,8 @@ final class MessageView: FlippedView {
     private let actions: ButtonRow
     private let buttons: [Button]
 
-    init(_ copy: Message, symbol: String, busy: Bool = false, buttons: [Button] = []) {
-        if busy {
-            let spinner = NSProgressIndicator()
-            spinner.style = .spinning
-            spinner.isIndeterminate = true
-            spinner.startAnimation(nil)
-            spinner.setAccessibilityElement(false)
-            icon = spinner
-        } else {
-            icon = Icon(symbol, 30, Palette.muted, .light)
-        }
+    init(_ copy: Message, symbol: String, buttons: [Button] = []) {
+        icon = Icon(symbol, 30, Palette.muted, .light)
         title = Label(copy.title, .systemFont(ofSize: 19, weight: .semibold), Palette.ink, wraps: true)
         message = Label(copy.message, .systemFont(ofSize: 13), Palette.muted, wraps: true)
         title.alignment = .center
@@ -352,7 +343,6 @@ final class MessageView: FlippedView {
         let total = 44 + 14 + titleHeight + 6 + messageHeight + (buttons.isEmpty ? 0 : 20 + 32)
         var y = max(16, (bounds.height - total) * 0.42)
         icon.frame = NSRect(x: (bounds.width - 44) / 2, y: y, width: 44, height: 44)
-        if icon is NSProgressIndicator { icon.frame = icon.frame.insetBy(dx: 6, dy: 6) }
         y += 58
         title.frame = NSRect(x: x, y: y, width: width, height: titleHeight)
         y += titleHeight + 6

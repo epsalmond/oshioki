@@ -110,6 +110,10 @@ impl<W: Window> Frontend for WindowFrontend<W> {
         self.0.opened();
     }
 
+    fn native_ledger_window(&self) -> bool {
+        true
+    }
+
     fn sheet_ended(&self, touched: bool) {
         self.0.sheet_ended(touched);
     }

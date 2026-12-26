@@ -10,12 +10,16 @@
 
 #![allow(unsafe_code)]
 
-use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{ffi::c_void, fmt, ptr::NonNull};
 
 use anyhow::{Result, anyhow};
-use core_foundation::error::CFError;
-use objc2::rc::Retained;
+use core_foundation::{
+    base::TCFType,
+    error::{CFError, CFErrorRef},
+};
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_foundation::NSString;
 use objc2_local_authentication::LAContext;
 #[cfg(not(feature = "simulated-touch"))]
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
@@ -26,8 +30,9 @@ use security_framework::key::{GenerateKeyOptions, KeyType, Token};
 use security_framework_sys::access_control::{
     kSecAccessControlBiometryCurrentSet, kSecAccessControlPrivateKeyUsage,
 };
+use security_framework_sys::base::SecKeyRef;
 
-use crate::mac::{BlobRefused, key_blob, key_from_blob, public_key_sec1};
+use crate::mac::{BlobRefused, fresh_context, key_blob, key_with_context, public_key_sec1};
 
 /// Cosmetic, like the approval key's label. The key is never in a keychain.
 #[cfg(not(feature = "simulated-touch"))]
@@ -194,30 +199,60 @@ impl HistoryKey {
         interaction: Interaction,
         canceller: &HistoryCanceller,
     ) -> Result<Vec<u8>, HistoryKeyError> {
+        if interaction == Interaction::Allowed && MainThreadMarker::new().is_some() {
+            return Err(HistoryKeyError::NotInteractive);
+        }
         let opened = self
             .attach(reason, interaction, Some(canceller))
-            .and_then(|attached| {
-                #[cfg(feature = "simulated-touch")]
-                {
-                    use crate::simulated_touch::{Touch, sheet};
-                    if canceller.lock().cancelled {
+            .and_then(|mut attached| {
+                if canceller.is_cancelled() {
+                    return Err(HistoryKeyError::Cancelled);
+                }
+                let system_sheet = interaction == Interaction::Allowed && !canceller.embedded();
+                if interaction == Interaction::Allowed && !system_sheet {
+                    let prompt = EmbeddedPrompt::new().ok_or(HistoryKeyError::NotInteractive)?;
+                    canceller.arm_prompt(prompt.clone())?;
+                    let reply =
+                        prompt.run(canceller.window, &attached.context.context, &attached.key);
+                    canceller.record(reply.touch, false);
+                    reply.result?;
+                    if canceller.is_cancelled() {
                         return Err(HistoryKeyError::Cancelled);
                     }
-                    if interaction == Interaction::NotAllowed {
-                        return Err(HistoryKeyError::NotInteractive);
+                    // SAFETY: evaluation has finished. Any Security attempt
+                    // that needs interaction must fail after this point.
+                    unsafe { attached.context.context.setInteractionNotAllowed(true) };
+                    // Like approval signing, bind the operation to the same
+                    // context with interaction already disabled.
+                    attached.key = self.checked_key(&attached.context.context)?;
+                }
+                if system_sheet {
+                    canceller.record(HistoryTouch::Ended, true);
+                    #[cfg(feature = "simulated-touch")]
+                    {
+                        use crate::simulated_touch::{Touch, sheet};
+                        match sheet(true, || canceller.is_cancelled()) {
+                            Touch::Yes => {}
+                            Touch::No => {
+                                canceller.record(HistoryTouch::Touched, true);
+                                return Err(HistoryKeyError::TouchFailed);
+                            }
+                            Touch::Cancel => return Err(HistoryKeyError::Cancelled),
+                        }
                     }
-                    match sheet(true, || canceller.lock().cancelled) {
-                        Touch::Yes => {}
-                        Touch::No => return Err(HistoryKeyError::TouchFailed),
-                        Touch::Cancel => return Err(HistoryKeyError::Cancelled),
-                    }
+                }
+                #[cfg(feature = "simulated-touch")]
+                if interaction == Interaction::NotAllowed {
+                    return Err(HistoryKeyError::NotInteractive);
                 }
                 let opened = attached
                     .key
                     .decrypt_data(ALGORITHM, ciphertext)
                     .map_err(|error| classify(&error));
-                // Dropping invalidates the context. Spelled out because the
-                // order is the point: no authenticated context outlives this.
+                if system_sheet && (opened.is_ok() || opened == Err(HistoryKeyError::TouchFailed)) {
+                    canceller.record(HistoryTouch::Touched, true);
+                }
+                // The context is invalidated before the caller releases the prompt gate.
                 drop(attached);
                 opened
             });
@@ -225,7 +260,7 @@ impl HistoryKey {
         // a good key unusable would invite the user to delete their history.
         match opened {
             Err(HistoryKeyError::TouchFailed) => Err(HistoryKeyError::TouchFailed),
-            Err(_) if canceller.lock().cancelled => Err(HistoryKeyError::Cancelled),
+            _ if canceller.is_cancelled() => Err(HistoryKeyError::Cancelled),
             opened => opened,
         }
     }
@@ -236,28 +271,32 @@ impl HistoryKey {
         interaction: Interaction,
         canceller: Option<&HistoryCanceller>,
     ) -> Result<Attached, HistoryKeyError> {
-        let (key, context) = key_from_blob(&self.blob, reason).map_err(|error| {
+        if canceller.is_some_and(HistoryCanceller::is_cancelled) {
+            return Err(HistoryKeyError::Cancelled);
+        }
+        let context = OwnedContext::new(fresh_context(reason), interaction, canceller);
+        let key = self.checked_key(&context.context)?;
+        Ok(Attached { key, context })
+    }
+
+    fn checked_key(&self, context: &LAContext) -> Result<SecKey, HistoryKeyError> {
+        let key = key_with_context(&self.blob, context).map_err(|error| {
             error
                 .downcast_ref::<BlobRefused>()
                 .map_or(NO_ERROR_GIVEN, |refused| {
                     classify_code(&refused.domain, refused.code)
                 })
         })?;
-        let attached = Attached {
-            key,
-            context: OwnedContext::new(context, interaction, canceller),
-        };
-        if public_key_sec1(&attached.key).map_err(|_| NO_ERROR_GIVEN)? != self.public_key_sec1 {
+        if public_key_sec1(&key).map_err(|_| NO_ERROR_GIVEN)? != self.public_key_sec1 {
             return Err(HistoryKeyError::Unusable);
         }
-        Ok(attached)
+        Ok(key)
     }
 }
 
 /// A usable key and the one context it can prompt through.
 struct Attached {
     key: SecKey,
-    #[allow(dead_code)] // Held for its `Drop`.
     context: OwnedContext,
 }
 
@@ -273,9 +312,11 @@ impl OwnedContext {
         interaction: Interaction,
         canceller: Option<&HistoryCanceller>,
     ) -> Self {
-        if interaction == Interaction::NotAllowed {
-            // SAFETY: a plain property setter on a context this call owns.
-            unsafe { context.setInteractionNotAllowed(true) };
+        // SAFETY: plain property setters on this call's fresh context.
+        unsafe {
+            context.setLocalizedFallbackTitle(Some(&NSString::from_str("")));
+            context.setTouchIDAuthenticationAllowableReuseDuration(0.0);
+            context.setInteractionNotAllowed(interaction == Interaction::NotAllowed);
         }
         if let Some(canceller) = canceller {
             canceller.arm(Retained::clone(&context));
@@ -290,23 +331,45 @@ impl OwnedContext {
 impl Drop for OwnedContext {
     fn drop(&mut self) {
         if let Some(canceller) = &self.canceller {
-            canceller.lock().context = None;
+            let mut state = canceller.lock();
+            state.context = None;
+            state.prompt = None;
         }
         // SAFETY: the context is still retained here.
         unsafe { self.context.invalidate() };
     }
 }
 
-/// Dismisses the sheet of one decryption. Make a new one for each: cancelling
-/// is permanent, so it can never reach a later sheet. It has nothing to do
-/// with the canceller of the approval key.
-#[derive(Clone, Default)]
-pub struct HistoryCanceller(Arc<Mutex<CancelState>>);
+/// Dismisses the history prompt for one decryption. Cancellation is permanent.
+#[derive(Clone)]
+pub struct HistoryCanceller {
+    state: Arc<Mutex<CancelState>>,
+    window: bool,
+    embedded: bool,
+}
+
+impl Default for HistoryCanceller {
+    fn default() -> Self {
+        Self::for_window(false)
+    }
+}
+
+/// Reports whether the history sensor evaluated for this attempt.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryTouch {
+    #[default]
+    NotShown,
+    Ended,
+    Touched,
+}
 
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
     context: Option<ContextHandle>,
+    prompt: Option<EmbeddedPrompt>,
+    touch: HistoryTouch,
+    system_sheet: bool,
 }
 
 struct ContextHandle(Retained<LAContext>);
@@ -317,28 +380,188 @@ struct ContextHandle(Retained<LAContext>);
 unsafe impl Send for ContextHandle {}
 
 impl HistoryCanceller {
-    /// Dismisses the sheet now, or as soon as it would appear.
+    /// Use the Ledger window for this attempt. The default is a terminal panel.
+    pub fn for_window(window: bool) -> Self {
+        Self {
+            state: Arc::default(),
+            window,
+            embedded: !use_system_sheet(),
+        }
+    }
+
+    pub fn embedded(&self) -> bool {
+        self.embedded
+    }
+
+    /// Dismisses the prompt now, or as soon as it would appear.
     pub fn cancel(&self) {
-        let mut state = self.lock();
-        state.cancelled = true;
-        if let Some(handle) = &state.context {
-            // SAFETY: the handle owns a live retained context.
+        let (context, prompt) = {
+            let mut state = self.lock();
+            state.cancelled = true;
+            (state.context.take(), state.prompt.take())
+        };
+        if let Some(prompt) = prompt {
+            prompt.cancel();
+        }
+        if let Some(handle) = context {
+            // SAFETY: the handle owns a live retained context. Invalidation
+            // may cause a callback, so it runs outside the lock.
             unsafe { handle.0.invalidate() };
         }
+    }
+
+    pub fn outcome(&self) -> (HistoryTouch, bool) {
+        let state = self.lock();
+        (state.touch, state.system_sheet)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    fn record(&self, touch: HistoryTouch, system_sheet: bool) {
+        let mut state = self.lock();
+        state.touch = touch;
+        state.system_sheet = system_sheet;
     }
 
     fn arm(&self, context: Retained<LAContext>) {
         let mut state = self.lock();
         if state.cancelled {
+            drop(state);
             // SAFETY: the context is retained by this binding.
             unsafe { context.invalidate() };
+        } else {
+            state.context = Some(ContextHandle(context));
         }
-        state.context = Some(ContextHandle(context));
+    }
+
+    fn arm_prompt(&self, prompt: EmbeddedPrompt) -> Result<(), HistoryKeyError> {
+        let mut state = self.lock();
+        if state.cancelled {
+            return Err(HistoryKeyError::Cancelled);
+        }
+        state.prompt = Some(prompt);
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, CancelState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn use_system_sheet() -> bool {
+    #[cfg(feature = "simulated-touch")]
+    if crate::simulated_touch::history_system_sheet() {
+        return true;
+    }
+    // SAFETY: queries OS availability without accessing AppKit.
+    !crate::app_running()
+        || std::env::var_os("OSHIOKI_APPROVAL_UI").as_deref() == Some("sheet".as_ref())
+        || !unsafe { oshioki_history_embedded_available() }
+}
+
+pub(crate) fn close_prompt() {
+    // SAFETY: run_app calls this on the AppKit thread after its loop stops.
+    unsafe { oshioki_history_prompt_close() };
+}
+
+#[derive(Clone)]
+struct EmbeddedPrompt(Arc<PromptHandle>);
+
+struct PromptHandle(NonNull<c_void>);
+
+// SAFETY: the retained native handle can be cancelled on any thread.
+// Presentation, completion and all view state are confined to AppKit.
+unsafe impl Send for PromptHandle {}
+unsafe impl Sync for PromptHandle {}
+
+impl Drop for PromptHandle {
+    fn drop(&mut self) {
+        // SAFETY: this owns the one retained pointer from the constructor.
+        unsafe { oshioki_history_prompt_release(self.0.as_ptr()) };
+    }
+}
+
+impl EmbeddedPrompt {
+    fn new() -> Option<Self> {
+        // SAFETY: allocates an opaque handle. It does not access AppKit.
+        NonNull::new(unsafe { oshioki_history_prompt_new() })
+            .map(|handle| Self(Arc::new(PromptHandle(handle))))
+    }
+
+    fn cancel(&self) {
+        // SAFETY: the handle remains retained while cancellation is queued.
+        unsafe { oshioki_history_prompt_cancel(self.0.0.as_ptr()) };
+    }
+
+    fn run(&self, windowed: bool, context: &LAContext, key: &SecKey) -> EmbeddedReply {
+        let logo = crate::ledger::LOGO;
+        // SAFETY: all pointers outlive this call. It returns a retained CFError,
+        // if any. The logo is static even if AppKit stops during presentation.
+        let raw = unsafe {
+            oshioki_history_prompt_run(
+                self.0.0.as_ptr(),
+                windowed,
+                (&raw const *context).cast(),
+                key.as_concrete_TypeRef(),
+                logo.as_ptr(),
+                logo.len(),
+            )
+        };
+        raw.into_reply()
+    }
+}
+
+struct EmbeddedReply {
+    touch: HistoryTouch,
+    result: Result<(), HistoryKeyError>,
+}
+
+#[repr(C)]
+struct RawReply {
+    result: i32,
+    shown: bool,
+    touched: bool,
+    error: CFErrorRef,
+}
+
+impl RawReply {
+    fn into_reply(self) -> EmbeddedReply {
+        // SAFETY: a non-null error is returned using the create rule.
+        let error =
+            (!self.error.is_null()).then(|| unsafe { CFError::wrap_under_create_rule(self.error) });
+        let result = match self.result {
+            0 => Ok(()),
+            1 => Err(HistoryKeyError::Cancelled),
+            2 => Err(HistoryKeyError::NotInteractive),
+            _ => Err(error.as_ref().map_or(NO_ERROR_GIVEN, classify)),
+        };
+        let touch = if !self.shown {
+            HistoryTouch::NotShown
+        } else if self.touched || result.is_ok() || result == Err(HistoryKeyError::TouchFailed) {
+            HistoryTouch::Touched
+        } else {
+            HistoryTouch::Ended
+        };
+        EmbeddedReply { touch, result }
+    }
+}
+
+unsafe extern "C" {
+    fn oshioki_history_embedded_available() -> bool;
+    fn oshioki_history_prompt_new() -> *mut c_void;
+    fn oshioki_history_prompt_release(state: *mut c_void);
+    fn oshioki_history_prompt_cancel(state: *mut c_void);
+    fn oshioki_history_prompt_close();
+    fn oshioki_history_prompt_run(
+        state: *mut c_void,
+        windowed: bool,
+        context: *const c_void,
+        key: SecKeyRef,
+        logo: *const u8,
+        length: usize,
+    ) -> RawReply;
 }
 
 const NO_ERROR_GIVEN: HistoryKeyError = HistoryKeyError::Unknown {
@@ -397,9 +620,9 @@ fn classify_code(domain: &str, code: isize) -> HistoryKeyError {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALGORITHM, HistoryCanceller, HistoryKey, HistoryKeyError, Interaction, LA_ERROR_DOMAIN,
-        NO_PROMPT_REASON, OS_STATUS_DOMAIN, TOKEN_COMMUNICATION_ERROR, TOKEN_ERROR_DOMAIN,
-        classify, classify_code,
+        ALGORITHM, HistoryCanceller, HistoryKey, HistoryKeyError, HistoryTouch, Interaction,
+        LA_ERROR_DOMAIN, NO_PROMPT_REASON, OS_STATUS_DOMAIN, RawReply, TOKEN_COMMUNICATION_ERROR,
+        TOKEN_ERROR_DOMAIN, classify, classify_code,
     };
 
     /// A new key, or `None` where there is no enclave to make one in. No test
@@ -497,6 +720,40 @@ mod tests {
             Err(HistoryKeyError::Cancelled)
         );
         assert!(canceller.lock().context.is_none());
+    }
+
+    #[test]
+    fn cancellation_precedes_key_attachment() {
+        let key = HistoryKey {
+            blob: Vec::new(),
+            public_key_sec1: Vec::new(),
+        };
+        let canceller = HistoryCanceller::default();
+        canceller.cancel();
+        assert_eq!(
+            key.attach(NO_PROMPT_REASON, Interaction::Allowed, Some(&canceller))
+                .err(),
+            Some(HistoryKeyError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn cancellation_preserves_touch_evidence_without_authorizing_decryption() {
+        for (shown, touched, expected) in [
+            (false, false, HistoryTouch::NotShown),
+            (true, false, HistoryTouch::Ended),
+            (true, true, HistoryTouch::Touched),
+        ] {
+            let reply = RawReply {
+                result: 1,
+                shown,
+                touched,
+                error: std::ptr::null_mut(),
+            }
+            .into_reply();
+            assert_eq!(reply.result, Err(HistoryKeyError::Cancelled));
+            assert_eq!(reply.touch, expected);
+        }
     }
 
     /// Dropping the attachment must kill its context, not just release it: the

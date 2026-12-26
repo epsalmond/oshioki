@@ -43,7 +43,18 @@ impl PrototypeControls {
         ensure!(crate::app_running(), "AppKit has no running event loop");
         *HANDLER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(handler));
         on_main(move || create(title, subtitle, &groups));
-        Ok(Self(()))
+        let controls = Self(());
+        controls.preview_history_touch(false);
+        Ok(controls)
+    }
+
+    /// Displays a decorative sensor in the sample window or terminal panel.
+    pub fn preview_history_touch(&self, terminal: bool) {
+        let logo = crate::ledger::LOGO;
+        // SAFETY: runs on AppKit and passes the static artwork.
+        on_main(move || unsafe {
+            oshioki_ledger_preview_history_touch(terminal, logo.as_ptr(), logo.len());
+        });
     }
 
     /// Says what is being simulated and which buttons do something now.
@@ -187,6 +198,7 @@ struct RawButton {
 }
 
 unsafe extern "C" {
+    fn oshioki_ledger_preview_history_touch(terminal: bool, logo: *const u8, count: usize);
     fn oshioki_prototype_open(
         title: *const c_char,
         subtitle: *const c_char,

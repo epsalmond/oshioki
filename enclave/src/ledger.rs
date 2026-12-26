@@ -19,7 +19,7 @@ use zeroize::Zeroize as _;
 use crate::ledger_session::{Pending, Session, UnlockAttempt};
 
 // Same artwork as the approval window.
-static LOGO: &[u8] = include_bytes!("../../assets/oshioki-cli.png");
+pub(crate) static LOGO: &[u8] = include_bytes!("../../assets/oshioki-cli.png");
 
 /// Text for the window, already escaped. Overwritten when dropped.
 pub struct LedgerText(CString);

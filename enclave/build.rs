@@ -7,6 +7,8 @@ const MINIMUM_MACOS: &str = "11.0";
 
 fn main() {
     println!("cargo:rerun-if-changed=src/approval_window.m");
+    println!("cargo:rerun-if-changed=src/embedded_touch.h");
+    println!("cargo:rerun-if-changed=src/history_prompt.m");
     println!("cargo:rerun-if-changed=src/simulated_touch.h");
     println!("cargo:rerun-if-changed=src/simulated_touch.m");
     println!("cargo:rerun-if-changed=src/ledger_terminal.m");
@@ -31,6 +33,7 @@ fn main() {
         }
         native
             .file("src/approval_window.m")
+            .file("src/history_prompt.m")
             .file("src/ledger_terminal.m")
             .file("src/ledger/safety.m")
             .flag("-fobjc-arc")
@@ -91,6 +94,9 @@ fn compile_swift(module: &str, dir: &Path, simulated: bool) {
         compiler.args(["--sdk", "macosx", "swiftc", "-D", "OSHIOKI_SIMULATED_TOUCH"]);
     } else {
         compiler.args(["--sdk", "macosx", "swiftc"]);
+    }
+    if module == "OshiokiLedger" && std::env::var_os("CARGO_FEATURE_PROTOTYPE").is_some() {
+        compiler.args(["-D", "OSHIOKI_PROTOTYPE"]);
     }
     let status = compiler
         .arg("-emit-object")

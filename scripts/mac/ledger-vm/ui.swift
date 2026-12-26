@@ -128,6 +128,27 @@ let args = Array(CommandLine.arguments.dropFirst())
 switch args.first {
 case "touch-panel":
     panel(args[1], owner: pid_t(args[2])!, ready: args[3], hold: args.count > 4 ? args[4] : nil)
+case "move-pointer":
+    let point = CGPoint(x: Double(args[1])!, y: Double(args[2])!)
+    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+case "cover-history":
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let x = Double(args[1])!
+    let y = NSScreen.screens.first!.frame.maxY - Double(args[2])!
+    let window = NSPanel(contentRect: NSRect(x: x - 65, y: y - 65, width: 130, height: 130),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    window.backgroundColor = .systemBlue
+    window.isOpaque = true
+    window.level = .screenSaver
+    window.orderFrontRegardless()
+    let announce = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer in
+        if window.occlusionState.contains(.visible) {
+            FileManager.default.createFile(atPath: args[3], contents: Data())
+            timer.invalidate()
+        }
+    }
+    withExtendedLifetime((window, announce)) { app.run() }
 case "display-asleep":
     print(CGDisplayIsAsleep(CGMainDisplayID()))
 case "screen-locked":

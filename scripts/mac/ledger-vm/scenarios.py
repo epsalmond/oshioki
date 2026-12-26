@@ -70,17 +70,18 @@ def prepare_desktop(seconds):
     until(clear_notice, "Tart screen-capture notice did not close", seconds=seconds + 4)
 
 
-def spawn(*args, name):
+def spawn(*args, name, env=None):
     with (RESULTS / f"{name}.log").open("ab") as log:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
     CHILDREN.append(process)
     return process
 
 
 @contextmanager
-def agent():
+def agent(*, sheet_only=False):
     global ACTIVE_AGENT
-    process = spawn(AGENT, "--state", STATE, "run", name="agent")
+    env = dict(os.environ, OSHIOKI_APPROVAL_UI="sheet") if sheet_only else None
+    process = spawn(AGENT, "--state", STATE, "run", name="agent", env=env)
     ACTIVE_AGENT = process.pid
     try:
         until(lambda: process.poll() is None and listener_ready(STATE / "ledger.sock"),
@@ -413,7 +414,6 @@ def scenario_1():
         touch_result(touch, "yes")
         showing(pid, "Recording is off")
         assert sum(row[2:] == ["history", "prompt"] for row in ui_events()[start:]) == 1
-        # The touch panel left Finder in front, as Apple's sheet can.
         until(lambda: front_pid() == pid, "Ledger did not come back to the front")
         screen("01-recording-off")
         record(pid)
@@ -602,18 +602,50 @@ def scenario_5():
 
 
 def scenario_13():
-    """Which app is in front once the touch sheet has closed."""
+    """Check focus through both the embedded prompt and the system sheet."""
+    for system in (False, True):
+        with history_sheet(system):
+            history_focus(system)
+    with agent(sheet_only=True):
+        after = len(ui_events())
+        window = launch_terminal()
+        history = prompt("history", after)
+        assert f"{DRIVER} touch-panel Ledger " in command("/bin/ps", "-axww", "-o", "command=")
+        answer(history, "yes")
+        touch_result(history, "yes")
+        show_terminal(window, "Recording is off")
+        close_terminal(window)
+        process, marker = request("13-sheet-only-agent")
+        signature = prompt("signature", after)
+        answer(signature, "yes")
+        assert process.wait(timeout=8) == 0 and marker.exists()
+
+
+@contextmanager
+def history_sheet(system):
+    marker = WORK / "system-sheet"
+    if system:
+        marker.touch()
+    try:
+        yield
+    finally:
+        if system:
+            marker.unlink(missing_ok=True)
+
+
+def history_focus(system):
     returns_focus = WORK / "sheet-returns-focus"
     with agent() as pid:
-        returns_focus.touch()
+        if system:
+            returns_focus.touch()
         try:
             unlock_window(pid, opening=True)
         finally:
-            returns_focus.unlink()
+            returns_focus.unlink(missing_ok=True)
         time.sleep(1.5)
         assert front_pid() == pid and "Ledger is locked" not in text(pid)
         close_window(pid)
-        # Someone who went to another app while the sheet was up stays there.
+        # Someone who went to another app while the prompt was up stays there.
         start = len(ui_events())
         open_window(pid)
         history = prompt("history", start)
@@ -621,8 +653,11 @@ def scenario_13():
         command("open", "-a", "Finder")
         until(lambda: front_pid() != pid, "Finder did not come to the front")
         finder = front_pid()
+        if not system:
+            touch_result(history, "cancel", seconds=2)
+            showing(pid, "Ledger is locked")
         time.sleep(1)
-        process, marker = request("13-other-app")
+        process, marker = request(f"13-{'sheet' if system else 'embedded'}-other-app")
         touch_result(history, "cancel")
         for _ in range(10):
             assert front_pid() == finder, "Ledger took the keyboard from another app"
@@ -633,7 +668,13 @@ def scenario_13():
 
 
 def scenario_12():
-    """Send one shared sensor event while a cancelled history sheet is changing over."""
+    """Send one shared sensor event while a cancelled history prompt is changing over."""
+    for system in (False, True):
+        with history_sheet(system):
+            history_finger_race(system)
+
+
+def history_finger_race(system):
     hold = WORK / "hold-history-panel"
     starting = WORK / "history-panel-starting"
     finger = WORK / "finger"
@@ -642,17 +683,22 @@ def scenario_12():
     with agent() as pid:
         for source in ("window", "terminal"):
             for delay in (0.08, 1.0, 1.75):
-                label = f"12-{source}-{delay:.2f}"
+                label = f"12-{'sheet' if system else 'embedded'}-{source}-{delay:.2f}"
                 after = len(ui_events())
                 starting.unlink(missing_ok=True)
-                hold.touch()
+                if system:
+                    hold.touch()
                 window = None
                 try:
                     if source == "window":
                         open_window(pid)
                     else:
                         window = launch_terminal()
-                    until(starting.exists, "history panel did not start")
+                    if system:
+                        # Only the separate-process sheet can be held while it launches.
+                        until(starting.exists, "history panel did not start")
+                    else:
+                        prompt("history", after)
                     process, marker = request(label)
                     if window is None:
                         showing(pid, "Review request")
@@ -663,7 +709,8 @@ def scenario_12():
                     stage.write_text(f"{due:.6f}\n")
                     stage.rename(finger)
                 finally:
-                    hold.unlink(missing_ok=True)
+                    if system:
+                        hold.unlink(missing_ok=True)
 
                 history = prompt("history", after)
                 touch_result(history, "cancel")
@@ -692,6 +739,101 @@ def scenario_12():
                 else:
                     close_terminal(window)
     assert not unsafe, f"a history finger reached signing in {', '.join(unsafe)}"
+
+
+def scenario_14():
+    """The history sensor uses only Oshioki windows and leaves Terminal in front."""
+    title = "Touch ID to open Ledger"
+
+    def history_windows(pid):
+        return [item.get("AXTitle") for item in elements(pid) if item.get("AXRole") == "AXWindow"]
+
+    def no_system_panel():
+        processes = command("/bin/ps", "-axww", "-o", "command=")
+        assert f"{DRIVER} touch-panel Ledger " not in processes, "a separate touch process opened"
+
+    with agent() as pid:
+        for end in ("switch", "covered", "cancel", "escape", "skip", "review"):
+            after = len(ui_events())
+            open_window(pid)
+            history = prompt("history", after)
+            showing(pid, title)
+            assert history_windows(pid) == ["Oshioki Ledger"], "menu unlock opened another window"
+            no_system_panel()
+            assert front_pid() == pid, "menu unlock moved focus out of Oshioki"
+            cover_process = None
+            if end == "covered":
+                sensor = next(item for item in elements(pid) if item.get("AXRole") == "AXImage"
+                              and "This opens this Mac’s history and approves nothing." in item.get("AXDescription", ""))
+                x, y = sensor["point"].split(",")
+                ready = WORK / "14-cover-ready"
+                cover_process = spawn(DRIVER, "cover-history", x, y, ready, name="14-cover")
+                until(ready.is_file, "the occluding panel did not become visible")
+                assert front_pid() == pid, "the occluding panel took focus"
+            elif end == "switch":
+                command("open", "-a", "Finder")
+                until(lambda: command(DRIVER, "frontmost-app").strip() == "com.apple.finder",
+                      "Finder did not come forward")
+            elif end == "cancel":
+                press(pid, "Cancel", "AXButton")
+            elif end == "escape":
+                type_key(53)
+            else:
+                process, marker = request(f"14-window-{end}")
+                showing(pid, "Review request")
+                showing(pid, "Skip on this Mac")
+            touch_result(history, "cancel", seconds=2)
+            until(lambda: title not in text(pid), "sensor stayed in the Ledger window", seconds=2)
+            if cover_process:
+                assert front_pid() == pid, "partial occlusion cancelled by taking focus"
+                stop(cover_process)
+            if end == "skip":
+                press(pid, "Skip on this Mac")
+                assert process.wait(timeout=8) != 0 and not marker.exists()
+            elif end == "review":
+                press(pid, "Review request")
+                prompt("signature", after)
+                press(pid, "Deny")
+                assert process.wait(timeout=8) != 0 and not marker.exists()
+            close_window(pid)
+
+        for end in ("escape", "ctrl-c", "cancel", "skip", "review", "touch"):
+            after = len(ui_events())
+            window = launch_terminal()
+            history = prompt("history", after)
+            showing(pid, "Requested by oshioki-agent ui in a terminal. This approves nothing.")
+            assert history_windows(pid) == [title], "Terminal unlock opened more than the history panel"
+            no_system_panel()
+            assert command(DRIVER, "frontmost-app").strip() == "com.apple.Terminal"
+            if end == "escape":
+                type_key(53)
+            elif end == "ctrl-c":
+                type_key(8, 1 << 18)
+            elif end == "cancel":
+                press(pid, "Cancel", "AXButton")
+            elif end == "touch":
+                sensor = next(item for item in elements(pid) if item.get("AXRole") == "AXImage"
+                              and "This approves nothing." in item.get("AXDescription", ""))
+                command(DRIVER, "move-pointer", *sensor["point"].split(","))
+                answer(history, "yes")
+            else:
+                process, marker = request(f"14-terminal-{end}")
+                show_terminal(window, "Review request")
+                show_terminal(window, "Skip request")
+            touch_result(history, "yes" if end == "touch" else "cancel", seconds=2)
+            until(lambda: title not in history_windows(pid), "terminal history panel stayed open", seconds=2)
+            assert command(DRIVER, "frontmost-app").strip() == "com.apple.Terminal", "panel took Terminal focus"
+            if end == "skip":
+                type_key(1, 1 << 18)  # Ctrl-S
+                assert process.wait(timeout=8) != 0 and not marker.exists()
+            elif end == "review":
+                type_key(15, 1 << 18)  # Ctrl-R
+                prompt("signature", after)
+                press(pid, "Deny")
+                assert process.wait(timeout=8) != 0 and not marker.exists()
+            elif end == "touch":
+                show_terminal(window, "Recording is off")
+            close_terminal(window)
 
 
 def seed_history(pid, label):
@@ -1038,9 +1180,10 @@ if __name__ == "__main__":
     scenarios = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4,
                  5: scenario_5, 6: scenario_6, 7: scenario_7, 8: scenario_8,
                  9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12, 13: scenario_13,
+                 14: scenario_14,
                  "7-lock": scenario_7_lock}
     selected = [int(value) if value.isdecimal() else value for value in sys.argv[4:]]
-    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 7]
+    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 7]
     failed = False
     for number in selected:
         prepare_desktop(0)

@@ -163,8 +163,8 @@ final class RootView: FlippedView {
     private var otherAppSince = -TimeInterval.infinity
     /// Until then, another app coming to the front is the sheet closing.
     private var sheetClosingUntil = -TimeInterval.infinity
-    /// Set only by the offscreen renderer; otherwise the system decides.
-    var forcesReducedMotion = false
+    private var embeddedUnlock = false
+    var previewsHistoryTouch = false
 
     init(copy: Copy, callbacks: OshiokiLedgerCallbacks) {
         self.copy = copy
@@ -330,7 +330,7 @@ final class RootView: FlippedView {
     func lostApplicationFocus() {
         openingPending = false
         deferredOpenActivation = false
-        if phase == .unlocking || phase == .handoff {
+        if (phase == .unlocking && !embeddedUnlock) || phase == .handoff {
             // The shared session decides when focus loss during a handoff
             // counts as leaving. The cancelled system sheet can take focus.
             ask(OSHIOKI_LEDGER_FOCUS, 0)
@@ -383,6 +383,7 @@ final class RootView: FlippedView {
 
     /// The AppKit boundary is already closed to any further Ledger calls.
     func retire() {
+        (root.body as? HistoryTouchView)?.stopSensor?()
         let item = statusItem
         statusItem = nil
         contents = nil
@@ -407,6 +408,7 @@ final class RootView: FlippedView {
         let next = Phase(raw.state, hasContents: raw.contents != nil)
         let previous = phase
         if panelVisible || (needsKeyboard && approvalIsOnScreen() && next != .approval) { return }
+        if next == .unlocking && previous == .unlocking && embeddedUnlock { return }
         panelCover = nil
         hasAsked = false
         if next == .unlocked, let new = raw.contents {
@@ -464,6 +466,8 @@ final class RootView: FlippedView {
     /// Removes every receipt, search and selection from the views and from
     /// this object. It runs before any state but unlocked is shown.
     private func clear() {
+        (root.body as? HistoryTouchView)?.stopSensor?()
+        embeddedUnlock = false
         handoff = nil
         contents = nil
         held = nil
@@ -611,16 +615,14 @@ final class RootView: FlippedView {
         if phase == .handoff {
             if window.occlusionState.contains(.visible) { refreshFocus() }
             else { lostApplicationFocus() }
-        } else if phase == .unlocked && !window.occlusionState.contains(.visible) {
+        } else if (phase == .unlocked || embeddedUnlock) && !window.occlusionState.contains(.visible) {
             lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
         }
     }
 
     func windowDidResignKey(_ notification: Notification) {
         if needsKeyboard { ask(OSHIOKI_LEDGER_FOCUS, 0) }
-        // The system's own unlock sheet takes the keyboard too, so losing it
-        // counts only once unlocked.
-        if phase == .unlocked { lockNow(OSHIOKI_LEDGER_LOCK_FOCUS) }
+        if phase == .unlocked || embeddedUnlock { lockNow(OSHIOKI_LEDGER_LOCK_FOCUS) }
     }
 
     func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
@@ -736,10 +738,13 @@ final class RootView: FlippedView {
             column.add(box(confirmation))
             return ScrollPane(column, label: copy.title, maximumWidth: 560)
         }
-        var buttons: [Button] = []
         if phase == .unlocking {
-            buttons.append(Button(copy.cancel) { [weak self] in self?.lockNow(OSHIOKI_LEDGER_LOCK_BUTTON) })
-        } else if let handoff = handoff, phase == .handoff {
+            return HistoryTouchView(preview: previewsHistoryTouch, cancelTitle: copy.cancel) { [weak self] in
+                self?.lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
+            }
+        }
+        var buttons: [Button] = []
+        if let handoff = handoff, phase == .handoff {
             buttons.append(handoffButton("Review request", token: handoff, skip: false))
             buttons.append(handoffButton("Skip on this Mac", token: handoff, skip: true))
         } else if let action = action, phase != .approval {
@@ -754,8 +759,16 @@ final class RootView: FlippedView {
             buttons.append(button)
         }
         let symbols: [Phase: String] = [.approval: "hand.raised", .handoff: "hand.raised", .unreadable: "exclamationmark.triangle"]
-        let still = forcesReducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        return MessageView(cover, symbol: symbols[phase] ?? "lock", busy: phase == .unlocking && !still, buttons: buttons)
+        return MessageView(cover, symbol: symbols[phase] ?? "lock", buttons: buttons)
+    }
+
+    func attachHistorySensor(_ sensor: NSView, cancel: @escaping () -> Void) -> Bool {
+        guard phase == .unlocking, let touch = root.body as? HistoryTouchView, touch.stopSensor == nil else { return false }
+        embeddedUnlock = true
+        touch.stopSensor = cancel
+        touch.attach(sensor)
+        root.layoutSubtreeIfNeeded()
+        return true
     }
 
     private func handoffButton(_ title: String, token: UInt64, skip: Bool) -> Button {
@@ -908,6 +921,8 @@ final class RootView: FlippedView {
             target = caret == nil || pane.field.isHidden ? pane.table : pane.field
         } else if let message = root.body as? MessageView {
             target = message.firstButton
+        } else if let touch = root.body as? HistoryTouchView {
+            target = touch.cancel
         } else {
             target = root.body
         }
@@ -919,7 +934,12 @@ final class RootView: FlippedView {
     /// Speaks only states, never anything from a receipt.
     private func announce() {
         guard window.isKeyWindow else { return }
-        let words = phase == .unlocked ? copy.sections[section] : "\(cover.title). \(cover.message)"
+        let words: String
+        if let touch = root.body as? HistoryTouchView {
+            words = "\(touch.heading.stringValue). \(touch.detail.stringValue)"
+        } else {
+            words = phase == .unlocked ? copy.sections[section] : "\(cover.title). \(cover.message)"
+        }
         NSAccessibility.post(element: window, notification: .announcementRequested,
                              userInfo: [.announcement: words, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
     }

@@ -111,11 +111,15 @@ as its logged-in desktop user. The guest needs passwordless sudo, Accessibility,
 screen recording, and permission to automate Terminal. Pass scenario numbers to
 run them individually. The runner installs and disables the real sudo plugin
 with the repository installer. It saves each run’s evidence under
-`OUT/results/run.*`. When the simulated touch panel for the Ledger window
-closes, it puts Finder in front, because macOS can do the same with the app
-behind its own sheet. Terminal scenarios require the terminal to support
-Ledger’s focus-reporting check. Screenshots and Accessibility dumps capture
-what the guest can observe, including when macOS excludes Ledger from captures.
+`OUT/results/run.*`. The default simulated touch appears in the Ledger window
+or the terminal’s nonactivating panel. Scenarios 12 and 13 also exercise the
+system-sheet stand-in in a separate process, with `system-sheet` in the guest’s
+touch-control directory. It can put Finder in front when it closes, matching
+a focus change macOS can make when the system sheet closes. Scenario 14 checks
+both embedded presentations and leaves Terminal in front while the panel is
+open. Terminal scenarios require the terminal to support Ledger’s focus-reporting
+check. Screenshots and Accessibility dumps capture what the guest can observe,
+including when macOS excludes Ledger from captures.
 Run `7-lock` in a fresh guest to check screen lock separately from display sleep.
 
 The debug-only adapter uses fresh software signing and history keys. It tests

@@ -94,13 +94,19 @@ Ledger allows one viewer at a time. Close the Mac window or quit the
 terminal viewer before switching between them. The menu bar item requires
 the agent's Mac approval window mode.
 
-Ledger asks for Touch ID once on opening. After a relock or cancelled touch,
-use **Unlock with Touch ID** in the window or Return in the terminal. Ledger
-locks when you close it, switch away, lock the screen, switch users, put
-the Mac or its display to sleep, turn recording off, or leave it idle for
-60 seconds. A live approval also covers Ledger. After your touch, the window
-comes to the front, even if macOS brings another app forward as its Touch ID
-prompt closes.
+Ledger asks for Touch ID once on opening. On macOS 12 and later, the sensor
+appears in Ledger itself. From `oshioki-agent ui`, it appears in a small
+Oshioki panel while the terminal keeps the keyboard. A history touch opens
+this Mac’s history and approves nothing. Use **Cancel** or Esc to stop the
+touch, or Ctrl-C to quit the terminal viewer. If the sensor becomes hidden or
+you leave the Ledger window, the touch is cancelled. When Touch ID is
+unavailable, Ledger refuses the unlock. Older macOS and agents running without
+AppKit, including `OSHIOKI_APPROVAL_UI=sheet`, use the system Touch ID sheet.
+
+After a relock or cancelled touch, use **Unlock with Touch ID** in the window
+or Return in the terminal. Ledger locks when you close it, switch away, lock
+the screen, switch users, put the Mac or its display to sleep, turn recording
+off, or leave it idle for 60 seconds. A live approval also covers Ledger.
 
 If a request interrupts an unlock, Ledger cancels the unlock and shows how
 many requests are waiting. Choose **Review request** in the window or press
@@ -108,8 +114,8 @@ Ctrl-R in the terminal to open the approval window once cancellation ends.
 The approval opens on its own ten seconds after the unlock call ends.
 If you leave Ledger, it waits at least three seconds after that call ends
 so you have time to lift your finger, even if the call reported no touch.
-The same three seconds apply to a request that arrives just after any Ledger
-Touch ID prompt has closed, even one you cancelled.
+The same three seconds apply to a request that arrives just after Ledger
+ended a sensor evaluation, even one you cancelled.
 Review can open the approval as soon as cancellation ends. If the unlock
 call never ends, the approval can open after five seconds of cancellation.
 **Skip on this Mac** in the window or Ctrl-S in the terminal ends the

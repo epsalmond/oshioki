@@ -85,6 +85,7 @@ pub fn run_app<T: Send>(worker: impl FnOnce() -> T + Send) -> T {
         // SAFETY: confirmed main thread; prepare succeeded.
         unsafe { oshioki_app_run() };
         APP_RUNNING.store(false, Ordering::Release);
+        crate::history::close_prompt();
         worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))

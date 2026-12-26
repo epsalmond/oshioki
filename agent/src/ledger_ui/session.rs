@@ -72,6 +72,9 @@ pub(super) trait Frontend: Send + Sync {
         attempt: u64,
     ) -> impl Future<Output = io::Result<bool>> + Send;
     fn opened(&self) {}
+    fn native_ledger_window(&self) -> bool {
+        false
+    }
     /// The system's touch sheet is gone and there is something to read.
     /// `touched` means the viewer has just unlocked with it.
     fn sheet_ended(&self, _touched: bool) {}
@@ -202,15 +205,16 @@ pub(super) async fn blocking_with_slot<T: Send + 'static>(
         .map_err(|_| io::Error::other("Ledger operation stopped"))
 }
 
-type UnlockJob = JoinHandle<Option<Result<UnlockedLedger, UnlockError>>>;
+type UnlockJob = JoinHandle<(Option<Result<UnlockedLedger, UnlockError>>, bool)>;
 
 pub(super) fn start_key_call(
     gate: &Arc<Gate>,
     id: u64,
     prepared: PreparedUnlock,
     lock: PromptGuard,
+    window: bool,
 ) -> (UnlockCanceller, UnlockJob) {
-    let cancel = UnlockCanceller::default();
+    let cancel = UnlockCanceller::for_window(window);
     let result = tokio::spawn({
         let gate = gate.clone();
         let cancel = cancel.clone();
@@ -219,19 +223,18 @@ pub(super) fn start_key_call(
             let completed = gate.clone();
             match blocking(move || {
                 if !completed.can_touch(id) {
-                    return completed
+                    let result = completed
                         .finish_unlock(id, false, Sheet::NotShown)
                         .then_some(Err(UnlockError::Cancelled));
+                    return (result, false);
                 }
                 let mut accepted = false;
+                let mut system_sheet = false;
                 let result = prepared.open("unlock Ledger history", &cancel, |success, touched| {
-                    let sheet = if touched {
-                        Sheet::Touched
-                    } else {
-                        Sheet::Ended
-                    };
+                    let (sheet, used_system_sheet) = cancel.prompt_outcome(touched);
+                    system_sheet = used_system_sheet;
                     accepted = completed.finish_unlock(id, success, sheet);
-                    if touched {
+                    if sheet == Sheet::Touched {
                         handle.spawn(async move {
                             tokio::time::sleep(TOUCH_GRACE).await;
                             drop(lock);
@@ -239,14 +242,16 @@ pub(super) fn start_key_call(
                     }
                     accepted
                 });
-                accepted.then_some(result)
+                (accepted.then_some(result), system_sheet)
             })
             .await
             {
                 Ok(result) => result,
-                Err(_) => gate
-                    .finish_unlock(id, false, Sheet::Ended)
-                    .then_some(Err(UnlockError::Denied)),
+                Err(_) => (
+                    gate.finish_unlock(id, false, Sheet::NotShown)
+                        .then_some(Err(UnlockError::Denied)),
+                    false,
+                ),
             }
         }
     });
@@ -419,24 +424,39 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
 
     async fn sync(&mut self) -> io::Result<()> {
         if let Some(unlock) = &mut self.running {
+            if matches!(self.viewer.phase(), Phase::Unlocking(id) | Phase::Unlocked(id) if id == unlock.id)
+                && !self.frontend.reported_focus()
+                && unlock
+                    .cancel
+                    .as_ref()
+                    .is_some_and(UnlockCanceller::embedded_terminal)
+            {
+                self.viewer.away();
+                self.viewer.lock();
+                unlock.cancel();
+            }
             let phase = self.viewer.phase();
             if unlock.result.is_finished() {
                 let mut unlock = self.running.take().expect("unlock finished");
-                let result = (&mut unlock.result)
+                let (result, system_sheet) = (&mut unlock.result)
                     .await
                     .map_err(|_| io::Error::other("Ledger unlock stopped"))?;
                 unlock.cancel = None;
                 // macOS may give the keyboard to another app when its sheet
                 // closes. A sheet the viewer dismissed needs no answer.
-                match (&result, self.viewer.phase()) {
-                    (Some(Ok(_)), Phase::Unlocked(id)) if id == unlock.id => {
-                        self.frontend.sheet_ended(true);
+                if system_sheet {
+                    match (&result, self.viewer.phase()) {
+                        (Some(Ok(_)), Phase::Unlocked(id)) if id == unlock.id => {
+                            self.frontend.sheet_ended(true);
+                        }
+                        (_, Phase::Handoff(..)) => self.frontend.sheet_ended(false),
+                        (Some(Err(error)), Phase::Idle)
+                            if !matches!(error, UnlockError::Cancelled) =>
+                        {
+                            self.frontend.sheet_ended(false);
+                        }
+                        _ => {}
                     }
-                    (_, Phase::Handoff(..)) => self.frontend.sheet_ended(false),
-                    (Some(Err(error)), Phase::Idle) if !matches!(error, UnlockError::Cancelled) => {
-                        self.frontend.sheet_ended(false);
-                    }
-                    _ => {}
                 }
                 if let Some(result) = result {
                     match result {
@@ -691,7 +711,13 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             self.seen = None;
             return shown.map(|_| ());
         }
-        let (cancel, result) = start_key_call(&self.gate, id, prepared, lock);
+        let (cancel, result) = start_key_call(
+            &self.gate,
+            id,
+            prepared,
+            lock,
+            self.frontend.native_ledger_window(),
+        );
         self.running = Some(Unlock {
             id,
             display,
