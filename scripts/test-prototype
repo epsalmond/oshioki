@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Check the prototype launcher, and drive the terminal Ledger prototype in a
+real pseudo-terminal. Build first: cargo build -p oshioki-agent --examples"""
+
+from __future__ import annotations
+
+import codecs
+import contextlib
+import fcntl
+import os
+import platform
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import unicodedata
+from pathlib import Path
+from typing import Callable
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LAUNCHER = ROOT / "scripts/prototype"
+PRIVATE = ["systemctl", "codex", "build-vm", "09:41"]
+CONTROL = b"\x10"  # Ctrl-P
+LOCKED = "is locked"
+SEQUENCE = re.compile(r"\x1b\[([?]?)([0-9;]*)([A-Za-z])|\x1b[^\[]|([^\x1b])", re.DOTALL)
+UNFINISHED = re.compile(r"\x1b(\[[?0-9;]*)?$")
+
+
+class Screen:
+    """Just enough of a terminal to know what a person would see."""
+
+    def __init__(self) -> None:
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.pending = ""
+        self.cells: dict[tuple[int, int], str] = {}
+        self.row = self.column = 0
+        self.modes: set[str] = set()
+        self.colored = False
+        # What the alternate screen still held each time it was left.
+        self.left_behind: list[str] = []
+        self.normal = ""
+
+    def feed(self, data: bytes) -> None:
+        text = self.pending + self.decoder.decode(data)
+        unfinished = UNFINISHED.search(text)
+        end = unfinished.start() if unfinished else len(text)
+        self.pending = text[end:]
+        for private, arguments, final, character in SEQUENCE.findall(text[:end]):
+            if character:
+                self.put(character)
+            elif private and final in "hl":
+                self.set_mode(arguments, final == "h")
+            elif final == "H":
+                row, _, column = arguments.partition(";")
+                self.row, self.column = int(row or 1) - 1, int(column or 1) - 1
+            elif final == "J":
+                assert arguments == "2", arguments
+                self.cells.clear()
+            elif final == "m":
+                self.colored |= arguments.startswith(("38;", "48;"))
+            else:
+                raise AssertionError(f"unexpected sequence: {private}{arguments}{final}")
+
+    def put(self, character: str) -> None:
+        if "1049" not in self.modes:
+            self.normal += character
+            return
+        assert character.isprintable(), f"raw {character!r} reached the terminal"
+        self.cells[self.row, self.column] = character
+        self.column += 2 if unicodedata.east_asian_width(character) in "WF" else 1
+
+    def set_mode(self, mode: str, on: bool) -> None:
+        if mode == "1049" and not on:
+            self.left_behind.append(self.text())
+            self.cells.clear()
+        (self.modes.add if on else self.modes.discard)(mode)
+
+    def text(self) -> str:
+        rows: dict[int, dict[int, str]] = {}
+        for (row, column), character in self.cells.items():
+            rows.setdefault(row, {})[column] = character
+        return "\n".join(
+            "".join(cells.get(at, " ") for at in range(max(cells) + 1)).rstrip()
+            for _, cells in sorted(rows.items())
+        ).strip()
+
+
+def set_size(terminal: int, columns: int, rows: int) -> None:
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+
+def run_job(command: list[str], env: dict[str, str], slave: int, report: int) -> None:
+    """Stands in for the shell: runs one job in its own process group, as a
+    shell does, and reports each stop and the exit. Never returns."""
+    try:
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        for descriptor in range(3):
+            os.dup2(slave, descriptor)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        pid = os.fork()
+        if pid == 0:
+            os.setpgid(0, 0)
+            os.tcsetpgrp(0, os.getpid())
+            signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+            os.execve(command[0], command, env)
+        os.write(report, struct.pack("i", pid))
+        status = 0x7F
+        while os.WIFSTOPPED(status):
+            _, status = os.waitpid(pid, os.WUNTRACED)
+            os.write(report, struct.pack("i", status))
+        # Stay, so that the terminal does too, until the test hangs up.
+        signal.pause()
+    finally:
+        os._exit(1)
+
+
+class Ledger:
+    """The prototype running as a job on its own pseudo-terminal."""
+
+    def __init__(self, binary: Path, size: tuple[int, int] = (100, 30), **extra: str) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TMUX", "STY")}
+        env.update({"TERM": "xterm-256color", **extra})
+        self.screen = Screen()
+        # Sized before the program starts, so its first drawing is the real one.
+        self.master, slave = pty.openpty()
+        self.resize(*size)
+        self.before = termios.tcgetattr(slave)
+        self.reports, report = os.pipe()
+        self.shell = os.fork()
+        if self.shell == 0:
+            os.close(self.master)
+            run_job([str(binary), "everyday"], env, slave, report)
+        os.close(report)
+        self.pid = self.report()
+        # Kept open so the terminal modes can be read after the program exits.
+        self.slave = slave
+        self.expect(LOCKED)
+        assert termios.tcgetattr(slave) != self.before, "the terminal is not in raw mode"
+
+    def report(self) -> int:
+        return struct.unpack("i", os.read(self.reports, 4))[0]
+
+    def resize(self, columns: int, rows: int) -> None:
+        set_size(self.master, columns, rows)
+
+    def read(self, seconds: float) -> bool:
+        """Takes in what the program drew. False when there is no more."""
+        if not select.select([self.master], [], [], seconds)[0]:
+            return False
+        data = os.read(self.master, 65536)
+        self.screen.feed(data)
+        return bool(data)
+
+    def expect(self, *wanted: str, gone: str = "\0") -> None:
+        deadline = time.monotonic() + 10
+        while gone in self.screen.text() or not all(
+            text in self.screen.text() for text in wanted
+        ):
+            assert time.monotonic() < deadline, f"no {wanted} in:\n{self.screen.text()}"
+            self.read(0.1)
+
+    def send(self, keys: bytes, *wanted: str, gone: str = "\0") -> None:
+        os.write(self.master, keys)
+        self.expect(*wanted, gone=gone)
+
+    def unlock(self) -> None:
+        self.send(b"\r", "Touch the sensor")
+        self.send(CONTROL + b"t", *PRIVATE[:1])
+
+    def wait(self) -> int:
+        """Reads until the program stops or exits, and returns its status."""
+        deadline = time.monotonic() + 10
+        while not select.select([self.reports], [], [], 0)[0]:
+            assert time.monotonic() < deadline, "the prototype did not stop"
+            self.read(0.02)
+        while self.read(0.05):
+            pass
+        return self.report()
+
+    def assert_locked(self) -> None:
+        for private in PRIVATE:
+            assert private not in self.screen.text(), f"{private} in:\n{self.screen.text()}"
+
+    def assert_restored(self) -> None:
+        assert self.screen.modes == {"25"}, self.screen.modes
+        assert self.screen.left_behind[-1] == "", self.screen.left_behind[-1]
+        modes = termios.tcgetattr(self.slave)
+        if platform.system() == "Darwin":
+            # The kernel's own note that unread input needs another look.
+            modes[3] &= ~0x20000000  # PENDIN
+        assert modes == self.before, "terminal modes were not restored"
+
+    def close(self) -> None:
+        os.kill(self.shell, signal.SIGKILL)
+        os.waitpid(self.shell, 0)
+        for descriptor in (self.slave, self.master, self.reports):
+            os.close(descriptor)
+
+    def quit(self) -> None:
+        os.write(self.master, b"q")
+        status = self.wait()
+        assert status == 0, status
+        self.assert_restored()
+        self.close()
+
+
+def check_exits(binary: Path) -> None:
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        ledger = Ledger(binary)
+        ledger.unlock()
+        os.kill(ledger.pid, number)
+        status = ledger.wait()
+        assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == number, (number, status)
+        ledger.assert_restored()
+        ledger.close()
+    ledger = Ledger(binary)
+    ledger.unlock()
+    os.write(ledger.master, b"\x03")
+    assert ledger.wait() == 0
+    ledger.assert_restored()
+    ledger.close()
+
+
+def check_crash(binary: Path) -> None:
+    ledger = Ledger(binary)
+    ledger.unlock()
+    os.write(ledger.master, CONTROL + b"!")
+    assert ledger.wait() != 0
+    ledger.assert_restored()
+    assert "simulated crash" in ledger.screen.normal, ledger.screen.normal
+    ledger.close()
+
+
+def check_suspend(binary: Path) -> None:
+    ledger = Ledger(binary)
+    for stop in (
+        lambda: os.write(ledger.master, b"\x1a"),
+        lambda: os.kill(ledger.pid, signal.SIGTSTP),
+        lambda: os.write(ledger.master, b"\x1a"),
+    ):
+        ledger.unlock()
+        stop()
+        assert os.WIFSTOPPED(ledger.wait())
+        ledger.assert_restored()
+        os.kill(ledger.pid, signal.SIGCONT)
+        ledger.expect(LOCKED)
+        ledger.assert_locked()
+    # Nothing can run before SIGSTOP, so the content goes on waking up.
+    ledger.unlock()
+    os.kill(ledger.pid, signal.SIGSTOP)
+    assert os.WIFSTOPPED(ledger.wait())
+    os.kill(ledger.pid, signal.SIGCONT)
+    ledger.expect(LOCKED)
+    ledger.assert_locked()
+    ledger.quit()
+
+    # What a shell's `kill %1` does to a stopped job.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        ledger = Ledger(binary)
+        ledger.unlock()
+        os.write(ledger.master, b"\x1a")
+        assert os.WIFSTOPPED(ledger.wait())
+        os.kill(ledger.pid, number)
+        os.kill(ledger.pid, signal.SIGCONT)
+        status = ledger.wait()
+        assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == number, (number, status)
+        ledger.assert_restored()
+        ledger.close()
+
+
+def check_no_shell(binary: Path) -> None:
+    """Run as a window's own program, Ctrl-Z locks but must not stop it."""
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execve(binary, [str(binary)], {**os.environ, "TERM": "xterm"})
+    set_size(master, 100, 30)
+    screen = Screen()
+    deadline = time.monotonic() + 10
+    os.set_blocking(master, False)
+
+    def until(wanted: str) -> None:
+        while wanted not in screen.text():
+            assert time.monotonic() < deadline, f"no {wanted} in:\n{screen.text()}"
+            if select.select([master], [], [], 0.1)[0]:
+                screen.feed(os.read(master, 65536))
+
+    until(LOCKED)
+    for keys, wanted in ((b"\r", "Touch the"), (CONTROL + b"t", "09:41"), (b"\x1a", LOCKED)):
+        os.write(master, keys)
+        until(wanted)
+    os.write(master, b"q")
+
+    def has_exited() -> bool:
+        # macOS holds the program back until its last output has been read.
+        with contextlib.suppress(OSError):
+            screen.feed(os.read(master, 65536))
+        return os.waitpid(pid, os.WNOHANG)[0] != 0
+
+    wait_for_end(has_exited, pid)
+    assert "1049" not in screen.modes, "still in the alternate screen"
+    os.close(master)
+
+
+def check_relock(binary: Path) -> None:
+    ledger = Ledger(binary)
+    for keys in (b"\x0c", b"\x1b[O", CONTROL + b"l"):
+        ledger.unlock()
+        ledger.send(keys, LOCKED)
+        ledger.assert_locked()
+    # A request while unlocked, then one while Touch ID is waiting.
+    ledger.unlock()
+    ledger.send(CONTROL + b"r", "Approval waiting")
+    ledger.assert_locked()
+    ledger.send(CONTROL + b"x", LOCKED)
+    # A touch that lands after its unlock ended opens nothing.
+    ledger.send(CONTROL + b"g", LOCKED)
+    ledger.send(b"\r", "Touch the sensor")
+    ledger.send(CONTROL + b"c", "Unlock cancelled")
+    os.write(ledger.master, CONTROL + b"g")
+    for _ in range(5):
+        ledger.read(0.1)
+        ledger.assert_locked()
+    ledger.expect("Unlock cancelled")
+    ledger.send(b"\r", "Touch the sensor")
+    ledger.send(CONTROL + b"r", "Review the request first")
+    ledger.send(b"\x12", "Approval waiting")
+    ledger.send(CONTROL + b"a", LOCKED)
+    ledger.quit()
+
+
+def check_sizes(binary: Path) -> None:
+    ledger = Ledger(binary, (60, 24))
+    ledger.unlock()
+    assert "Requested by" not in ledger.screen.text()
+    ledger.send(b"\r", "Requested by", gone="Thu 24 Dec")
+    ledger.resize(120, 40)
+    ledger.expect("Requested by", "Thu 24 Dec")
+    ledger.resize(10, 3)
+    ledger.expect("Lock  Ctr", gone="codex")
+    ledger.resize(1, 1)
+    ledger.expect(gone="Lock")
+    ledger.resize(80, 24)
+    ledger.expect("Requested by", "Fri 25 Dec", "Lock  Ctrl-L")
+    ledger.quit()
+
+
+def check_color(binary: Path) -> None:
+    for extra, colored in (({}, True), ({"NO_COLOR": ""}, True), ({"NO_COLOR": "1"}, False)):
+        ledger = Ledger(binary, **extra)
+        ledger.unlock()
+        assert ledger.screen.colored == colored, extra
+        ledger.quit()
+
+
+def check_hangup(binary: Path) -> None:
+    """A closed window must end the program, not leave history in memory."""
+    ledger = Ledger(binary)
+    ledger.unlock()
+    os.close(ledger.slave)
+    os.close(ledger.master)
+    wait_for_end(lambda: not is_running(ledger.pid), ledger.pid)
+    os.waitpid(ledger.shell, 0)
+    os.close(ledger.reports)
+
+    # The same without a controlling terminal, so no signal announces it.
+    master, slave = pty.openpty()
+    process = subprocess.Popen(
+        [binary],
+        stdin=slave,
+        stdout=slave,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "TERM": "xterm"},
+        start_new_session=True,
+    )
+    os.close(slave)
+    os.read(master, 65536)
+    os.close(master)
+    wait_for_end(lambda: process.poll() is not None, process.pid)
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_for_end(ended: Callable[[], bool], pid: int) -> None:
+    deadline = time.monotonic() + 5
+    while not ended():
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            raise AssertionError("the program did not exit")
+        time.sleep(0.05)
+
+
+def check_refusals(binary: Path) -> None:
+    piped = subprocess.run(
+        [binary], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False
+    )
+    assert piped.returncode != 0 and not piped.stdout, piped
+    assert b"interactive terminal" in piped.stderr, piped.stderr
+    master, slave = pty.openpty()
+    dumb = subprocess.run(
+        [binary],
+        stdin=slave,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "TERM": "dumb"},
+        timeout=10,
+        check=False,
+    )
+    os.close(slave)
+    os.close(master)
+    assert dumb.returncode != 0 and b"cannot clear" in dumb.stderr, dumb
+
+
+def launch(*arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [LAUNCHER, *arguments], capture_output=True, text=True, timeout=60, check=False
+    )
+
+
+def check_launcher() -> None:
+    names = launch("list").stdout.split()
+    assert names == ["ledger-terminal", "ledger-mac", "approval-window"], names
+    shown = launch("--help")
+    assert shown.returncode == 0 and all(name in shown.stdout for name in names), shown
+    for arguments in ((), ("no-such-prototype",)):
+        refused = launch(*arguments)
+        assert refused.returncode == 2 and "usage:" in refused.stderr, refused
+    if platform.system() != "Darwin":
+        for name in ("ledger-mac", "approval-window"):
+            refused = launch(name)
+            assert refused.returncode == 1 and "only on macOS" in refused.stderr, refused
+
+
+def main() -> None:
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    binary = Path.cwd() / target / "debug/examples/ledger_terminal"
+    check_launcher()
+    if not os.access(binary, os.X_OK):
+        raise SystemExit(f"missing executable: {binary}; build the examples first")
+    check_refusals(binary)
+    check_sizes(binary)
+    check_color(binary)
+    check_relock(binary)
+    check_suspend(binary)
+    check_no_shell(binary)
+    check_crash(binary)
+    check_exits(binary)
+    check_hangup(binary)
+    print("test-prototype: PASS")
+
+
+if __name__ == "__main__":
+    main()

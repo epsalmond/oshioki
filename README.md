@@ -46,6 +46,7 @@ See [installation](docs/install.md) for source builds and host activation.
 | Approve a Google CLI login with Touch ID, locally or remotely | [Browser ceremonies](docs/browser-ceremony-relay.md) |
 | Update an existing installation | [Update and restore](docs/update.md) |
 | Build, change, or test Oshioki | [Contributing](CONTRIBUTING.md) |
+| Propose a change to how Oshioki looks or reads | [Design prototypes](docs/design-prototypes.md) |
 | Diagnose an approval or recover sudo | [Runbook](RUNBOOK.md) |
 
 Contextual PAM follows sudo's own non-interactive policy. If you choose that

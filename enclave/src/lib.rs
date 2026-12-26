@@ -25,3 +25,22 @@ mod window;
 pub use mac::{ApprovalSignError, approval_screen_is_locked};
 #[cfg(target_os = "macos")]
 pub use window::{ReviewText, app_running, render_review, run_app};
+
+#[cfg(target_os = "macos")]
+mod ledger;
+#[cfg(any(target_os = "macos", test))]
+mod ledger_session;
+
+#[cfg(target_os = "macos")]
+pub use ledger::{
+    Ledger, LedgerCard, LedgerChoice, LedgerConfirmation, LedgerContents, LedgerCopy, LedgerCover,
+    LedgerGroup, LedgerLock, LedgerMessage, LedgerReceipt, LedgerRender, LedgerRequest, LedgerRow,
+    LedgerSetting, LedgerState, LedgerText, LedgerTone, render_ledger, render_ledger_menu_bar,
+};
+#[cfg(target_os = "macos")]
+pub use ledger_session::UnlockAttempt;
+
+#[cfg(all(target_os = "macos", feature = "prototype"))]
+mod prototype;
+#[cfg(all(target_os = "macos", feature = "prototype"))]
+pub use prototype::{HiddenLedger, PrototypeButton, PrototypeControls, PrototypeGroup};

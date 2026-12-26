@@ -1,0 +1,645 @@
+import AppKit
+
+/// The approval window's class. While one is on screen the Ledger must not
+/// take the keyboard, even if the owner has not reported the request yet.
+@MainActor private func approvalIsOnScreen() -> Bool {
+    guard let approval = NSClassFromString("OshiokiSealPanel") else { return false }
+    return NSApp.windows.contains { $0.isKind(of: approval) && $0.isVisible }
+}
+
+final class LedgerWindow: NSWindow {
+    weak var controller: LedgerController?
+
+    override var canBecomeKey: Bool { controller?.mayTakeKeyboard ?? false }
+    override var canBecomeMain: Bool { canBecomeKey }
+    override var undoManager: UndoManager? { nil }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: controller?.userIsActive()
+        default: break
+        }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isKeyWindow, controller?.shortcut(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) { controller?.escape() }
+}
+
+/// The sidebar, header and whatever pane the state calls for.
+final class RootView: FlippedView {
+    let side = Fill(Palette.side)
+    let sideRule = Fill(Palette.edge)
+    let logo = NSImageView()
+    let name = Label("Oshioki", .systemFont(ofSize: 15, weight: .semibold), Palette.ink)
+    let tabs = FlippedView()
+    var tabButtons: [Button] = []
+    let heading = Label("", .systemFont(ofSize: 16, weight: .semibold), Palette.ink)
+    let headerRule = Fill(Palette.edge)
+    var lock: Button
+    var body: NSView? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let body = body { addSubview(body) }
+            needsLayout = true
+        }
+    }
+
+    init(lock: Button) {
+        self.lock = lock
+        super.init(frame: .zero)
+        for view in [side, sideRule, logo, name, tabs, heading, headerRule, lock] { addSubview(view) }
+        logo.imageScaling = .scaleProportionallyUpOrDown
+        logo.setAccessibilityElement(false)
+        tabs.setAccessibilityElement(true)
+        tabs.setAccessibilityRole(.radioGroup)
+        tabs.setAccessibilityLabel("Sections")
+        heading.setAccessibilityRole(.staticText)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.surface.setFill()
+        bounds.fill()
+    }
+
+    override func layout() {
+        super.layout()
+        let width = bounds.width
+        let height = bounds.height
+        let wide = width >= 760
+        let sideWidth: CGFloat = wide ? 168 : 78
+        side.frame = NSRect(x: 0, y: 0, width: sideWidth, height: height)
+        sideRule.frame = NSRect(x: sideWidth, y: 0, width: 1, height: height)
+        logo.frame = NSRect(x: wide ? 16 : (sideWidth - 34) / 2, y: 46, width: 34, height: 34)
+        name.isHidden = !wide
+        name.frame = NSRect(x: 59, y: 53, width: sideWidth - 67, height: 20)
+        tabs.frame = NSRect(x: 0, y: 98, width: sideWidth, height: CGFloat(tabButtons.count) * 38)
+        for (index, button) in tabButtons.enumerated() {
+            button.showsTitle = wide
+            button.toolTip = wide ? nil : button.title
+            button.frame = NSRect(x: wide ? 10 : 18, y: CGFloat(index) * 38, width: sideWidth - (wide ? 20 : 36), height: 34)
+        }
+        let x = sideWidth + 1
+        let lockWidth = lock.naturalSize.width
+        lock.frame = NSRect(x: width - lockWidth - 14, y: 10, width: lockWidth, height: 32)
+        heading.frame = NSRect(x: x + 16, y: 16, width: max(width - x - lockWidth - 46, 1), height: 22)
+        headerRule.frame = NSRect(x: x, y: 52, width: width - x, height: 1)
+        body?.frame = NSRect(x: x, y: 53, width: max(width - x, 1), height: max(height - 53, 1))
+    }
+}
+
+/// Owns the window and menu bar item. It shows the state it is given and asks
+/// for everything else. It cannot unlock itself: only `apply` brings contents,
+/// and every other path here removes them.
+@MainActor final class LedgerController: NSObject, NSWindowDelegate {
+    static var shared: LedgerController?
+
+    let copy: Copy
+    let callbacks: OshiokiLedgerCallbacks
+    let window: LedgerWindow
+    let root: RootView
+    private var statusItem: NSStatusItem?
+
+    private(set) var phase = Phase.locked
+    private(set) var contents: Contents?
+    private(set) var section = 0
+    private(set) var search = Search()
+    private(set) var selected: UInt64?
+    private var confirmation: Confirmation?
+    private var confirmed: (() -> Void)?
+    private var cover: Message
+    private var action: String?
+    private var editor: PrivateFieldEditor?
+    /// Set between asking for an unlock and hearing back, so one press asks once.
+    private var hasAsked = false
+    /// Contents that arrived while the window did not have the keyboard, and
+    /// so would not notice the user leaving. The cover stays until it does.
+    private var held: Contents?
+    /// Counts holds, so an old deadline cannot end a newer one.
+    private var holds = 0
+    /// True once the window can really be on screen. Offscreen it never gets
+    /// the keyboard.
+    var needsKeyboard = false
+    private var lastActive: TimeInterval = 0
+    /// Set only by the offscreen renderer; otherwise the system decides.
+    var forcesReducedMotion = false
+
+    init(copy: Copy, callbacks: OshiokiLedgerCallbacks) {
+        self.copy = copy
+        self.callbacks = callbacks
+        cover = copy.lockedMessage
+        action = copy.unlock
+        var pressLock: () -> Void = {}
+        root = RootView(lock: Button(copy.lock, symbol: "lock") { pressLock() })
+        window = LedgerWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 600),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: true)
+        super.init()
+        pressLock = { [weak self] in self?.lockNow(OSHIOKI_LEDGER_LOCK_BUTTON) }
+        root.logo.image = NSImage(data: copy.logo)
+        let symbols = ["clock", "link", "gearshape"]
+        for (index, title) in copy.sections.enumerated() {
+            let button = Button(title, symbol: symbols[index], kind: .tab) { [weak self] in self?.show(section: index) }
+            button.onArrow = { [weak self] step in self?.moveTab(from: index, by: step) }
+            root.tabs.addSubview(button)
+            root.tabButtons.append(button)
+        }
+        configureWindow()
+        rebuild()
+    }
+
+    private func configureWindow() {
+        window.controller = self
+        window.delegate = self
+        window.contentView = root
+        window.title = "Oshioki \(copy.title)"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.contentMinSize = NSSize(width: 460, height: 380)
+        window.backgroundColor = Palette.surface
+        window.animationBehavior = .none
+        window.tabbingMode = .disallowed
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenNone]
+        window.autorecalculatesKeyViewLoop = true
+        // Leave nothing behind: no restored window or saved snapshot, no saved
+        // frame, and no picture for another process where macOS honours that.
+        // Without a minimize button the Dock never holds a thumbnail.
+        window.isRestorable = false
+        window.restorationClass = nil
+        window.disableSnapshotRestoration()
+        window.setFrameAutosaveName("")
+        window.sharingType = .none
+        window.isExcludedFromWindowsMenu = true
+        window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+    }
+
+    func addMenuBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = menuBarImage()
+        item.button?.toolTip = window.title
+        item.button?.setAccessibilityLabel(window.title)
+        item.button?.target = self
+        item.button?.action = #selector(open)
+        statusItem = item
+        needsKeyboard = true
+    }
+
+    func remove() {
+        clear()
+        phase = .locked
+        window.delegate = nil
+        window.orderOut(nil)
+        window.close()
+        if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }
+        statusItem = nil
+    }
+
+    // MARK: State
+
+    var mayTakeKeyboard: Bool { phase != .approval && !approvalIsOnScreen() }
+
+    func apply(_ raw: OshiokiLedgerScreen) {
+        let next = Phase(raw.state, hasContents: raw.contents != nil)
+        let previous = phase
+        hasAsked = false
+        if next == .unlocked, let new = raw.contents {
+            guard phase == .unlocked || !needsKeyboard || window.isKeyWindow else { return hold(Contents(new.pointee)) }
+            held = nil
+            contents = Contents(new.pointee)
+            if previous != .unlocked { section = 0 }
+            confirmation = nil
+            confirmed = nil
+        } else {
+            clear()
+            cover = raw.message.title == nil ? copy.lockedMessage : Message(raw.message)
+            action = optionalText(raw.action)
+        }
+        phase = next
+        rebuild()
+        if previous != next { announce() }
+    }
+
+    /// The system's unlock sheet gives the keyboard back when it closes. If
+    /// that does not happen soon, the user has moved on.
+    private func hold(_ contents: Contents) {
+        let isRefresh = held != nil
+        held = contents
+        // A refresh does not extend the deadline.
+        guard !isRefresh else { return }
+        holds += 1
+        let hold = holds
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self = self, self.held != nil, self.holds == hold else { return }
+            self.lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let ready = held else { return }
+        held = nil
+        contents = ready
+        phase = .unlocked
+        rebuild()
+        announce()
+    }
+
+    /// Removes every receipt, search and selection from the views and from
+    /// this object. It runs before any state but unlocked is shown.
+    private func clear() {
+        contents = nil
+        held = nil
+        search = Search()
+        selected = nil
+        confirmation = nil
+        confirmed = nil
+        section = 0
+        (root.body as? ActivityPane)?.clear()
+        settingsMenus().forEach { $0.menu?.cancelTrackingWithoutAnimation() }
+        // Ends editing, so the shared editor lets go of the search field.
+        window.makeFirstResponder(nil)
+        editor?.inputContext?.discardMarkedText()
+        editor?.string = ""
+        editor = nil
+        let old = root.body
+        root.body = nil
+        clearPrivateText(old)
+    }
+
+    /// Locks what is on screen first, then says so. The owner decides what
+    /// comes next.
+    func lockNow(_ reason: Int) {
+        // An unlock may be on its way before the owner has said so.
+        guard phase == .unlocked || phase == .unlocking || hasAsked || held != nil else { return }
+        clear()
+        phase = .locked
+        hasAsked = false
+        cover = copy.lockedMessage
+        action = copy.unlock
+        rebuild()
+        announce()
+        callbacks.request(Int32(OSHIOKI_LEDGER_REQUEST_LOCK), Int32(reason), 0)
+    }
+
+    private func ask(_ kind: Int, _ a: Int = 0, _ b: Int = 0) {
+        callbacks.request(Int32(kind), Int32(clamping: a), Int32(clamping: b))
+    }
+
+    private func askToUnlock() {
+        guard !hasAsked, held == nil, phase == .locked || phase == .refused || phase == .unreadable else { return }
+        hasAsked = true
+        ask(OSHIOKI_LEDGER_REQUEST_UNLOCK)
+    }
+
+    func userIsActive() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard phase == .unlocked, now - lastActive >= 1 else { return }
+        lastActive = now
+        ask(OSHIOKI_LEDGER_REQUEST_ACTIVE)
+    }
+
+    // MARK: Opening and closing
+
+    /// The user's own click, so this may take the keyboard, but never from an
+    /// approval. Opening a locked Ledger goes straight to the unlock.
+    @objc func open() {
+        guard statusItem != nil else { return }
+        if !window.isVisible { window.center() }
+        guard mayTakeKeyboard else {
+            // Say why without activating the app or moving the keyboard.
+            window.orderFront(nil)
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if phase == .locked { askToUnlock() }
+    }
+
+    func windowWillClose(_ notification: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_CLOSED) }
+
+    func windowDidResignKey(_ notification: Notification) {
+        // The system's own unlock sheet takes the keyboard too, so losing it
+        // counts only once unlocked.
+        if phase == .unlocked { lockNow(OSHIOKI_LEDGER_LOCK_FOCUS) }
+    }
+
+    func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+        guard client is NSSearchField else { return nil }
+        if editor == nil { editor = PrivateFieldEditor.make() }
+        return editor
+    }
+
+    // MARK: Keyboard
+
+    func shortcut(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else { return false }
+        switch event.charactersIgnoringModifiers {
+        case "w": window.performClose(nil)
+        case "l": lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
+        case "1" where phase == .unlocked: show(section: 0)
+        case "2" where phase == .unlocked: show(section: 1)
+        case "3" where phase == .unlocked: show(section: 2)
+        case "f" where phase == .unlocked:
+            show(section: 0)
+            if let pane = root.body as? ActivityPane {
+                pane.stopReading()
+                window.makeFirstResponder(pane.field)
+            }
+        // Without a main menu the editor has no other way to get these. Copy
+        // and cut stay off.
+        case "a": return edit(#selector(NSText.selectAll(_:)))
+        case "v": return edit(#selector(NSTextView.pasteAsPlainText(_:)))
+        default: return false
+        }
+        return true
+    }
+
+    private func edit(_ action: Selector) -> Bool {
+        guard let editor = window.firstResponder as? PrivateFieldEditor else { return false }
+        return NSApp.sendAction(action, to: editor, from: nil)
+    }
+
+    /// Escape leaves the innermost thing. It never closes the window, and does
+    /// nothing at all while a request is waiting.
+    func escape() {
+        switch phase {
+        case .approval: return
+        case .unlocking: lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
+        case _ where hasAsked || held != nil: lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
+        case _ where confirmation != nil: dismissConfirmation()
+        default:
+            guard let pane = root.body as? ActivityPane else { return }
+            if !pane.stopReading() { _ = pane.clearSearch() }
+        }
+    }
+
+    private func moveTab(from index: Int, by step: Int) {
+        let next = min(max(index + step, 0), root.tabButtons.count - 1)
+        guard next != index else { return }
+        show(section: next)
+        window.makeFirstResponder(root.tabButtons[next])
+    }
+
+    // MARK: Panes
+
+    func show(section index: Int) {
+        guard phase == .unlocked, copy.sections.indices.contains(index) else { return }
+        confirmation = nil
+        confirmed = nil
+        section = index
+        rebuild()
+    }
+
+    private func rebuild() {
+        let unlocked = phase == .unlocked
+        let focused = (window.firstResponder as? NSView)?.identifier
+        let editing = (window.firstResponder as? NSText)?.isFieldEditor == true
+        let caret = editor?.selectedRange()
+        root.heading.stringValue = unlocked ? copy.sections[section] : copy.title
+        root.lock.title = unlocked ? copy.lock : copy.locked
+        root.lock.setAccessibilityLabel(root.lock.title)
+        root.lock.isEnabled = unlocked
+        for (index, button) in root.tabButtons.enumerated() {
+            button.isEnabled = unlocked
+            button.isCurrent = unlocked && index == section
+        }
+        let old = root.body
+        (old as? ActivityPane)?.clear()
+        root.body = unlocked ? pane() : coverView()
+        clearPrivateText(old)
+        root.layoutSubtreeIfNeeded()
+        window.recalculateKeyViewLoop()
+        restoreFocus(focused, editing ? caret : nil)
+    }
+
+    private func pane() -> NSView? {
+        guard let contents = contents else { return nil }
+        switch section {
+        case 1: return ScrollPane(connections(contents), label: copy.sections[1])
+        case 2: return ScrollPane(settings(contents), label: copy.sections[2])
+        default:
+            let matches = callbacks.matches
+            return ActivityPane(contents, copy: copy, search: search, selected: selected,
+                                matches: { index, search in
+                                    search.isEmpty || search.text.withCString { matches?(index, $0, search.outcome, search.service) ?? false }
+                                },
+                                onSearch: { [weak self] in self?.search = $0 },
+                                onSelect: { [weak self] in self?.selected = $0 })
+        }
+    }
+
+    private func coverView() -> NSView {
+        if let confirmation = confirmation {
+            let column = Column()
+            column.insets = NSEdgeInsets(top: 40, left: 24, bottom: 24, right: 24)
+            column.add(box(confirmation))
+            return ScrollPane(column, label: copy.title, maximumWidth: 560)
+        }
+        var buttons: [Button] = []
+        if phase == .unlocking {
+            buttons.append(Button(copy.cancel) { [weak self] in self?.lockNow(OSHIOKI_LEDGER_LOCK_BUTTON) })
+        } else if let action = action, phase != .approval {
+            let button = Button(action, kind: .primary) { [weak self] in
+                guard let self = self else { return }
+                if self.phase == .unreadable {
+                    self.askFirst(self.copy.resetConfirmation) { self.ask(OSHIOKI_LEDGER_REQUEST_RESET) }
+                } else {
+                    self.askToUnlock()
+                }
+            }
+            buttons.append(button)
+        }
+        let symbols: [Phase: String] = [.approval: "hand.raised", .unreadable: "exclamationmark.triangle"]
+        let still = forcesReducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        return MessageView(cover, symbol: symbols[phase] ?? "lock", busy: phase == .unlocking && !still, buttons: buttons)
+    }
+
+    private func connections(_ contents: Contents) -> Column {
+        let column = page()
+        for (index, card) in contents.cards.enumerated() {
+            if index > 0 { column.add(Rule(), gap: 20) }
+            column.add(Heading(card.title, symbol: card.symbol, size: 15), gap: index > 0 ? 20 : 0)
+            for group in card.groups {
+                if let title = group.title {
+                    column.add(Label(title, .systemFont(ofSize: 12, weight: .medium), Palette.muted, wraps: true), gap: 12)
+                }
+                for (row, item) in group.rows.enumerated() { column.add(FieldRow(item), gap: row == 0 ? 4 : 0) }
+                if let note = group.note {
+                    column.add(Label(note, .systemFont(ofSize: 12), Palette.muted, wraps: true), gap: 6)
+                }
+            }
+        }
+        if !contents.noConnections.title.isEmpty {
+            column.add(Rule(), gap: 20)
+            column.add(Label(contents.noConnections.title, .systemFont(ofSize: 15, weight: .semibold), Palette.ink, wraps: true), gap: 20)
+            column.add(Label(contents.noConnections.message, .systemFont(ofSize: 13), Palette.muted, wraps: true), gap: 4)
+        }
+        column.add(Rule(), gap: 20)
+        column.add(Label(contents.connectionsNote, .systemFont(ofSize: 12), Palette.muted, wraps: true), gap: 14)
+        return column
+    }
+
+    private func settings(_ contents: Contents) -> Column {
+        let column = page()
+        column.insets.top = 8
+        for notice in contents.notices { column.add(Notice(notice), gap: 10) }
+        if !contents.notices.isEmpty { column.add(Rule(), gap: 12) }
+        for (index, setting) in contents.settings.enumerated() {
+            if index > 0 { column.add(Rule()) }
+            let control: NSView
+            if setting.choices.isEmpty {
+                control = Switch(setting.label, help: setting.help, on: setting.value != 0) { [weak self] on in
+                    self?.ask(OSHIOKI_LEDGER_REQUEST_CHANGE, index, on ? 1 : 0)
+                }
+            } else {
+                let current = setting.choices.firstIndex { $0.value == setting.value } ?? 0
+                control = Popup(setting.label, setting.choices.map(\.label), selected: current) { [weak self] picked in
+                    guard let self = self, setting.choices.indices.contains(picked), picked != current else { return }
+                    let choice = setting.choices[picked]
+                    let change = { self.ask(OSHIOKI_LEDGER_REQUEST_CHANGE, index, Int(choice.value)) }
+                    guard choice.confirmation != nil else { return change() }
+                    self.askFirst(choice.confirmation, change)
+                }
+                control.setAccessibilityHelp(setting.help)
+            }
+            control.identifier = .init("setting-\(index)")
+            column.add(SettingRow(label: setting.label, help: setting.help, control: control))
+        }
+        column.add(Rule())
+        if let confirmation = confirmation {
+            column.add(box(confirmation), gap: 16)
+        } else {
+            let delete = Button(copy.deleteLabel, symbol: "trash", kind: .danger) { [weak self] in
+                guard let self = self else { return }
+                self.askFirst(self.copy.deleteConfirmation) { self.ask(OSHIOKI_LEDGER_REQUEST_DELETE) }
+            }
+            delete.identifier = .init("delete")
+            column.add(ButtonRow([delete]), gap: 16)
+            column.add(Label(copy.deleteHelp, .systemFont(ofSize: 12), Palette.muted, wraps: true), gap: 8)
+        }
+        return column
+    }
+
+    private func page() -> Column {
+        let column = Column()
+        column.insets = NSEdgeInsets(top: 20, left: 24, bottom: 28, right: 24)
+        return column
+    }
+
+    private func settingsMenus() -> [NSPopUpButton] {
+        func popups(_ view: NSView) -> [NSPopUpButton] {
+            view.subviews.flatMap { ($0 as? NSPopUpButton).map { [$0] } ?? popups($0) }
+        }
+        return root.body.map(popups) ?? []
+    }
+
+    // MARK: Confirmation
+
+    private func askFirst(_ question: Confirmation?, _ then: @escaping () -> Void) {
+        guard let question = question else { return }
+        confirmation = question
+        confirmed = then
+        rebuild()
+    }
+
+    func openFirstConfirmation() {
+        if phase == .unreadable {
+            askFirst(copy.resetConfirmation) {}
+        } else if section == 2 {
+            askFirst(copy.deleteConfirmation) {}
+        }
+    }
+
+    private func box(_ confirmation: Confirmation) -> ConfirmationBox {
+        ConfirmationBox(confirmation, cancel: copy.cancel, onCancel: { [weak self] in self?.dismissConfirmation() },
+                        onConfirm: { [weak self] in
+                            let then = self?.confirmed
+                            self?.dismissConfirmation()
+                            then?()
+                        })
+    }
+
+    private func dismissConfirmation() {
+        confirmation = nil
+        confirmed = nil
+        rebuild()
+    }
+
+    // MARK: Focus and speech
+
+    private func restoreFocus(_ identifier: NSUserInterfaceItemIdentifier?, _ caret: NSRange?) {
+        func find<Found: NSView>(_ view: NSView?, _ matching: (NSView) -> Bool) -> Found? {
+            guard let view = view else { return nil }
+            if matching(view), let found = view as? Found { return found }
+            for child in view.subviews {
+                if let found: Found = find(child, matching) { return found }
+            }
+            return nil
+        }
+        let target: NSView?
+        if let box: ConfirmationBox = find(root.body, { $0 is ConfirmationBox }) {
+            // Return and Space answer "Cancel" until the user moves on.
+            box.scrollToVisible(box.bounds)
+            target = box.cancel
+        } else if let identifier = identifier, let same: NSView = find(root.body, { $0.identifier == identifier }) {
+            target = same
+        } else if let pane = root.body as? ActivityPane {
+            target = caret == nil || pane.field.isHidden ? pane.table : pane.field
+        } else if let message = root.body as? MessageView {
+            target = message.firstButton
+        } else {
+            target = root.body
+        }
+        window.makeFirstResponder(target)
+        if let caret = caret, let editor = editor, target is NSSearchField,
+           NSMaxRange(caret) <= (editor.string as NSString).length { editor.setSelectedRange(caret) }
+    }
+
+    /// Speaks only states, never anything from a receipt.
+    private func announce() {
+        guard window.isKeyWindow else { return }
+        let words = phase == .unlocked ? copy.sections[section] : "\(cover.title). \(cover.message)"
+        NSAccessibility.post(element: window, notification: .announcementRequested,
+                             userInfo: [.announcement: words, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+    }
+
+    // MARK: Offscreen
+
+    func prepare(_ options: OshiokiLedgerRender) {
+        if let contents = contents, contents.receipts.indices.contains(options.selected) {
+            selected = contents.receipts[options.selected].id
+        }
+        search = Search(text: text(options.search), outcome: options.outcome, service: 0)
+        section = phase == .unlocked && copy.sections.indices.contains(Int(options.section)) ? Int(options.section) : 0
+        rebuild()
+        if options.confirming { openFirstConfirmation() }
+        if options.reading { (root.body as? ActivityPane)?.startReading() }
+    }
+}
+
+/// The mark from the logo, as a template that follows the menu bar's color.
+func menuBarImage() -> NSImage {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        let mark = NSBezierPath()
+        for x in [6.4, 10.4] as [CGFloat] {
+            mark.move(to: NSPoint(x: x, y: 3))
+            mark.line(to: NSPoint(x: x + 1.6, y: 15))
+        }
+        for y in [6.8, 11.2] as [CGFloat] {
+            mark.move(to: NSPoint(x: 3, y: y))
+            mark.line(to: NSPoint(x: 15.4, y: y))
+        }
+        mark.lineWidth = 1.7
+        mark.lineCapStyle = .round
+        NSColor.black.setStroke()
+        mark.stroke()
+        return true
+    }
+    image.isTemplate = true
+    return image
+}

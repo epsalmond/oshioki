@@ -98,6 +98,7 @@ impl Scenario {
             settings,
             unsaved: if self == Self::NotRecorded { 3 } else { 0 },
             unreadable: u64::from(self == Self::NotRecorded),
+            deletion_paused: false,
         }
     }
 }

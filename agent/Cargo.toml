@@ -40,6 +40,12 @@ hmac = { workspace = true }
 zeroize = { version = "1", features = ["derive"] }
 futures = { workspace = true }
 time = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+nix = { workspace = true, features = ["poll"] }
+signal-hook = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
 
 # The Secure Enclave backend and the Touch ID sheet. Linux builds, including
 # the Compose E2E and the container image, never see it.
@@ -49,6 +55,16 @@ oshioki-enclave = { path = "../enclave" }
 # secret in the login keychain and the file keeps only a reference; anywhere
 # else the file keeps carrying the secret itself.
 security-framework = "3"
+
+# Only examples and tests get the prototype's control panel. A release build
+# has no dev-dependencies, so it never compiles it.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+oshioki-enclave = { path = "../enclave", features = ["prototype"] }
+
+# AppKit needs the main thread, which the usual test harness does not give.
+[[test]]
+name = "ledger_window"
+harness = false
 
 [lints]
 workspace = true
