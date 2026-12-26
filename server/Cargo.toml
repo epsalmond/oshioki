@@ -31,8 +31,6 @@ time = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 url = "2"
 web-push-native = { path = "../vendor/web-push-native", default-features = false, features = ["serialization"] }
-jwt-compact = { git = "https://github.com/slowli/jwt-compact", rev = "6b410eeff261738123d6993388183fde66df5e26", default-features = false, features = ["clock", "p256"] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 p256 = { workspace = true }
 uuid = { workspace = true }
 

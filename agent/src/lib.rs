@@ -491,14 +491,12 @@ impl Identity {
         kind: SignerKind,
         store: &dyn secret_store::SecretStore,
     ) -> Result<Self> {
-        let mut rng = rand::thread_rng();
-        let mut token = [0_u8; 32];
-        rng.fill_bytes(&mut token);
+        let token = rand::random::<[u8; 32]>();
         let (signer, signing) = new_signer(kind)?;
         let identity = Self {
             signer,
             signing,
-            box_secret: StaticSecret::random_from_rng(rng),
+            box_secret: StaticSecret::from(rand::random::<[u8; 32]>()),
             box_secret_ref: None,
             api_token_hash: Sha256::digest(token).into(),
         };
@@ -509,14 +507,12 @@ impl Identity {
     /// Generates with the box secret inline. The only form outside macOS.
     #[cfg(not(target_os = "macos"))]
     fn generate_embedded(path: &Path, kind: SignerKind) -> Result<Self> {
-        let mut rng = rand::thread_rng();
-        let mut token = [0_u8; 32];
-        rng.fill_bytes(&mut token);
+        let token = rand::random::<[u8; 32]>();
         let (signer, signing) = new_signer(kind)?;
         let identity = Self {
             signer,
             signing,
-            box_secret: StaticSecret::random_from_rng(rng),
+            box_secret: StaticSecret::from(rand::random::<[u8; 32]>()),
             box_secret_ref: None,
             api_token_hash: Sha256::digest(token).into(),
         };
@@ -1191,7 +1187,7 @@ mod tests {
             signing: SigningFileV1::Enclave {
                 blob: encode_base64url(&[0x44; 32]),
             },
-            box_secret: StaticSecret::random_from_rng(rand::thread_rng()),
+            box_secret: StaticSecret::from(rand::random::<[u8; 32]>()),
             box_secret_ref: None,
             api_token_hash: [0x77; 32],
         }

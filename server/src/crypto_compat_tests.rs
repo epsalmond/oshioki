@@ -17,6 +17,19 @@ fn header<'a>(built: &'a BuiltPushRequest, name: &str) -> &'a str {
     std::str::from_utf8(&built.headers.iter().find(|(key, _)| key == name).unwrap().1).unwrap()
 }
 
+/// Checks an ES256 JWT's signature and returns its claims.
+pub(super) fn verified_claims(
+    token: &str,
+    public: &p256::ecdsa::VerifyingKey,
+) -> Option<VapidClaims> {
+    use p256::ecdsa::signature::Verifier as _;
+    let (signed, signature) = token.rsplit_once('.')?;
+    let (_, claims) = signed.split_once('.')?;
+    let signature = p256::ecdsa::Signature::from_slice(&decode_base64url(signature).ok()?).ok()?;
+    public.verify(signed.as_bytes(), &signature).ok()?;
+    serde_json::from_slice(&decode_base64url(claims).ok()?).ok()
+}
+
 #[test]
 fn frozen_old_web_push_decrypts_exact_bytes_and_rejects_tampering() {
     let fixtures = legacy();
@@ -56,25 +69,19 @@ fn frozen_old_vapid_signatures_and_claims_match_fixed_metadata() {
     let fixtures = legacy();
     let vapid = &fixtures["vapid"];
     let public = p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes(&vapid["public_sec1"])).unwrap();
+    let private = p256::ecdsa::SigningKey::from_slice(&bytes(&vapid["private_scalar"])).unwrap();
     for fixture in vapid["tokens"].as_array().unwrap() {
         let text = fixture["jwt"].as_str().unwrap();
-        let token = jwt_compact::UntrustedToken::new(text).unwrap();
         // Signature validation deliberately has no wall-clock expiration check:
         // these historical tokens have a fixed signing time. Fresh TTL is below.
-        let verified = Es256
-            .validator::<VapidClaims>(&public)
-            .validate(&token)
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(verified.claims()).unwrap(),
-            fixture["claims"]
-        );
+        let claims = verified_claims(text, &public).unwrap();
+        assert_eq!(serde_json::to_value(&claims).unwrap(), fixture["claims"]);
+        // ES256 signing is deterministic here, so today's signer must produce
+        // the released token byte for byte.
+        assert_eq!(vapid_token(&private, &claims).unwrap(), text);
         let signed_at = fixture["signed_at"].as_i64().unwrap();
         let ttl = fixture["ttl"].as_i64().unwrap();
-        assert_eq!(
-            verified.claims().expiration.unwrap().timestamp(),
-            signed_at + ttl
-        );
+        assert_eq!(claims.exp, signed_at + ttl);
         assert_eq!(
             fixture["authorization"],
             format!(
@@ -88,13 +95,7 @@ fn frozen_old_vapid_signatures_and_claims_match_fixed_metadata() {
         assert_eq!(signature.len(), 64);
         signature[0] ^= 1;
         let tampered = format!("{signed}.{}", encode_base64url(&signature));
-        let tampered = jwt_compact::UntrustedToken::new(&tampered).unwrap();
-        assert!(
-            Es256
-                .validator::<VapidClaims>(&public)
-                .validate(&tampered)
-                .is_err()
-        );
+        assert!(verified_claims(&tampered, &public).is_none());
     }
 }
 
@@ -167,9 +168,9 @@ fn candidate_push_preserves_fresh_ttl_headers_claims_and_provider_size_boundary(
     ] {
         item.payload = payload;
         for ttl in [0, 1, 300] {
-            let before = chrono::Utc::now().timestamp();
+            let before = now();
             let built = build_push_request(&vapid, &item, ttl).unwrap();
-            let after = chrono::Utc::now().timestamp();
+            let after = now();
             assert_eq!(
                 web_push_native::decrypt(built.body.clone(), &receiver, &auth).unwrap(),
                 item.payload
@@ -192,17 +193,10 @@ fn candidate_push_preserves_fresh_ttl_headers_claims_and_provider_size_boundary(
                 .split_once(", k=")
                 .unwrap();
             assert_eq!(advertised, vapid.public_key);
-            let token = jwt_compact::UntrustedToken::new(text).unwrap();
-            let verified = Es256
-                .validator::<VapidClaims>(&public)
-                .validate(&token)
-                .unwrap();
-            assert_eq!(
-                verified.claims().custom.aud,
-                "https://push.example.test:8443"
-            );
-            assert_eq!(verified.claims().custom.sub, vapid.subject);
-            let expiration = verified.claims().expiration.unwrap().timestamp();
+            let claims = verified_claims(text, &public).unwrap();
+            assert_eq!(claims.aud, "https://push.example.test:8443");
+            assert_eq!(claims.sub, vapid.subject);
+            let expiration = claims.exp;
             assert!((before + i64::from(ttl)..=after + i64::from(ttl)).contains(&expiration));
             let parts: Vec<_> = text.split('.').collect();
             assert_eq!(

@@ -17,9 +17,6 @@ use axum::{
 };
 use db::{InsertResult, RequestLifecycle, Store};
 use futures::StreamExt as _;
-use jwt_compact::{
-    AlgorithmExt as _, Claims as JwtClaims, Header as JwtHeader, TimeOptions, alg::Es256,
-};
 use oshioki_protocol::{
     AUTH_ENVELOPE_TYPE, ActivationV1, AliveV1, ApproveV1, AuthApproveWebauthnV1, AuthDecisionV1,
     AuthEnvelopeV1, DecisionV1, DenyV1, EnrollmentIntentV1, EnrollmentSubmissionV1,
@@ -29,6 +26,7 @@ use oshioki_protocol::{
 };
 use oshioki_transport::{Ack, JetStreamMessage, NatsTransport, ServerTransport};
 use p256::{
+    ecdsa::signature::Signer as _,
     elliptic_curve::Generate as _,
     pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _},
 };
@@ -104,8 +102,10 @@ struct VapidConfig {
     subject: String,
 }
 
+/// The claims RFC 8292 asks for, in the order earlier releases signed them.
 #[derive(Debug, Serialize, Deserialize)]
 struct VapidClaims {
+    exp: i64,
     aud: String,
     sub: String,
 }
@@ -946,21 +946,36 @@ fn build_push_request(
 fn vapid_authorization(vapid: &VapidConfig, endpoint: &str, ttl: u32) -> Result<String> {
     let signing_key = p256::ecdsa::SigningKey::from_slice(vapid.private_key.as_slice())
         .context("load VAPID signing key")?;
-    let claims = JwtClaims::new(VapidClaims {
-        aud: endpoint_audience(endpoint)?,
-        sub: vapid.subject.clone(),
-    })
-    .set_duration(
-        &TimeOptions::from_leeway(chrono::Duration::zero()),
-        chrono::Duration::seconds(i64::from(ttl)),
-    );
-    let token = Es256
-        .token(&JwtHeader::empty(), &claims, &signing_key)
-        .context("sign VAPID JWT")?;
+    let token = vapid_token(
+        &signing_key,
+        &VapidClaims {
+            exp: now().saturating_add(i64::from(ttl)),
+            aud: endpoint_audience(endpoint)?,
+            sub: vapid.subject.clone(),
+        },
+    )?;
     let public_key = oshioki_protocol::encode_base64url(
         signing_key.verifying_key().to_sec1_point(false).as_bytes(),
     );
     Ok(format!("vapid t={token}, k={public_key}"))
+}
+
+/// Signs the claims as a compact ES256 JWT. The server only ever signs these
+/// tokens, for push providers to check, so it needs no JWT parser.
+fn vapid_token(signing_key: &p256::ecdsa::SigningKey, claims: &VapidClaims) -> Result<String> {
+    let claims = serde_json::to_vec(claims).context("encode VAPID claims")?;
+    let signed = format!(
+        "{}.{}",
+        oshioki_protocol::encode_base64url(br#"{"alg":"ES256"}"#),
+        oshioki_protocol::encode_base64url(&claims)
+    );
+    let signature: p256::ecdsa::Signature = signing_key
+        .try_sign(signed.as_bytes())
+        .context("sign VAPID JWT")?;
+    Ok(format!(
+        "{signed}.{}",
+        oshioki_protocol::encode_base64url(&signature.to_bytes())
+    ))
 }
 
 fn endpoint_audience(endpoint: &str) -> Result<String> {
@@ -2457,16 +2472,13 @@ mod tests {
             .strip_prefix("vapid t=")
             .and_then(|value| value.split_once(", k=").map(|(token, _)| token))
             .unwrap();
-        let untrusted = jwt_compact::UntrustedToken::new(token).unwrap();
         let signing_key =
             p256::ecdsa::SigningKey::from_slice(vapid.private_key.as_slice()).unwrap();
-        let verified = Es256
-            .validator::<VapidClaims>(signing_key.verifying_key())
-            .validate(&untrusted)
-            .unwrap();
-        assert_eq!(verified.claims().custom.aud, "https://push.example.test");
-        assert_eq!(verified.claims().custom.sub, vapid.subject);
-        assert!(verified.claims().expiration.is_some());
+        let claims =
+            crypto_compat_tests::verified_claims(token, signing_key.verifying_key()).unwrap();
+        assert_eq!(claims.aud, "https://push.example.test");
+        assert_eq!(claims.sub, vapid.subject);
+        assert!(claims.exp > 0);
         assert!(message.headers.iter().any(|(key, value)| {
             key.eq_ignore_ascii_case("content-type") && value == b"application/octet-stream"
         }));
