@@ -641,6 +641,28 @@ async function enrollment() {
   }, { once: true });
 }
 
+function commandVersion(context) {
+  if (!context) return 1;
+  const fields = ["runas_euid", "runas_gid", "runas_egid", "runas_groups", "chroot",
+    "selinux_role", "selinux_type", "apparmor_profile"];
+  return context.preserve_groups || fields.some(key => context[key] != null) ? 4 : 1;
+}
+
+function executionDetails(context) {
+  const lines = [];
+  if (context.caller_cwd != null) lines.push(`Caller folder: ${quoteReviewString(context.caller_cwd)}`);
+  if (context.cwd_optional) lines.push("If this folder is unavailable, runs in the caller's folder");
+  for (const [key, label] of [["runas_euid", "Effective UID"], ["runas_gid", "GID"], ["runas_egid", "Effective GID"]]) {
+    if (context[key] != null) lines.push(`${label}: ${context[key]}`);
+  }
+  if (context.preserve_groups) lines.push("Keep caller’s supplementary groups");
+  if (context.runas_groups != null) lines.push(`Supplementary groups: [${context.runas_groups.join(", ")}]`);
+  for (const [key, label] of [["chroot", "Root folder"], ["selinux_role", "SELinux role"], ["selinux_type", "SELinux type"], ["apparmor_profile", "AppArmor profile"]]) {
+    if (context[key] != null) lines.push(`${label}: ${quoteReviewString(context[key])}`);
+  }
+  return lines.join("\n");
+}
+
 async function approval() {
   await sodium.ready; const id = requestId(); let selected;
   for (const device of await allDevices()) {
@@ -652,15 +674,24 @@ async function approval() {
   const sealed = selected.payload.sealed; const shared = sodium.crypto_scalarmult(unb64(selected.device.boxSecret), unb64(sealed.ephemeral_pub));
   if (shared.every(value => value === 0)) throw new Error("invalid shared secret");
   const raw = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(null, unb64(sealed.ciphertext), null, unb64(sealed.nonce), shared);
-  const request = JSON.parse(dec.decode(raw)); if (request.version !== 1 || request.request_id !== id) throw new Error("request mismatch");
+  const request = JSON.parse(dec.decode(raw));
+  if (request.version !== commandVersion(request.execution) || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  review("host", request.host); reviewAccount("user", request.user, request.uid); review("runas", runAsLabel(request.runas_uid));
+  review("host", request.host); reviewAccount("user", request.user, request.uid);
+  const effective = request.execution?.runas_euid;
+  review("runas", effective == null ? runAsLabel(request.runas_uid) :
+    `${runAsLabel(effective)} (real uid ${request.runas_uid})`);
   if (request.session) { review("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
   review("command", request.command);
   reviewLines("argv", request.argv.map(quoteArgument).join("\n"));
   review("cwd", request.cwd);
   reviewLines("process-chain", request.pid_chain.map(escapeReview).join("\n"));
+  if (request.execution) {
+    reviewLines("execution", executionDetails(request.execution));
+    document.getElementById("execution-label").hidden = false;
+    document.getElementById("execution").hidden = false;
+  }
   reviewLines("env", formatEnvironment(request.env ?? []));
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };

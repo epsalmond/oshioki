@@ -473,7 +473,7 @@ async function testCompatibilityAndPermission() {
   await assert.rejects(failed.push.enablePushForDevice(null), /could not create a notification subscription/);
   assert.equal(failed.posts().length, 0);
 }
-async function testApprovalUsesAuthorizedEnrollment() {
+async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reject = false) {
   const sodium = require("libsodium-wrappers");
   await sodium.ready;
   const h = pushHarness({ subscription: false });
@@ -484,6 +484,7 @@ async function testApprovalUsesAuthorizedEnrollment() {
   const request = { version: 1, request_id: "second-request", host: "second-host", user: "eric", uid: 1000, runas_uid: 0,
     command: "/usr/\u202ebin", argv: ["true", "a\u200bb", "שלום"], cwd: "/tmp\u2029\u3164\u115f\u034f", pid_chain: ["a\nb", "c"],
     session: "\\u{202e}", expires_at: 1900000000 };
+  if (execution) Object.assign(request, { version, runas_uid: version === 4 ? 501 : 0, execution });
   const raw = Buffer.from(JSON.stringify(request));
   function seal(bytes) {
     const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
@@ -534,6 +535,12 @@ async function testApprovalUsesAuthorizedEnrollment() {
     }
     return { ok: true, status: 200 };
   };
+  if (reject) {
+    await assert.rejects(vm.runInContext("approval()", h.sandbox), /request mismatch/);
+    assert.equal(credentialCalls, 0);
+    assert.ok(calls.every(call => call.options.method !== "POST"));
+    return;
+  }
   await vm.runInContext("approval()", h.sandbox);
   assert.equal(elements.get("host").textContent, "second-host");
   assert.equal(elements.get("command").textContent, "/usr/\\u{202e}bin");
@@ -542,6 +549,18 @@ async function testApprovalUsesAuthorizedEnrollment() {
   assert.equal(elements.get("session").textContent, "\\u\\u{007b}202e}");
   assert.equal(elements.get("cwd").textContent, "/tmp\\u{2029}\\u{3164}\\u{115f}\\u{034f}");
   assert.equal(elements.get("argv").children.length, 3);
+  if (execution?.runas_euid === 0) {
+    assert.equal(elements.get("runas").textContent, "root (uid 0) (real uid 501)");
+  }
+  if (execution) {
+    assert.equal(elements.get("execution").hidden, false);
+    const details = elements.get("execution").textContent;
+    assert.ok(details.includes('Caller folder: "/home/me"'));
+    const expected = version === 1 ? ["If this folder is unavailable, runs in the caller's folder"] :
+      ["Effective UID: 0", "GID: 42", "Effective GID: 43", "Supplementary groups: [42, 44]",
+        'Root folder: "/jail"', "staff_r", "staff_t", "restricted"];
+    for (const field of expected) assert.ok(details.includes(field), details);
+  }
   await elements.get("approve").click();
   assert.equal(credentialCalls, 1);
   assert.deepEqual(calls.filter(call => call.options.method === "POST").map(call => call.options.headers.authorization), ["Bearer second-token", "Bearer second-token"]);
@@ -596,5 +615,12 @@ async function testApprovalUsesAuthorizedEnrollment() {
   await testAtomicBootstrapAndStaleSuccess();
   await testCompatibilityAndPermission();
   await testApprovalUsesAuthorizedEnrollment();
+  const folders = { caller_cwd: "/home/me", cwd_optional: true };
+  await testApprovalUsesAuthorizedEnrollment(folders, 1);
+  await testApprovalUsesAuthorizedEnrollment(folders, 4, true);
+  await testApprovalUsesAuthorizedEnrollment({ ...folders, runas_euid: 0 }, 1, true);
+  await testApprovalUsesAuthorizedEnrollment({ ...folders, runas_groups: [] }, 1, true);
+  const extended = JSON.parse(fs.readFileSync(`${__dirname}/../../tests/compat/goldens/request-execution.json`, "utf8"));
+  await testApprovalUsesAuthorizedEnrollment({ ...extended.execution, caller_cwd: "/home/me", runas_euid: 0 });
   console.log("multi-enrollment push lifecycle and approval identity tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

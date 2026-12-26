@@ -85,6 +85,44 @@ pub fn runas_label(runas_uid: u32) -> String {
     }
 }
 
+/// The window's command pane scrolls and must be read to the end. Keep
+/// arbitrary-length group lists there instead of adding fixed detail rows.
+pub fn execution_details(request: &RequestV1) -> Vec<String> {
+    let Some(context) = &request.execution else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if context.cwd_optional {
+        lines.push("If this folder is unavailable, runs in the caller's folder".to_owned());
+    }
+    for (label, value) in [
+        ("Effective UID", context.runas_euid),
+        ("GID", context.runas_gid),
+        ("Effective GID", context.runas_egid),
+    ] {
+        if let Some(number) = value {
+            lines.push(format!("{label} {number}"));
+        }
+    }
+    if context.preserve_groups {
+        lines.push("Keep caller’s supplementary groups".to_owned());
+    } else if let Some(groups) = &context.runas_groups {
+        lines.push(format!("Supplementary groups {groups:?}"));
+    }
+    for (label, value) in [
+        ("Caller folder", &context.caller_cwd),
+        ("Root folder", &context.chroot),
+        ("SELinux role", &context.selinux_role),
+        ("SELinux type", &context.selinux_type),
+        ("AppArmor profile", &context.apparmor_profile),
+    ] {
+        if let Some(value) = value {
+            lines.push(format!("{label} {}", quote_argument(value)));
+        }
+    }
+    lines
+}
+
 #[derive(Default)]
 struct DisplayCopy {
     escaped_hidden: bool,
@@ -163,20 +201,29 @@ impl ApprovalView {
         // v1 sends a number but no platform. Zero indicates elevation for
         // the Unix and Windows producers, with a Unix-specific account name.
         let uid = request.runas_uid;
-        let (action, target) = if uid == 0 {
-            (
-                "Run as administrator".into(),
+        let (action, target) =
+            if let Some(euid) = request.execution.as_ref().and_then(|c| c.runas_euid) {
                 (
-                    "Target account",
-                    "UID 0 · root on Unix · SYSTEM on Windows".into(),
-                ),
-            )
-        } else {
-            (format!("Run as UID {uid}"), HIDDEN_DETAIL)
-        };
+                    format!("Run as UID {euid}"),
+                    (
+                        "Target account",
+                        format!("Real UID {uid} · effective UID {euid}"),
+                    ),
+                )
+            } else if uid == 0 {
+                (
+                    "Run as administrator".into(),
+                    (
+                        "Target account",
+                        "UID 0 · root on Unix · SYSTEM on Windows".into(),
+                    ),
+                )
+            } else {
+                (format!("Run as UID {uid}"), HIDDEN_DETAIL)
+            };
         let (title, host) = display.title_and_host(&action, &request.host);
         let argv = quote_argv(&request.argv);
-        let command = if argv.is_empty() {
+        let mut command = if argv.is_empty() {
             display.text(&quote_argument(&request.command))
         } else if request.argv[0] != request.command {
             format!(
@@ -187,6 +234,10 @@ impl ApprovalView {
         } else {
             display.text(&argv)
         };
+        for line in execution_details(request) {
+            command.push('\n');
+            command.push_str(&display.text(&line));
+        }
         let callers = request
             .pid_chain
             .iter()

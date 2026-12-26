@@ -32,7 +32,24 @@ defined elsewhere. Keep the managed grant at its default path.
 
 The request includes the complete effective environment in original order,
 including duplicate names.
+The working folder comes from sudo policy when supplied. Otherwise sudo
+starts in `/` inside a chroot or stays in the caller’s folder. If sudo
+cannot report that folder, for example after deletion, the hook signs
+`[working folder unavailable]` in place of an absolute path.
+The sealed command can also carry the caller’s distinct folder,
+effective IDs, group changes, chroot and SELinux or AppArmor settings.
+[Older approvers](compatibility.md#command-execution-details) show the
+intended working folder, including for login shells. They reject commands
+that require displaying extra credentials or isolation settings.
 Unrepresentable private-protocol input is rejected.
+
+Sudo remains responsible for platform and resource controls such as
+`umask`, `noexec`, login class, `execfd`, `closefrom`, `use_pty`, timeouts
+and resource limits. They can affect execution, but the command approval
+covers the command, environment, identity, folders and isolation settings
+described above. Oshioki does not sign or show those other controls or
+refuse a command because they are present. It treats unknown future sudo
+keys the same way so a sudo upgrade can add fields without blocking commands.
 
 The plugin's private payload carries an environment-complete marker and count.
 The hook checks both, so an older plugin cannot silently omit environment data.

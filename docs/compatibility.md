@@ -87,6 +87,45 @@ On Linux, a decode/unavailable fault on the plugin lane leaves PAM password
 fallback eligible. That is not a substitute for a restore path on Darwin
 passwordless installs.
 
+### Command execution details
+
+| Writer and reader | Result |
+| --- | --- |
+| Previous plugin → updated hook | With two working folders, the first comes from policy and the last from the caller. A chroot without a policy folder starts in `/`. |
+| Updated plugin → previous hook | The hook receives one execution folder and the caller’s identity. It still cannot sign extra credentials or isolation settings. Upgrade the hook first. |
+| Previous hook → updated agent or browser | Ordinary v1 requests, including pending requests, still work. |
+| Updated hook → previous agent or browser | Ordinary commands and folder changes, including `sudo -i`, still work. Older readers reject commands with extra credentials or isolation settings before approval. |
+
+The v1 body already shows the intended working folder. If the caller’s
+folder differs or the change is optional, the signed `execution` object
+adds those details for updated readers. Older approvers do not show the
+fallback folder or warn that sudo may use it.
+
+The previous plugin used one key for both folders. With a chroot and
+only one folder, the hook treats it as the caller’s unless a later policy
+field identifies it as the policy folder. If the caller’s folder is missing
+and the policy folder is the last policy field, the two cases look alike.
+Upgrade the plugin with the hook to remove that ambiguity.
+
+Extra effective IDs, group changes, preserved groups, chroot, SELinux
+and AppArmor settings require version 4 of the sealed command body.
+The hook compares group membership without regard to order or duplicates.
+When membership differs or lookup fails, it keeps the supplied list.
+The envelope, decision, signature domain, device keys and server database
+stay at their existing versions.
+
+When the hook sends a version 4 request on Linux or macOS, the terminal
+lists the unusual settings and says that the approver needs Oshioki
+0.6.1 or later.
+
+Update the approver first, then the hook and plugin. For phones, upgrade
+the server first, then reload the approval page on the phone to get the
+current bundle. If no updated approver answers, use the
+interactive password path where available. For restore, keep a root shell
+open and restore the plugin and hook together. An older hook lacks the
+additional execution checks. Retry any pending version 4 request with
+an updated approver. No device needs re-enrollment.
+
 ## Wire rule
 
 Additive fields stay on the current numeric version. A semantic or
