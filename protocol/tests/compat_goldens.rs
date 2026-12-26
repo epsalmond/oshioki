@@ -128,6 +128,39 @@ fn webauthn_device() -> DevicePublicRecordV1 {
 }
 
 #[test]
+fn only_credentials_and_isolation_require_the_new_reader() {
+    use oshioki_protocol::v1::EXECUTION_VERSION;
+    for fields in [
+        serde_json::json!({"caller_cwd": "/tmp"}),
+        serde_json::json!({"cwd_optional": true}),
+        serde_json::json!({"caller_cwd": "/tmp", "cwd_optional": true}),
+    ] {
+        let mut body = request();
+        body.execution = Some(serde_json::from_value(fields).unwrap());
+        assert!(body.validate().is_ok());
+        body.version = EXECUTION_VERSION;
+        assert!(body.validate().is_err());
+    }
+    for fields in [
+        serde_json::json!({"runas_euid": 0}),
+        serde_json::json!({"runas_gid": 0}),
+        serde_json::json!({"runas_egid": 0}),
+        serde_json::json!({"runas_groups": []}),
+        serde_json::json!({"preserve_groups": true}),
+        serde_json::json!({"chroot": "/tmp"}),
+        serde_json::json!({"selinux_role": "staff_r"}),
+        serde_json::json!({"selinux_type": "staff_t"}),
+        serde_json::json!({"apparmor_profile": "restricted"}),
+    ] {
+        let mut body = request();
+        body.execution = Some(serde_json::from_value(fields).unwrap());
+        assert!(body.validate().is_err());
+        body.version = EXECUTION_VERSION;
+        body.validate().unwrap();
+    }
+}
+
+#[test]
 fn execution_requires_a_reader_that_displays_it() {
     use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
     let mut extended = request();

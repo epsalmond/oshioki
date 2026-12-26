@@ -82,13 +82,22 @@ passwordless installs.
 | Previous plugin → updated hook | The first working folder is the execution folder. A different last folder identifies the caller. |
 | Updated plugin → previous hook | The hook receives one execution folder and the caller’s identity. It still cannot sign extra credentials or isolation settings. Upgrade the hook first. |
 | Previous hook → updated agent or browser | Ordinary v1 requests, including pending requests, still work. |
-| Updated hook → previous agent or browser | Default requests remain byte-compatible v1. A command with extra execution details needs an updated approver. Older readers reject its sealed body before approval. |
+| Updated hook → previous agent or browser | Ordinary commands and folder changes, including `sudo -i`, still work. Older readers reject commands with extra credentials or isolation settings before approval. |
 
-An execution change alters what approval authorizes. Only those sealed
-command bodies use version 4 and include `execution`. The envelope, decision,
-signature domain, device keys and server database stay at their existing
-versions. The hook omits group defaults only when it can confirm them on
-the sudo host. If lookup fails, the supplied numbers remain visible.
+The v1 body already shows the intended working folder. If the caller’s
+folder differs or the change is optional, the signed `execution` object
+adds those details for updated readers. Older readers ignore that object.
+
+Extra effective IDs, group changes, preserved groups, chroot, SELinux
+and AppArmor settings require version 4 of the sealed command body.
+The hook compares group membership without regard to order or duplicates.
+When membership differs or lookup fails, it keeps the supplied list.
+The envelope, decision, signature domain, device keys and server database
+stay at their existing versions.
+
+If a version 4 request goes unanswered, the updated Linux plugin shows
+a reminder about approver compatibility only while its password prompt
+is accepting input.
 
 Update the approver first, then the hook and plugin. Reload the browser
 page to get the current bundle. If no updated approver answers, use the

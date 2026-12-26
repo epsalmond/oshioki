@@ -63,18 +63,23 @@ const CHECK_RC_DENIED: i32 = 1;
 const CHECK_RC_UNAVAILABLE: i32 = 2;
 
 #[derive(Debug)]
-struct ApprovalUnavailable(String);
+enum ApprovalUnavailable {
+    Host(String),
+    Unanswered(String),
+}
 
 impl fmt::Display for ApprovalUnavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        match self {
+            Self::Host(detail) | Self::Unanswered(detail) => formatter.write_str(detail),
+        }
     }
 }
 
 impl StdError for ApprovalUnavailable {}
 
 fn approval_unavailable(detail: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(ApprovalUnavailable(detail.into()))
+    anyhow::Error::new(ApprovalUnavailable::Unanswered(detail.into()))
 }
 
 /// A decision that arrived and could not be authenticated for this request:
@@ -766,10 +771,30 @@ async fn cmd_check(plugin_protocol_version: Option<u8>) -> Result<()> {
     if plugin_protocol_version != Some(PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION) {
         bail!("plugin/hook protocol handshake failed");
     }
-    let request = parse_sudo_stdin()
-        .and_then(|values| build_request(&values))
-        .map_err(|error| host_fault("read the sudo command", &error))?;
-    execute_request_at(request, APPROVAL_TIMEOUT, check_config_dir(), true).await
+    let values = parse_sudo_stdin().map_err(|error| host_fault("read the sudo command", &error))?;
+    let request =
+        build_request(&values).map_err(|error| host_fault("read the sudo command", &error))?;
+    let version = request.version;
+    let supports_hint = values
+        .iter()
+        .any(|(key, value)| key == "meta.execution_hint" && value == "1");
+    drop(values);
+    let result = execute_request_at(request, APPROVAL_TIMEOUT, check_config_dir(), true).await;
+    if supports_hint && needs_execution_hint(version, &result) {
+        // Only the plugin can tell whether the password prompt is still live.
+        let _ = io::stderr().write_all(&[oshioki_protocol::v1::PRIVATE_EXECUTION_HINT]);
+    }
+    result
+}
+
+fn needs_execution_hint(version: u8, result: &Result<()>) -> bool {
+    let Err(error) = result else { return false };
+    version == EXECUTION_VERSION
+        && check_error_exit_code(error) == CHECK_RC_UNAVAILABLE
+        && !matches!(
+            error.downcast_ref::<ApprovalUnavailable>(),
+            Some(ApprovalUnavailable::Host(_))
+        )
 }
 
 async fn execute_request(request: RequestV1, timeout: Duration) -> Result<()> {
@@ -806,12 +831,6 @@ async fn execute_request_at(
         request_digest(&raw_request)
     );
     let _ = io::stderr().flush();
-    if request.execution.is_some() {
-        let _ = writeln!(
-            io::stderr(),
-            "Execution details require an updated approver. Use your password if unavailable."
-        );
-    }
     let snapshot = registry::decision_snapshot(directory)
         .await
         .map_err(|error| host_fault("read the device registry", &error))?;
@@ -823,9 +842,9 @@ async fn execute_request_at(
         .cloned()
         .collect::<Vec<_>>();
     if active.is_empty() {
-        return Err(approval_unavailable(
-            "no active approval devices are enrolled on this host",
-        ));
+        return Err(anyhow::Error::new(ApprovalUnavailable::Host(
+            "no active approval devices are enrolled on this host".into(),
+        )));
     }
     // This is the hook's trusted capability decision. A server delivery
     // receipt may extend the short native liveness wait only when a pinned,
@@ -1888,7 +1907,7 @@ const NAME_LOOKUP_BUDGET: Duration = Duration::from_secs(5);
 /// leave the password path eligible instead. Only decision verification and
 /// an unresolvable identity may produce a hard failure on this lane.
 fn host_fault(context: &str, error: &anyhow::Error) -> anyhow::Error {
-    approval_unavailable(format!("{context}: {error:#}"))
+    anyhow::Error::new(ApprovalUnavailable::Host(format!("{context}: {error:#}")))
 }
 
 /// One identity as the PAM module sends it: a name, never a resolved id.
@@ -3575,14 +3594,16 @@ fn omit_default_groups(uid: u32, context: &mut ExecutionContext) {
     if context.runas_gid == Some(primary) {
         context.runas_gid = None;
     }
-    if let (Some(groups), Some(mut defaults)) = (&context.runas_groups, defaults) {
-        let mut actual = groups.clone();
-        actual.sort_unstable();
-        defaults.sort_unstable();
-        if actual == defaults {
-            context.runas_groups = None;
-        }
+    if let (Some(groups), Some(defaults)) = (&context.runas_groups, defaults)
+        && same_group_membership(groups, &defaults)
+    {
+        context.runas_groups = None;
     }
+}
+
+fn same_group_membership(actual: &[u32], defaults: &[u32]) -> bool {
+    use std::collections::BTreeSet;
+    actual.iter().collect::<BTreeSet<_>>() == defaults.iter().collect()
 }
 
 fn execution_context<'a>(
@@ -3709,11 +3730,7 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
         }
     };
     let request = RequestV1 {
-        version: if execution.is_some() {
-            EXECUTION_VERSION
-        } else {
-            VERSION_V1
-        },
+        version: ExecutionContext::request_version(execution.as_ref()),
         request_id: Uuid::new_v4().to_string(),
         nonce: URL_SAFE_NO_PAD.encode(nonce),
         host: hostname(),
@@ -4546,6 +4563,102 @@ mod tests {
         assert_eq!(execution["selinux_role"], "staff_r");
         assert_eq!(execution["selinux_type"], "staff_t");
         assert_eq!(execution["apparmor_profile"], "restricted");
+    }
+
+    #[test]
+    fn only_unanswered_commands_can_trigger_password_advice() {
+        assert!(!needs_execution_hint(EXECUTION_VERSION, &Ok(())));
+        let denied = Err(anyhow::anyhow!("request explicitly denied"));
+        assert!(!needs_execution_hint(EXECUTION_VERSION, &denied));
+        let local = host_fault("read registry", &anyhow::anyhow!("permission denied"));
+        assert_eq!(check_error_exit_code(&local), CHECK_RC_UNAVAILABLE);
+        assert!(!needs_execution_hint(EXECUTION_VERSION, &Err(local)));
+        let unanswered = Err(approval_unavailable("no agent"));
+        assert!(!needs_execution_hint(VERSION_V1, &unanswered));
+        assert!(needs_execution_hint(EXECUTION_VERSION, &unanswered));
+    }
+
+    #[test]
+    fn login_shell_keeps_the_execution_folder_for_previous_approvers() {
+        // The v0.6.0 reader checks version 1 and knows no execution object.
+        #[derive(Deserialize)]
+        struct PreviousRequest {
+            version: u8,
+            cwd: String,
+            runas_uid: u32,
+            command: String,
+            argv: Vec<String>,
+        }
+
+        let root = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(0))
+            .unwrap()
+            .unwrap();
+        let groups = default_groups(&root)
+            .unwrap()
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let gid = root.gid.as_raw().to_string();
+        let request = build_request(&command_context(&[
+            ("info.command", "/bin/zsh"),
+            ("argv.1", "-zsh"),
+            ("info.cwd", "/var/root"),
+            ("info.cwd_optional", "true"),
+            ("caller.cwd", "/Users/eric"),
+            ("info.runas_euid", "0"),
+            ("info.runas_gid", &gid),
+            ("info.runas_egid", &gid),
+            ("info.runas_groups", &groups),
+        ]))
+        .unwrap();
+        let raw = request.raw_json().unwrap();
+        let old: PreviousRequest = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(old.version, VERSION_V1);
+        assert_eq!(old.cwd, "/var/root");
+        assert_eq!(old.runas_uid, 0);
+        assert_eq!(old.command, "/bin/zsh");
+        assert_eq!(old.argv, ["-zsh"]);
+        let current: RequestV1 = serde_json::from_slice(&raw).unwrap();
+        let context = current.execution.unwrap();
+        assert_eq!(context.caller_cwd.as_deref(), Some("/Users/eric"));
+        assert!(context.cwd_optional);
+    }
+
+    #[test]
+    fn group_order_and_duplicates_on_either_side_do_not_affect_membership() {
+        assert!(same_group_membership(&[2, 2, 1], &[1, 2, 1, 1]));
+        assert!(!same_group_membership(&[1, 2], &[1, 2, 3]));
+        assert!(!same_group_membership(&[], &[1]));
+    }
+
+    #[test]
+    fn repeated_groups_keep_the_default_but_new_memberships_are_signed() {
+        let root = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(0))
+            .unwrap()
+            .unwrap();
+        let mut groups = default_groups(&root).unwrap();
+        groups.push(root.gid.as_raw());
+        groups.reverse();
+        let request = |groups: &[u32]| {
+            let list = groups
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            build_request(&command_context(&[
+                ("info.cwd", "/"),
+                ("info.runas_groups", &list),
+            ]))
+            .unwrap()
+        };
+        assert!(request(&groups).execution.is_none());
+        let extra = (1..=u32::MAX).find(|id| !groups.contains(id)).unwrap();
+        groups.push(extra);
+        assert_eq!(
+            request(&groups).execution.unwrap().runas_groups,
+            Some(groups)
+        );
     }
 
     #[test]

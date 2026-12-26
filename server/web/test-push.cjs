@@ -473,7 +473,7 @@ async function testCompatibilityAndPermission() {
   await assert.rejects(failed.push.enablePushForDevice(null), /could not create a notification subscription/);
   assert.equal(failed.posts().length, 0);
 }
-async function testApprovalUsesAuthorizedEnrollment(execution) {
+async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reject = false) {
   const sodium = require("libsodium-wrappers");
   await sodium.ready;
   const h = pushHarness({ subscription: false });
@@ -483,7 +483,7 @@ async function testApprovalUsesAuthorizedEnrollment(execution) {
   h.stores.devices.set("second", { fingerprint: "second", apiToken: "second-token", boxSecret: encode(secondBox.privateKey), credentialId: encode([2, 2]) });
   const request = { version: 1, request_id: "second-request", host: "second-host", user: "eric", uid: 1000, runas_uid: 0,
     command: "/usr/bin/true", argv: ["/usr/bin/true"], cwd: "/tmp", pid_chain: [], expires_at: 1900000000 };
-  if (execution) Object.assign(request, { version: 4, runas_uid: 501, execution });
+  if (execution) Object.assign(request, { version, runas_uid: version === 4 ? 501 : 0, execution });
   const raw = Buffer.from(JSON.stringify(request));
   const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
   const shared = sodium.crypto_scalarmult(ephemeral.privateKey, secondBox.publicKey);
@@ -518,15 +518,22 @@ async function testApprovalUsesAuthorizedEnrollment(execution) {
     }
     return { ok: true, status: 200 };
   };
+  if (reject) {
+    await assert.rejects(vm.runInContext("approval()", h.sandbox), /request mismatch/);
+    assert.equal(credentialCalls, 0);
+    assert.ok(calls.every(call => call.options.method !== "POST"));
+    return;
+  }
   await vm.runInContext("approval()", h.sandbox);
   assert.equal(elements.get("host").textContent, "second-host");
   if (execution) {
     assert.equal(elements.get("execution").hidden, false);
     const details = elements.get("execution").textContent;
-    for (const field of ['Caller folder: "/home/me"', "Effective UID: 0", "GID: 42", "Effective GID: 43",
-      "Supplementary groups: [42, 44]", 'Root folder: "/jail"', "staff_r", "staff_t", "restricted"]) {
-      assert.ok(details.includes(field), details);
-    }
+    assert.ok(details.includes('Caller folder: "/home/me"'));
+    const expected = version === 1 ? ["Working folder change is optional"] :
+      ["Effective UID: 0", "GID: 42", "Effective GID: 43", "Supplementary groups: [42, 44]",
+        'Root folder: "/jail"', "staff_r", "staff_t", "restricted"];
+    for (const field of expected) assert.ok(details.includes(field), details);
   }
   await elements.get("approve").click();
   assert.equal(credentialCalls, 1);
@@ -549,6 +556,11 @@ async function testApprovalUsesAuthorizedEnrollment(execution) {
   await testAtomicBootstrapAndStaleSuccess();
   await testCompatibilityAndPermission();
   await testApprovalUsesAuthorizedEnrollment();
+  const folders = { caller_cwd: "/home/me", cwd_optional: true };
+  await testApprovalUsesAuthorizedEnrollment(folders, 1);
+  await testApprovalUsesAuthorizedEnrollment(folders, 4, true);
+  await testApprovalUsesAuthorizedEnrollment({ ...folders, runas_euid: 0 }, 1, true);
+  await testApprovalUsesAuthorizedEnrollment({ ...folders, runas_groups: [] }, 1, true);
   const extended = JSON.parse(fs.readFileSync(`${__dirname}/../../tests/compat/goldens/request-execution.json`, "utf8"));
   await testApprovalUsesAuthorizedEnrollment({ ...extended.execution, caller_cwd: "/home/me", runas_euid: 0 });
   console.log("multi-enrollment push lifecycle and approval identity tests passed");

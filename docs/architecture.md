@@ -27,8 +27,9 @@ effective environment in original order, including duplicate names.
 The working folder comes from sudo policy when supplied, otherwise from
 the caller. The sealed command can also carry the caller’s distinct folder,
 effective IDs, group changes, chroot and SELinux or AppArmor settings.
-[Older approvers](compatibility.md#command-execution-details) can read
-ordinary commands and reject commands that need these extra fields.
+[Older approvers](compatibility.md#command-execution-details) show the
+intended working folder, including for login shells. They reject commands
+that require displaying extra credentials or isolation settings.
 Unrepresentable private-protocol input is rejected.
 
 The plugin's private payload carries an environment-complete marker and count.

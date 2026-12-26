@@ -21,6 +21,10 @@ pub const VERSION_V1: u8 = 1;
 /// hook child. It is deliberately separate from the public `RequestV1` wire
 /// version so an artifact mix cannot silently accept a partial context.
 pub const PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION: u8 = 2;
+/// On the private stderr pipe only, an opted-in plugin can replace this
+/// byte with advice next to a live password prompt. Diagnostics escape NUL.
+/// This has no bearing on the hook's exit status or on authentication.
+pub const PRIVATE_EXECUTION_HINT: u8 = 0;
 pub const MAX_DEVICES: usize = 8;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 3 * 1024 * 1024;
@@ -128,6 +132,30 @@ pub struct ExecutionContext {
     pub apparmor_profile: Option<String>,
 }
 
+impl ExecutionContext {
+    /// Previous readers already show the intended working folder. Credentials
+    /// and isolation settings require a reader that displays those fields.
+    pub fn request_version(context: Option<&Self>) -> u8 {
+        let Some(context) = context else {
+            return VERSION_V1;
+        };
+        if context.runas_euid.is_some()
+            || context.runas_gid.is_some()
+            || context.runas_egid.is_some()
+            || context.runas_groups.is_some()
+            || context.preserve_groups
+            || context.chroot.is_some()
+            || context.selinux_role.is_some()
+            || context.selinux_type.is_some()
+            || context.apparmor_profile.is_some()
+        {
+            EXECUTION_VERSION
+        } else {
+            VERSION_V1
+        }
+    }
+}
+
 /// Short comparison code for the exact bytes retained by the signer and hook.
 pub fn request_digest(raw: &[u8]) -> String {
     format!("{:x}", Sha256::digest(raw))[..12].to_owned()
@@ -175,11 +203,7 @@ pub struct RequestV1 {
 
 impl RequestV1 {
     pub fn validate(&self) -> Result<(), Error> {
-        let version = if self.execution.is_some() {
-            EXECUTION_VERSION
-        } else {
-            VERSION_V1
-        };
+        let version = ExecutionContext::request_version(self.execution.as_ref());
         if self.version != version || !valid_id(&self.request_id) {
             return Err(Error::InvalidRequest(
                 "unsupported version or request id".into(),

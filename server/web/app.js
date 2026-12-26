@@ -567,6 +567,13 @@ async function enrollment() {
   }, { once: true });
 }
 
+function commandVersion(context) {
+  if (!context) return 1;
+  const fields = ["runas_euid", "runas_gid", "runas_egid", "runas_groups", "chroot",
+    "selinux_role", "selinux_type", "apparmor_profile"];
+  return context.preserve_groups || fields.some(key => context[key] != null) ? 4 : 1;
+}
+
 function executionDetails(context) {
   const lines = [];
   if (context.caller_cwd != null) lines.push(`Caller folder: ${quoteReviewString(context.caller_cwd)}`);
@@ -593,7 +600,8 @@ async function approval() {
   const sealed = selected.payload.sealed; const shared = sodium.crypto_scalarmult(unb64(selected.device.boxSecret), unb64(sealed.ephemeral_pub));
   if (shared.every(value => value === 0)) throw new Error("invalid shared secret");
   const raw = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(null, unb64(sealed.ciphertext), null, unb64(sealed.nonce), shared);
-  const request = JSON.parse(dec.decode(raw)); if (request.version !== (request.execution ? 4 : 1) || request.request_id !== id) throw new Error("request mismatch");
+  const request = JSON.parse(dec.decode(raw));
+  if (request.version !== commandVersion(request.execution) || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
   text("host", request.host); text("user", `${request.user} / ${request.uid}`); text("runas", runAsLabel(request.runas_uid));
