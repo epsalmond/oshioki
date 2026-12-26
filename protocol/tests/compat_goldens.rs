@@ -302,3 +302,53 @@ fn stored_goldens_decode_as_current_types() {
         .validate()
         .unwrap();
 }
+
+#[test]
+fn private_owner_fields_preserve_legacy_readers() {
+    use oshioki_protocol::{EnrollmentIntentV1, OwnerSecret, RevocationV1};
+    #[derive(Deserialize, serde::Serialize)]
+    struct OldIntent {
+        version: u8,
+        enrollment_id: String,
+        secret_hash: String,
+        expires_at: i64,
+        reply_subject: String,
+    }
+    let intent = EnrollmentIntentV1 {
+        version: 1,
+        enrollment_id: "pair".into(),
+        secret_hash: encode_base64url(&[1; 32]),
+        expires_at: 300,
+        reply_subject: "oshioki.enrollment.submission.pair".into(),
+        owner_secret: Some(OwnerSecret([2; 32])),
+    };
+    let wire = serde_json::to_value(&intent).unwrap();
+    let revoke = RevocationV1 {
+        owner_secret: OwnerSecret([2; 32]),
+    };
+    write_or_compare(
+        "owner-v1.json",
+        &serde_json::json!({"intent": wire, "revoke": revoke}),
+    );
+    let received: EnrollmentIntentV1 = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(received, intent);
+    let old: OldIntent = serde_json::from_value(wire).unwrap();
+    let legacy: EnrollmentIntentV1 =
+        serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+    legacy.validate().unwrap();
+    assert_eq!(
+        legacy,
+        EnrollmentIntentV1 {
+            owner_secret: None,
+            ..intent
+        }
+    );
+    // v0.6.0 reads only the revoke subject, ignoring the entire payload.
+    let wire = serde_json::to_vec(&revoke).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<RevocationV1>(&wire)
+            .unwrap()
+            .owner_secret,
+        revoke.owner_secret
+    );
+}

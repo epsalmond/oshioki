@@ -273,6 +273,14 @@ class PhoneSetupTests(unittest.TestCase):
         server_subscribe = server_block.split("subscribe:", 1)[1]
         self.assertIn('"oshioki.auth.>"', hook_publish)
         self.assertIn('"oshioki.auth.>"', server_subscribe)
+        hook_subscribe = hook_block.split("subscribe:", 1)[1]
+        for subject in ("oshioki.enrollment.intent", "oshioki.device.revoke.>"):
+            self.assertIn(f'"{subject}"', hook_publish)
+            self.assertIn(f'"{subject}"', server_subscribe)
+            self.assertNotIn(f'"{subject}"', hook_subscribe)
+        for wildcard in (">", "oshioki.>", "oshioki.enrollment.>", "oshioki.device.>"):
+            self.assertNotIn(f'"{wildcard}"', hook_subscribe)
+        self.assertNotIn("$JS.", hook_block)
         self.assertNotIn('"oshioki.tool.request"', rendered)
 
         # A packaged setup rerun must render the identical durable ACL.

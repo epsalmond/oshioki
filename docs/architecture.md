@@ -102,6 +102,15 @@ binds registration and proof of key possession with an HMAC transcript.
 For a browser, the hook verifies origin, RP ID, user presence and verification,
 and the ES256 key before atomically pinning the record.
 
+A separate host secret controls changes to newly enrolled server records.
+Only the private enrollment intent and revocation request carry that secret.
+The server stores its hash and checks it before changing a record. It cannot
+verify the invitation HMAC itself. For a new record, the earliest pending
+submission for a credential has priority until its intent expires (at most
+five minutes). This limits conflicting registrations without proving possession
+to the server. A shared broker publisher can still disrupt enrollment.
+See [broker permissions](requirements.md#network-and-roles).
+
 Native pairing publishes its signed proof through NATS. Native agents do not
 use the HTTP submission endpoint. After pinning, the host confirms server
 activation by reading the matching public device record over HTTPS, for up to

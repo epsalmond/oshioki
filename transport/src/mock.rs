@@ -246,7 +246,11 @@ impl HookTransport for MockTransport {
         Box::pin(async { Ok(()) })
     }
 
-    fn revoke(&self, fingerprint: &str) -> BoxFuture<'_, ()> {
+    fn revoke(
+        &self,
+        fingerprint: &str,
+        _owner: Option<oshioki_protocol::OwnerSecret>,
+    ) -> BoxFuture<'_, ()> {
         self.lock().revoked.push(fingerprint.to_owned());
         Box::pin(async { Ok(()) })
     }
@@ -312,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn mock_records_revocation_and_publications() {
         let transport = MockTransport::new();
-        transport.revoke("fp-1").await.unwrap();
+        transport.revoke("fp-1", None).await.unwrap();
         let activation = ActivationV1 {
             version: VERSION_V1,
             enrollment_id: "enroll-1".into(),
@@ -419,6 +423,7 @@ mod tests {
             });
         transport.push_submission(submission.clone());
         let intent = EnrollmentIntentV1 {
+            owner_secret: None,
             version: VERSION_V1,
             enrollment_id: "enroll-1".into(),
             secret_hash: "hash".into(),

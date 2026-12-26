@@ -11,6 +11,7 @@ For setup commands, use [local sudo](local-sudo.md),
 | `/etc/oshioki/config.env` | Root-owned hook runtime settings; the sudo lanes never read the caller's environment |
 | `/etc/oshioki/hook.json` | Hook origin, RP ID, and server URL |
 | `/etc/oshioki/devices.json` | Pinned device registry |
+| `/etc/oshioki/owner.json` | Private host secret for server enrollment and revocation, root-owned 0600 |
 | `~/.config/oshioki/agent.json` | User-owned, mode 0600; native identity |
 | `~/.config/oshioki/agent.env` | Agent environment for terminal startup |
 | `${XDG_CONFIG_HOME:-~/.config}/oshioki/approvals/<profile>/` | User-owned, mode 0700; browser approval profile and pinned browser devices |
@@ -22,12 +23,30 @@ unknown keys. Setup helpers preserve existing identities and device records.
 
 ## Device revocation
 
-`oshioki revoke <fingerprint>` first durably disables the local device, then
-waits for remote confirmation and removes its local record. A remote failure
-leaves an inactive record; retry the same command to finish. Pinning or enrolling
-that fingerprint is refused while revocation is pending. A cleanup write can
-fail after replacing the file: the error reports remote confirmation and the
-observed local state separately. An absent local record can still be retried.
+**Revoke a lost device on every host where it was pinned.** Run
+`sudo oshioki revoke <fingerprint>` on each one. Local disable commits before
+any network operation. Native approvals use local pins and can still work
+on other hosts even after the server disables the device.
+
+The hook removes its inactive record after the server acknowledges the request.
+Without an acknowledgement, retry the command to finish. The inactive record
+blocks pinning or enrolling that fingerprint until cleanup. You can retry even
+if the record is absent. The hook checks server status over HTTPS when possible.
+An acknowledgement alone does not establish that the server disabled the device.
+
+The first host to enroll a new identity with an updated hook and server owns
+its server record. Only that host can change its label, reactivate it or
+disable server access and push. Other hosts can pair with the same active
+record using the same label. They can still disable their own pins.
+Keep `owner.json` in protected backups and never clone it to another host.
+If the file is lost, restore it and retry revocation. A newly generated file
+cannot manage the old server record.
+
+Existing devices remain usable. An older, unowned record can still be
+revoked by any hook on the broker, but the updated server refuses changes
+and reactivation. To gain ownership, enroll a fresh browser credential or
+[replace the native identity](../RUNBOOK.md#re-pairing) and pair it again on each host.
+Repeating enrollment with an unchanged identity preserves its existing owner.
 
 Each local revoke increments `revocation_epoch` in `devices.json`. This
 invalidates **all outstanding command and authentication requests**, including

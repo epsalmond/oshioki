@@ -68,6 +68,7 @@ const SOCKET_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 struct RequestAdmission {
     permits: Arc<Semaphore>,
+    network: Arc<StdMutex<Vec<String>>>,
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
     /// Carried here only to reach both transports. Admission never waits on
     /// it or asks it anything.
@@ -156,6 +157,22 @@ struct RequestPermit {
     gate: Option<Arc<Gate>>,
 }
 
+// Track only live deliveries, including retries attached to an existing prompt.
+struct NetworkSlot {
+    hosts: Arc<StdMutex<Vec<String>>>,
+    host: String,
+}
+
+impl Drop for NetworkSlot {
+    fn drop(&mut self) {
+        if let Ok(mut hosts) = self.hosts.lock()
+            && let Some(index) = hosts.iter().position(|host| host == &self.host)
+        {
+            hosts.swap_remove(index);
+        }
+    }
+}
+
 impl RequestAdmission {
     #[cfg(test)]
     fn new() -> Self {
@@ -165,10 +182,32 @@ impl RequestAdmission {
     fn with_recorder(recorder: Recorder) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            network: Arc::default(),
             request_ids: Arc::new(StdMutex::new(HashMap::new())),
             recorder,
             gate: None,
         }
+    }
+
+    fn reserve_network(&self, host: &str) -> Option<(RequestPermit, NetworkSlot)> {
+        // Host names are claims. Even rotating names must leave two socket slots free.
+        let mut hosts = self.network.lock().ok()?;
+        if host.is_empty()
+            || host.len() > 255
+            || hosts.len() >= MAX_IN_FLIGHT_REQUESTS - 2
+            || hosts.iter().filter(|name| name.as_str() == host).count() >= 2
+        {
+            return None;
+        }
+        let permit = self.reserve()?;
+        hosts.push(host.to_owned());
+        Some((
+            permit,
+            NetworkSlot {
+                hosts: Arc::clone(&self.network),
+                host: host.to_owned(),
+            },
+        ))
     }
 
     fn reserve(&self) -> Option<RequestPermit> {
@@ -905,7 +944,7 @@ fn dispatch_nats_command(
             return;
         }
     };
-    let Some(permit) = admission.reserve() else {
+    let Some((permit, slot)) = admission.reserve_network(&envelope.host) else {
         warn!("discarding request while agent work is at capacity");
         return;
     };
@@ -934,6 +973,7 @@ fn dispatch_nats_command(
     let decider = Arc::clone(decider);
     let recorder = admission.recorder.clone();
     tokio::spawn(async move {
+        let _slot = slot;
         let mut receipt = recorder.follow(
             ClaimedRequest::Command(&opened),
             payload_hash,
@@ -1076,7 +1116,7 @@ fn dispatch_nats_authentication(
     if !identity_may_authenticate(identity, &envelope.request_id) {
         return;
     }
-    let Some(permit) = admission.reserve() else {
+    let Some((permit, slot)) = admission.reserve_network(&envelope.host) else {
         warn!("discarding authentication request while agent work is at capacity");
         return;
     };
@@ -1105,6 +1145,7 @@ fn dispatch_nats_authentication(
     let decider = Arc::clone(decider);
     let recorder = admission.recorder.clone();
     tokio::spawn(async move {
+        let _slot = slot;
         let mut receipt = recorder.follow(
             ClaimedRequest::Authentication(&opened),
             payload_hash,
@@ -2748,6 +2789,11 @@ mod tests {
         let (answers, lines) = mpsc::channel(8);
         let decider = Decider::Prompt(Prompter::new(lines));
         let admission = RequestAdmission::new();
+        // Even at the network limit the socket can acknowledge and sign.
+        let network: Vec<_> = (0..6)
+            .map(|index| admission.reserve_network(&format!("host-{index}")).unwrap())
+            .collect();
+        assert!(admission.reserve_network("another").is_none());
         let permit = admission.reserve().expect("capacity should be available");
         let (mut hook_side, agent_side) = tokio::net::UnixStream::pair().unwrap();
         let socket_identity = std::sync::Arc::clone(&identity);
@@ -2761,6 +2807,7 @@ mod tests {
             serde_json::from_slice(&read_socket_frame(&mut hook_side).await).unwrap();
         acknowledgement.validate(&request.request_id).unwrap();
 
+        drop(network);
         // The hook's acknowledgement wait had already expired, so the same
         // request is now in flight on NATS as well.
         let Claim::Attach(mut waiter) = admission
@@ -2803,8 +2850,20 @@ mod tests {
         payload
     }
 
+    #[test]
+    fn network_slots_follow_live_deliveries_only() {
+        let admission = RequestAdmission::new();
+        assert!(admission.reserve_network(&"x".repeat(256)).is_none());
+        for _ in 0..20 {
+            let _command = admission.reserve_network("host").unwrap();
+            let _authentication = admission.reserve_network("host").unwrap();
+            assert!(admission.reserve_network("host").is_none());
+        }
+        assert!(admission.network.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
-    async fn encrypted_request_flood_never_admits_more_than_the_fixed_capacity() {
+    async fn network_limits_leave_two_socket_slots() {
         let dir = socket_test_dir("flood");
         let store = MemoryStore::new();
         let identity = std::sync::Arc::new(
@@ -2826,10 +2885,20 @@ mod tests {
             let payload = sealed_envelope_bytes(&identity, &request);
             dispatch_nats_request(&payload, &identity, &decider, None, &admission);
         }
-        assert_eq!(
-            admission.request_ids.lock().unwrap().len(),
-            MAX_IN_FLIGHT_REQUESTS
-        );
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 2);
+        for index in 0..12 {
+            let mut request = request_for_log_probe();
+            request.host = format!("host-{index}");
+            request.request_id = format!("other-{index}");
+            request.issued_at = now();
+            request.expires_at = request.issued_at + oshioki_protocol::MAX_REQUEST_LIFETIME_SECS;
+            let payload = sealed_envelope_bytes(&identity, &request);
+            dispatch_nats_request(&payload, &identity, &decider, None, &admission);
+        }
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 6);
+        let _local_one = admission.reserve().unwrap();
+        let _local_two = admission.reserve().unwrap();
+        assert!(admission.reserve().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -130,7 +130,8 @@ With Tailscale Serve, that means an active tailnet connection. Keep the hostname
 stable: passkeys are scoped to the RP ID. Do not substitute `localhost`;
 on the phone it refers to the phone itself.
 
-Revoking one enrollment on its host disables only that identity's notification
+[Revoking an enrollment](configuration.md#device-revocation) on its owning
+host with the original owner file disables only that identity's notification
 membership and request access. Other saved enrollments keep the shared browser
 subscription and continue to receive and approve their own requests. A generic
 notification already in flight may still arrive after revocation; it does not

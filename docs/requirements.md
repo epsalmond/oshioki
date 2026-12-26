@@ -52,7 +52,22 @@ Configure permissions for the traffic each role handles:
 | `oshioki.device.>` | Device revocation and confirmation |
 | JetStream stream and durable `oshioki-server-v1` | Server consumption and startup repair |
 
-This is a traffic inventory, not a ready-to-paste NATS permission file.
+**Keep enrollment intents and revocations private.** Allow only the server
+to subscribe to `oshioki.enrollment.intent` and `oshioki.device.revoke.>`.
+Exclude both from streams readable by other users, message tracing and
+payload logs. They carry the enrolling host’s reusable owner secret. The
+server stores only its hash. Anyone who obtains the secret can manage those
+server records. The hook still checks each approval against local pins.
+
+A shared hook login lets publishers fabricate prompts and read request
+metadata including host, user and request ID. Native agents admit at most
+two network requests per claimed host across command and authentication
+requests. Six of eight slots are available to the network, leaving two for
+local sockets. Changing claimed names can fill all six and delay prompts.
+Enforcing sender identity at the broker requires per-host logins and
+subject permissions.
+
+This table describes the traffic each role needs.
 Include the JetStream API and reply permissions required by the server's role.
 Native agents receive requests over NATS; they do not need browser HTTP APIs.
 

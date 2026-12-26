@@ -41,6 +41,18 @@ signature, expiry, and revocation checks continue to apply. This contract
 does not promise availability while a phone or server is offline, extend a
 request's lifetime, or grant access to an invalid or revoked enrollment.
 
+## Server record ownership
+
+| Hook | Server | Enrollment and revocation |
+| --- | --- | --- |
+| Previous | Updated | New records are unowned. Empty revokes still disable unowned devices. For owned devices the old hook disables locally and receives an acknowledgement even if the server record stays active. |
+| Updated | Previous | The server ignores the optional intent field and revoke body. Server records have no ownership protection until both ends are updated and a fresh identity is enrolled. |
+| Updated | Updated | New records belong to the enrolling host. Only a matching owner can change or disable them. See [device revocation](configuration.md#device-revocation). |
+
+Agent and browser pairing messages are unchanged. Schema 5 gains additive
+ownership tables. Rolling back the server leaves the database readable and
+removes enforcement for as long as the old server runs.
+
 ## Mixed-version matrix
 
 Must keep working:

@@ -41,6 +41,14 @@ RECORD = {
 
 
 def main() -> None:
+    if len(sys.argv) == 1:
+        # The integration test calls back with the hook from this checkout.
+        subprocess.run(
+            ["cargo", "test", "--locked", "-p", "oshioki-hook", "--test", "registry_setup_upgrade"],
+            cwd=SOURCE.parent.parent,
+            check=True,
+        )
+        return
     hook = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="oshioki-registry-upgrade-") as temporary:
         root = Path(temporary)
@@ -75,6 +83,9 @@ def main() -> None:
         state["devices"][0]["sign_count"] = 42
         registry.write_text(json.dumps(state) + "\n", encoding="utf-8")
         registry.chmod(0o600)
+        owner = config / "owner.json"
+        owner.write_text(json.dumps([7] * 32), encoding="utf-8")
+        owner.chmod(0o600)
         before = registry.read_bytes()
         locks = [config / ".devices.lock", config / ".devices-lifecycle.lock"]
         identities = [(path.stat().st_dev, path.stat().st_ino) for path in locks]
@@ -99,6 +110,8 @@ def main() -> None:
             phone._install_config(staging, config)
             assert stat.S_IMODE(config.stat().st_mode) == 0o700
             assert registry.read_bytes() == before
+            assert json.loads(owner.read_text()) == [7] * 32
+            assert stat.S_IMODE(owner.stat().st_mode) == 0o600
             assert identities == [
                 (path.stat().st_dev, path.stat().st_ino) for path in locks
             ]

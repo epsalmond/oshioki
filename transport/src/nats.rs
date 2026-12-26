@@ -1,7 +1,5 @@
-//! The `nats` transport: today's call sites verbatim behind the seam. Every
-//! subject string and payload byte is identical to what hook and server sent
-//! before the seam existed; only the connect helpers and the four hook
-//! operations changed ownership, not behavior.
+//! NATS transport for the hook and server. Owner secrets travel only on
+//! private enrollment intent and revocation subjects.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -883,16 +881,26 @@ impl HookTransport for NatsTransport {
         })
     }
 
-    fn revoke(&self, fingerprint: &str) -> BoxFuture<'_, ()> {
+    fn revoke(
+        &self,
+        fingerprint: &str,
+        owner: Option<oshioki_protocol::OwnerSecret>,
+    ) -> BoxFuture<'_, ()> {
         let fingerprint = fingerprint.to_owned();
         Box::pin(async move {
+            let payload = match owner {
+                Some(owner_secret) => {
+                    serde_json::to_vec(&oshioki_protocol::RevocationV1 { owner_secret })?
+                }
+                None => Vec::new(),
+            };
             let confirmation_subject = format!("oshioki.device.revoked.{fingerprint}");
             let mut confirmation = self.client.subscribe(confirmation_subject).await?;
             self.client.flush().await?;
             self.client
                 .publish(
                     format!("oshioki.device.revoke.{fingerprint}"),
-                    Vec::new().into(),
+                    payload.into(),
                 )
                 .await?;
             self.client.flush().await?;

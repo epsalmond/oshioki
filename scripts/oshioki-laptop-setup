@@ -1103,6 +1103,9 @@ if grep -q 'active=true' "$status_out"; then
   info "host has active devices"
 else
   info "host has no active devices yet; pair a device to approve requests"
+  if [ "$agent_show_ok" -eq 1 ]; then
+    info "Run sudo $INSTALLED_HOOK enroll. If the old identity was revoked, use oshioki-agent pair --force with the new URL. This replaces the identity for every paired host."
+  fi
 fi
 rm -f "$status_out"
 fi

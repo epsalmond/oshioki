@@ -2877,6 +2877,7 @@ async fn cmd_enroll_at(
     let transport = enrollment_transport(directory, &nats_display).await?;
     let reply_subject = format!("oshioki.enrollment.submission.{}", state.enrollment_id);
     let intent = EnrollmentIntentV1 {
+        owner_secret: Some(registry::enrollment_owner(directory)?),
         version: VERSION_V1,
         enrollment_id: state.enrollment_id.clone(),
         secret_hash: URL_SAFE_NO_PAD.encode(Sha256::digest(secret_bytes)),
@@ -3008,11 +3009,16 @@ async fn activate_device(
         )
         .await;
     }
+    let recovery = if device.kind == DeviceKindV1::Webauthn {
+        "If the record was revoked or belongs to another host, enroll a fresh browser credential."
+    } else {
+        "Check the original label. If the identity cannot be reactivated, use oshioki-agent pair --force with a fresh enrollment URL. Replacing the agent identity requires re-pairing every host."
+    };
     bail!(
         "device {} ({}) is pinned on this host and can approve sudo here, but the server did \
          not serve it within {} seconds ({}): the server state is unknown, not rejected. \
          Check it with `curl {}`; if the record is missing, run `oshioki enroll` again for \
-         this device once the server is healthy",
+         this device once the server is healthy. {recovery}",
         device.fingerprint,
         device.kind,
         ACTIVATION_TIMEOUT.as_secs(),
@@ -3234,7 +3240,7 @@ where
         revoke_failure(
             directory,
             fingerprint,
-            "remote revoke confirmed; local cleanup not durably confirmed",
+            "server acknowledged request; local cleanup not durably confirmed",
             error,
         )
     })
@@ -3247,13 +3253,56 @@ async fn cmd_revoke(fingerprint: &str) -> Result<()> {
         fingerprint,
         || async {
             let transport = transport_from(&directory).await?;
-            transport.revoke(fingerprint).await
+            let owner = registry::owner_secret(&directory).unwrap_or_else(|_| {
+                eprintln!(
+                    "Could not read owner.json. Remote revocation may require the original file."
+                );
+                None
+            });
+            transport.revoke(fingerprint, owner).await
         },
         registry::persist,
     )
     .await?;
-    println!("Device revoked: {fingerprint}");
+    println!("Device disabled on this host: {fingerprint}");
+    match server_device_active(&directory, fingerprint).await {
+        Some(true) => eprintln!(
+            "Still active on the server. Another host enrolled this device or the original owner.json is missing. Revoke on the enrolling host with its original owner.json."
+        ),
+        Some(false) => println!("No active server record."),
+        None => {
+            eprintln!("Could not verify server status. Check the device on the enrolling host.");
+        }
+    }
     Ok(())
+}
+
+// A broker acknowledgement is compatible with local-only revocation. Distinguish
+// an authoritative 404 from transport failure without depending on curl diagnostics.
+async fn server_device_active(directory: &Path, fingerprint: &str) -> Option<bool> {
+    let config = load_hook_config_from(directory).ok()?;
+    let url = format!("{}/api/v1/devices/{fingerprint}", config.server_base_url);
+    let output = curl_command(&url, CurlConfig::for_directory(directory))
+        .args([
+            "--max-time",
+            "3",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+        ])
+        .output()
+        .await
+        .ok()?;
+    device_lookup_status(&output.stdout, output.status.code())
+}
+
+fn device_lookup_status(status: &[u8], exit: Option<i32>) -> Option<bool> {
+    match (status, exit) {
+        (b"200", Some(0)) => Some(true),
+        (b"404", Some(22)) => Some(false),
+        _ => None,
+    }
 }
 
 async fn cmd_pin(expected: &str) -> Result<()> {
@@ -5018,6 +5067,29 @@ mod tests {
 
     fn socket_test_dir(_name: &str) -> PathBuf {
         private_socket_test_dir()
+    }
+
+    #[test]
+    fn revoke_readback_distinguishes_absence_from_unavailability() {
+        assert_eq!(device_lookup_status(b"200", Some(0)), Some(true));
+        assert_eq!(device_lookup_status(b"404", Some(22)), Some(false));
+        assert_eq!(device_lookup_status(b"500", Some(22)), None);
+        assert_eq!(device_lookup_status(b"200", Some(28)), None);
+    }
+
+    #[test]
+    fn enrollment_owner_is_private_stable_and_not_recreated_by_revoke() {
+        let dir = private_socket_test_dir();
+        let path = dir.join("owner.json");
+        let secret = registry::enrollment_owner(&dir).unwrap();
+        assert_eq!(registry::enrollment_owner(&dir).unwrap(), secret);
+        assert_eq!(format!("{secret:?}"), "[redacted]");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(registry::enrollment_owner(&dir).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(registry::owner_secret(&dir).unwrap().is_none());
+        assert_ne!(registry::enrollment_owner(&dir).unwrap(), secret);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

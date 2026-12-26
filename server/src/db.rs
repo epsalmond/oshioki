@@ -10,6 +10,7 @@ use oshioki_protocol::{
     EnrollmentStatusV1, EnrollmentSubmissionV1, RequestEnvelopeV1, ToolApprovalDecisionV1,
     ToolApprovalEnvelopeV1, ToolDeliveryV1, native_credential_id,
 };
+use p256::elliptic_curve::subtle::ConstantTimeEq as _;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -109,6 +110,20 @@ pub enum RequestLifecycle {
     Gone,
 }
 
+// Additive on schema 5. Old servers can still read every original table.
+const OWNERS: &str = "
+CREATE TABLE IF NOT EXISTS enrollment_owners (
+  id TEXT PRIMARY KEY REFERENCES enrollments(id), owner_hash BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_owners (
+  fingerprint TEXT PRIMARY KEY REFERENCES devices(fingerprint), owner_hash BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_enrollment_expiry ON enrollments(expires_at) WHERE status='pending';";
+
+fn same_owner(stored: Option<&[u8]>, presented: Option<&[u8]>) -> bool {
+    matches!((stored, presented), (Some(a), Some(b)) if bool::from(a.ct_eq(b)))
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -141,6 +156,7 @@ impl Store {
             SCHEMA_VERSION => {}
             newer => bail!("unsupported database schema version {newer}"),
         }
+        connection.execute_batch(OWNERS)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -155,6 +171,7 @@ impl Store {
         connection.execute_batch(MIGRATION_V3)?;
         connection.execute_batch(MIGRATION_V4)?;
         migrate_v5(&connection)?;
+        connection.execute_batch(OWNERS)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -198,14 +215,30 @@ impl Store {
             .transpose()
     }
 
+    #[cfg(test)]
     pub fn set_device_active(&self, fingerprint: &str, active: bool) -> Result<bool> {
+        assert!(!active);
+        self.revoke_device(fingerprint, None)
+    }
+
+    pub fn revoke_device(&self, fingerprint: &str, owner: Option<&[u8]>) -> Result<bool> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT owner_hash FROM device_owners WHERE fingerprint=?1",
+                [fingerprint],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.is_some() && !same_owner(stored.as_deref(), owner) {
+            return Ok(false);
+        }
         let changed = transaction.execute(
-            "UPDATE devices SET active=?2, updated_at=unixepoch() WHERE fingerprint=?1",
-            params![fingerprint, active],
+            "UPDATE devices SET active=0, updated_at=unixepoch() WHERE fingerprint=?1",
+            [fingerprint],
         )?;
-        if !active && changed != 0 {
+        if changed != 0 {
             transaction.execute(
                 "UPDATE push_subscriptions SET disabled_at=unixepoch(), updated_at=unixepoch()
                  WHERE device_fingerprint=?1 AND disabled_at IS NULL",
@@ -409,18 +442,24 @@ impl Store {
         secret_hash: &[u8],
         expires_at: i64,
         reply_subject: &str,
+        owner: Option<&[u8]>,
     ) -> Result<InsertResult> {
-        let connection = self.lock()?;
+        let mut db = self.lock()?;
+        let connection = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = connection
             .query_row(
-                "SELECT secret_hash, expires_at FROM enrollments WHERE id=?1",
+                "SELECT secret_hash, expires_at, owner_hash FROM enrollments LEFT JOIN enrollment_owners USING(id) WHERE id=?1",
                 [id],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
             )
             .optional()?;
-        if let Some((stored_hash, stored_expiry)) = existing {
+        // A resumed legacy intent can carry a new field, but stays unowned.
+        if let Some((stored_hash, stored_expiry, stored_owner)) = existing {
             return Ok(
-                if stored_hash == secret_hash && stored_expiry == expires_at {
+                if stored_hash == secret_hash
+                    && stored_expiry == expires_at
+                    && (stored_owner.is_none() || same_owner(stored_owner.as_deref(), owner))
+                {
                     connection.execute(
                         "UPDATE enrollments SET reply_subject=?2, updated_at=unixepoch() WHERE id=?1",
                         params![id, reply_subject],
@@ -429,6 +468,7 @@ impl Store {
                         "UPDATE outbox SET subject=?2, sent_at=NULL WHERE kind='enrollment_submission' AND dedupe_key=?1",
                         params![id, reply_subject],
                     )?;
+                    connection.commit()?;
                     InsertResult::Identical
                 } else {
                     InsertResult::Conflict
@@ -439,6 +479,13 @@ impl Store {
             "INSERT INTO enrollments(id, secret_hash, status, expires_at, reply_subject, updated_at) VALUES (?1, ?2, 'pending', ?3, ?4, unixepoch())",
             params![id, secret_hash, expires_at, reply_subject],
         )?;
+        if let Some(hash) = owner {
+            connection.execute(
+                "INSERT INTO enrollment_owners VALUES (?1,?2)",
+                params![id, hash],
+            )?;
+        }
+        connection.commit()?;
         Ok(InsertResult::Inserted)
     }
 
@@ -531,31 +578,47 @@ impl Store {
         }
         let api_token_hash = oshioki_protocol::decode_base64url(&device.api_token_hash)?;
         let public_json = serde_json::to_string(device)?;
-        // The upsert refreshes the public record but never the pinned
-        // credential: a re-enrollment with a new label converges the served
-        // record, while a replay naming an existing fingerprint keeps the
-        // stored credential_id and api_token_hash and fails the check below
-        // instead of replacing the API token. Reactivation rides along, so
-        // re-enrollment after revocation needs no second write.
-        transaction.execute(
-            "INSERT INTO devices(fingerprint, credential_id, api_token_hash, public_record_json, active, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 1, unixepoch())
-             ON CONFLICT(fingerprint) DO UPDATE SET public_record_json=excluded.public_record_json,
-                active=1, updated_at=unixepoch()",
-            params![device.fingerprint, device.credential_id, api_token_hash, public_json],
-        )?;
-        let stored: Option<(String, Vec<u8>)> = transaction
+        let owner: Option<Vec<u8>> = transaction
             .query_row(
-                "SELECT credential_id, api_token_hash FROM devices WHERE fingerprint=?1",
-                [&device.fingerprint],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                "SELECT owner_hash FROM enrollment_owners WHERE id=?1",
+                [id],
+                |row| row.get(0),
             )
             .optional()?;
-        let Some((stored_credential, stored_token)) = stored else {
-            bail!("device insert failed");
-        };
-        if stored_credential != device.credential_id || stored_token != api_token_hash {
-            bail!("activation names a different record for an enrolled device");
+        let existing = transaction.query_row(
+            "SELECT public_record_json, active, owner_hash FROM devices LEFT JOIN device_owners USING(fingerprint)
+             WHERE fingerprint=?1", [&device.fingerprint],
+            |row| Ok((row.get::<_,String>(0)?, row.get::<_,bool>(1)?, row.get::<_,Option<Vec<u8>>>(2)?))
+        ).optional()?;
+        if !device.active {
+            bail!("activation requires an active record");
+        }
+        if let Some((json, active, stored_owner)) = existing {
+            let mut stored: DevicePublicRecordV1 = serde_json::from_str(&json)?;
+            // Sharing an unchanged active record never transfers ownership.
+            if !active || stored != *device {
+                stored.label.clone_from(&device.label);
+                if stored != *device || !same_owner(stored_owner.as_deref(), owner.as_deref()) {
+                    bail!("activation names a different record or owner for an enrolled device");
+                }
+                transaction.execute(
+                    "UPDATE devices SET public_record_json=?2, active=1, updated_at=unixepoch() WHERE fingerprint=?1",
+                    params![device.fingerprint, public_json],
+                )?;
+            }
+        } else {
+            check_submission_order(&transaction, id, &device.credential_id, now)?;
+            transaction.execute(
+                "INSERT INTO devices(fingerprint, credential_id, api_token_hash, public_record_json, active, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, unixepoch())",
+                params![device.fingerprint, device.credential_id, api_token_hash, public_json],
+            )?;
+            if let Some(hash) = owner {
+                transaction.execute(
+                    "INSERT INTO device_owners VALUES (?1,?2)",
+                    params![device.fingerprint, hash],
+                )?;
+            }
         }
         let changed = transaction.execute(
             "UPDATE enrollments SET status='active', fingerprint=?2, updated_at=unixepoch()
@@ -568,6 +631,42 @@ impl Store {
         transaction.commit()?;
         Ok(())
     }
+}
+
+// Outbox IDs order submissions even within one second. Sent rows survive a day,
+// longer than the five-minute intent lifetime. A retry never extends that lifetime.
+fn check_submission_order(
+    tx: &Transaction<'_>,
+    id: &str,
+    credential: &str,
+    now: i64,
+) -> Result<()> {
+    let mut earlier = tx.prepare(
+        "SELECT e.submission_json FROM enrollments e
+         JOIN outbox o ON o.kind='enrollment_submission' AND o.dedupe_key=e.id
+         WHERE e.status='pending' AND e.expires_at>?1
+           AND o.id < (SELECT id FROM outbox WHERE kind='enrollment_submission' AND dedupe_key=?2)",
+    )?;
+    let mut rows = earlier.query(params![now, id])?;
+    while let Some(row) = rows.next()? {
+        let submission: EnrollmentSubmissionV1 =
+            serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+        let earlier_id = match submission {
+            EnrollmentSubmissionV1::Webauthn(web) => web.credential_id,
+            EnrollmentSubmissionV1::Software(native)
+            | EnrollmentSubmissionV1::SecureEnclave(native) => {
+                let Ok(key) = oshioki_protocol::decode_base64url(&native.credential_public_key)
+                else {
+                    continue;
+                };
+                oshioki_protocol::encode_base64url(&native_credential_id(&key))
+            }
+        };
+        if earlier_id == credential {
+            bail!("credential has an earlier pending enrollment");
+        }
+    }
+    Ok(())
 }
 
 // The candidate row alias p always carries the exact lane, request and physical endpoint.
@@ -2679,7 +2778,26 @@ mod tests {
         store
             .ingest_request(&serde_json::to_vec(&envelope).unwrap(), &envelope, 20)
             .unwrap();
-        assert!(store.set_device_active(&second.fingerprint, false).unwrap());
+        let owner = [9_u8; 32];
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO device_owners VALUES (?1,?2)",
+                params![second.fingerprint, owner.as_slice()],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .revoke_device(&second.fingerprint, Some(&[8; 32]))
+                .unwrap()
+        );
+        assert!(store.push_status(second_token).unwrap().registered);
+        assert!(
+            store
+                .revoke_device(&second.fingerprint, Some(&owner))
+                .unwrap()
+        );
         assert!(store.push_status(second_token).is_err());
         assert!(store.claim_push(20, PUSH_LEASE_SECS).unwrap().is_none());
         let disabled: bool = store
@@ -3463,6 +3581,10 @@ mod tests {
     }
 
     fn pending_enrollment(store: &Store, id: &str, expires_at: i64) {
+        pending_with_owner(store, id, expires_at, None);
+    }
+
+    fn pending_with_owner(store: &Store, id: &str, expires_at: i64, owner: Option<&[u8]>) {
         let secret_hash = Sha256::digest(b"enrollment-secret").to_vec();
         assert_eq!(
             store
@@ -3470,7 +3592,8 @@ mod tests {
                     id,
                     &secret_hash,
                     expires_at,
-                    &format!("oshioki.enrollment.submission.{id}")
+                    &format!("oshioki.enrollment.submission.{id}"),
+                    owner,
                 )
                 .unwrap(),
             InsertResult::Inserted
@@ -3482,6 +3605,117 @@ mod tests {
             store.submit_enrollment(id, submission, now).unwrap(),
             InsertResult::Inserted
         );
+    }
+
+    #[test]
+    fn only_original_owner_can_withdraw_or_restore_a_shared_record() {
+        let path = temporary_database();
+        // Begin with a database opened by the previous release.
+        let db = Connection::open(&path).unwrap();
+        for migration in [MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4] {
+            db.execute_batch(migration).unwrap();
+        }
+        migrate_v5(&db).unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        let owner = [1; 32];
+        let other = [2; 32];
+        let (_, device) = native_pair("first", 9, b"token", "laptop");
+        let activate = |id, label, hash: Option<&[u8]>| {
+            pending_with_owner(&store, id, 300, hash);
+            let (submission, candidate) = native_pair(id, 9, b"token", label);
+            submit(&store, id, &submission, 100);
+            store.activate_enrollment(id, &candidate, 100)
+        };
+        activate("first", "laptop", Some(&owner)).unwrap();
+        assert_eq!(
+            store
+                .create_enrollment(
+                    "first",
+                    &Sha256::digest(b"enrollment-secret"),
+                    300,
+                    "oshioki.enrollment.submission.first",
+                    Some(&other)
+                )
+                .unwrap(),
+            InsertResult::Conflict
+        );
+        activate("share", "laptop", Some(&other)).unwrap();
+        assert!(activate("rename", "other", Some(&other)).is_err());
+        let fp = &device.fingerprint;
+        assert!(!store.revoke_device(fp, Some(&other)).unwrap());
+        assert!(!store.revoke_device(fp, None).unwrap());
+        assert_eq!(store.active_device(fp).unwrap().as_ref(), Some(&device));
+        assert!(store.revoke_device(fp, Some(&owner)).unwrap());
+        assert!(activate("copy", "laptop", Some(&other)).is_err());
+        assert!(activate("legacy", "laptop", None).is_err());
+        assert!(store.active_device(fp).unwrap().is_none());
+        activate("restore", "laptop", Some(&owner)).unwrap();
+        drop(store);
+
+        // The v0.6.0 startup gate and public lookup still work after rollback.
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(
+            old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        let json: String = old
+            .query_row(
+                "SELECT public_record_json FROM devices WHERE fingerprint=?1 AND active=1",
+                [fp],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<DevicePublicRecordV1>(&json).unwrap(),
+            device
+        );
+        drop(old);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn legacy_device_can_only_be_acknowledged_unchanged_while_active() {
+        let store = Store::memory().unwrap();
+        let (_, device) = native_pair("first", 9, b"token", "laptop");
+        store.put_device(&device).unwrap();
+        for (id, label, active, allowed) in [
+            ("same", "laptop", true, true),
+            ("rename", "other", true, false),
+            ("restore", "laptop", false, false),
+        ] {
+            if !active {
+                store.set_device_active(&device.fingerprint, false).unwrap();
+            }
+            let (submission, candidate) = native_pair(id, 9, b"token", label);
+            pending_with_owner(&store, id, 300, Some(&[3; 32]));
+            submit(&store, id, &submission, 100);
+            assert_eq!(
+                store.activate_enrollment(id, &candidate, 100).is_ok(),
+                allowed,
+                "{id}"
+            );
+            assert_eq!(
+                store.active_device(&device.fingerprint).unwrap(),
+                active.then(|| device.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn first_live_submission_reserves_credential_until_expiry() {
+        let store = Store::memory().unwrap();
+        pending_with_owner(&store, "later", 300, Some(&[1; 32]));
+        pending_with_owner(&store, "first", 150, Some(&[2; 32]));
+        for id in ["first", "later"] {
+            let (submission, _) = native_pair(id, 9, b"token", "laptop");
+            submit(&store, id, &submission, 100);
+        }
+        let (_, device) = native_pair("later", 9, b"token", "laptop");
+        assert!(store.activate_enrollment("later", &device, 100).is_err());
+        assert!(store.active_device(&device.fingerprint).unwrap().is_none());
+        store.activate_enrollment("later", &device, 150).unwrap();
     }
 
     /// The bound device activates: the row is inserted and the enrollment
@@ -3615,7 +3849,7 @@ mod tests {
     fn a_relabel_reenrollment_converges_the_served_record() {
         let store = Store::memory().unwrap();
         let (submission, device) = native_pair("enroll-1", 9, b"token-one", "laptop");
-        pending_enrollment(&store, "enroll-1", 300);
+        pending_with_owner(&store, "enroll-1", 300, Some(&[1; 32]));
         submit(&store, "enroll-1", &submission, 100);
         store.activate_enrollment("enroll-1", &device, 100).unwrap();
         assert_eq!(
@@ -3629,7 +3863,7 @@ mod tests {
 
         let (resubmission, relabeled) = native_pair("enroll-2", 9, b"token-one", "work laptop");
         assert_eq!(relabeled.fingerprint, device.fingerprint);
-        pending_enrollment(&store, "enroll-2", 300);
+        pending_with_owner(&store, "enroll-2", 300, Some(&[1; 32]));
         submit(&store, "enroll-2", &resubmission, 100);
         store
             .activate_enrollment("enroll-2", &relabeled, 100)
@@ -3650,12 +3884,12 @@ mod tests {
     fn a_relabel_with_a_new_token_still_fails() {
         let store = Store::memory().unwrap();
         let (submission, device) = native_pair("enroll-1", 9, b"token-one", "laptop");
-        pending_enrollment(&store, "enroll-1", 300);
+        pending_with_owner(&store, "enroll-1", 300, Some(&[1; 32]));
         submit(&store, "enroll-1", &submission, 100);
         store.activate_enrollment("enroll-1", &device, 100).unwrap();
 
         let (resubmission, relabeled) = native_pair("enroll-2", 9, b"token-two", "work laptop");
-        pending_enrollment(&store, "enroll-2", 300);
+        pending_with_owner(&store, "enroll-2", 300, Some(&[1; 32]));
         submit(&store, "enroll-2", &resubmission, 100);
         let error = store
             .activate_enrollment("enroll-2", &relabeled, 100)
