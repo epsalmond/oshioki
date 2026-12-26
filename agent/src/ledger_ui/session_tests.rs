@@ -38,6 +38,7 @@ struct Controls {
     pause_prepare: AtomicBool,
     preparing: tokio::sync::Notify,
     pause_inspection: AtomicBool,
+    inspection_calls: AtomicUsize,
     inspecting: tokio::sync::Notify,
     resume_inspection: tokio::sync::Notify,
 }
@@ -53,21 +54,29 @@ impl PeerChecks for Arc<Controls> {
     fn same_peer(&self, _: &UnixStream) -> bool {
         self.terminal.load(Ordering::SeqCst) != CHANGED_PEER
     }
-    async fn inspect(&self, _: &UnixStream, _: bool) -> Result<Terminal, Refusal> {
-        if self.pause_inspection.swap(false, Ordering::SeqCst) {
-            self.inspecting.notify_one();
-            self.resume_inspection.notified().await;
-        }
-        match self.terminal.load(Ordering::SeqCst) {
-            DETACHED => Err(Refusal::NotLocalTerminal),
-            UNFOCUSED => Ok(Terminal {
-                tmux: false,
-                focused: false,
-            }),
-            terminal => Ok(Terminal {
-                tmux: terminal == TMUX,
-                focused: true,
-            }),
+    fn inspect(
+        &self,
+        _: &UnixStream,
+        _: bool,
+    ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
+        let controls = self.clone();
+        async move {
+            controls.inspection_calls.fetch_add(1, Ordering::SeqCst);
+            if controls.pause_inspection.swap(false, Ordering::SeqCst) {
+                controls.inspecting.notify_one();
+                controls.resume_inspection.notified().await;
+            }
+            match controls.terminal.load(Ordering::SeqCst) {
+                DETACHED => Err(Refusal::NotLocalTerminal),
+                UNFOCUSED => Ok(Terminal {
+                    tmux: false,
+                    focused: false,
+                }),
+                terminal => Ok(Terminal {
+                    tmux: terminal == TMUX,
+                    focused: true,
+                }),
+            }
         }
     }
 }
@@ -338,12 +347,14 @@ async fn arrival_cancels_the_live_call_then_review_and_skip_go_through_the_open_
     ] {
         let mut f = Fixture::new().await;
         let (pending, token) = stalled_handoff(&mut f).await;
+        let checks = f.controls.inspection_calls.load(Ordering::SeqCst);
         f.send(Command::HandoffAction { token, skip }).await;
         assert_eq!(
             soon(pending.ready(super::super::unix_now() + 60)).await,
             expected
         );
         assert!(matches!(f.read().await, Screen::Waiting));
+        assert_eq!(f.controls.inspection_calls.load(Ordering::SeqCst), checks);
         drop(pending);
         assert!(matches!(f.read().await, Screen::Locked));
     }
@@ -363,6 +374,97 @@ async fn focus_loss_during_a_handoff_releases_the_request_on_the_open_socket() {
     assert!(matches!(f.read().await, Screen::Waiting));
     drop(pending);
     assert!(matches!(f.read().await, Screen::Locked));
+}
+
+#[tokio::test]
+async fn an_approval_covers_open_history_while_terminal_inspection_never_returns() {
+    let mut f = Fixture::new().await;
+    f.hello().await;
+    f.unlock(1).await;
+    assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    f.controls.offset.store(2, Ordering::SeqCst);
+    soon(f.controls.inspecting.notified()).await;
+
+    f.gate.age_touch_for_test();
+    let pending = f.gate.register();
+    tokio::time::timeout(Duration::from_millis(300), async {
+        assert!(matches!(f.read().await, Screen::Waiting));
+        assert_eq!(
+            pending.ready(super::super::unix_now() + 60).await,
+            ApprovalReady::Prompt
+        );
+    })
+    .await
+    .expect("the approval waited for a stuck terminal check");
+}
+
+#[tokio::test]
+async fn reported_focus_loss_releases_a_handoff_while_inspection_never_returns() {
+    let mut f = Fixture::new().await;
+    let (pending, _) = stalled_handoff(&mut f).await;
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    soon(f.controls.inspecting.notified()).await;
+
+    f.send(Command::Focus(false)).await;
+    tokio::time::timeout(Duration::from_millis(300), async {
+        assert!(matches!(f.read().await, Screen::Waiting));
+        assert_eq!(
+            pending.ready(super::super::unix_now() + 60).await,
+            ApprovalReady::Prompt
+        );
+    })
+    .await
+    .expect("reported focus loss waited for a stuck terminal check");
+}
+
+#[tokio::test]
+async fn handoff_polls_terminal_focus_at_most_once_a_second() {
+    let mut f = Fixture::new().await;
+    let (_pending, _) = stalled_handoff(&mut f).await;
+    let before = f.controls.inspection_calls.load(Ordering::SeqCst);
+    soon(async {
+        while f.controls.inspection_calls.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        f.controls.inspection_calls.load(Ordering::SeqCst),
+        before + 1
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_check_keeps_its_worker_slot_until_it_exits() {
+    static WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let check = tokio::spawn(inspect_within_limit(async {
+        super::super::session::blocking_on(&WORKER, move || {
+            started.send(()).unwrap();
+            let _ = held.recv();
+            Terminal {
+                tmux: false,
+                focused: true,
+            }
+        })
+        .await
+        .map_err(|_| Refusal::NotLocalTerminal)
+    }));
+    soon(entered).await.unwrap();
+    assert!(matches!(
+        soon(check).await.unwrap(),
+        Err(Refusal::NotLocalTerminal)
+    ));
+    assert!(
+        super::super::session::blocking_on(&WORKER, || panic!("another stalled check was queued"))
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    drop(soon(WORKER.acquire()).await.unwrap());
 }
 
 #[tokio::test]

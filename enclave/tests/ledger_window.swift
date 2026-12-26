@@ -710,7 +710,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     return report.joined(separator: ", ")
 }
 
-@MainActor private func menuBarMarkContainsARingAndUprightHash() {
+@MainActor private func menuBarMarkIsALeaningHash() {
     let image = menuBarImage()
     require(image.isTemplate && image.size == NSSize(width: 18, height: 18), "menu mark has the wrong template size")
     for scale in [1, 2] {
@@ -724,13 +724,13 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         NSGraphicsContext.restoreGraphicsState()
         let bitmap = NSBitmapImageRep(cgImage: pixels.makeImage()!)
         func alpha(_ x: Int, _ y: Int) -> CGFloat { bitmap.colorAt(x: x * scale, y: y * scale)?.alphaComponent ?? 0 }
-        for (x, y) in [(9, 1), (1, 9), (16, 9), (9, 16)] {
-            require(alpha(x, y) >= 0.6, "ring missing at \(scale)x (\(x), \(y))")
-        }
-        for (x, y) in [(6, 5), (6, 12), (11, 5), (11, 12), (9, 7), (9, 11)] {
+        // Rows count from the top, so the stems start right and end left.
+        for (x, y) in [(8, 3), (12, 3), (5, 14), (9, 14), (5, 6), (13, 6), (4, 11), (12, 11)] {
             require(alpha(x, y) >= 0.9, "hash stroke missing at \(scale)x (\(x), \(y))")
         }
-        require(alpha(9, 9) == 0 && alpha(3, 9) == 0 && alpha(0, 0) == 0, "menu mark lost its open spaces at \(scale)x")
+        for (x, y) in [(5, 3), (12, 14), (9, 9), (2, 9), (15, 9), (0, 0)] {
+            require(alpha(x, y) <= 0.1, "menu mark lost its lean or open spaces at \(scale)x (\(x), \(y))")
+        }
     }
 }
 
@@ -771,7 +771,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         nothingIsKept()
         theKeyboardReachesEverything()
         hostileTextFitsEverySize()
-        menuBarMarkContainsARingAndUprightHash()
+        menuBarMarkIsALeaningHash()
         require(!NSApp.windows.contains { $0.isVisible }, "a window reached the screen")
         let timings = measureReceiptUpdates()
         aBrokenLedgerStaysGoneDuringApproval()

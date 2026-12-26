@@ -1,19 +1,12 @@
 //! Terminal admission, framing and bounded writes for Ledger.
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 #[cfg(target_os = "macos")]
 use tokio::sync::Semaphore;
 use tokio::{
     io::AsyncWriteExt as _,
     net::{UnixStream, unix::OwnedWriteHalf},
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 use tracing::warn;
 
@@ -33,6 +26,15 @@ use super::{
 
 const WRITE_LIMIT: Duration = Duration::from_millis(200);
 const VIEW_WRITE_LIMIT: Duration = Duration::from_secs(3);
+const TERMINAL_CHECK_LIMIT: Duration = Duration::from_millis(350);
+
+async fn inspect_within_limit(
+    check: impl Future<Output = Result<Terminal, Refusal>>,
+) -> Result<Terminal, Refusal> {
+    tokio::time::timeout(TERMINAL_CHECK_LIMIT, check)
+        .await
+        .map_err(|_| Refusal::NotLocalTerminal)?
+}
 
 pub(super) trait PeerChecks: Send + Sync {
     fn awake(&self) -> bool;
@@ -43,13 +45,13 @@ pub(super) trait PeerChecks: Send + Sync {
         &self,
         socket: &UnixStream,
         allow_tmux: bool,
-    ) -> impl Future<Output = Result<Terminal, Refusal>> + Send;
+    ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static;
 }
 
 struct Socket<P> {
     peer: P,
     writer: OwnedWriteHalf,
-    focused: Arc<AtomicBool>,
+    focused: watch::Receiver<bool>,
 }
 
 impl<P: PeerChecks> Frontend for Socket<P> {
@@ -62,11 +64,17 @@ impl<P: PeerChecks> Frontend for Socket<P> {
     fn session_available(&self) -> bool {
         self.peer.session_available(self.writer.as_ref())
     }
-    fn inspect(&self, allow_tmux: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send {
-        self.peer.inspect(self.writer.as_ref(), allow_tmux)
+    fn inspect(
+        &self,
+        allow_tmux: bool,
+    ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
+        inspect_within_limit(self.peer.inspect(self.writer.as_ref(), allow_tmux))
     }
     fn reported_focus(&self) -> bool {
-        self.focused.load(Ordering::Relaxed)
+        *self.focused.borrow()
+    }
+    async fn focus_changed(&mut self) {
+        let _ = self.focused.changed().await;
     }
 
     async fn send(&mut self, screen: Screen) -> io::Result<()> {
@@ -187,7 +195,7 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
     .await??;
     // An active approval can have application focus. An eligible terminal
     // can still show its cover. Focus is required when asking for a touch.
-    if let Err(reason) = peer.inspect(&socket, allow_tmux).await {
+    if let Err(reason) = inspect_within_limit(peer.inspect(&socket, allow_tmux)).await {
         return send(&mut socket, &Screen::Refused(reason, None)).await;
     }
     let viewer = match agent.gate.connect_viewer(ViewerKind::Terminal) {
@@ -203,12 +211,12 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
     let viewer = Arc::new(viewer);
     let reader_viewer = viewer.clone();
     let (reader, writer) = socket.into_split();
-    let focused = Arc::new(AtomicBool::new(true));
+    let (focus_reports, focused) = watch::channel(true);
     let mut session = Session::new(
         Socket {
             peer,
             writer,
-            focused: focused.clone(),
+            focused,
         },
         history,
         clock,
@@ -225,12 +233,13 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
             match command {
                 Command::FocusReporting(wire::VERSION) => {
                     reporting = true;
-                    focused.store(true, Ordering::Relaxed);
+                    focus_reports.send_if_modified(|current| !std::mem::replace(current, true));
                 }
                 Command::Focus(value) => {
                     // Focus is current state, even while the session is busy.
                     if reporting {
-                        focused.store(value, Ordering::Relaxed);
+                        focus_reports
+                            .send_if_modified(|current| std::mem::replace(current, value) != value);
                     }
                     continue;
                 }

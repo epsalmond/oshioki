@@ -10,6 +10,11 @@ fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 out="${CARGO_TARGET_DIR:-target}/mac-ledger-tests"
 mkdir -p "$out"
+xcrun clang -fobjc-arc -mmacosx-version-min=11.0 -Wall -Werror \
+  -framework AppKit -framework CoreGraphics -framework Security \
+  enclave/tests/ledger_terminal.m -o "$out/ledger-terminal"
+"$out/ledger-terminal"
+
 build=(xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -warnings-as-errors
   -target "$(uname -m)-apple-macosx11.0" -import-objc-header enclave/src/ledger/boundary.h
   -module-cache-path "$out/modules")

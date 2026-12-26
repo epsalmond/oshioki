@@ -125,6 +125,9 @@ Rex works when the Rex app is in front on the Mac and the pane reports focus.
 Any connected Rex client, including a remote client, can see an unlocked
 Ledger and its scrollback. Unlocking requires a Touch ID touch on the Mac
 running the agent.
+Programs running as your user can also control Rex, so touch the sensor only
+when you have just opened Ledger yourself.
+If Ledger refuses Rex after a Rex update, restart Rex and try again.
 
 To allow tmux, unlock Ledger outside tmux and enable it in Settings. It then
 requires one local client attached to the active pane, focus events, and no

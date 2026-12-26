@@ -117,6 +117,19 @@ pub(super) struct Client {
     pub tty: PathBuf,
 }
 
+impl Client {
+    pub fn endpoint(
+        &self,
+        controlling_terminal: impl FnOnce(i32) -> Option<PathBuf>,
+        ancestry: impl FnOnce(i32) -> Check<Endpoint>,
+    ) -> Check<Endpoint> {
+        if controlling_terminal(self.pid).as_ref() != Some(&self.tty) {
+            return Err(UNVERIFIED);
+        }
+        ancestry(self.pid)
+    }
+}
+
 pub(super) fn pane_session<'a>(panes: &'a str, tty: &Path) -> Check<&'a str> {
     let mut matching = panes
         .lines()
@@ -315,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn rex_panes_and_tmux_clients_require_the_signed_rex_app_in_front() {
+    fn rex_endpoint_requires_the_signed_rex_app_in_front() {
         for (frontmost_is_rex, focused) in [(false, Ok(false)), (true, Ok(true))] {
             assert_eq!(
                 Endpoint::Rex.focused(
@@ -323,6 +336,62 @@ mod tests {
                     || frontmost_is_rex
                 ),
                 focused
+            );
+        }
+    }
+
+    #[test]
+    fn an_opted_in_tmux_pane_checks_its_client_ancestry_through_rex() {
+        let pane = Path::new("/dev/ttys004");
+        let process = |pid| {
+            let (parent, uid, executable, tty, tmux_server, rex_server) = match pid {
+                45 => (44, 501, "/bin/zsh", Some(4), false, false),
+                44 => (1, 501, "/opt/homebrew/bin/tmux", None, true, false),
+                42 => (41, 501, "/opt/homebrew/bin/tmux", Some(9), false, false),
+                41 => (40, 0, "/usr/bin/login", None, false, false),
+                40 => (
+                    1,
+                    501,
+                    "/Applications/Rex Server.app/Contents/MacOS/Rex Server",
+                    None,
+                    false,
+                    true,
+                ),
+                _ => return None,
+            };
+            Some(Process {
+                parent,
+                uid,
+                gui: false,
+                tty,
+                executable: executable.into(),
+                tmux_server,
+                rex_server,
+            })
+        };
+        assert!(matches!(
+            ancestry(45, 501, Some(4), process).and_then(|endpoint| endpoint.admit(false)),
+            Err(Refusal::TmuxNotAllowed)
+        ));
+        assert!(matches!(
+            ancestry(45, 501, Some(4), process).and_then(|endpoint| endpoint.admit(true)),
+            Ok(Endpoint::Tmux { pid: 44, .. })
+        ));
+        assert_eq!(pane_session("/dev/ttys004|$0|0|1|1|0", pane).unwrap(), "$0");
+        let client = single_client("42|/dev/ttys009|0|256,focus").unwrap();
+        let chain = |client_pid| ancestry(client_pid, 501, Some(9), process);
+        assert!(matches!(
+            client.endpoint(|_| Some(pane.into()), chain),
+            Err(Refusal::NotLocalTerminal)
+        ));
+        for focused in [false, true] {
+            let endpoint = client
+                .endpoint(|_| Some("/dev/ttys009".into()), chain)
+                .unwrap();
+            assert!(matches!(endpoint, Endpoint::Rex));
+            assert_eq!(
+                endpoint.focused(|_| panic!("Rex Server is a daemon"), || focused),
+                Ok(focused)
             );
         }
     }

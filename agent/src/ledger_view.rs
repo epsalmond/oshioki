@@ -432,8 +432,8 @@ impl Refusal {
             ),
             Self::NotLocalTerminal => (
                 "This terminal can’t show Ledger",
-                "Open Ledger in a terminal window on this Mac. Remote, shared and redirected \
-                 sessions are refused.",
+                "Open Ledger in a terminal window on this Mac or in Rex. Ledger needs a \
+                 terminal it can verify and refuses redirected input or output.",
                 false,
             ),
             Self::TmuxNotAllowed => (
@@ -1506,6 +1506,13 @@ mod tests {
             panic!("retention is a choice");
         };
         assert_eq!((*selected, options.as_slice()), (14, &[1, 7, 14, 30][..]));
+    }
+
+    #[test]
+    fn terminal_refusal_offers_rex_as_well_as_a_local_terminal() {
+        let cover = Refusal::NotLocalTerminal.cover();
+        assert!(cover.message.contains("Rex"));
+        assert!(!cover.message.contains("Remote, shared"));
     }
 
     #[test]

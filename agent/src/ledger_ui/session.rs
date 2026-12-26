@@ -42,9 +42,18 @@ pub(super) trait Frontend: Send + Sync {
     fn awake(&self) -> bool;
     fn record_wake(&mut self);
     fn session_available(&self) -> bool;
-    fn inspect(&self, allow_tmux: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send;
+    fn inspect(
+        &self,
+        allow_tmux: bool,
+    ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static;
     fn reported_focus(&self) -> bool {
         true
+    }
+    fn handoff_input_focused(&self) -> bool {
+        self.reported_focus()
+    }
+    fn focus_changed(&mut self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
     }
     fn unfocused_reason(&self) -> Refusal {
         Refusal::NotLocalTerminal
@@ -162,17 +171,25 @@ impl PromptReservation {
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
+    blocking_on(&LEDGER_WORKERS, work).await
+}
+
+pub(super) async fn blocking_on<T: Send + 'static>(
+    workers: &'static Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
     // Ledger work must not fill Tokio's blocking pool, which also runs
     // native signing. A timed-out worker keeps its slot until it returns.
-    let slot = LEDGER_WORKERS
+    let slot = workers
         .try_acquire()
         .map_err(|_| io::Error::other("Ledger is busy"))?;
     let (done, result) = oneshot::channel();
     std::thread::Builder::new()
         .name("ledger operation".into())
         .spawn(move || {
-            let _slot = slot;
-            let _ = done.send(work());
+            let value = work();
+            drop(slot);
+            let _ = done.send(value);
         })?;
     result
         .await
@@ -280,6 +297,32 @@ impl Drop for Reading {
     }
 }
 
+struct HandoffInspection {
+    since: Instant,
+    checked_at: Option<Instant>,
+    worker: Option<JoinHandle<Result<Terminal, Refusal>>>,
+    action: Option<(u64, bool)>,
+}
+
+impl HandoffInspection {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            checked_at: None,
+            worker: None,
+            action: None,
+        }
+    }
+}
+
+impl Drop for HandoffInspection {
+    fn drop(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
+    }
+}
+
 pub(super) struct Session<F, H, C> {
     viewer: Arc<Viewer>,
     gate: Arc<Gate>,
@@ -295,7 +338,8 @@ pub(super) struct Session<F, H, C> {
     running: Option<Unlock>,
     reading: Option<Reading>,
     seen: Option<Phase>,
-    handoff_since: Option<Instant>,
+    handoff: Option<HandoffInspection>,
+    verified_focus_at: Option<Instant>,
     last_input: Instant,
 }
 
@@ -325,7 +369,8 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             running: None,
             reading: None,
             seen: None,
-            handoff_since: None,
+            handoff: None,
+            verified_focus_at: None,
             last_input,
         }
     }
@@ -349,6 +394,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                     None => return Ok(()),
                 },
                 () = self.gate.changed() => {},
+                () = self.frontend.focus_changed() => {},
                 _ = tick.tick() => {},
             }
             self.sync().await?;
@@ -437,12 +483,15 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             Command::Request(Request::Unlock(attempt)) => self.unlock(attempt).await?,
             Command::HandoffAction { token, skip } => {
                 if matches!(self.seen, Some(Phase::Handoff(shown, _)) if shown == token)
-                    && self
-                        .valid_terminal()
-                        .await
-                        .is_ok_and(|terminal| terminal.focused)
+                    && self.frontend.handoff_input_focused()
                 {
-                    self.viewer.handoff_action(token, skip);
+                    let now = self.clock.now();
+                    let handoff = self
+                        .handoff
+                        .get_or_insert_with(|| HandoffInspection::new(now));
+                    if handoff.action.is_none_or(|(queued, _)| queued != token) {
+                        handoff.action = Some((token, skip));
+                    }
                 }
             }
             Command::Request(Request::Lock(reason)) => {
@@ -480,12 +529,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
     }
 
     async fn valid_terminal(&self) -> Result<Terminal, Refusal> {
-        if !self.focus_protocol {
-            return Err(Refusal::NoFocusReports);
-        }
-        if !self.frontend.awake() {
-            return Err(self.frontend.unfocused_reason());
-        }
+        self.inspection_preconditions()?;
         self.frontend
             .inspect(self.allow_tmux)
             .await
@@ -493,6 +537,24 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                 terminal.focused &= self.frontend.reported_focus();
                 terminal
             })
+    }
+
+    fn inspection_preconditions(&self) -> Result<(), Refusal> {
+        if !self.focus_protocol {
+            return Err(Refusal::NoFocusReports);
+        }
+        if !self.frontend.awake() {
+            return Err(self.frontend.unfocused_reason());
+        }
+        Ok(())
+    }
+
+    async fn inspect_unlocked(&self, attempt: u64) -> Option<Result<Terminal, Refusal>> {
+        tokio::select! {
+            biased;
+            () = self.gate.until_covered(attempt) => None,
+            terminal = self.valid_terminal() => Some(terminal),
+        }
     }
 
     async fn unlock(&mut self, Attempt(display): Attempt) -> io::Result<()> {
@@ -561,6 +623,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         let Some(id) = self.viewer.begin_unlock(epoch) else {
             return self.unlock_blocked(display).await;
         };
+        self.verified_focus_at = Some(self.clock.now());
         let shown = self.frontend.unlock_screen(display).await;
         if !matches!(shown, Ok(true)) {
             self.viewer.lock();
@@ -626,20 +689,10 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             return self.sync().await;
         }
         if matches!(self.viewer.phase(), Phase::Handoff(..)) {
-            let since = *self.handoff_since.get_or_insert(now);
-            if now.duration_since(since) >= FOCUS_GRACE
-                && !self
-                    .valid_terminal()
-                    .await
-                    .is_ok_and(|terminal| terminal.focused)
-            {
-                self.viewer.away();
-                self.lock();
-                return self.sync().await;
-            }
-        } else {
-            self.handoff_since = None;
+            self.refresh_handoff(now).await;
+            return self.sync().await;
         }
+        self.handoff = None;
         let Some(reading) = &self.reading else {
             return Ok(());
         };
@@ -651,7 +704,9 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         if now < reading.inspect_at && !reading.needs_view && !due {
             return Ok(());
         }
-        let terminal = self.valid_terminal().await;
+        let Some(terminal) = self.inspect_unlocked(reading.id).await else {
+            return self.sync().await;
+        };
         let Some(reading) = &mut self.reading else {
             return Ok(());
         };
@@ -661,7 +716,10 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             {
                 return Ok(());
             }
-            Ok(terminal) if terminal.focused => terminal,
+            Ok(terminal) if terminal.focused => {
+                self.verified_focus_at = Some(now);
+                terminal
+            }
             _ => {
                 self.viewer.away();
                 self.lock();
@@ -673,6 +731,67 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             return Ok(());
         }
         self.refresh_snapshot(terminal).await
+    }
+
+    async fn refresh_handoff(&mut self, now: Instant) {
+        if !self.frontend.reported_focus()
+            || !self.frontend.awake()
+            || !self.frontend.session_available()
+        {
+            self.viewer.away();
+            self.lock();
+            self.handoff = None;
+            return;
+        }
+        let handoff = self
+            .handoff
+            .get_or_insert_with(|| HandoffInspection::new(now));
+        let settled = now.duration_since(handoff.since) >= FOCUS_GRACE;
+        if handoff.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            let worker = handoff.worker.take().expect("inspection completed");
+            if matches!(worker.await, Ok(Ok(terminal)) if terminal.focused)
+                && self.frontend.reported_focus()
+            {
+                self.verified_focus_at = Some(now);
+            } else {
+                self.verified_focus_at = None;
+                handoff.action = None;
+                if settled {
+                    self.viewer.away();
+                    self.lock();
+                    self.handoff = None;
+                    return;
+                }
+            }
+        }
+        // Review and Skip can use the latest successful verification. If it
+        // is stale, keep the action only for the screen token it came from.
+        if self
+            .verified_focus_at
+            .is_some_and(|at| now.duration_since(at) < TERMINAL_TICK)
+            && let Some((token, skip)) = handoff.action.take()
+            && self.frontend.handoff_input_focused()
+        {
+            self.viewer.handoff_action(token, skip);
+            return;
+        }
+        if handoff.worker.is_none()
+            && (settled || handoff.action.is_some())
+            && handoff
+                .checked_at
+                .is_none_or(|at| now.duration_since(at) >= TERMINAL_TICK)
+        {
+            handoff.checked_at = Some(now);
+            if self.inspection_preconditions().is_err() {
+                self.viewer.away();
+                self.lock();
+                self.handoff = None;
+                return;
+            }
+            let inspection = self.frontend.inspect(self.allow_tmux);
+            self.handoff.as_mut().expect("handoff still active").worker =
+                Some(tokio::spawn(inspection));
+        }
     }
 
     async fn refresh_snapshot(&mut self, terminal: Terminal) -> io::Result<()> {
@@ -709,11 +828,10 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             };
             return self.send(Screen::Refused(refusal, None)).await;
         };
-        if !self
-            .valid_terminal()
-            .await
-            .is_ok_and(|check| check.focused && check.tmux == terminal.tmux)
-        {
+        let Some(checked) = self.inspect_unlocked(id).await else {
+            return self.sync().await;
+        };
+        if !checked.is_ok_and(|check| check.focused && check.tmux == terminal.tmux) {
             self.lock();
             return self.sync().await;
         }
@@ -765,7 +883,9 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         if self.viewer.phase() != Phase::Unlocked(id) {
             return self.sync().await;
         }
-        let terminal = self.valid_terminal().await;
+        let Some(terminal) = self.inspect_unlocked(id).await else {
+            return self.sync().await;
+        };
         let Ok(terminal) = terminal else {
             return Ok(());
         };

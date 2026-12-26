@@ -63,7 +63,7 @@ impl<W: Window> Frontend for WindowFrontend<W> {
         self.0.available()
     }
 
-    fn inspect(&self, _: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send {
+    fn inspect(&self, _: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
         std::future::ready(if self.0.available() {
             Ok(Terminal {
                 tmux: false,
@@ -72,6 +72,10 @@ impl<W: Window> Frontend for WindowFrontend<W> {
         } else {
             Err(Refusal::WindowUnavailable)
         })
+    }
+
+    fn handoff_input_focused(&self) -> bool {
+        self.0.focused()
     }
 
     fn unfocused_reason(&self) -> Refusal {

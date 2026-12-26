@@ -135,7 +135,14 @@ static bool audit_for_pid(pid_t pid, audit_token_t *token) {
         && token->val[5] == (uint32_t)pid && token->val[1] == geteuid();
 }
 
-static bool rex_signature(pid_t pid, CFStringRef requirement_text) {
+static CFStringRef const RexServerRequirement =
+    CFSTR("anchor apple generic and identifier \"com.superlogical.rex.server\""
+          " and certificate leaf[subject.OU] = \"AG92C3PT77\"");
+static CFStringRef const RexAppRequirement =
+    CFSTR("anchor apple generic and identifier \"com.superlogical.rex\""
+          " and certificate leaf[subject.OU] = \"AG92C3PT77\"");
+
+static bool signature_matches(pid_t pid, CFStringRef requirement_text) {
     @autoreleasepool {
         audit_token_t audit, after;
         if (!audit_for_pid(pid, &audit)) return false;
@@ -156,16 +163,12 @@ static bool rex_signature(pid_t pid, CFStringRef requirement_text) {
 }
 
 bool oshioki_ledger_rex_server(pid_t pid) {
-    return rex_signature(pid,
-        CFSTR("anchor apple generic and identifier \"com.superlogical.rex.server\""
-              " and certificate leaf[subject.OU] = \"AG92C3PT77\""));
+    return signature_matches(pid, RexServerRequirement);
 }
 
 bool oshioki_ledger_rex_frontmost(void) {
     pid_t pid = oshioki_ledger_frontmost();
-    return rex_signature(pid,
-        CFSTR("anchor apple generic and identifier \"com.superlogical.rex\""
-              " and certificate leaf[subject.OU] = \"AG92C3PT77\""))
+    return signature_matches(pid, RexAppRequirement)
         && oshioki_ledger_frontmost() == pid;
 }
 

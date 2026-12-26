@@ -5,15 +5,14 @@ use std::{
     os::unix::fs::{FileTypeExt as _, MetadataExt as _},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 
 use crate::ledger_view::Refusal;
 use nix::unistd::geteuid;
 use oshioki_enclave::ledger_terminal as mac;
-use tokio::{io::AsyncReadExt as _, net::UnixStream, process::Command};
+use tokio::{io::AsyncReadExt as _, net::UnixStream, process::Command, sync::Semaphore};
 
-const LOOKUP_LIMIT: Duration = Duration::from_millis(350);
+static INSPECTION_WORKER: Semaphore = Semaphore::const_new(1);
 const OUTPUT_LIMIT: u64 = 32 * 1024;
 const TMUX_PATHS: [&str; 3] = [
     "/opt/homebrew/bin/tmux",
@@ -33,7 +32,10 @@ pub struct Peer {
     sleep: u64,
 }
 
-use super::{server::PeerChecks, session::Terminal};
+use super::{
+    server::PeerChecks,
+    session::{Terminal, blocking_on},
+};
 
 impl Peer {
     pub fn read(socket: &UnixStream) -> Check<Self> {
@@ -82,29 +84,60 @@ impl PeerChecks for Peer {
             })
     }
 
-    async fn inspect(&self, socket: &UnixStream, tmux_allowed: bool) -> Check<Terminal> {
-        if !self.same_peer(socket) || !self.session_available(socket) {
-            return Err(UNVERIFIED);
-        }
-        let tty = mac::controlling_terminal(self.pid).ok_or(UNVERIFIED)?;
-        match ancestry(self.pid)?.admit(tmux_allowed)? {
-            Endpoint::Tmux { pid, executable } => {
-                let query = tmux(pid, &executable, &tty);
-                let client = tokio::time::timeout(LOOKUP_LIMIT, query)
-                    .await
-                    .map_err(|_| UNVERIFIED)??;
-                if mac::controlling_terminal(client.pid).as_ref() != Some(&client.tty) {
-                    return Err(UNVERIFIED);
-                }
-                Ok(Terminal {
-                    tmux: true,
-                    focused: focused(ancestry(client.pid)?)?,
-                })
+    fn inspect(
+        &self,
+        socket: &UnixStream,
+        tmux_allowed: bool,
+    ) -> impl Future<Output = Check<Terminal>> + Send + 'static {
+        let eligible = self.same_peer(socket) && self.session_available(socket);
+        let pid = self.pid;
+        async move {
+            if !eligible {
+                return Err(UNVERIFIED);
             }
-            app => Ok(Terminal {
-                tmux: false,
-                focused: focused(app)?,
-            }),
+            inspect_terminal(pid, tmux_allowed).await
+        }
+    }
+}
+
+enum Inspection {
+    Direct(bool),
+    Tmux {
+        bin: &'static str,
+        socket: PathBuf,
+        tty: PathBuf,
+    },
+}
+
+async fn inspect_terminal(pid: i32, tmux_allowed: bool) -> Check<Terminal> {
+    let endpoint = blocking_on(&INSPECTION_WORKER, move || {
+        let tty = mac::controlling_terminal(pid).ok_or(UNVERIFIED)?;
+        match ancestry(pid)?.admit(tmux_allowed)? {
+            Endpoint::Tmux { pid, executable } => {
+                let (bin, socket) = tmux_connection(pid, &executable)?;
+                Ok(Inspection::Tmux { bin, socket, tty })
+            }
+            app => Ok(Inspection::Direct(focused(app)?)),
+        }
+    })
+    .await
+    .map_err(|_| UNVERIFIED)??;
+    match endpoint {
+        Inspection::Direct(focused) => Ok(Terminal {
+            tmux: false,
+            focused,
+        }),
+        Inspection::Tmux { bin, socket, tty } => {
+            let client = tmux(bin, &socket, &tty).await?;
+            let focused = blocking_on(&INSPECTION_WORKER, move || {
+                focused(client.endpoint(mac::controlling_terminal, ancestry)?)
+            })
+            .await
+            .map_err(|_| UNVERIFIED)??;
+            Ok(Terminal {
+                tmux: true,
+                focused,
+            })
         }
     }
 }
@@ -136,7 +169,7 @@ fn ancestry(pid: i32) -> Check<Endpoint> {
     })
 }
 
-async fn tmux(server_pid: i32, executable: &Path, tty: &Path) -> Check<Client> {
+fn tmux_connection(server_pid: i32, executable: &Path) -> Check<(&'static str, PathBuf)> {
     let bin = TMUX_PATHS
         .iter()
         .find(|bin| std::fs::canonicalize(bin).as_deref().ok() == Some(executable))
@@ -146,17 +179,21 @@ async fn tmux(server_pid: i32, executable: &Path, tty: &Path) -> Check<Client> {
     if !metadata.file_type().is_socket() || metadata.uid() != geteuid().as_raw() {
         return Err(UNVERIFIED);
     }
-    let panes = query(bin, &socket, &[
+    Ok((bin, socket))
+}
+
+async fn tmux(bin: &str, socket: &Path, tty: &Path) -> Check<Client> {
+    let panes = query(bin, socket, &[
         "list-panes", "-a", "-F", "#{pane_tty}|#{session_id}|#{pane_pipe}|#{pane_active}|#{window_active}|#{pane_in_mode}",
     ]).await?;
     let session = pane_session(&panes, tty)?;
-    let focus = query(bin, &socket, &["show-options", "-sv", "focus-events"]).await?;
+    let focus = query(bin, socket, &["show-options", "-sv", "focus-events"]).await?;
     if focus.trim() != "on" {
         return Err(Refusal::NoFocusReports);
     }
     let clients = query(
         bin,
-        &socket,
+        socket,
         &[
             "list-clients",
             "-t",

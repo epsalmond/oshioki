@@ -866,16 +866,22 @@ final class RootView: FlippedView {
 /// The mark from the logo, as a template that follows the menu bar's color.
 func menuBarImage() -> NSImage {
     let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
-        // Retain the sensor circle and the stamp. The horizontal and vertical
-        // edges of the hash land on whole pixels at both menu bar scales.
-        let ring = NSBezierPath(ovalIn: NSRect(x: 1.75, y: 1.75, width: 14.5, height: 14.5))
-        ring.lineWidth = 1.5
+        // The logo's own proportions: stems lean 14 degrees, and the lower
+        // bar sits slightly to the left of the upper one.
         NSColor.black.setStroke()
-        ring.stroke()
-        NSColor.black.setFill()
-        for position in [6, 10] as [CGFloat] {
-            NSRect(x: position, y: 4, width: 2, height: 10).fill()
-            NSRect(x: 5, y: position, width: 8, height: 2).fill()
+        func stroke(_ from: NSPoint, _ to: NSPoint, width: CGFloat) {
+            let line = NSBezierPath()
+            line.move(to: from)
+            line.line(to: to)
+            line.lineWidth = width
+            line.lineCapStyle = .round
+            line.stroke()
+        }
+        for x in [6.9, 11.1] as [CGFloat] {
+            stroke(NSPoint(x: x - 1.45, y: 3.1), NSPoint(x: x + 1.45, y: 14.9), width: 2)
+        }
+        for (x, y) in [(8.63, 6.6), (9.37, 11.4)] as [(CGFloat, CGFloat)] {
+            stroke(NSPoint(x: x - 4.6, y: y), NSPoint(x: x + 4.6, y: y), width: 1.9)
         }
         return true
     }
