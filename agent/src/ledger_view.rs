@@ -201,7 +201,7 @@ pub struct ThisMac {
 }
 
 /// The settings an unlocked Ledger shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub recording: bool,
     pub retention_days: u16,
@@ -253,7 +253,7 @@ pub enum LedgerView {
 }
 
 /// Why an unlock did not happen.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Refusal {
     Cancelled,
     Failed,
@@ -966,7 +966,7 @@ impl Host {
 
 /// A change the user asked for. The caller that owns the settings makes it and
 /// sends back a new view; a viewer never assumes it happened.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Change {
     Recording(bool),
     RetentionDays(u16),

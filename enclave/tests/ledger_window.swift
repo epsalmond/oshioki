@@ -314,6 +314,25 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     controller.remove()
 }
 
+@MainActor private func reopeningAfterARefusalAsksOnce() {
+    let controller = makeController()
+    let unlockRequest = [Int32(OSHIOKI_LEDGER_REQUEST_UNLOCK), 0, 0]
+    for phase in [OSHIOKI_LEDGER_LOCKED, OSHIOKI_LEDGER_REFUSED] {
+        requests = []
+        cover(controller, phase)
+        controller.askAfterOpening()
+        controller.askAfterOpening()
+        require(requests == [unlockRequest], "reopening did not ask once")
+    }
+    for phase in [OSHIOKI_LEDGER_UNREADABLE, OSHIOKI_LEDGER_APPROVAL] {
+        requests = []
+        cover(controller, phase)
+        controller.askAfterOpening()
+        require(requests.isEmpty, "reopening asked for an unavailable unlock")
+    }
+    controller.remove()
+}
+
 @MainActor private func approvalsKeepTheKeyboard() {
     let controller = makeController()
     unlock(controller)
@@ -478,6 +497,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         lockingItselfClearsFirst()
         contentsWaitForTheKeyboard()
         theWindowOnlyAsks()
+        reopeningAfterARefusalAsksOnce()
         approvalsKeepTheKeyboard()
         nothingIsKept()
         theKeyboardReachesEverything()

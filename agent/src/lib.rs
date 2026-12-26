@@ -10,10 +10,13 @@
 
 pub mod approval_view;
 pub mod ledger;
+pub mod ledger_gate;
 pub mod ledger_terminal;
+pub mod ledger_ui;
 pub mod ledger_view;
 #[cfg(target_os = "macos")]
 pub mod ledger_window;
+pub mod prompt_lock;
 pub mod secret_store;
 pub mod touchid;
 
@@ -163,7 +166,10 @@ pub enum SignerKind {
 /// Secure Enclave signing backend for browser-relay approvals. It loads only
 /// the signing blob from an identity file; the agent box secret and its
 /// Keychain entry are intentionally not touched.
-pub struct BrowserRelaySigner(Box<dyn Signer + Send + Sync>);
+pub struct BrowserRelaySigner {
+    signer: Box<dyn Signer + Send + Sync>,
+    identity_path: std::path::PathBuf,
+}
 
 impl BrowserRelaySigner {
     pub fn load(path: &Path) -> Result<Self> {
@@ -179,19 +185,26 @@ impl BrowserRelaySigner {
             matches!(file.signing, SigningFileV1::Enclave { .. }),
             "browser relay approval requires a Secure Enclave identity"
         );
-        Ok(Self(signer_from_file(&file.signing)?))
+        Ok(Self {
+            signer: signer_from_file(&file.signing)?,
+            identity_path: path.to_owned(),
+        })
+    }
+
+    pub fn identity_path(&self) -> &Path {
+        &self.identity_path
     }
 
     pub fn begin_prompt(&self) -> u64 {
-        self.0.begin_prompt()
+        self.signer.begin_prompt()
     }
 
     pub fn cancel_prompt(&self, attempt: u64) {
-        self.0.cancel_prompt(attempt);
+        self.signer.cancel_prompt(attempt);
     }
 
     pub fn sign_browser_relay(&self, challenge: &[u8], reason: &str) -> Result<Vec<u8>> {
-        self.0.sign_der(
+        self.signer.sign_der(
             &oshioki_protocol::browser_relay_signature_payload(challenge),
             reason,
         )

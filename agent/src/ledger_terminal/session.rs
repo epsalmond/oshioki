@@ -24,7 +24,7 @@ use nix::{
     unistd::{getpgrp, getsid},
 };
 use ratatui::{
-    Frame, Terminal,
+    Frame, Terminal, TerminalOptions, Viewport,
     backend::CrosstermBackend,
     crossterm::{
         cursor::{MoveTo, Show},
@@ -36,9 +36,10 @@ use ratatui::{
         style::ResetColor,
         terminal::{
             Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-            enable_raw_mode,
+            enable_raw_mode, size,
         },
     },
+    layout::Rect,
 };
 use signal_hook::{
     consts::signal::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP},
@@ -93,7 +94,7 @@ impl TerminalSession {
         let signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGCONT])
             .context("watch for signals")?;
         install_panic_hook(thread::current().id());
-        let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        let terminal = fixed_terminal(terminal_area()?)?;
         let mut session = Self { terminal, signals };
         session.enter()?;
         Ok(session)
@@ -117,15 +118,58 @@ impl TerminalSession {
     /// ratatui's own `clear` first asks the terminal where the cursor is and
     /// waits up to two seconds for the answer. Hiding content must not wait.
     pub fn wipe(&mut self) -> Result<()> {
-        execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+        erase_rows(&mut io::stdout(), terminal_area()?.height)?;
         self.terminal.swap_buffers();
         self.terminal.swap_buffers();
         Ok(())
     }
 
     pub fn draw(&mut self, render: impl FnOnce(&mut Frame)) -> Result<()> {
+        let area = terminal_area()?;
+        if self.terminal.get_frame().area() != area {
+            erase_rows(&mut io::stdout(), area.height)?;
+            self.terminal = fixed_terminal(area)?;
+        }
         self.terminal.draw(render)?;
         Ok(())
+    }
+
+    /// Verifies that the terminal enabled DEC focus reporting. The bounded
+    /// raw read happens before crossterm starts reading events.
+    pub(super) fn verify_focus_reporting() -> Result<bool> {
+        use std::os::fd::AsRawFd as _;
+
+        let mut out = io::stdout();
+        out.write_all(b"\x1b[?1004$p")?;
+        out.flush()?;
+        let stdin = io::stdin();
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let mut focused = true;
+        let mut answer = Vec::new();
+        while Instant::now() < deadline && answer.len() < 64 {
+            let mut input = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+            let left = deadline.saturating_duration_since(Instant::now());
+            if poll(
+                &mut input,
+                PollTimeout::try_from(left).unwrap_or(PollTimeout::ZERO),
+            )? == 0
+            {
+                break;
+            }
+            let mut byte = [0];
+            if nix::unistd::read(stdin.as_raw_fd(), &mut byte)? == 0 {
+                break;
+            }
+            answer.push(byte[0]);
+            if answer.ends_with(b"\x1b[O") {
+                focused = false;
+            } else if answer.ends_with(b"\x1b[I") {
+                focused = true;
+            } else if answer.ends_with(b"\x1b[?1004;1$y") || answer.ends_with(b"\x1b[?1004;3$y") {
+                return Ok(focused);
+            }
+        }
+        anyhow::bail!("Ledger needs a terminal that reports focus changes")
     }
 
     /// Waits up to `timeout` for something to happen.
@@ -205,18 +249,36 @@ fn restore() {
         return;
     }
     let mut out = io::stdout();
-    let _ = execute!(
-        out,
-        DisableBracketedPaste,
-        DisableFocusChange,
-        ResetColor,
-        Clear(ClearType::All),
-        MoveTo(0, 0),
-        LeaveAlternateScreen,
-        Show
-    );
+    let _ = execute!(out, DisableBracketedPaste, DisableFocusChange, ResetColor);
+    if let Ok(area) = terminal_area() {
+        let _ = erase_rows(&mut out, area.height);
+    }
+    let _ = execute!(out, LeaveAlternateScreen, Show);
     let _ = out.flush();
     let _ = disable_raw_mode();
+}
+
+fn terminal_area() -> io::Result<Rect> {
+    let (cols, rows) = size()?;
+    Ok(Rect::new(0, 0, cols, rows))
+}
+
+fn fixed_terminal(area: Rect) -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+    // Fullscreen ratatui resizes by clearing the display. Some terminals
+    // save that display to scrollback, including on the alternate screen.
+    Terminal::with_options(
+        CrosstermBackend::new(io::stdout()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )
+}
+
+fn erase_rows(out: &mut impl io::Write, rows: u16) -> io::Result<()> {
+    for row in 0..rows {
+        ratatui::crossterm::queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
+    }
+    execute!(out, MoveTo(0, 0))
 }
 
 /// Restores the terminal before the panic message is printed. A panic on some

@@ -61,7 +61,11 @@ class Screen:
                 self.row, self.column = int(row or 1) - 1, int(column or 1) - 1
             elif final == "J":
                 assert arguments == "2", arguments
+                assert not self.text(), "a display clear saved its contents to scrollback"
                 self.cells.clear()
+            elif final == "K":
+                assert arguments == "2", arguments
+                self.cells = {cell: c for cell, c in self.cells.items() if cell[0] != self.row}
             elif final == "m":
                 self.colored |= arguments.startswith(("38;", "48;"))
             else:
@@ -141,7 +145,8 @@ class Ledger:
         self.pid = self.report()
         # Kept open so the terminal modes can be read after the program exits.
         self.slave = slave
-        self.expect(LOCKED)
+        self.expect("Touch the sensor")
+        self.first_unlock = True
         assert termios.tcgetattr(slave) != self.before, "the terminal is not in raw mode"
 
     def report(self) -> int:
@@ -149,6 +154,11 @@ class Ledger:
 
     def resize(self, columns: int, rows: int) -> None:
         set_size(self.master, columns, rows)
+        self.screen.cells = {
+            (row, column): c
+            for (row, column), c in self.screen.cells.items()
+            if row < rows and column < columns
+        }
 
     def read(self, seconds: float) -> bool:
         """Takes in what the program drew. False when there is no more."""
@@ -171,7 +181,10 @@ class Ledger:
         self.expect(*wanted, gone=gone)
 
     def unlock(self) -> None:
-        self.send(b"\r", "Touch the sensor")
+        if self.first_unlock:
+            self.first_unlock = False
+        else:
+            self.send(b"\r", "Touch the sensor")
         self.send(CONTROL + b"t", *PRIVATE[:1])
 
     def wait(self) -> int:
@@ -291,8 +304,8 @@ def check_no_shell(binary: Path) -> None:
             if select.select([master], [], [], 0.1)[0]:
                 screen.feed(os.read(master, 65536))
 
-    until(LOCKED)
-    for keys, wanted in ((b"\r", "Touch the"), (CONTROL + b"t", "09:41"), (b"\x1a", LOCKED)):
+    until("Touch the")
+    for keys, wanted in ((CONTROL + b"t", "09:41"), (b"\x1a", LOCKED)):
         os.write(master, keys)
         until(wanted)
     os.write(master, b"q")
@@ -306,6 +319,22 @@ def check_no_shell(binary: Path) -> None:
     wait_for_end(has_exited, pid)
     assert "1049" not in screen.modes, "still in the alternate screen"
     os.close(master)
+
+
+def check_opening_asks_once(binary: Path) -> None:
+    ledger = Ledger(binary)
+    ledger.send(CONTROL + b"c", "Unlock cancelled")
+    # The fake agent would show an active sheet if the viewer asked again.
+    for _ in range(4):
+        ledger.read(0.1)
+        assert "Touch the sensor" not in ledger.screen.text()
+    ledger.send(b"\r", "Touch the sensor")
+    ledger.send(CONTROL + b"t", *PRIVATE[:1])
+    ledger.send(b"\x0c", LOCKED)
+    for _ in range(4):
+        ledger.read(0.1)
+        assert "Touch the sensor" not in ledger.screen.text()
+    ledger.quit()
 
 
 def check_relock(binary: Path) -> None:
@@ -452,6 +481,7 @@ def main() -> None:
     check_refusals(binary)
     check_sizes(binary)
     check_color(binary)
+    check_opening_asks_once(binary)
     check_relock(binary)
     check_suspend(binary)
     check_no_shell(binary)

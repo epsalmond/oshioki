@@ -43,6 +43,18 @@ pub trait Host {
     /// ends the Ledger, for example because the agent has gone.
     fn news(&mut self) -> Result<Option<(LedgerView, Option<Attempt>)>>;
 
+    fn needs_focus_probe(&self) -> bool {
+        false
+    }
+
+    fn focus_reporting(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn active(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// For prototypes only: sees each key before the Ledger and keeps the ones
     /// it returns `true` for.
     fn intercept(&mut self, _event: &TerminalEvent) -> bool {
@@ -68,8 +80,14 @@ pub trait Host {
 pub fn run(host: &mut impl Host) -> Result<()> {
     let mut session = TerminalSession::open()?;
     let mut screen = LedgerScreen::new(Instant::now());
+    if host.needs_focus_probe() {
+        screen.focus(TerminalSession::verify_focus_reporting()?, Instant::now());
+        host.focus_reporting()?;
+    }
     let theme = Theme::from_env();
     let mut stale = true;
+    let mut opening = true;
+    let mut sent_activity = Instant::now();
     loop {
         if let Some((view, attempt)) = host.news()? {
             if screen.show(view, attempt, Instant::now()) == Shown::Cleared {
@@ -88,6 +106,11 @@ pub fn run(host: &mut impl Host) -> Result<()> {
                 screen.draw(frame, area, theme);
             })?;
         }
+        if std::mem::take(&mut opening)
+            && let Some(unlock) = screen.opening_unlock()
+        {
+            host.ask(unlock)?;
+        }
         let event = session.next_event(TICK)?;
         stale = event.is_some();
         let Some(event) = event else {
@@ -97,6 +120,13 @@ pub fn run(host: &mut impl Host) -> Result<()> {
             continue;
         }
         let now = Instant::now();
+        if screen.is_unlocked()
+            && matches!(event, TerminalEvent::Key(_) | TerminalEvent::Paste(_))
+            && now.duration_since(sent_activity) >= Duration::from_secs(1)
+        {
+            host.active()?;
+            sent_activity = now;
+        }
         match event {
             TerminalEvent::Key(key) => match screen.press(key, now) {
                 Pressed::Nothing => {}

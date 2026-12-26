@@ -1,0 +1,150 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{ledger, ledger_view as view};
+
+#[derive(Serialize, Deserialize)]
+pub struct Snapshot {
+    pub fingerprint: String,
+    pub entries: Vec<ledger::ActivityEntry>,
+    pub settings: view::Settings,
+    pub dropped: u64,
+    pub unreadable: u64,
+    pub dated_ahead: u64,
+    pub deletion_paused: bool,
+}
+
+impl Snapshot {
+    pub fn view(&self) -> view::LedgerView {
+        let facts = view::LedgerFacts {
+            this_mac: view::ThisMac {
+                name: view::THIS_MAC.to_owned(),
+                fingerprint: self.fingerprint.clone(),
+            },
+            receipts: self.entries.iter().map(receipt).collect(),
+            settings: self.settings,
+            unsaved: self.dropped,
+            unreadable: self.unreadable,
+            deletion_paused: self.deletion_paused,
+        };
+        let mut view = view::LedgerView::unlocked(&facts);
+        if self.dated_ahead > 0
+            && let view::LedgerView::Unlocked(contents) = &mut view
+        {
+            contents.notices.push(format!(
+                "{} saved requests have dates more than a day ahead and are hidden.",
+                self.dated_ahead
+            ));
+        }
+        view
+    }
+}
+
+fn receipt(entry: &ledger::ActivityEntry) -> view::ReceiptFacts {
+    let receipt = &entry.receipt;
+    let outcome = match receipt.outcome {
+        ledger::ReceiptOutcome::Signed(decision) => view::Outcome::Signed(match decision {
+            ledger::Decision::Approve => view::Decision::Approve,
+            ledger::Decision::Deny => view::Decision::Deny,
+            ledger::Decision::Authenticate => view::Decision::Authenticate,
+        }),
+        ledger::ReceiptOutcome::Dismissed => view::Outcome::Dismissed,
+        ledger::ReceiptOutcome::Expired => view::Outcome::Expired,
+        ledger::ReceiptOutcome::NoDecision => view::Outcome::NoDecision,
+    };
+    view::ReceiptFacts {
+        id: receipt.key.view_id(),
+        at: view::Moment {
+            unix: receipt.at,
+            offset_seconds: 0,
+            zone: "UTC",
+        },
+        service: match receipt.lane {
+            ledger::Lane::Command => view::Service::Command,
+            ledger::Lane::Authentication => view::Service::Authentication,
+        },
+        pam_service: receipt.service.clone(),
+        host: receipt.host.clone(),
+        requester: account(&receipt.requester),
+        target: account(&receipt.target),
+        outcome,
+        delivery: match entry.delivery {
+            ledger::Delivery::Sent => view::Delivery::Sent,
+            ledger::Delivery::Failed => view::Delivery::Failed,
+            ledger::Delivery::NotRecorded => view::Delivery::NotRecorded,
+        },
+        transport: match receipt.transport {
+            ledger::Transport::Socket => view::Transport::Socket,
+            ledger::Transport::Nats => view::Transport::Nats,
+        },
+        executable: match &receipt.executable {
+            ledger::Executable::Resolved(path) => view::Executable::Resolved(path.clone()),
+            ledger::Executable::AsTyped(word) => view::Executable::AsTyped(word.clone()),
+            ledger::Executable::NotKnown => view::Executable::NotKnown,
+        },
+        captured: receipt
+            .captured
+            .as_ref()
+            .map(|captured| view::CapturedCommand {
+                argv: captured.argv.clone(),
+                cwd: captured.cwd.clone(),
+            }),
+        recipients: receipt.recipients.clone(),
+    }
+}
+
+fn account(account: &ledger::Account) -> view::Account {
+    view::Account {
+        name: account.name.clone(),
+        uid: account.uid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_facts_use_the_shared_escaped_receipt_and_host_views() {
+        let account = ledger::Account {
+            name: None,
+            uid: 501,
+        };
+        let model = Snapshot {
+            fingerprint: "local-device".into(),
+            entries: vec![ledger::ActivityEntry {
+                receipt: ledger::Receipt {
+                    key: ledger::ClaimKey::new(ledger::Lane::Authentication, "id", &[0; 32]),
+                    at: 1_766_660_400,
+                    lane: ledger::Lane::Authentication,
+                    service: Some("sudo".into()),
+                    host: "host\x1b[2J".into(),
+                    requester: account.clone(),
+                    target: account,
+                    outcome: ledger::ReceiptOutcome::Signed(ledger::Decision::Authenticate),
+                    transport: ledger::Transport::Socket,
+                    executable: ledger::Executable::NotKnown,
+                    recipients: vec!["local-device".into(), "remote-device".into()],
+                    captured: None,
+                },
+                delivery: ledger::Delivery::Sent,
+            }],
+            settings: view::Settings::default(),
+            dropped: 0,
+            unreadable: 0,
+            dated_ahead: 1,
+            deletion_paused: false,
+        };
+        let view::LedgerView::Unlocked(contents) = model.view() else {
+            panic!("snapshot remained locked")
+        };
+        assert_eq!(contents.activity.receipts.len(), 1);
+        assert_eq!(contents.connections.hosts.len(), 1);
+        assert!(!contents.connections.hosts[0].name.contains('\x1b'));
+        assert!(
+            contents
+                .notices
+                .iter()
+                .any(|notice| notice.contains("dates more than a day ahead"))
+        );
+    }
+}

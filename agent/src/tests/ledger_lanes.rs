@@ -499,7 +499,7 @@ async fn mac_prompts_report_signed_and_expired_apart() {
             Box::new(Screen(locked)),
             Arc::new(crate::mac::Canceller(Arc::clone(&lanes.identity))),
         );
-        let outcome = crate::mac::decide(&prompt, &lanes.identity, &opened)
+        let outcome = crate::mac::decide(&prompt, &lanes.identity, &opened, None)
             .await
             .unwrap();
         assert_eq!(matches!(outcome, LocalOutcome::Signed(_)), !locked);
@@ -517,7 +517,7 @@ async fn mac_prompts_report_signed_and_expired_apart() {
         Box::new(Screen(false)),
         Arc::new(crate::mac::Canceller(Arc::clone(&lanes.identity))),
     );
-    let outcome = crate::mac::authenticate(&prompt, &lanes.identity, &opened)
+    let outcome = crate::mac::authenticate(&prompt, &lanes.identity, &opened, None)
         .await
         .unwrap();
     assert_eq!(outcome, LocalOutcome::Failed);

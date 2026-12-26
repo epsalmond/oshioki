@@ -19,16 +19,17 @@ scripts/prototype ledger-terminal
 | `ledger-mac` | The proposed Ledger, as a Mac window | macOS |
 | `approval-window` | The [Touch ID approval window](mac-approvals.md) | macOS with Touch ID |
 
-Ledger is a design in progress
-([#181](https://github.com/epsalmond/oshioki/issues/181)). It is not part of
-Oshioki yet, and no installed command opens it.
+The live terminal Ledger opens with `oshioki-agent ui`. The Mac Ledger window
+is available as a prototype while its agent integration is in progress.
 
 The two Ledger prototypes simulate every unlock and request. They use no Touch
 ID, keys, agent, socket, network or saved history, and forget every change on
 exit. `approval-window` is different: it asks for a real touch and signs its
 sample request with a throwaway key.
 
-Both Ledger prototypes start with ordinary sample history. Name a scenario for
+Both Ledger prototypes offer a simulated touch on opening when history is
+readable and no approval is waiting. After a cancelled touch or a relock,
+choose Unlock to try again. Both Ledger prototypes start with ordinary sample history. Name a scenario for
 other data, for example `scripts/prototype ledger-terminal difficult`:
 `everyday`, `difficult`, `busy`, `no-history`, `recording-off`,
 `recording-stopped`, `not-recorded` or `unreadable`.

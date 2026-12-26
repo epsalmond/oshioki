@@ -11,7 +11,7 @@ pub(super) const DEFAULT_RETENTION_DAYS: u16 = 7;
 pub const MAX_RETENTION_DAYS: u16 = 365;
 
 /// The settings an unlocked Ledger shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Settings {
     pub recording: bool,
     /// How long receipts are kept. `None` means the choice was lost, so only

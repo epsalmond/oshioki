@@ -25,13 +25,13 @@ const SEARCH_LIMIT: usize = 512;
 
 /// One press of Unlock. Every answer to it names it, so a late answer can
 /// neither open the Ledger nor end the attempt that replaced it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attempt(pub u64);
 
 /// Something only the owner of the gate can do. The screen never assumes it
 /// worked: it changes when the next [`LedgerView`] arrives. Locking is the
 /// exception, because hiding content must not wait for anyone.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Request {
     /// Every answer to this names the attempt. See [`LedgerScreen::show`].
     Unlock(Attempt),
@@ -52,7 +52,7 @@ pub enum Request {
     Lock(LockReason),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LockReason {
     Key,
     FocusLost,
@@ -393,10 +393,7 @@ impl LedgerScreen {
             .find(|&&action| cover_key(action) == (code, control));
         match (pressed, code) {
             (Some(CoverAction::Unlock), _) => {
-                self.attempts += 1;
-                let attempt = Attempt(self.attempts);
-                self.attempt = Some(attempt);
-                Pressed::Ask(Request::Unlock(attempt))
+                self.request_unlock().map_or(Pressed::Nothing, Pressed::Ask)
             }
             (Some(CoverAction::Review), _) => Pressed::Ask(Request::Review),
             (Some(CoverAction::Skip), _) => Pressed::Ask(Request::Skip),
@@ -414,6 +411,23 @@ impl LedgerScreen {
             }
             _ => Pressed::Nothing,
         }
+    }
+
+    pub(super) fn opening_unlock(&mut self) -> Option<Request> {
+        if matches!(self.view, LedgerView::Locked) {
+            return self.request_unlock();
+        }
+        None
+    }
+
+    fn request_unlock(&mut self) -> Option<Request> {
+        if self.attempt.is_some() {
+            return None;
+        }
+        self.attempts += 1;
+        let attempt = Attempt(self.attempts);
+        self.attempt = Some(attempt);
+        Some(Request::Unlock(attempt))
     }
 
     fn press_search(&mut self, code: KeyCode, control: bool) {

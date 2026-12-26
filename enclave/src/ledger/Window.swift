@@ -317,7 +317,11 @@ final class RootView: FlippedView {
         }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        if phase == .locked { askToUnlock() }
+        askAfterOpening()
+    }
+
+    func askAfterOpening() {
+        if mayTakeKeyboard && (phase == .locked || phase == .refused) { askToUnlock() }
     }
 
     func windowWillClose(_ notification: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_CLOSED) }

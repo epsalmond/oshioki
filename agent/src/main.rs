@@ -30,6 +30,7 @@ use oshioki_agent::{
     ledger::{
         ClaimedRequest, Ledger, LocalOutcome, PendingReceipt, ReceiptOutcome, Recorder, Transport,
     },
+    ledger_gate::{ApprovalReady, Gate, PendingApproval},
     parse_enrollment_url, remaining_until,
 };
 use oshioki_protocol::{
@@ -71,6 +72,7 @@ struct RequestAdmission {
     /// Carried here only to reach both transports. Admission never waits on
     /// it or asks it anything.
     recorder: Recorder,
+    gate: Option<Arc<Gate>>,
 }
 
 /// What a lane produced for one claimed request.
@@ -126,6 +128,7 @@ enum Claim {
 struct RequestLease {
     _permit: OwnedSemaphorePermit,
     outcome: watch::Sender<Option<Arc<RequestOutcome>>>,
+    approval: Option<PendingApproval>,
 }
 
 /// A delivery that arrived for a request another lane already holds.
@@ -133,6 +136,7 @@ struct RequestWaiter {
     permit: OwnedSemaphorePermit,
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
     outcome: watch::Receiver<Option<Arc<RequestOutcome>>>,
+    gate: Option<Arc<Gate>>,
 }
 
 /// What a waiting delivery learned from the lane that owns its request.
@@ -149,6 +153,7 @@ struct RequestPermit {
     permit: OwnedSemaphorePermit,
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
     recorder: Recorder,
+    gate: Option<Arc<Gate>>,
 }
 
 impl RequestAdmission {
@@ -162,6 +167,7 @@ impl RequestAdmission {
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_ids: Arc::new(StdMutex::new(HashMap::new())),
             recorder,
+            gate: None,
         }
     }
 
@@ -170,6 +176,7 @@ impl RequestAdmission {
             permit: Arc::clone(&self.permits).try_acquire_owned().ok()?,
             request_ids: Arc::clone(&self.request_ids),
             recorder: self.recorder.clone(),
+            gate: self.gate.clone(),
         })
     }
 }
@@ -213,6 +220,7 @@ impl RequestPermit {
                     permit: self.permit,
                     request_ids: Arc::clone(&self.request_ids),
                     outcome: seen.outcome.clone(),
+                    gate: self.gate,
                 });
             }
             // The owner dropped its lease without answering. Nothing decided
@@ -240,15 +248,39 @@ impl RequestPermit {
         Claim::Owner(RequestLease {
             _permit: self.permit,
             outcome: sender,
+            approval: self.gate.as_ref().map(Gate::register),
         })
     }
 }
 
 impl RequestLease {
+    async fn unreviewed(&self, expires_at: i64) -> bool {
+        if let Some(approval) = &self.approval
+            && approval.requires_review()
+        {
+            return approval.ready(expires_at).await == ApprovalReady::Unreviewed;
+        }
+        false
+    }
+
     /// Records this lane's answer. Anything waiting on another transport
     /// delivers exactly this, and the id counts as answered from here on.
     fn answered(&self, outcome: RequestOutcome) {
         self.outcome.send_replace(Some(Arc::new(outcome)));
+    }
+}
+
+impl Drop for RequestLease {
+    fn drop(&mut self) {
+        let unanswered = self.outcome.borrow().is_none();
+        if unanswered
+            && self
+                .approval
+                .as_ref()
+                .is_some_and(PendingApproval::requires_review)
+        {
+            self.answered(RequestOutcome::Unanswered);
+        }
     }
 }
 
@@ -288,6 +320,7 @@ impl RequestWaiter {
             request_ids: self.request_ids,
             // The delivery that is reclaiming already follows its receipt.
             recorder: Recorder::disabled(),
+            gate: self.gate,
         }
         .claim(request_id, payload_hash)
     }
@@ -342,6 +375,8 @@ enum Verb {
         #[arg(long, value_enum)]
         auto: Option<Auto>,
     },
+    /// Open Ledger in a local terminal.
+    Ui,
     /// Print this device's fingerprint and signer.
     Show,
     /// Create a native identity.
@@ -457,6 +492,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Verb::Run { auto } => cmd_run(&identity_path, auto).await,
         #[cfg(not(feature = "unattended"))]
         Verb::Run {} => cmd_run(&identity_path).await,
+        Verb::Ui => oshioki_agent::ledger_ui::run(&identity_path),
         Verb::Show => {
             let identity = Identity::load(&identity_path)?;
             println!("{}", identity.fingerprint());
@@ -622,7 +658,13 @@ async fn cmd_pair(
 ) -> Result<()> {
     let (enrollment_id, secret) = parse_enrollment_url(url)?;
     let identity = load_or_create(identity_path, &pairing)?;
-    let native = identity.enrollment_submission(&enrollment_id, &secret, label)?;
+    let native = if identity.signer_kind() == SignerKind::Enclave {
+        let deadline = tokio::time::Instant::now() + PAIR_TIMEOUT;
+        let _prompt = oshioki_agent::prompt_lock::wait(identity_path, deadline).await?;
+        identity.enrollment_submission(&enrollment_id, &secret, label)?
+    } else {
+        identity.enrollment_submission(&enrollment_id, &secret, label)?
+    };
     let submission = match identity.signer_kind() {
         SignerKind::Software => oshioki_protocol::EnrollmentSubmissionV1::Software(native),
         SignerKind::Enclave => oshioki_protocol::EnrollmentSubmissionV1::SecureEnclave(native),
@@ -705,11 +747,27 @@ async fn cmd_run(
     };
     let decider = Arc::new(decider);
     // Whatever is wrong with the Ledger, the agent runs without it.
-    let recorder = identity_path
-        .parent()
-        .and_then(Ledger::start)
-        .map_or_else(Recorder::disabled, |ledger| ledger.recorder());
-    let admission = Arc::new(RequestAdmission::with_recorder(recorder));
+    let ledger = identity_path.parent().and_then(Ledger::start);
+    let recorder = ledger
+        .as_ref()
+        .map_or_else(Recorder::disabled, Ledger::recorder);
+    let admission = RequestAdmission::with_recorder(recorder);
+    #[cfg(target_os = "macos")]
+    let admission = {
+        let gate = Arc::new(Gate::default());
+        let supported = identity.signer_kind() == SignerKind::Enclave && auto.is_none();
+        start_ledger_socket(
+            identity_path.to_owned(),
+            supported.then_some(ledger).flatten(),
+            identity.fingerprint(),
+            gate.clone(),
+        );
+        RequestAdmission {
+            gate: supported.then_some(gate),
+            ..admission
+        }
+    };
+    let admission = Arc::new(admission);
     tokio::spawn(serve_socket(
         socket,
         Arc::clone(&identity),
@@ -737,6 +795,24 @@ async fn cmd_run(
             &admission,
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+fn start_ledger_socket(
+    identity_path: PathBuf,
+    ledger: Option<Ledger>,
+    fingerprint: String,
+    gate: Arc<Gate>,
+) {
+    tokio::spawn(async move {
+        let path = identity_path.with_file_name(oshioki_agent::ledger_ui::SOCKET);
+        if let Ok(Ok(listener)) = tokio::task::spawn_blocking(move || bind_socket(&path)).await {
+            oshioki_agent::ledger_ui::serve(listener, gate, ledger, identity_path, fingerprint)
+                .await;
+        } else {
+            warn!(kind = "bind", "Ledger socket disabled");
+        }
+    });
 }
 
 /// The merged inbound subscription: command approval and contextual sudo
@@ -948,7 +1024,11 @@ async fn resolve_command_claim(
     if opened.request.expires_at <= now() {
         receipt.ended(ReceiptOutcome::Expired);
     }
-    let local = decide(identity, decider, opened).await?;
+    let local = if lease.unreviewed(opened.request.expires_at).await {
+        LocalOutcome::Unreviewed
+    } else {
+        decide(identity, decider, opened, lease.approval.as_ref()).await?
+    };
     let outcome = (&local).into();
     let decision = local.into_signed();
     lease.answered(match &decision {
@@ -1102,7 +1182,11 @@ async fn resolve_authentication_claim(
     if opened.request.expires_at <= now() {
         receipt.ended(ReceiptOutcome::Expired);
     }
-    let local = decide_authentication(identity, decider, opened).await?;
+    let local = if lease.unreviewed(opened.request.expires_at).await {
+        LocalOutcome::Unreviewed
+    } else {
+        decide_authentication(identity, decider, opened, lease.approval.as_ref()).await?
+    };
     let outcome = (&local).into();
     let decision = local.into_signed();
     lease.answered(match &decision {
@@ -1150,6 +1234,9 @@ async fn decide_authentication(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] approval: Option<
+        &PendingApproval,
+    >,
 ) -> Result<LocalOutcome<AuthDecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1157,7 +1244,7 @@ async fn decide_authentication(
     }
     match decider {
         #[cfg(target_os = "macos")]
-        Decider::TouchId(prompt) => mac::authenticate(prompt, identity, opened).await,
+        Decider::TouchId(prompt) => mac::authenticate(prompt, identity, opened, approval).await,
         // Decision: `run --auto` does not answer this lane, in either
         // direction. The flag exists so end-to-end tests can drive the
         // command lane without a human, and its `deny` arm has no meaning
@@ -1337,6 +1424,9 @@ async fn decide(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedRequest,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] approval: Option<
+        &PendingApproval,
+    >,
 ) -> Result<LocalOutcome<DecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1347,7 +1437,7 @@ async fn decide(
         Decider::TouchId(prompt) => {
             // The signature is the approval here, so this path builds the
             // whole decision rather than answering yes or no.
-            return mac::decide(prompt, identity, opened).await;
+            return mac::decide(prompt, identity, opened, approval).await;
         }
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
@@ -2162,7 +2252,7 @@ mod mac {
     use oshioki_protocol::{AuthDecisionV1, DecisionV1, OpenedAuthRequestV1, escape_for_terminal};
     use tracing::{error, info};
 
-    use super::{approval_reason_for_raw, authentication_reason};
+    use super::{PendingApproval, approval_reason_for_raw, authentication_reason};
 
     /// The login session's lock state, read fresh each time it is asked for.
     pub struct Screen;
@@ -2191,6 +2281,7 @@ mod mac {
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedRequest,
+        approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<DecisionV1>> {
         let request = &opened.request;
         let reason = approval_reason_for_raw(request);
@@ -2208,13 +2299,13 @@ mod mac {
             }
         };
         let result = prompt
-            .ask_numbered(&request.request_id, expires_at, sign)
+            .ask_gated(&request.request_id, expires_at, approval, sign)
             .await;
         match &result {
             // Dismissal carries no signature, and an unsigned denial is
             // indistinguishable from a forgery: the hook fails closed at
             // the deadline instead.
-            Ok(Outcome::Approved(_) | Outcome::Denied) => {}
+            Ok(Outcome::Approved(_) | Outcome::Denied | Outcome::Unreviewed) => {}
             Ok(Outcome::Expired) => {
                 info!(
                     request_id = %escape_for_terminal(&request.request_id),
@@ -2240,6 +2331,7 @@ mod mac {
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedAuthRequestV1,
+        approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<AuthDecisionV1>> {
         let request = &opened.request;
         let reason = authentication_reason(request);
@@ -2257,10 +2349,10 @@ mod mac {
             }
         };
         let result = prompt
-            .ask_numbered(&request.request_id, expires_at, sign)
+            .ask_gated(&request.request_id, expires_at, approval, sign)
             .await;
         match &result {
-            Ok(Outcome::Approved(_) | Outcome::Denied) => {}
+            Ok(Outcome::Approved(_) | Outcome::Denied | Outcome::Unreviewed) => {}
             Ok(Outcome::Expired) => {
                 info!(
                     request_id = %escape_for_terminal(&request.request_id),
@@ -2341,7 +2433,7 @@ mod mac {
                 recorded(Ok(approval)).await,
                 ReceiptOutcome::Signed(Decision::Approve)
             );
-            // Deny, Escape, or a dismissed fallback sheet.
+            // The native review window reported cancellation.
             assert_eq!(
                 recorded(Err(SignError::Canceled.into())).await,
                 ReceiptOutcome::Dismissed
@@ -2377,9 +2469,11 @@ mod tests {
         format_env, load_or_create_with, now, payload_hash, prompt_output, quote_argv, runas_label,
         socket_path,
     };
+    use std::{os::unix::fs::PermissionsExt as _, sync::Arc};
+
     use clap::Parser as _;
-    use oshioki_agent::SignerKind;
     use oshioki_agent::secret_store::MemoryStore;
+    use oshioki_agent::{SignerKind, ledger_gate::Gate};
     use oshioki_protocol::{
         EnvEntryV1, RequestEnvelopeV1, RequestV1, VERSION_V1, encode_base64url,
     };
@@ -2425,6 +2519,36 @@ mod tests {
         assert!(matches!(
             replacement.claim("replacement", body),
             Claim::Owner(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unreviewed_handoff_answers_the_claim_and_redelivery_cannot_prompt() {
+        let gate = Arc::new(Gate::default());
+        let viewer = gate.connect().unwrap();
+        let attempt = viewer.begin_unlock(viewer.may_prepare().unwrap()).unwrap();
+        let admission = RequestAdmission {
+            gate: Some(gate.clone()),
+            ..RequestAdmission::new()
+        };
+        let body = payload_hash(b"one body");
+        let Claim::Owner(lease) = admission.reserve().unwrap().claim("held", body) else {
+            panic!("first delivery owns its claim");
+        };
+        let Claim::Attach(mut retry) = admission.reserve().unwrap().claim("held", body) else {
+            panic!("second transport must attach");
+        };
+        viewer.disconnect();
+        assert!(lease.unreviewed(now() + 30).await);
+        // A transport that dies before normal resolution must also consume
+        // a held claim, so a redelivery cannot raise an unreviewed prompt.
+        drop(lease);
+        assert!(matches!(retry.wait(now() + 30).await, Relay::Answer(result)
+            if matches!(*result, RequestOutcome::Unanswered)));
+        assert!(!gate.finish_unlock(attempt, true));
+        assert!(matches!(
+            admission.reserve().unwrap().claim("held", body),
+            Claim::Duplicate
         ));
     }
 
@@ -2978,7 +3102,7 @@ mod tests {
         };
         for answer in [true, false] {
             assert!(
-                decide_authentication(&identity, &Decider::Auto(answer), &opened)
+                decide_authentication(&identity, &Decider::Auto(answer), &opened, None)
                     .await
                     .unwrap()
                     .into_signed()
@@ -3582,6 +3706,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_and_ledger_listeners_have_separate_private_paths() {
+        let dir = socket_test_dir("ledger");
+        let approval = dir.join("agent.sock");
+        let ledger = dir.join("ledger.sock");
+        let agent = bind_socket(&approval).unwrap();
+        let _viewer = bind_socket(&ledger).unwrap();
+        for path in [&approval, &ledger] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _hook = tokio::net::UnixStream::connect(&approval).await.unwrap();
+        assert!(agent.accept().await.is_ok());
+        std::fs::remove_file(approval).unwrap();
+        std::fs::remove_file(ledger).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn stale_socket_file_is_reclaimed() {
         let dir = socket_test_dir("stale");
         let path = dir.join("agent.sock");
@@ -3974,7 +4118,7 @@ mod tests {
             serde_json::from_slice(&sealed_envelope_bytes(&identity, &request)).unwrap();
         let opened = identity.open_request(&envelope).unwrap().unwrap();
         let (prompter, _sender) = canned_prompter("y");
-        let decision = decide(&identity, &Decider::Prompt(prompter), &opened)
+        let decision = decide(&identity, &Decider::Prompt(prompter), &opened, None)
             .await
             .unwrap();
         assert!(

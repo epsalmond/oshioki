@@ -460,6 +460,19 @@ fn a_waiter_never_makes_a_receipt() {
 }
 
 #[test]
+fn the_viewer_budget_bounds_history_reading() {
+    let fixture = Fixture::recording();
+    fixture.sign("before-budget");
+    assert!(fixture.ledger.settle(SETTLE));
+    let unlocked = fixture.unlock();
+    assert!(matches!(
+        unlocked.activity_with_limit(1),
+        Err(Fault::TooLarge)
+    ));
+    assert_eq!(unlocked.activity().unwrap().entries.len(), 1);
+}
+
+#[test]
 fn a_full_queue_drops_receipts_without_waiting() {
     let fixture = Fixture::recording();
     // A writer stuck on its disk: it holds the state for as long as this does.
@@ -723,6 +736,46 @@ fn settings_that_become_readable_apply_without_a_restart() {
     let status = fixture.ledger.status();
     assert!(status.recording && !status.deletion_paused);
     assert_eq!(status.fault, None);
+    assert_eq!(fixture.dir.day_files().len(), 1);
+}
+
+#[test]
+fn an_opt_out_survives_reloading_settings_that_were_unreadable() {
+    let fixture = damaged_settings();
+    assert!(fixture.ledger.status().deletion_paused);
+    // Let the writer initialize its maintenance clock before advancing ours.
+    assert!(fixture.ledger.settle(SETTLE));
+    let staging = fixture.dir.ledger().join("settings.json.tmp");
+    fs::create_dir(&staging).unwrap();
+    assert!(fixture.ledger.stop_recording().is_err());
+    fs::write(
+        fixture.dir.ledger().join("settings.json"),
+        r#"{"version":1,"recording":true,"retention_days":30}"#,
+    )
+    .unwrap();
+    fixture.now.fetch_add(3600, Ordering::SeqCst);
+    assert!(fixture.ledger.settle(SETTLE) && fixture.ledger.settle(SETTLE));
+    assert!(!fixture.ledger.status().deletion_paused);
+    assert!(!fixture.ledger.status().recording);
+}
+
+#[test]
+fn maintenance_retries_an_initial_key_read_failure() {
+    let mut fixture = Fixture::recording();
+    let key = fixture.dir.ledger().join("history-key.json");
+    let saved_key = fs::read(&key).unwrap();
+    fs::remove_file(&key).unwrap();
+    fs::create_dir(&key).unwrap();
+    fixture.restart_after(1);
+    // Let the writer initialize its maintenance clock before advancing ours.
+    assert!(fixture.ledger.settle(SETTLE));
+    assert!(fixture.ledger.status().fault.is_some());
+    fs::remove_dir(&key).unwrap();
+    fs::write(&key, saved_key).unwrap();
+    fixture.now.fetch_add(3600, Ordering::SeqCst);
+    assert!(fixture.ledger.settle(SETTLE) && fixture.ledger.settle(SETTLE));
+    fixture.sign("recovered");
+    assert!(fixture.ledger.settle(SETTLE));
     assert_eq!(fixture.dir.day_files().len(), 1);
 }
 

@@ -51,7 +51,7 @@ mod tests;
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         mpsc::{self, TrySendError},
     },
     time::{Duration, Instant},
@@ -233,6 +233,15 @@ impl Ledger {
         canceller: &UnlockCanceller,
     ) -> Result<UnlockedLedger, UnlockError> {
         self.prepare()?;
+        self.unlock_prepared(reason, canceller)
+    }
+
+    /// Opens a key already prepared without interaction.
+    pub fn unlock_prepared(
+        &self,
+        reason: &str,
+        canceller: &UnlockCanceller,
+    ) -> Result<UnlockedLedger, UnlockError> {
         let inner = &self.0.inner;
         let KeySlot::Ready(key) = inner.state().key.clone() else {
             return Err(UnlockError::Unusable);
@@ -246,7 +255,7 @@ impl Ledger {
         }
         Ok(UnlockedLedger {
             ledger: self.clone(),
-            secret,
+            secret: Mutex::new(Some(secret)),
         })
     }
 
@@ -258,6 +267,7 @@ impl Ledger {
     /// Nothing is deleted, whatever state the settings were in.
     pub fn stop_recording(&self) -> Result<(), Fault> {
         let mut state = self.0.inner.state();
+        state.stopped_for_run = true;
         self.0.inner.change_settings(&mut state, |settings| {
             settings.recording = false;
             Ok(())
@@ -308,12 +318,25 @@ pub struct Activity {
 /// This is proof of a past touch, not a flag, so hold it for one viewer only.
 pub struct UnlockedLedger {
     ledger: Ledger,
-    secret: HistorySecret,
+    secret: Mutex<Option<HistorySecret>>,
 }
 
 impl UnlockedLedger {
+    /// Wipes the secret even when an activity job still holds the handle.
+    /// Reading the disk never holds this lock.
+    pub fn revoke(&self) {
+        self.secret
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
     /// Reads all receipts that have not expired.
     pub fn activity(&self) -> Result<Activity, Fault> {
+        self.activity_with_limit(usize::MAX)
+    }
+
+    pub(crate) fn activity_with_limit(&self, mut bytes_left: usize) -> Result<Activity, Fault> {
         let inner = &self.ledger.0.inner;
         let (store, window) = {
             let state = inner.state();
@@ -328,6 +351,17 @@ impl UnlockedLedger {
                 continue;
             };
             for sealed in day {
+                bytes_left = bytes_left
+                    .checked_sub(sealed.len())
+                    .ok_or(Fault::TooLarge)?;
+                if self
+                    .secret
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none()
+                {
+                    return Err(Fault::KeyUnusable);
+                }
                 match self.open(&sealed) {
                     Some(record) => records.push(record),
                     None => unreadable += 1,
@@ -343,12 +377,22 @@ impl UnlockedLedger {
     }
 
     fn open(&self, sealed: &[u8]) -> Option<Record> {
-        serde_json::from_slice(&self.secret.open(sealed)?).ok()
+        let plaintext = self
+            .secret
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()?
+            .open(sealed)?;
+        serde_json::from_slice(&plaintext).ok()
     }
 
     /// The settings, with the tmux permission checked against its tag.
     pub fn settings(&self) -> Settings {
-        self.ledger.0.inner.state().settings.verified(&self.secret)
+        let state = self.ledger.0.inner.state();
+        let secret = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
+        secret
+            .as_ref()
+            .map_or_else(Settings::default, |secret| state.settings.verified(secret))
     }
 
     /// Turning it on gives [`Fault::RetentionNotSet`] while deletion is
@@ -408,6 +452,9 @@ impl UnlockedLedger {
     ) -> Result<(), Fault> {
         let inner = &self.ledger.0.inner;
         let mut state = inner.state();
-        inner.change_settings(&mut state, |settings| change(settings, &self.secret))
+        inner.change_settings(&mut state, |settings| {
+            let secret = self.secret.lock().unwrap_or_else(PoisonError::into_inner);
+            change(settings, secret.as_ref().ok_or(Fault::KeyUnusable)?)
+        })
     }
 }

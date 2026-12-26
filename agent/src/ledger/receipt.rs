@@ -42,6 +42,10 @@ pub enum Transport {
 pub struct ClaimKey([u8; 32]);
 
 impl ClaimKey {
+    pub fn view_id(&self) -> u64 {
+        u64::from_be_bytes(self.0.first_chunk::<8>().copied().unwrap_or_default())
+    }
+
     pub fn new(lane: Lane, request_id: &str, payload_hash: &[u8; 32]) -> Self {
         let mut hash = Sha256::new();
         hash.update(CLAIM_KEY_DOMAIN);
@@ -109,6 +113,25 @@ pub struct Receipt {
     pub recipients: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured: Option<CapturedCommand>,
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+
+        self.service.zeroize();
+        self.host.zeroize();
+        self.requester.name.zeroize();
+        self.target.name.zeroize();
+        if let Executable::Resolved(path) | Executable::AsTyped(path) = &mut self.executable {
+            path.zeroize();
+        }
+        if let Some(captured) = &mut self.captured {
+            captured.argv.zeroize();
+            captured.cwd.zeroize();
+        }
+        self.recipients.zeroize();
+    }
 }
 
 /// One attempt to hand an answer to a transport. "Sent" means the local
@@ -253,7 +276,7 @@ impl ClaimedRequest<'_> {
 }
 
 /// Whether the answer left this device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Delivery {
     /// At least one transport took it.
     Sent,
@@ -264,7 +287,7 @@ pub enum Delivery {
 }
 
 /// One row of Activity: a receipt with its delivery attempts folded in.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityEntry {
     pub receipt: Receipt,
     pub delivery: Delivery,

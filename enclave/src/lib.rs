@@ -30,6 +30,8 @@ pub use window::{ReviewText, app_running, render_review, run_app};
 mod ledger;
 #[cfg(any(target_os = "macos", test))]
 mod ledger_session;
+#[cfg(target_os = "macos")]
+pub mod ledger_terminal;
 
 #[cfg(target_os = "macos")]
 pub use ledger::{

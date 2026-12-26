@@ -14,6 +14,7 @@ For example, run `target/release/oshioki-agent init`.
 | `oshioki-agent init` | Create an identity if none exists. |
 | `oshioki-agent pair '<enrollment-url>' --label <label>` | Pair with a host waiting in `sudo oshioki enroll`. |
 | `oshioki-agent run` | Listen on the local socket and, when configured, NATS. |
+| `oshioki-agent ui` | Open Ledger in a local terminal on the Mac running the agent. |
 | `oshioki-agent show` | Show the fingerprint and signing backend. |
 | `oshioki-agent device-record --label <label>` | Export the public device record for offline pinning. |
 
@@ -82,3 +83,35 @@ have no terminal to answer. Release builds have no automatic approval option;
 NATS credentials are environment settings, separate from identity state.
 Use the device role, with both `NATS_USER` and `NATS_PASS` set together.
 See [configuration](configuration.md).
+
+
+## Open Ledger
+
+On a Mac with a Secure Enclave identity, run `oshioki-agent ui` in a focused
+local terminal. Use the same Oshioki installation and state directory as the
+running agent. Ledger needs a terminal that answers the focus-mode query and
+reports focus changes. It asks for Touch ID once on opening and locks on focus
+loss, screen lock, sleep, user switch, a live approval, or after 60 seconds
+without input. After a relock or a cancelled touch, press Return to unlock.
+
+If an approval interrupts an unlock, Ledger covers the history and asks you
+to choose Ctrl-R to review the pending approvals or Ctrl-S to skip them on
+this Mac. Closing Ledger ends an unreviewed handoff. Each approval retains
+its original expiry. A local hook can fall back when its socket closes. A
+request delivered over NATS keeps its usual host-side deadline.
+
+Recording starts off. Ledger keeps the receipts this Mac can gather after you
+enable it. The Connections view shows devices as reported by the requesting
+host. Use `sudo oshioki status` on the host to confirm its enrolled devices and
+labels.
+
+Ledger refuses SSH, mosh, screen, redirects, and terminals it cannot verify.
+To allow tmux, unlock Ledger outside tmux and enable it in Settings. It then
+requires one local client attached to the active pane, focus events, and no
+`pipe-pane` logging. A second client or an attachment change can expose up to
+about a second of pane text before the next check. Tmux scrollback and capture
+plugins can retain pane text. Restoring an older settings file can restore
+its permission for tmux.
+
+A process running as your user can forge or delete local receipts. Ledger is
+a convenience record.

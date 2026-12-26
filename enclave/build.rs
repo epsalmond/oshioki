@@ -7,17 +7,20 @@ const MINIMUM_MACOS: &str = "11.0";
 
 fn main() {
     println!("cargo:rerun-if-changed=src/approval_window.m");
+    println!("cargo:rerun-if-changed=src/ledger_terminal.m");
     println!("cargo:rerun-if-changed=src/ledger");
     println!("cargo:rerun-if-changed=prototype");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
             .file("src/approval_window.m")
+            .file("src/ledger_terminal.m")
             .flag("-fobjc-arc")
             .flag("-mmacosx-version-min=11.0")
             .warnings_into_errors(true)
             .compile("oshioki_approval_window");
         clang_runtime();
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=LocalAuthentication");
         swift_search_paths();

@@ -83,6 +83,8 @@ pub(super) struct State {
     /// The current problem, cleared by the next success.
     pub(super) fault: Option<Fault>,
     settings_loaded: bool,
+    key_read_failed: bool,
+    pub(super) stopped_for_run: bool,
 }
 
 impl Inner {
@@ -99,6 +101,8 @@ impl Inner {
                 key: KeySlot::Absent,
                 fault: None,
                 settings_loaded: false,
+                key_read_failed: false,
+                stopped_for_run: false,
             }),
             backend,
             clock,
@@ -158,12 +162,14 @@ impl Inner {
             if state.store.days()?.is_empty() {
                 settings.default_retention();
             }
-            settings.recording &= settings.retention_days().is_some();
+            settings.recording &= !state.stopped_for_run && settings.retention_days().is_some();
             state.settings = settings;
             state.settings_loaded = true;
             self.apply(&state.settings);
         }
-        state.key = match state.store.read_private(KEY_FILE)? {
+        let key = state.store.read_private(KEY_FILE);
+        state.key_read_failed = key.is_err();
+        state.key = match key? {
             None => KeySlot::Absent,
             Some(bytes) => HistoryKeypair::decode(&bytes).map_or(KeySlot::Corrupt, KeySlot::Ready),
         };
@@ -219,6 +225,7 @@ impl Inner {
             return Err(fault);
         }
         state.settings_loaded = true;
+        state.stopped_for_run &= !settings.recording;
         if state.fault == Some(Fault::Settings) {
             state.fault = None;
         }
@@ -260,7 +267,7 @@ impl Inner {
     /// again, because until then deletion is paused.
     fn maintain(&self) {
         let mut state = self.state();
-        if state.settings_loaded {
+        if state.settings_loaded && !state.key_read_failed {
             self.prune(&mut state);
         } else if let Err(fault) = self.load(&mut state) {
             fail(&mut state, fault);

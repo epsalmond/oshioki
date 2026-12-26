@@ -23,6 +23,8 @@ pub enum LocalOutcome<T> {
     /// No decision was reached: the key would not sign, or this device may
     /// not answer the request.
     Failed,
+    /// A handoff ended without explicit review.
+    Unreviewed,
 }
 
 impl<T> LocalOutcome<T> {
@@ -33,6 +35,7 @@ impl<T> LocalOutcome<T> {
             Ok(Outcome::Approved(value)) => Self::Signed(value),
             Ok(Outcome::Denied) => Self::Dismissed,
             Ok(Outcome::Expired) => Self::Expired,
+            Ok(Outcome::Unreviewed) => Self::Unreviewed,
             Err(_) => Self::Failed,
         }
     }
@@ -41,7 +44,7 @@ impl<T> LocalOutcome<T> {
     pub fn into_signed(self) -> Option<T> {
         match self {
             Self::Signed(value) => Some(value),
-            Self::Dismissed | Self::Expired | Self::Failed => None,
+            Self::Dismissed | Self::Expired | Self::Failed | Self::Unreviewed => None,
         }
     }
 
@@ -50,7 +53,7 @@ impl<T> LocalOutcome<T> {
             Self::Signed(value) => ReceiptOutcome::Signed(decision(value)),
             Self::Dismissed => ReceiptOutcome::Dismissed,
             Self::Expired => ReceiptOutcome::Expired,
-            Self::Failed => ReceiptOutcome::NoDecision,
+            Self::Failed | Self::Unreviewed => ReceiptOutcome::NoDecision,
         }
     }
 }
