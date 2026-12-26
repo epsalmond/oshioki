@@ -36,6 +36,8 @@ case "${1:-} ${2:-}" in
   '-c %u'|'-f %u') echo "${FAKE_STAT_OWNER:-0}" ;;
   '-c %a'|'-f %Lp')
     case "${3:-}" in
+      "${CASE_ROOT:-}/install.env") echo 600 ;;
+      "${CASE_ROOT:-}/local"|"${CASE_ROOT:-}/local/sbin"|"${CASE_ROOT:-}/local/libexec/sudo") echo 2775 ;;
       "${CASE_ROOT:-}/state")
         exec python3 -c 'import os,stat,sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$3" ;;
       *) echo 440 ;;
@@ -147,7 +149,7 @@ run_postinst() {
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
     STUB_LOG="$CASE_ROOT/installer.log" STUB_FAIL_MODE="${STUB_FAIL_MODE:-}" \
     STUB_FAIL_STATUS="${STUB_FAIL_STATUS:-1}" UNIT_LOG="${UNIT_LOG:-}" \
-    bash "$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst" configure "$@"
+    bash "${POSTINST_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst}" configure "$@"
 }
 run_prerm() {
   PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin" \
@@ -208,6 +210,31 @@ for unsafe in foreign-owner writable symlink; do
   if FAKE_STAT_OWNER="$owner" run_postinst >"$CASE_ROOT/log" 2>&1; then fail "postinst accepted $unsafe state"; fi
   [ "$(state_mode "$CASE_ROOT/state")" = "$before_mode" ] || fail "postinst changed refused state"
 done
+
+# Exercise both the actual preflight exit and its handling on upgrade.
+new_case postinst-unsafe-parents
+new_pam_fixture without-block
+mkdir -p "$CASE_ROOT/local/sbin" "$CASE_ROOT/local/libexec/sudo"
+printf 'OSHIOKI_ORIGIN=https://sudo.test\n' > "$CASE_ROOT/install.env"
+printf 'old helper\n' > "$CASE_ROOT/local/sbin/oshioki"
+printf 'old plugin\n' > "$CASE_ROOT/local/libexec/sudo/oshioki.so"
+# Exercise the systemd upgrade branch even on a builder without systemd.
+# The fake systemctl above only records the arguments.
+sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
+  "$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst" > "$CASE_ROOT/postinst"
+SBIN_DIR="$CASE_ROOT/local/sbin" SUDO_PLUGIN_DIR="$CASE_ROOT/local/libexec/sudo" \
+  SUDO_CONF="$CASE_ROOT/sudo.conf" SUDOERS_D="$CASE_ROOT/sudoers.d" \
+  POSTINST_FIXTURE="$CASE_ROOT/postinst" UNIT_LOG="$CASE_ROOT/units.log" run_postinst 0.6.0 >"$CASE_ROOT/log" 2>&1 ||
+  { cat "$CASE_ROOT/log" >&2; fail "unsafe plugin directories broke package upgrade"; }
+for dir in "$CASE_ROOT/local" "$CASE_ROOT/local/sbin" "$CASE_ROOT/local/libexec/sudo"; do
+  grep -Fqx "  chmod go-w $dir" "$CASE_ROOT/log" || fail "missing repair for $dir"
+done
+grep -Fq 'sudo still works with the previous version' "$CASE_ROOT/log" || fail "missing skipped refresh warning"
+grep -Fq -- '--refresh-only' "$CASE_ROOT/log" || fail "missing safe refresh command"
+grep -Fxq 'old helper' "$CASE_ROOT/local/sbin/oshioki" && grep -Fxq 'old plugin' "$CASE_ROOT/local/libexec/sudo/oshioki.so" ||
+  fail "refusal replaced installed files"
+grep -Fq 'enable oshioki-server.service' "$CASE_ROOT/units.log" || fail "refusal skipped server setup"
+grep -Fxq 'systemctl try-restart oshioki-server.service' "$CASE_ROOT/units.log" || fail "refusal skipped server restart"
 
 # Missing sudo.conf must not prevent an exact Oshioki drop-in from being
 # removed by prerm.

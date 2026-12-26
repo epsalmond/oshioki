@@ -101,6 +101,10 @@ case "$1" in
           echo "oshioki: remove sudo-rs and use classic sudo 1.9, then re-run: $INSTALLER --prelaunch --config-file $INSTALL_ENV" >&2
           echo "oshioki: the contextual PAM lane ($INSTALLER --contextual-pam) may work with sudo-rs but has not been validated." >&2
           ;;
+        4)
+          echo "oshioki: warning: unsafe installation paths. The hook and plugin were left unchanged. If already enabled, sudo still works with the previous version." >&2
+          echo "oshioki: after reviewing and repairing the paths above, run as root: $INSTALLER --prelaunch --refresh-only --config-file $INSTALL_ENV" >&2
+          ;;
         *) exit "$prelaunch_status" ;;
       esac
     else
@@ -142,6 +146,8 @@ case "$1" in
     # first configure after a device exists, or by hand.
     #
     # $INSTALL_ENV was validated by --prelaunch above before this reads it.
+    # Don't migrate or refresh a module against a helper we couldn't update.
+    if [ "${prelaunch_status:-0}" = 4 ]; then exit 0; fi
     contextual_pam=0
     if [ -f "$INSTALL_ENV" ] &&
        [ "$(sed -n 's/^OSHIOKI_CONTEXTUAL_PAM=//p' "$INSTALL_ENV" | tail -n 1)" = 1 ]; then

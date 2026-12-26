@@ -72,8 +72,8 @@ not silent drop of an authentication lane):
 - NATS stream missing and uncreatable (misconfiguration, not an upgrade).
 
 When the hook reports unavailable, the plugin can still authenticate locally
-on a foreground terminal. Linux starts the password prompt alongside the
-hook. macOS waits for the hook to finish first. Keep a restore path during
+on a foreground terminal. Linux starts PAM alongside the hook. macOS waits
+for the hook to finish before offering a password. Keep a restore path during
 upgrades, especially with an older Mac plugin that lacks this fallback.
 
 ## Wire rule

@@ -28,10 +28,20 @@ their software agent needs an open terminal and the normal sudo password.
 Run your usual sudo command. On the default approval-plugin setup, review the
 summary on the Touch ID sheet and approve. The command runs after approval.
 If the approval service is unavailable or the hook fails locally, the Mac
-can ask for your password in the foreground terminal. If you enabled Touch ID
-for sudo, macOS may offer that first. An explicit denial or interrupt ends
-the request. The plugin skips this fallback with `sudo -n` or without a
-foreground terminal.
+can ask for your password in the foreground terminal through Apple's
+`login` service. This fallback never offers Touch ID or Apple Watch.
+Macs that enforce smart cards still have no password fallback, as in v0.6.0.
+Keep a recovery shell available if your Mac requires a smart card or has
+a customized `login` service. An explicit denial or interrupt ends the
+request. The plugin skips fallback with `sudo -n` or without a foreground
+terminal.
+
+On Linux, the plugin displays the PAM module's prompt, which may ask for a
+PIN. A configured hardware authenticator can also finish without a password.
+If the sudo stack includes Oshioki or cannot be resolved, the plugin warns
+before using the `login` service. Check both policies if you require a second
+factor for sudo. The `login` policy may require only a password.
+
 For an explicit check:
 
 ```sh
@@ -60,7 +70,7 @@ Oshioki has two sudo modes:
 
 | Mode | What you approve | Password and timestamp behavior |
 | --- | --- | --- |
-| Approval plugin (default, installed by `--prelaunch`) | The exact command and effective environment | Checks each command. Hardware-backed devices use the installer's `NOPASSWD` rule after `sudo -V` proves the plugin is loaded. Linux offers a password in parallel. macOS offers local authentication if approval is unavailable. |
+| Approval plugin (default, installed by `--prelaunch`) | The exact command and effective environment | Checks each command. Hardware-backed devices use the installer's `NOPASSWD` rule after `sudo -V` proves the plugin is loaded. Linux runs PAM in parallel. macOS offers a password if approval is unavailable. |
 | Contextual PAM (opt-in) | A sudo authentication, with advisory command context | Uses sudo's normal password fallback and timestamp policy; a warm timestamp can skip a new approval. |
 
 PAM command context is not a signed promise of the final executable,

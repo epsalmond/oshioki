@@ -134,6 +134,13 @@ directories. Keep a recovery shell open and review who uses the directory
 before changing ownership or permissions. Restore trusted binaries from the
 release if someone else could have replaced them.
 
+On Debian, if the installer refuses an unsafe path before making changes,
+the package upgrade still configures the server. The existing hook and
+plugin stay at their previous versions. Review each reported directory
+before using the suggested repair commands, then run the printed
+`--prelaunch --refresh-only` command as root to update the installed files
+without activating a previously inactive plugin.
+
 The installer preserves the device registry and leaves approval disabled
 while it is empty. Hardware-backed devices qualify for its passwordless
 sudoers rule; software native devices retain the normal sudo password.

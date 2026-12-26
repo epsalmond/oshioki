@@ -867,7 +867,7 @@ helper_path_secure() {
 # Check existing components before staging anything or withdrawing a grant.
 # Missing directories will be created under the last trusted parent.
 validate_plugin_paths() {
-  local path
+  local path seen='' refused=0
   for path in "$SBIN_DIR" "$PLUGIN_DIR"; do
     case "$path/" in
       */../*|*/./*|*//*) die "use an absolute install directory without dot or empty components: $path" ;;
@@ -875,20 +875,36 @@ validate_plugin_paths() {
       *) die "use an absolute install directory: $path" ;;
     esac
     while :; do
-      if [ -L "$path" ] || { [ -e "$path" ] && { [ ! -d "$path" ] || ! path_is_root_owned_and_tight "$path"; }; }; then
-        die "unsafe directory $path; use a root-owned directory without symlinks or group/other write permission (mode 0755)"
+      # The two destinations often share an unsafe parent.
+      case "$seen" in "$path"|"$path"/*) break ;; esac
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        printf 'install-oshioki-hook: restore a real root-owned directory (no symlink) at %q\n' "$path" >&2
+        refused=1
+      elif [ -d "$path" ] && ! path_is_root_owned_and_tight "$path"; then
+        printf 'install-oshioki-hook: unsafe directory %q. Review ownership and contents before repairing as root. The directory must be root-owned.\n' "$path" >&2
+        if [ "$(stat_owner "$path")" != 0 ]; then printf '  chown root %q\n' "$path" >&2; fi
+        printf '  chmod go-w %q\n' "$path" >&2
+        refused=1
       fi
       [ "$path" != / ] || break
       path="$(dirname "$path")"
     done
+    seen="$SBIN_DIR"
   done
+  if [ "$refused" = 1 ]; then exit "${1:-1}"; fi
   if [ -e "$SBIN_DIR/oshioki" ] || [ -L "$SBIN_DIR/oshioki" ]; then
-    helper_path_secure || die "unsafe helper $SBIN_DIR/oshioki; restore a root-owned regular executable (mode 0755, no symlinks)"
+    if ! helper_path_secure; then
+      echo "install-oshioki-hook: unsafe helper $SBIN_DIR/oshioki; restore a root-owned regular executable (mode 0755, no symlinks)" >&2
+      refused=1
+    fi
   fi
   if [ -e "$PLUGIN_DEST" ] || [ -L "$PLUGIN_DEST" ]; then
-    [ -f "$PLUGIN_DEST" ] && [ ! -L "$PLUGIN_DEST" ] && path_is_root_owned_and_tight "$PLUGIN_DEST" ||
-      die "unsafe plugin $PLUGIN_DEST; restore a root-owned regular file (mode 0755, no symlinks)"
+    if [ ! -f "$PLUGIN_DEST" ] || [ -L "$PLUGIN_DEST" ] || ! path_is_root_owned_and_tight "$PLUGIN_DEST"; then
+      echo "install-oshioki-hook: unsafe plugin $PLUGIN_DEST; restore a root-owned regular file (mode 0755, no symlinks)" >&2
+      refused=1
+    fi
   fi
+  if [ "$refused" = 1 ]; then exit "${1:-1}"; fi
 }
 
 # A Darwin PAM directory may be absent on a fresh host. It is safe to create
@@ -1649,7 +1665,9 @@ esac
 safe_directory "$(dirname "$STATE_DIR")"; safe_directory "$STATE_DIR"; regular_or_absent "$SUDO_CONF"
 case "$MODE" in prelaunch|contextual-pam) validate_state_directory ;; esac
 case "$MODE" in
-  prelaunch|standalone-e2e) validate_plugin_paths ;;
+  # Exit 4 is reserved for a refusal before making any changes. The
+  # second validation after staging must still fail the upgrade normally.
+  prelaunch|standalone-e2e) validate_plugin_paths 4 ;;
   contextual-pam) safe_directory "$SBIN_DIR"; regular_or_absent "$SBIN_DIR/oshioki" ;;
 esac
 regular_or_absent "$STATE_DIR/config.env"; regular_or_absent "$STATE_DIR/hook.json"; regular_or_absent "$STATE_DIR/devices.json"
