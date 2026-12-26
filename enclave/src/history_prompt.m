@@ -152,7 +152,7 @@ static void CancelFromView(void *state) {
     NSScreen *primary = NSScreen.screens.firstObject;
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
     BOOL focused = self.windowed ? (NSApp.active && window.keyWindow) :
-        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == self.frontProcess;
+        (window.keyWindow && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == self.frontProcess);
     if (!primary || !focused || self.sensor.window != window || self.sensor.hiddenOrHasHiddenAncestor ||
         NSIsEmptyRect(self.sensor.bounds) || !NSContainsRect(self.sensor.visibleRect, self.sensor.bounds) ||
         !window.visible || !window.onActiveSpace || !(window.occlusionState & NSWindowOcclusionStateVisible) ||
@@ -230,7 +230,7 @@ static void CancelFromView(void *state) {
     atomic_store(&evaluation, Evaluating);
 #ifdef OSHIOKI_SIMULATED_TOUCH
     self.simulated = [[OshiokiSimulatedTouch alloc] initForHistory:YES];
-    [self.simulated evaluate:reply];
+    [self.simulated evaluateInWindow:self.window reply:reply];
 #else
     // ECIES unwrap uses the Secure Enclave's key exchange operation (ock).
     // UseKeyDecrypt would authorize a different operation.
@@ -318,7 +318,14 @@ static void CancelFromView(void *state) {
             name:NSWindowWillCloseNotification object:self.window];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(left:)
             name:NSApplicationWillTerminateNotification object:NSApp];
-        if (!self.windowed) [self.window orderFrontRegardless];
+        if (!self.windowed) {
+            // LAAuthenticationView ignores the finger unless its window has the
+            // keyboard. As for approvals, take it once without activating the
+            // app. Losing it cancels the touch.
+            [self.window makeKeyAndOrderFront:nil];
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(left:)
+                name:NSWindowDidResignKeyNotification object:self.window];
+        }
         self.timer = [NSTimer timerWithTimeInterval:0.10 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
         [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
         // Give the window server a turn to report actual occlusion and Space.

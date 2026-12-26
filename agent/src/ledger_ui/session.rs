@@ -426,17 +426,6 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
 
     async fn sync(&mut self) -> io::Result<()> {
         if let Some(unlock) = &mut self.running {
-            if matches!(self.viewer.phase(), Phase::Unlocking(id) | Phase::Unlocked(id) if id == unlock.id)
-                && !self.frontend.reported_focus()
-                && unlock
-                    .cancel
-                    .as_ref()
-                    .is_some_and(UnlockCanceller::embedded_terminal)
-            {
-                self.viewer.away();
-                self.viewer.lock();
-                unlock.cancel();
-            }
             let phase = self.viewer.phase();
             if unlock.result.is_finished() {
                 let mut unlock = self.running.take().expect("unlock finished");

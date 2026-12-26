@@ -1,4 +1,4 @@
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 
 typedef NS_ENUM(int32_t, SimulatedTouchResult) {
     SimulatedTouchWaiting,
@@ -12,5 +12,5 @@ typedef NS_ENUM(int32_t, SimulatedTouchResult) {
 - (SimulatedTouchResult)pollWithCancellation:(BOOL)cancelled;
 - (void)finish:(SimulatedTouchResult)result;
 - (void)cancel;
-- (void)evaluate:(void (^)(BOOL, NSError *))reply;
+- (void)evaluateInWindow:(NSWindow *)window reply:(void (^)(BOOL, NSError *))reply;
 @end

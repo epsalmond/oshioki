@@ -1004,7 +1004,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         };
 #ifdef OSHIOKI_SIMULATED_TOUCH
         self.simulatedTouch = [[OshiokiSimulatedTouch alloc] initForHistory:NO];
-        [self.simulatedTouch evaluate:reply];
+        [self.simulatedTouch evaluateInWindow:self.window reply:reply];
 #else
         [self.context evaluateAccessControl:(__bridge SecAccessControlRef)self.access operation:LAAccessControlOperationUseKeySign
                              localizedReason:@"authorize this Oshioki request"

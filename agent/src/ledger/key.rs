@@ -66,8 +66,6 @@ struct CancelState {
     dismiss: Option<Dismiss>,
     #[cfg(any(target_os = "macos", test))]
     outcome: Option<(Sheet, bool)>,
-    #[cfg(any(target_os = "macos", test))]
-    embedded_terminal: bool,
 }
 
 type Dismiss = Box<dyn FnOnce() + Send>;
@@ -99,14 +97,6 @@ impl UnlockCanceller {
                 },
                 true,
             ))
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn embedded_terminal(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .embedded_terminal
     }
 
     pub(crate) fn request_cancellation(&self) {
@@ -263,13 +253,6 @@ impl HistoryKeyBackend for EnclaveBackend {
             protected.public_key.clone(),
         )?;
         let prompt = oshioki_enclave::HistoryCanceller::for_window(canceller.window);
-        canceller
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .embedded_terminal = !canceller.window
-            && self.interaction == oshioki_enclave::Interaction::Allowed
-            && prompt.embedded();
         canceller.on_cancel({
             let prompt = prompt.clone();
             move || prompt.cancel()

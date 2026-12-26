@@ -1,6 +1,6 @@
 import AppKit
 
-/// Shared by the Ledger cover and the terminal's nonactivating panel.
+/// Shared by the Ledger cover and the terminal's panel.
 final class HistoryTouchView: FlippedView {
     let heading = Label("Touch ID to open Ledger", .systemFont(ofSize: 17, weight: .semibold), Palette.ink)
     let detail: Label
@@ -73,9 +73,18 @@ final class HistoryTouchView: FlippedView {
     }
 }
 
+/// Holds the keyboard while its sensor is live, without activating Oshioki.
 final class HistoryTouchPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Esc and Ctrl-C stop the touch. Anything else typed here was meant for
+    /// the terminal, so it does nothing.
+    override func sendEvent(_ event: NSEvent) {
+        guard event.type == .keyDown else { return super.sendEvent(event) }
+        let interrupt = event.modifierFlags.contains(.control) && event.charactersIgnoringModifiers == "c"
+        if event.keyCode == 53 || interrupt { (contentView as? HistoryTouchView)?.cancel.onPress() }
+    }
 
     init(screen: NSScreen, logo: NSImage?, sensor: NSView, cancel: @escaping () -> Void) {
         let area = screen.visibleFrame

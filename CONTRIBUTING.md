@@ -112,12 +112,13 @@ screen recording, and permission to automate Terminal. Pass scenario numbers to
 run them individually. The runner installs and disables the real sudo plugin
 with the repository installer. It saves each run’s evidence under
 `OUT/results/run.*`. The default simulated touch appears in the Ledger window
-or the terminal’s nonactivating panel. Scenarios 12 and 13 also exercise the
+or the terminal’s panel. Like Apple’s sensor view, it answers only while
+Oshioki is active or that window has the keyboard. Scenarios 12 and 13 also exercise the
 system-sheet stand-in in a separate process, with `system-sheet` in the guest’s
 touch-control directory. It can put Finder in front when it closes, matching
 a focus change macOS can make when the system sheet closes. Scenario 14 checks
-both embedded presentations and leaves Terminal in front while the panel is
-open. Terminal scenarios require the terminal to support Ledger’s focus-reporting
+both embedded presentations. Terminal stays the front app while the panel holds
+the keyboard. Terminal scenarios require the terminal to support Ledger’s focus-reporting
 check. Screenshots and Accessibility dumps capture what the guest can observe,
 including when macOS excludes Ledger from captures.
 Run `7-lock` in a fresh guest to check screen lock separately from display sleep.

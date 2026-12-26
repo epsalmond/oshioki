@@ -389,7 +389,7 @@ impl HistoryCanceller {
         }
     }
 
-    pub fn embedded(&self) -> bool {
+    fn embedded(&self) -> bool {
         self.embedded
     }
 

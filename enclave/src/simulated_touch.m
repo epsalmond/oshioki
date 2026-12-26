@@ -98,12 +98,18 @@ static NSString *ControlDirectory(void) {
     atomic_store(&_cancelled, true);
 }
 
-- (void)evaluate:(void (^)(BOOL, NSError *))reply {
+- (void)evaluateInWindow:(NSWindow *)window reply:(void (^)(BOOL, NSError *))reply {
+    __weak NSWindow *host = window;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         SimulatedTouchResult result = SimulatedTouchWaiting;
         while (result == SimulatedTouchWaiting) {
             @autoreleasepool {
-                result = [self pollWithCancellation:atomic_load(&self->_cancelled)];
+                BOOL cancelled = atomic_load(&self->_cancelled);
+                // LAAuthenticationView pauses the sensor unless its app is
+                // active or its window has the keyboard.
+                __block BOOL listening = cancelled;
+                if (!cancelled) dispatch_sync(dispatch_get_main_queue(), ^{ listening = NSApp.active || host.keyWindow; });
+                if (listening) result = [self pollWithCancellation:cancelled];
             }
             if (result == SimulatedTouchWaiting) [NSThread sleepForTimeInterval:0.02];
         }

@@ -96,11 +96,11 @@ the agent's Mac approval window mode.
 
 Ledger asks for Touch ID once on opening. On macOS 12 and later, the sensor
 appears in Ledger itself. From `oshioki-agent ui`, it appears in a small
-Oshioki panel while the terminal keeps the keyboard. A history touch opens
-this Mac’s history and approves nothing. Use **Cancel** or Esc to stop the
-touch, or Ctrl-C to quit the terminal viewer. If the sensor becomes hidden or
-you leave the Ledger window, the touch is cancelled. When Touch ID is
-unavailable, Ledger refuses the unlock. Older macOS and agents running without
+Oshioki panel, which holds the keyboard until the touch ends. A history touch
+opens this Mac’s history and approves nothing. Use **Cancel** or Esc to stop
+the touch. Ctrl-C also stops it in the panel. If the sensor becomes hidden, or
+you leave the Ledger window or the panel, the touch is cancelled. When Touch ID
+is unavailable, Ledger refuses the unlock. Older macOS and agents running without
 AppKit, including `OSHIOKI_APPROVAL_UI=sheet`, use the system Touch ID sheet.
 
 After a relock or cancelled touch, use **Unlock with Touch ID** in the window

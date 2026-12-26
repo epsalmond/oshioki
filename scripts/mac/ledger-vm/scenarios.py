@@ -805,7 +805,7 @@ def scenario_14():
         stop(tint)
         close_window(pid)
 
-        for end in ("escape", "ctrl-c", "cancel", "click", "skip", "review", "touch"):
+        for end in ("escape", "ctrl-c", "cancel", "click", "terminal", "switch", "skip", "review", "touch"):
             after = len(ui_events())
             window = launch_terminal()
             history = prompt("history", after)
@@ -823,6 +823,14 @@ def scenario_14():
                 screen("14-terminal-panel")
                 button = next(item for item in elements(pid) if item.get("AXTitle") == "Cancel")
                 command(DRIVER, "click", *button["point"].split(","))
+            elif end == "terminal":
+                # The panel holds the keyboard. Clicking the terminal takes it back.
+                bounds = command("osascript", "-e", 'on run argv\ntell application "Terminal" to return bounds of '
+                                 'window id ((item 1 of argv) as integer)\nend run', window)
+                left, top, right, _ = (int(edge) for edge in bounds.split(","))
+                command(DRIVER, "click", str(right - 60), str(top + 10))
+            elif end == "switch":
+                command("open", "-a", "Finder")
             elif end == "touch":
                 sensor = next(item for item in elements(pid) if item.get("AXRole") == "AXImage"
                               and "This approves nothing." in item.get("AXDescription", ""))
@@ -834,7 +842,8 @@ def scenario_14():
                 show_terminal(window, "Skip request")
             touch_result(history, "yes" if end == "touch" else "cancel", seconds=2)
             until(lambda: title not in history_windows(pid), "terminal history panel stayed open", seconds=2)
-            assert command(DRIVER, "frontmost-app").strip() == "com.apple.Terminal", "panel took Terminal focus"
+            front = "com.apple.finder" if end == "switch" else "com.apple.Terminal"
+            assert command(DRIVER, "frontmost-app").strip() == front, "the touch moved another app to the front"
             if end == "skip":
                 type_key(1, 1 << 18)  # Ctrl-S
                 assert process.wait(timeout=8) != 0 and not marker.exists()

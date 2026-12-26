@@ -38,7 +38,7 @@ other data, for example `scripts/prototype ledger-terminal difficult`:
 
 The window and menu bar use the shipping interface. The unlock screen shows a
 mock sensor. Choose **Preview terminal Touch ID** in the prototype controls to
-open the nonactivating panel, then **Cancel** to close it. The controls also
+open the terminal’s panel, then **Cancel** to close it. The controls also
 end the simulated touch, make a request arrive, lock Ledger, or switch scenario.
 
 ### Terminal Ledger

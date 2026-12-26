@@ -833,7 +833,19 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
             panel.appearance = NSAppearance(named: mode)
             let touch = panel.contentView as! HistoryTouchView
             touch.layoutSubtreeIfNeeded()
-            require(!panel.canBecomeMain && !panel.canBecomeKey, "terminal panel can take the keyboard")
+            require(panel.canBecomeKey && !panel.canBecomeMain && panel.styleMask.contains(.nonactivatingPanel),
+                    "terminal panel cannot hold the keyboard for its sensor, or activates Oshioki")
+            for (code, characters, modifiers, stops) in [
+                (UInt16(53), "\u{1b}", NSEvent.ModifierFlags(), true), (8, "c", .control, true),
+                (8, "c", [], false), (36, "\r", [], false), (49, " ", [], false),
+            ] {
+                cancelled = false
+                panel.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                                 windowNumber: panel.windowNumber, context: nil, characters: characters,
+                                                 charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!)
+                require(cancelled == stops, "key \(code) \(stops ? "did not stop" : "stopped") the terminal touch")
+            }
+            cancelled = false
             require(panel.level == .statusBar && panel.collectionBehavior.contains(.fullScreenAuxiliary),
                     "terminal panel would sit below a full-screen terminal")
             require(touch.bounds.contains(touch.cancel.frame) && touch.sensorSlot.frame.maxY <= touch.cancel.frame.minY,
