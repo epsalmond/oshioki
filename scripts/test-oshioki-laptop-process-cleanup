@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Focused path and ownership regressions for the laptop fixture, without sockets/sudo."""
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,13 +26,13 @@ LAUNCHCTL = re.search(r'cat > "\$TEST_ROOT/fake-bin/launchctl" <<\x27SH\x27\n(.*
                      SOURCE, re.S).group(1)
 FIXTURE_ROOT = ("# Under /tmp:" + SOURCE.split("# Under /tmp:", 1)[1].split("# Every bootstrap", 1)[0])
 # Keep the actual B2 assertions: accepting an alias must not accept another keg.
-KEG_ASSERTIONS = SOURCE.split('grep -Fq "installed $KEG/bin/oshioki"', 1)[1].split(
+KEG_ASSERTIONS = SOURCE.split('grep -Fq " $KEG/bin/oshioki "', 1)[1].split(
     "\n# ... and a readlink", 1)[0]
-KEG_ASSERTIONS = 'grep -Fq "installed $KEG/bin/oshioki"' + KEG_ASSERTIONS
+KEG_ASSERTIONS = 'grep -Fq " $KEG/bin/oshioki "' + KEG_ASSERTIONS
 CLEANUP = re.search(r'(stop_holders\(\) \{.*?\n\})', SOURCE, re.S).group(1)
 LOCAL_PREPARATION = SOURCE.split("# Scenario E:", 1)[1].split("reset_sudo_ticket", 1)[0]
 LOCAL_PREPARATION = "# Scenario E:" + LOCAL_PREPARATION
-DARWIN_AUTOSTART = SETUP_SOURCE.split('info "step $AUTOSTART_STEP/$TOTAL_STEPS: agent autostart"', 1)[1]
+DARWIN_AUTOSTART = SETUP_SOURCE.split("start_agent() {", 1)[1]
 DARWIN_AUTOSTART = DARWIN_AUTOSTART.split("  Darwin)\n", 1)[1].split("  Linux)\n", 1)[0].rsplit("    ;;", 1)[0]
 PLUTIL = re.search(r'cat > "\$TEST_ROOT/fake-bin/plutil" <<\x27SH\x27\n(.*?)\nSH',
                   SOURCE, re.S).group(1)
@@ -166,8 +167,8 @@ fi
                         hook = fixture / "keg/brew-bin/oshioki"
                     if wrong == "manifest":
                         manifest = fixture / "keg/0.1.9/libexec/SHA256SUMS"
-                    (fixture / "keg.log").write_text("installed " + str(hook.resolve()) + "\n")
-                    (fixture / "seen-checksums").write_text(str(manifest.resolve()))
+                    (fixture / "keg-args").write_text(f" {hook.resolve()} {manifest.resolve()} ")
+                    (fixture / "seen-checksums").write_text(str(fixture / "private/SHA256SUMS"))
                     # Intercept only mktemp so the committed initialization
                     # receives an existing fixture through its lexical alias.
                     script = ('set -euo pipefail\nmktemp() { printf "%s\\n" "$LEXICAL_ROOT"; }\n'
@@ -182,6 +183,154 @@ fi
                         self.assertIn("HOOK_BIN" if wrong == "hook" else "manifest", result.stderr)
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class ApprovalTests(unittest.TestCase):
+    def test_inputs_are_fixed_at_approval(self):
+        failures = ("decline", "dry", "apply", "status", "signal", "pin", "server-signal", "server-dry", "server-pair")
+        for change in (*failures, "server", "setup", "installer", "manifest", "hook", "plugin", "pam", "values", "record", "none"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                direct = root / "Homebrew/Cellar/oshioki/0.6.1/keg with spaces/bin"
+                direct.mkdir(parents=True)
+                lib = direct.parent / "libexec"
+                lib.mkdir()
+                setup = direct / "oshioki-laptop-setup"
+                setup.write_text(SETUP_SOURCE)
+                agent = direct / "oshioki-agent"
+                agent.write_text("""#!/bin/bash
+if [ "$1" = show ] && [ "$CHANGE" = server-pair ]; then exit 1; fi
+if [ "$1" = device-record ]; then echo '{"fingerprint":"test"}'; fi
+""")
+                installer = direct / "install-oshioki-hook"
+                installer.write_text("""#!/bin/bash
+printf '%s\\n' "$0" "$HOOK_BIN" "$PLUGIN_BIN" "$OSHIOKI_CHECKSUMS" >> "$HOME/installed"
+echo "$1 $2" >> "$HOME/events"
+if [ -x "$HOOK_BIN" ] || [ -x "$0" ]; then exit 12; fi
+case "$1:$2:$CHANGE" in
+  --prelaunch:--config-file:signal|--prelaunch:--config-file:server-signal)
+    kill -TERM "$SETUP_PID"; exit 1 ;;
+  --contextual-pam:--dry-run:dry|--contextual-pam:--dry-run:server-dry) exit 2 ;;
+  --contextual-pam:--config-file:apply) exit 3 ;;
+  --contextual-pam-status:*:status) exit 1 ;;
+esac
+""")
+                hook = direct / "oshioki"
+                hook.write_text("""#!/bin/bash
+echo "$0 $1" >> "$HOME/events"
+if [ "$1" = pin-record ]; then
+  IFS= read -r fingerprint && [ "$fingerprint" = test ] || exit 1
+fi
+[ "$CHANGE" != pin ]
+""")
+                installed_hook = root / "system-hook"
+                installed_hook.write_bytes(hook.read_bytes())
+                installed_hook.chmod(0o755)
+                plugin = lib / "oshioki.dylib"
+                plugin.write_bytes(b"plugin")
+                pam = lib / "liboshioki_pam.so"
+                pam.write_bytes(b"pam")
+                manifest = lib / "SHA256SUMS"
+                manifest.write_text("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "  " + f.name + "\n"
+                                            for f in (hook, plugin, pam, installer, setup)))
+                sudo = root / "fake-sudo"
+                sudo.write_text("""#!/bin/bash
+set -eu
+while [[ "$1" == *=* ]]; do export "$1"; shift; done
+echo approved >> "$HOME/approvals"
+export SETUP_PID="$PPID"
+if [ "$1" = -v ]; then exit 0; fi
+if [ "$1" = /bin/bash ]; then
+  printf '%s\\0' "$@" > "$HOME/argv"
+  for stage in "$HOME"/oshioki-run.*/oshioki-values.* "$HOME"/oshioki-run.*/oshioki-install-env.*; do
+    if [ -f "$stage" ]; then cp "$stage" "$HOME/staged"; fi
+  done
+fi
+case "$CHANGE" in
+  server)
+    # Stop before network probes even if an unchecked install succeeds.
+    [ "$1" != cat ] || exit 1
+    for stage in "$HOME"/oshioki-run.*/oshioki-install-env.*; do
+      if [ -f "$stage" ]; then printf 'NATS_USER=other\\n' >> "$stage"; fi
+    done ;;
+  values|record) printf '\\n' >> "$HOME"/oshioki-run.*/oshioki-"$CHANGE".* ;;
+  none|decline|dry|apply|status|pin|signal|server-*) ;;
+  *) printf '\\n' >> "$CHANGE" ;;
+esac
+exec "$@"
+""")
+                for path in (setup, agent, installer, hook, sudo):
+                    path.chmod(0o755)
+                target = dict(setup=setup, installer=installer, manifest=manifest, hook=hook, plugin=plugin, pam=pam)
+                # Fake LaunchAgent and socket readiness without opening a socket.
+                for name, body in (("uname", "echo Darwin"), ("python3", "exit 0"),
+                                   ("launchctl", 'echo "$1" >> "$HOME/events"')):
+                    tool = root / name
+                    tool.write_text("#!/bin/bash\n" + body + "\n")
+                    tool.chmod(0o755)
+                config = root / "install.env"
+                env = dict(PATH=tmp + ":/usr/bin:/bin", HOME=tmp, TMPDIR=tmp,
+                           CHANGE=str(target.get(change, change)), OSHIOKI_INSTALL_ENV=str(config),
+                           SUDO=str(sudo), INSTALLED_HOOK=str(installed_hook), LAUNCHCTL=str(root / "launchctl"),
+                           PAM_MODULE_BIN=str(pam))
+                flags = ["--local", "--contextual-pam"]
+                if change == "server":
+                    env.update(OSHIOKI_ORIGIN="https://host.test", OSHIOKI_RP_ID="host.test",
+                               NATS_PASS="private-broker-password")
+                    flags = ["--reconfigure"]
+                if change.startswith("server-"):
+                    flags = ["--contextual-pam"]
+                    config.write_text("OSHIOKI_ORIGIN=https://host.test\n")
+                if change not in failures:
+                    flags.append("--yes")
+                run = subprocess.run([str(setup), *flags], text=True, capture_output=True,
+                                     input="y\nn\n" if change == "decline" else "y\ny\n", timeout=45, env=env)
+                installed = root / "installed"
+                if change in failures:
+                    events = (root / "events").read_text()
+                    self.assertNotEqual(run.returncode, 0, run.stderr)
+                    if change == "server-pair":
+                        self.assertIn("enrollment produced no URL", run.stderr)
+                        self.assertIn("--prelaunch --refresh-only", events)
+                        self.assertNotIn("--prelaunch --config-file", events)
+                        continue
+                    self.assertEqual(events.count("bootstrap"), 1, run.stderr)
+                    if change.startswith("server-"):
+                        self.assertLess(events.index("bootstrap"), events.index("--prelaunch --config-file"))
+                    else:
+                        self.assertEqual((root / "approvals").read_text(), "approved\n")
+                    if change in ("decline", "dry", "server-dry", "apply", "status"):
+                        self.assertIn("PAM migration", run.stderr.splitlines()[-1])
+                        self.assertIn("sudo", run.stderr.splitlines()[-1])
+                        self.assertNotIn("install complete", run.stderr)
+                        if change in ("decline", "dry", "server-dry"):
+                            self.assertNotIn("--contextual-pam --config-file", events)
+                    continue
+                if change == "none":
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual((root / "approvals").read_text(), "approved\n")
+                    self.assertTrue(installed.exists(), run.stderr)
+                    paths = [Path(line) for line in installed.read_text().splitlines()]
+                    self.assertEqual(len({path.parent for path in paths}), 1)
+                    self.assertFalse(paths[0].parent.exists())
+                    self.assertIn(f"{installed_hook} pin-record", (root / "events").read_text())
+                else:
+                    self.assertNotEqual(run.returncode, 0, run.stderr)
+                    self.assertFalse(installed.exists(), run.stderr)
+                    self.assertFalse(config.exists())
+                    self.assertFalse((root / "events").exists())
+                    self.assertIn("mismatch", run.stderr)
+                if change in ("server", "none"):
+                    argv = (root / "argv").read_bytes()
+                    self.assertLess(len(argv), 4096)
+                    purpose = b"write configuration" if change == "server" else b"install and enable with PAM migration"
+                    self.assertIn(purpose, argv[:120])
+                    self.assertNotIn(b"private-broker-password", argv)
+                    stage = (root / "staged").read_bytes()
+                    nonce = re.fullmatch(rb"# ([0-9a-f]{32})", stage.splitlines()[0])
+                    self.assertIsNotNone(nonce)
+                    self.assertNotIn(nonce[1], argv)
+                    self.assertLess(argv.index(hashlib.sha256(stage).hexdigest().encode()), argv.index(os.fsencode(tmp)))
 
 
 class CleanupTests(unittest.TestCase):

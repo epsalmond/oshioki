@@ -20,6 +20,18 @@ the identity. If you already have a software identity, Mac setup stops
 before asking for sudo. The LaunchAgent has no terminal for software
 approvals. You can still run `oshioki-agent run` in a terminal.
 
+One administrator approval covers the local install. Setup verifies a private
+copy of the scripts, manifest, hook, plugin, device record, configuration and
+any requested PAM module before writing system files. It removes the copy
+on exit. If you selected PAM, you review that migration before the agent
+restarts. See [what setup verifies](install.md#what-setup-verifies).
+
+If you decline the PAM migration or its preview fails, setup still starts
+the Mac agent and exits with an error. The preceding sudo configuration
+remains in effect. If applying or verifying the migration fails, keep the
+second root shell open. Check both `install-oshioki-hook --prelaunch-status`
+and `install-oshioki-hook --contextual-pam-status` there before closing it.
+
 Linux source users run `scripts/oshioki-laptop-setup --local`;
 their software agent needs an open terminal and the normal sudo password.
 

@@ -19,6 +19,22 @@ Run setup helpers as your logged-in user. They request sudo when needed.
 Mac identity creation and Touch ID require a graphical login session with an
 unlocked login keychain.
 
+## What setup verifies
+
+Start from a trusted package or checkout. Homebrew files and source builds
+belong to your account. Local checksums cannot establish their origin if
+someone has already replaced the files and their checksums. If you suspect
+that happened, verify the [release](releases.md) independently and reinstall
+before running setup.
+
+The administrator prompt can show `/bin/bash` for laptop setup or
+`/usr/bin/python3` for phone setup. Look for the setup name and action
+near the start of the command. The full command includes verification code
+and SHA-256 digests. Setup checks the inputs against those digests before applying them.
+If a check fails, investigate the change and restart from a trusted copy.
+Running `sudo install-oshioki-hook` directly skips this setup check. Use a
+trusted, administrator-controlled copy for manual maintenance.
+
 ## Debian or Ubuntu
 
 On amd64, follow the [signed apt repository guide](apt-repository.md) to
