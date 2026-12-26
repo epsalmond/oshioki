@@ -165,9 +165,13 @@ pub trait HookTransport: Send + Sync {
     /// Publishes the activation for an enrolled device.
     fn publish_activation(&self, activation: &ActivationV1) -> BoxFuture<'_, ()>;
 
-    /// Requests revocation of `fingerprint` and waits for the server's
-    /// confirmation.
-    fn revoke(&self, fingerprint: &str) -> BoxFuture<'_, ()>;
+    /// Wait for processing, including a refusal when the owner differs.
+    /// Check the public record separately to learn whether it is active.
+    fn revoke(
+        &self,
+        fingerprint: &str,
+        owner: Option<oshioki_protocol::OwnerSecret>,
+    ) -> BoxFuture<'_, ()>;
 
     /// Streams one delivery per approval request, as `oshioki watch` prints
     /// them, until the stream is dropped. The stream yields raw request

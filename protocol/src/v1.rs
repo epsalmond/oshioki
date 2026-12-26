@@ -408,6 +408,21 @@ impl HookConfigV1 {
     }
 }
 
+/// Private to the host and server. Never include this in device or activation records.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerSecret(pub [u8; 32]);
+
+impl std::fmt::Debug for OwnerSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RevocationV1 {
+    pub owner_secret: OwnerSecret,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentIntentV1 {
     pub version: u8,
@@ -415,6 +430,8 @@ pub struct EnrollmentIntentV1 {
     pub secret_hash: String,
     pub expires_at: i64,
     pub reply_subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_secret: Option<OwnerSecret>,
 }
 
 impl EnrollmentIntentV1 {

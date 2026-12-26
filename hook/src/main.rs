@@ -2877,6 +2877,7 @@ async fn cmd_enroll_at(
     let transport = enrollment_transport(directory, &nats_display).await?;
     let reply_subject = format!("oshioki.enrollment.submission.{}", state.enrollment_id);
     let intent = EnrollmentIntentV1 {
+        owner_secret: Some(registry::enrollment_owner(directory)?),
         version: VERSION_V1,
         enrollment_id: state.enrollment_id.clone(),
         secret_hash: URL_SAFE_NO_PAD.encode(Sha256::digest(secret_bytes)),
@@ -2984,12 +2985,15 @@ async fn activate_device(
     );
     let deadline = tokio::time::Instant::now() + ACTIVATION_TIMEOUT;
     let mut last_error;
+    let mut label_hint = String::new();
     loop {
-        match server_device_matches(&url, device, curl).await {
-            Ok(true) => return Ok(()),
-            // A different record is settled state, not a missing message:
-            // restating the activation cannot change what is stored.
-            Ok(false) => last_error = "the server serves a different record".into(),
+        match served_device(&url, curl).await {
+            Ok(served) if served == *device && served.active => return Ok(()),
+            // Require the complete activated record, including the token and counter.
+            Ok(served) => {
+                label_hint = pairing_label_hint(device, &served);
+                last_error = "the server serves a different record".into();
+            }
             Err(error) => {
                 last_error = format!("{error:#}");
                 // The server only activates against the stored submission,
@@ -3008,11 +3012,18 @@ async fn activate_device(
         )
         .await;
     }
+    let recovery = if device.kind == DeviceKindV1::Webauthn {
+        "If the record was revoked or belongs to another host, enroll a fresh browser credential."
+    } else if label_hint.is_empty() {
+        "If the identity cannot be reactivated, use oshioki-agent pair --force with a fresh enrollment URL. Replacing the agent identity requires re-pairing every host."
+    } else {
+        label_hint.as_str()
+    };
     bail!(
         "device {} ({}) is pinned on this host and can approve sudo here, but the server did \
          not serve it within {} seconds ({}): the server state is unknown, not rejected. \
-         Check it with `curl {}`; if the record is missing, run `oshioki enroll` again for \
-         this device once the server is healthy",
+         Check it with `curl {}`. {recovery} If another enrollment is pending, wait up to \
+         five minutes for it to expire before running `oshioki enroll` again.",
         device.fingerprint,
         device.kind,
         ACTIVATION_TIMEOUT.as_secs(),
@@ -3021,7 +3032,6 @@ async fn activate_device(
     )
 }
 
-/// Whether the server serves exactly the record that was just enrolled.
 /// Whether the server's record authenticates an unsigned denial: the recorded
 /// verdict must be a denial for the same request from the same fingerprint.
 /// Only the authenticated API writes that record, so a directly forged NATS
@@ -3055,21 +3065,23 @@ async fn server_confirms_denial(server_base_url: &str, denial: &DenyV1) -> bool 
     denial_confirmed_by(&recorded, denial)
 }
 
-async fn server_device_matches(
-    url: &str,
-    device: &DevicePublicRecordV1,
-    curl: CurlConfig,
-) -> Result<bool> {
+fn pairing_label_hint(device: &DevicePublicRecordV1, served: &DevicePublicRecordV1) -> String {
+    if served.fingerprint == device.fingerprint && served.label != device.label {
+        format!(
+            "The server label is {:?}. Pair again with that label using `--label`.",
+            served.label
+        )
+    } else {
+        String::new()
+    }
+}
+
+async fn served_device(url: &str, curl: CurlConfig) -> Result<DevicePublicRecordV1> {
     let body = http_get(url, curl).await?;
     let served: DevicePublicRecordV1 =
         serde_json::from_slice(&body).context("decode device record")?;
     served.validate()?;
-    // Every field, not the identifying ones alone: the server stores the
-    // activation record verbatim and never advances the signature counter, so
-    // a served record that differs anywhere -- a rewritten label, another
-    // device's API token hash -- is not the record that was just enrolled.
-    // `active` is part of that: this record has to be servable right now.
-    Ok(served == *device && served.active)
+    Ok(served)
 }
 
 // Lifecycle operations hold only the independent management lock over network
@@ -3234,7 +3246,7 @@ where
         revoke_failure(
             directory,
             fingerprint,
-            "remote revoke confirmed; local cleanup not durably confirmed",
+            "server acknowledged request; local cleanup not durably confirmed",
             error,
         )
     })
@@ -3247,13 +3259,77 @@ async fn cmd_revoke(fingerprint: &str) -> Result<()> {
         fingerprint,
         || async {
             let transport = transport_from(&directory).await?;
-            transport.revoke(fingerprint).await
+            let owner = registry::owner_secret(&directory).unwrap_or_else(|_| {
+                eprintln!(
+                    "Could not read owner.json. Remote revocation may require the original file."
+                );
+                None
+            });
+            transport.revoke(fingerprint, owner).await
         },
         registry::persist,
     )
     .await?;
-    println!("Device revoked: {fingerprint}");
-    Ok(())
+    println!("Device disabled on this host: {fingerprint}");
+    report_revocation(
+        fingerprint,
+        server_device_active(&directory, fingerprint).await,
+    )
+}
+
+fn report_revocation(fingerprint: &str, active: Option<bool>) -> Result<()> {
+    if active == Some(false) {
+        println!("No active server record.");
+    }
+    println!(
+        "For a lost device, run `sudo oshioki revoke {fingerprint}` on every host that \
+         enrolled or pinned it, even if the enrolling host or owner.json is gone."
+    );
+    match active {
+        Some(true) => bail!(
+            "Still active on the server. To disable server access, revoke on the enrolling host with its original owner.json."
+        ),
+        Some(false) => Ok(()),
+        None => bail!("Could not verify server status. Check server connectivity and retry."),
+    }
+}
+
+async fn server_device_active(directory: &Path, fingerprint: &str) -> Option<bool> {
+    let config = load_hook_config_from(directory).ok()?;
+    let url = format!("{}/api/v1/devices/{fingerprint}", config.server_base_url);
+    // Keep the response body even for 404. A proxy may have answered.
+    let output = curl_command(&url, CurlConfig::for_directory(directory))
+        .args([
+            "--no-fail",
+            "--max-time",
+            "3",
+            "--max-filesize",
+            "262144",
+            "--write-out",
+            "\n%{http_code}",
+        ])
+        .output()
+        .await
+        .ok()?;
+    device_lookup_status(&output.stdout, fingerprint)
+}
+
+fn device_lookup_status(output: &[u8], fingerprint: &str) -> Option<bool> {
+    let mut parts = output.rsplitn(2, |byte| *byte == b'\n');
+    let status = parts.next()?;
+    let body = parts.next()?;
+    match status {
+        b"200" => {
+            let device: DevicePublicRecordV1 = serde_json::from_slice(body).ok()?;
+            device.validate().ok()?;
+            (device.active && device.fingerprint == fingerprint).then_some(true)
+        }
+        b"404" => {
+            let error: serde_json::Value = serde_json::from_slice(body).ok()?;
+            (error == serde_json::json!({"error": "request rejected"})).then_some(false)
+        }
+        _ => None,
+    }
 }
 
 async fn cmd_pin(expected: &str) -> Result<()> {
@@ -5018,6 +5094,54 @@ mod tests {
 
     fn socket_test_dir(_name: &str) -> PathBuf {
         private_socket_test_dir()
+    }
+
+    #[test]
+    fn revoke_readback_distinguishes_absence_from_unavailability() {
+        let (device, _) = deny_test_device();
+        let active = format!("{}\n200", serde_json::to_string(&device).unwrap());
+        let lookup = |body: &[u8]| device_lookup_status(body, &device.fingerprint);
+        assert_eq!(lookup(active.as_bytes()), Some(true));
+        assert_eq!(device_lookup_status(active.as_bytes(), "other"), None);
+        assert_eq!(lookup(b"\n404"), None);
+        assert_eq!(lookup(b"<html>proxy</html>\n404"), None);
+        assert_eq!(lookup(b"{\"error\":\"backend unavailable\"}\n404"), None);
+        assert_eq!(lookup(b"{\"error\":\"request rejected\"}\n500"), None);
+        assert_eq!(
+            lookup(b"{\"error\":\"request rejected\"}\n404"),
+            Some(false)
+        );
+        assert!(report_revocation(&device.fingerprint, Some(true)).is_err());
+        assert!(report_revocation(&device.fingerprint, None).is_err());
+        report_revocation(&device.fingerprint, Some(false)).unwrap();
+    }
+
+    #[test]
+    fn pairing_reports_the_original_label_safely() {
+        let (device, _) = deny_test_device();
+        let mut served = device.clone();
+        assert!(pairing_label_hint(&device, &served).is_empty());
+        served.label = "work mac\n\x1b".into();
+        let hint = pairing_label_hint(&device, &served);
+        assert!(hint.contains("work mac"));
+        assert!(!hint.contains(['\n', '\x1b']));
+        served.fingerprint = "other".into();
+        assert!(pairing_label_hint(&device, &served).is_empty());
+    }
+
+    #[test]
+    fn enrollment_owner_is_private_stable_and_not_recreated_by_revoke() {
+        let dir = private_socket_test_dir();
+        let path = dir.join("owner.json");
+        let secret = registry::enrollment_owner(&dir).unwrap();
+        assert_eq!(registry::enrollment_owner(&dir).unwrap(), secret);
+        assert_eq!(format!("{secret:?}"), "[redacted]");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(registry::enrollment_owner(&dir).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(registry::owner_secret(&dir).unwrap().is_none());
+        assert_ne!(registry::enrollment_owner(&dir).unwrap(), secret);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -62,8 +62,14 @@ oshioki-agent pair '<enrollment-url>' --label my-mac
 oshioki-agent run
 ```
 
-Pairing requires Touch ID. A second enrollment reuses the identity; do not
-use `--force` when adding another host. Leave the agent running for the test.
+Pairing requires Touch ID. Use the same label when adding a host to an
+existing identity. If the labels differ, the enrolling hook shows the
+server’s label. Run enrollment again and use that value with `--label`.
+A competing enrollment can reserve the credential or API token hash for
+up to five minutes. Leave the agent running for the test. If a revoked
+identity cannot be reactivated by the [enrolling host](configuration.md#device-revocation),
+follow the [identity replacement steps](../RUNBOOK.md#re-pairing). The `--force`
+option replaces the identity for every paired host.
 
 For persistent operation, [Mac approvals](mac-approvals.md#start-at-login)
 explains the two LaunchAgent installers. Do not start a second agent alongside
@@ -98,4 +104,4 @@ not shell command arguments. These are the agent's credentials, separate from
 the hook's NATS settings.
 
 See [configuration](configuration.md) for those roles and
-[the runbook](../RUNBOOK.md) for recovery.
+[the runbook](../RUNBOOK.md#re-pairing) for recovery.

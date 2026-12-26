@@ -93,6 +93,37 @@ impl LifecycleGuard {
     }
 }
 
+// Read only under the lifecycle lock. A missing key must never delay local revoke.
+pub(super) fn owner_secret(directory: &Path) -> Result<Option<oshioki_protocol::OwnerSecret>> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("owner.json"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    protected(&metadata, false)?;
+    if metadata.nlink() != 1 || metadata.mode() & 0o777 != 0o600 {
+        bail!("owner.json must be a private 0600 file with one link");
+    }
+    serde_json::from_reader(file)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("invalid owner.json"))
+}
+
+pub(super) fn enrollment_owner(directory: &Path) -> Result<oshioki_protocol::OwnerSecret> {
+    let _guard = LifecycleGuard::acquire(directory)?;
+    if let Some(secret) = owner_secret(directory)? {
+        return Ok(secret);
+    }
+    let secret = oshioki_protocol::OwnerSecret(rand::random());
+    super::atomic_write_json(&directory.join("owner.json"), &secret, 0o600)?;
+    Ok(secret)
+}
+
 pub(super) struct Transaction<'a> {
     directory: &'a Path,
     _lock: Flock<fs::File>,

@@ -610,6 +610,11 @@ async fn ingest_tool_envelope(
     Ok(())
 }
 
+fn owner_hash(secret: &oshioki_protocol::OwnerSecret) -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(secret.0).to_vec()
+}
+
 async fn enrollment_consumer(state: AppState) -> Result<()> {
     let mut intents = state
         .transport
@@ -626,20 +631,26 @@ async fn enrollment_consumer(state: AppState) -> Result<()> {
     let mut revocations = state.transport.subscribe("oshioki.device.revoke.>").await?;
     loop {
         tokio::select! {
-            Some(message) = intents.next() => match serde_json::from_slice::<EnrollmentIntentV1>(&message.payload) {
-                Ok(intent) => {
+            Some(message) = intents.next() => {
+                if let Ok(intent) = serde_json::from_slice::<EnrollmentIntentV1>(&message.payload) {
                     let outcome = (|| -> Result<()> {
                         intent.validate()?;
                         if intent.expires_at <= now() || intent.expires_at > now() + 300 {
                             bail!("invalid enrollment intent expiry");
                         }
                         let hash = oshioki_protocol::decode_base64url(&intent.secret_hash)?;
-                        if let InsertResult::Conflict = state.store.create_enrollment(&intent.enrollment_id, &hash, intent.expires_at, &intent.reply_subject)? { warn!(enrollment_id=%intent.enrollment_id, "conflicting enrollment intent"); }
+                        let owner = intent.owner_secret.as_ref().map(owner_hash);
+                        if let InsertResult::Conflict = state.store.create_enrollment(
+                            &intent.enrollment_id, &hash, intent.expires_at, &intent.reply_subject, owner.as_deref(),
+                        )? {
+                            warn!(enrollment_id=%intent.enrollment_id, "conflicting enrollment intent");
+                        }
                         Ok(())
                     })();
                     if let Err(error) = outcome { warn!(%error, "invalid enrollment intent"); }
+                } else {
+                    warn!("invalid enrollment intent");
                 }
-                Err(error) => warn!(%error, "invalid enrollment intent"),
             },
             Some(message) = submissions.next() => match serde_json::from_slice::<EnrollmentSubmissionV1>(&message.payload) {
                 // Native devices publish here; the hook reads the same
@@ -673,20 +684,22 @@ async fn enrollment_consumer(state: AppState) -> Result<()> {
                 Err(error) => warn!(%error, "invalid enrollment activation"),
             },
             Some(message) = revocations.next() => {
-                handle_revocation(&state, message.subject).await?;
+                handle_revocation(&state, message.subject, &message.payload).await?;
             },
             else => bail!("enrollment subscription closed"),
         }
     }
 }
 
-/// One revocation delivery: strip the subject prefix, deactivate the device,
-/// then publish the confirmation. Publishing after the store write is the
-/// contract — a confirmation says the revocation persisted.
-async fn handle_revocation(state: &AppState, subject: String) -> Result<()> {
+/// The acknowledgement means processing finished. Older hooks wait for
+/// it even when this host could only disable the device locally.
+async fn handle_revocation(state: &AppState, subject: String, payload: &[u8]) -> Result<()> {
     if let Some(fingerprint) = subject.strip_prefix("oshioki.device.revoke.") {
-        match state.store.set_device_active(fingerprint, false) {
-            Ok(false) => warn!(%fingerprint, "revocation named unknown device"),
+        let owner = serde_json::from_slice::<oshioki_protocol::RevocationV1>(payload)
+            .ok()
+            .map(|message| owner_hash(&message.owner_secret));
+        match state.store.revoke_device(fingerprint, owner.as_deref()) {
+            Ok(false) => warn!(%fingerprint, "no matching device or owner for revocation"),
             Err(error) => {
                 warn!(%error, %fingerprint, "revocation persistence failed");
                 return Ok(());
@@ -2954,6 +2967,7 @@ mod tests {
         handle_revocation(
             &state,
             format!("oshioki.device.revoke.{}", device.fingerprint),
+            &[],
         )
         .await
         .unwrap();
@@ -2972,6 +2986,49 @@ mod tests {
             last,
             Some(format!("oshioki.device.revoked.{}", device.fingerprint))
         );
+        // Old hooks must also finish local cleanup when the server record
+        // belongs to a different host. No secret is echoed in the receipt.
+        state.store.put_device(&device).unwrap();
+        let owner = oshioki_protocol::OwnerSecret([4; 32]);
+        rusqlite::Connection::open(dir.join("state.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT INTO device_owners VALUES (?1,?2)",
+                rusqlite::params![device.fingerprint, owner_hash(&owner)],
+            )
+            .unwrap();
+        let payload = |owner_secret| {
+            serde_json::to_vec(&oshioki_protocol::RevocationV1 { owner_secret }).unwrap()
+        };
+        for (body, active) in [
+            (vec![], true),
+            (payload(oshioki_protocol::OwnerSecret([5; 32])), true),
+            (payload(owner), false),
+        ] {
+            let count = transport.published().len();
+            handle_revocation(
+                &state,
+                format!("oshioki.device.revoke.{}", device.fingerprint),
+                &body,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                state
+                    .store
+                    .active_device(&device.fingerprint)
+                    .unwrap()
+                    .is_some(),
+                active
+            );
+            assert_eq!(
+                &transport.published()[count..],
+                &[(
+                    format!("oshioki.device.revoked.{}", device.fingerprint),
+                    vec![]
+                )]
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

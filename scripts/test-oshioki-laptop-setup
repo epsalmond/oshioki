@@ -968,6 +968,11 @@ if [ "$(uname -s)" = Darwin ]; then
   grep -Fq 'bootstrap' "$CALL_LOG" || fail "re-run never restarted the agent"
 fi
 
+# Preserve the Mac identity but drop the pin left by the fresh-install fixture.
+rm -f "$AGENT_STATE/pinned"
+FAKE_UNAME=Darwin DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/no-active.log" 2>&1 || fail "setup with inactive devices failed"
+grep -Fq 'oshioki-agent pair --force' "$TEST_ROOT/no-active.log" || fail "missing revoked identity recovery steps"
+
 # Scenario B2: reached through a PATH symlink into a Homebrew-style keg, the
 # script must still resolve its own keg rather than the directory the
 # symlink sits in. `pwd -P` on the dirname resolves symlinked directories
