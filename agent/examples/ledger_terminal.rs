@@ -85,7 +85,7 @@ const CONTROLS: &[Control] = &[
         key: 'r',
         label: "request arrives",
         act: |to| to.agent.event(Event::RequestArrives { soon: false }),
-        applies: no_request,
+        applies: |agent| !agent.approval_is_live(),
     },
     Control {
         key: 'j',

@@ -175,7 +175,7 @@ impl LedgerScreen {
     pub fn show(&mut self, view: LedgerView, attempt: Option<Attempt>, now: Instant) -> Shown {
         let wanted = attempt.is_some() && attempt == self.attempt;
         let applies = match view {
-            LedgerView::ApprovalWaiting | LedgerView::Handoff => true,
+            LedgerView::ApprovalWaiting | LedgerView::Handoff(_) => true,
             LedgerView::Unlocking | LedgerView::Unlocked(_) => wanted,
             _ => wanted || attempt.is_none(),
         };
@@ -406,7 +406,9 @@ impl LedgerScreen {
                 Pressed::Ask(Request::CancelUnlock)
             }
             // Leaving ends a held request, so that too takes a key nobody types.
-            (None, KeyCode::Char('q')) if !control && !matches!(self.view, LedgerView::Handoff) => {
+            (None, KeyCode::Char('q'))
+                if !control && !matches!(self.view, LedgerView::Handoff(_)) =>
+            {
                 Pressed::Quit
             }
             _ => Pressed::Nothing,

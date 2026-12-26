@@ -10,7 +10,7 @@
 //! Private strings are overwritten when they are dropped. Do not derive
 //! `Debug` on types that hold them or use their contents in diagnostics.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use time::{OffsetDateTime, UtcOffset};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -244,7 +244,7 @@ pub enum LedgerView {
     /// A live approval has the user's attention.
     ApprovalWaiting,
     /// A request interrupted an unlock. The approval opens on review or after a short wait.
-    Handoff,
+    Handoff(usize),
     Refused(Refusal),
     /// The history key no longer works, so nothing saved can be read.
     Unreadable,
@@ -310,9 +310,9 @@ impl CoverAction {
 }
 
 /// The whole of a view with no private content.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Cover {
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     pub message: &'static str,
     pub actions: &'static [CoverAction],
 }
@@ -341,11 +341,15 @@ impl LedgerView {
                 "Answer the request first. Ledger stays locked until it’s finished.",
                 &[],
             ),
-            Self::Handoff => (
-                "Review the request",
-                "Review the approval now or let it open on its own shortly.",
-                &[CoverAction::Review, CoverAction::Skip],
-            ),
+            Self::Handoff(count) => {
+                let requests = if *count == 1 { "request" } else { "requests" };
+                return Some(Cover {
+                    title: format!("{count} {requests} waiting").into(),
+                    message: "Review now or wait for approval to open. If you skip, each request ends \
+                              without an answer from this Mac. A local sudo may be refused at once.",
+                    actions: &[CoverAction::Review, CoverAction::Skip],
+                });
+            }
             Self::Unreadable => (
                 "This history can’t be read",
                 "The key that protects these receipts no longer works. Changing the fingerprints \
@@ -355,7 +359,7 @@ impl LedgerView {
             Self::Refused(refusal) => return Some(refusal.cover()),
         };
         Some(Cover {
-            title,
+            title: title.into(),
             message,
             actions,
         })
@@ -419,7 +423,7 @@ impl Refusal {
             ),
         };
         Cover {
-            title,
+            title: title.into(),
             message,
             actions: if retry { &[CoverAction::Unlock] } else { &[] },
         }
@@ -1477,7 +1481,9 @@ mod tests {
         let actions = |view: LedgerView| view.cover().map(|cover| cover.actions.to_vec());
         assert!(actions(LedgerView::Locked) == Some(vec![CoverAction::Unlock]));
         assert!(actions(LedgerView::ApprovalWaiting) == Some(vec![]));
-        assert!(actions(LedgerView::Handoff) == Some(vec![CoverAction::Review, CoverAction::Skip]));
+        assert!(
+            actions(LedgerView::Handoff(1)) == Some(vec![CoverAction::Review, CoverAction::Skip])
+        );
         assert!(actions(LedgerView::Refused(Refusal::TmuxNotAllowed)) == Some(vec![]));
         assert!(actions(LedgerView::Unreadable) == Some(vec![CoverAction::Reset]));
         for refusal in Refusal::ALL {

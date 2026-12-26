@@ -32,6 +32,7 @@ use super::{
 };
 
 const WRITE_LIMIT: Duration = Duration::from_millis(200);
+const VIEW_WRITE_LIMIT: Duration = Duration::from_secs(3);
 const FOCUS_GRACE: Duration = Duration::from_secs(1);
 const GATE_TICK: Duration = Duration::from_millis(100);
 const TERMINAL_TICK: Duration = Duration::from_secs(1);
@@ -482,7 +483,7 @@ impl<P: PeerChecks, H: History, C: Clock> Session<P, H, C> {
             match phase {
                 Phase::Idle if self.unreadable => self.send(Screen::Unreadable(None)).await?,
                 Phase::Idle => self.send(Screen::Locked).await?,
-                Phase::Handoff(token) => self.send(Screen::Handoff(token)).await?,
+                Phase::Handoff(token, count) => self.send(Screen::Handoff(token, count)).await?,
                 Phase::ApprovalWaiting => self.send(Screen::Waiting).await?,
                 Phase::Unlocking(_) | Phase::Unlocked(_) => {}
             }
@@ -497,7 +498,7 @@ impl<P: PeerChecks, H: History, C: Clock> Session<P, H, C> {
             Command::Active => self.last_input = self.clock.now(),
             Command::Request(Request::Unlock(attempt)) => self.unlock(attempt).await?,
             Command::HandoffAction { token, skip } => {
-                if self.seen == Some(Phase::Handoff(token))
+                if matches!(self.seen, Some(Phase::Handoff(shown, _)) if shown == token)
                     && self
                         .valid_terminal()
                         .await
@@ -625,11 +626,12 @@ impl<P: PeerChecks, H: History, C: Clock> Session<P, H, C> {
 
     async fn unlock_blocked(&mut self, display: u64) -> io::Result<()> {
         if self.viewer.phase() == Phase::ApprovalWaiting {
+            self.seen = Some(Phase::ApprovalWaiting);
             return self.send(Screen::Wake(display)).await;
         }
         self.send(Screen::Refused(Refusal::Cancelled, Some(display)))
             .await?;
-        if matches!(self.viewer.phase(), Phase::Handoff(_)) {
+        if matches!(self.viewer.phase(), Phase::Handoff(..)) {
             self.seen = None;
             self.sync().await?;
         }
@@ -775,7 +777,7 @@ impl<P: PeerChecks, H: History, C: Clock> Session<P, H, C> {
         tokio::select! {
             biased;
             () = self.gate.until_covered(id) => Err(io::Error::other("Ledger locked during transfer")),
-            result = tokio::time::timeout(WRITE_LIMIT, self.writer.write_all(&frame)) => result?,
+            result = tokio::time::timeout(VIEW_WRITE_LIMIT, self.writer.write_all(&frame)) => result?,
         }
     }
 

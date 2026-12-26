@@ -31,7 +31,7 @@ pub enum Screen {
     Locked,
     Unlocking(u64),
     Waiting,
-    Handoff(u64),
+    Handoff(u64, usize),
     Challenge([u8; 32]),
     Wake(u64),
     Refused(Refusal, Option<u64>),
@@ -79,13 +79,21 @@ fn invalid() -> io::Error {
 }
 
 pub fn encode(value: &impl Serialize, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let measured = measure(value)?;
+    if measured > limit {
+        return Err(invalid());
+    }
+    let length = u32::try_from(measured).map_err(|_| invalid())?;
+    let capacity = measured.checked_add(4).ok_or_else(invalid)?;
     let mut frame = Frame {
-        bytes: Zeroizing::new(Vec::with_capacity(limit + 4)),
-        limit: limit + 4,
+        bytes: Zeroizing::new(Vec::with_capacity(capacity)),
+        limit: capacity,
     };
     frame.bytes.resize(4, 0);
     serde_json::to_writer(&mut frame, value).map_err(|_| invalid())?;
-    let length = u32::try_from(frame.bytes.len() - 4).map_err(|_| invalid())?;
+    if frame.bytes.len() != capacity {
+        return Err(invalid());
+    }
     frame.bytes[..4].copy_from_slice(&length.to_be_bytes());
     Ok(frame.bytes)
 }
@@ -148,6 +156,19 @@ mod tests {
         let size = u32::try_from(COMMAND_LIMIT + 1).unwrap().to_be_bytes();
         let error = read_command(&mut size.as_slice()).await.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn small_frames_only_allocate_their_measured_size() {
+        let screen = Screen::Locked;
+        let frame = encode(&screen, VIEW_LIMIT).unwrap();
+        let length = measure(&screen).unwrap();
+        assert_eq!(frame.len(), length + 4);
+        assert_eq!(frame.capacity(), frame.len());
+        assert!(matches!(
+            receive(&mut frame.as_slice(), VIEW_LIMIT).unwrap(),
+            Screen::Locked
+        ));
     }
 
     #[test]

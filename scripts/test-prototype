@@ -358,7 +358,7 @@ def check_relock(binary: Path) -> None:
         ledger.assert_locked()
     ledger.expect("Unlock cancelled")
     ledger.send(b"\r", "Touch the sensor")
-    ledger.send(CONTROL + b"r", "Review the request")
+    ledger.send(CONTROL + b"r", "1 request waiting")
     ledger.send(b"\x12", "Approval waiting")
     ledger.send(CONTROL + b"a", LOCKED)
     ledger.quit()
@@ -367,10 +367,23 @@ def check_relock(binary: Path) -> None:
 def check_handoff_timeout(binary: Path) -> None:
     ledger = Ledger(binary)
     # A Skip key already in the terminal queue belongs to the old screen.
-    ledger.send(CONTROL + b"r\x13", "Review the request")
+    ledger.send(CONTROL + b"r\x13", "1 request waiting")
     # The approval opens by itself even with no review key.
-    ledger.expect("Approval waiting", gone="Review the request", timeout=13)
+    ledger.expect("Approval waiting", gone="1 request waiting", timeout=13)
     ledger.send(CONTROL + b"a", LOCKED)
+    ledger.quit()
+
+
+def check_handoff_count_and_skip(binary: Path) -> None:
+    ledger = Ledger(binary)
+    ledger.send(
+        CONTROL + b"r",
+        "1 request waiting",
+        "without an answer from this Mac",
+        "A local sudo may be refused at once",
+    )
+    ledger.send(CONTROL + b"r", "2 requests waiting")
+    ledger.send(b"\x13", LOCKED)
     ledger.quit()
 
 
@@ -494,6 +507,7 @@ def main() -> None:
     check_opening_asks_once(binary)
     check_relock(binary)
     check_handoff_timeout(binary)
+    check_handoff_count_and_skip(binary)
     check_suspend(binary)
     check_no_shell(binary)
     check_crash(binary)

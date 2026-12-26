@@ -129,7 +129,7 @@ fn every_state_draws_at_every_size_without_raw_characters() {
         LedgerView::Locked,
         LedgerView::Unlocking,
         LedgerView::ApprovalWaiting,
-        LedgerView::Handoff,
+        LedgerView::Handoff(1),
         LedgerView::Unreadable,
     ]);
     for view in covers {
@@ -241,7 +241,7 @@ fn a_late_answer_reveals_nothing_and_ends_nothing() {
             screen.show(refused, Some(Attempt(1)), Instant::now());
         },
         |screen| {
-            cover(screen, LedgerView::Handoff);
+            cover(screen, LedgerView::Handoff(1));
         },
         |screen| {
             cover(screen, LedgerView::ApprovalWaiting);
@@ -289,7 +289,7 @@ fn a_lock_that_answers_nothing_and_a_waiting_request_always_apply() {
         for (view, attempt) in [
             (LedgerView::Locked, None),
             (LedgerView::ApprovalWaiting, None),
-            (LedgerView::Handoff, Some(Attempt(99))),
+            (LedgerView::Handoff(1), Some(Attempt(99))),
         ] {
             let mut screen = LedgerScreen::new(now);
             let first = begin_unlock(&mut screen, now);
@@ -404,7 +404,7 @@ fn losing_an_unlocked_view_asks_for_a_wipe() {
     for view in [
         LedgerView::Locked,
         LedgerView::ApprovalWaiting,
-        LedgerView::Handoff,
+        LedgerView::Handoff(1),
     ] {
         let mut screen = unlocked(Scenario::Everyday);
         assert_eq!(cover(&mut screen, view), Shown::Cleared);

@@ -22,7 +22,7 @@ pub enum Phase {
     Idle,
     Unlocking(u64),
     Unlocked(u64),
-    Handoff(u64),
+    Handoff(u64, usize),
     ApprovalWaiting,
 }
 
@@ -41,6 +41,11 @@ struct Handoff {
     reviewed: bool,
 }
 
+struct Touch {
+    ended: Instant,
+    skipped: bool,
+}
+
 #[derive(Default)]
 struct State {
     next: u64,
@@ -49,9 +54,9 @@ struct State {
     running: Option<u64>,
     abandon_at: Option<Instant>,
     abandoned: bool,
-    timed_out: bool,
+    skipped_unlock: bool,
     phase: Option<Phase>,
-    touch_ended: Option<Instant>,
+    touch: Option<Touch>,
     handoff: Option<Handoff>,
     approval_epoch: u64,
     requests: HashMap<u64, Permission>,
@@ -68,7 +73,12 @@ impl State {
             && handoff.reviewer.is_some()
             && handoff.reviewer == self.viewer
         {
-            Phase::Handoff(handoff.id)
+            let waiting = self
+                .requests
+                .values()
+                .filter(|&&permission| permission == Permission::Hold)
+                .count();
+            Phase::Handoff(handoff.id, waiting)
         } else if !self.requests.is_empty() {
             Phase::ApprovalWaiting
         } else {
@@ -84,7 +94,7 @@ impl State {
         let attempt = self.number();
         self.running = Some(attempt);
         self.abandoned = false;
-        self.timed_out = false;
+        self.skipped_unlock = false;
         self.abandon_at = None;
         self.phase = Some(Phase::Unlocking(attempt));
         Some(attempt)
@@ -93,24 +103,37 @@ impl State {
     fn register(&mut self, now: Instant) -> u64 {
         self.advance(now);
         self.approval_epoch += 1;
-        let recent = self.touch_ended.filter(|ended| now < *ended + TOUCH_GRACE);
+        let recent = self
+            .touch
+            .as_ref()
+            .filter(|touch| now < touch.ended + TOUCH_GRACE);
         let running = self.running.is_some() && !self.abandoned;
         if self.handoff.is_none() && (running || recent.is_some()) {
-            let id = self.number();
+            let after_skip =
+                (running && self.skipped_unlock) || recent.is_some_and(|touch| touch.skipped);
             let ready_at = if running {
                 let until = self.abandon_at.unwrap_or(now + CANCEL_LIMIT);
                 self.abandon_at = Some(until);
                 until
             } else {
-                recent.unwrap_or(now)
+                recent.map_or(now, |touch| touch.ended)
             };
             self.handoff = Some(Handoff {
-                id,
-                reviewer: self.viewer.filter(|_| self.viewer_available),
+                id: self.number(),
+                reviewer: self.viewer.filter(|_| self.viewer_available && !after_skip),
                 abandoned: false,
                 ready_at,
                 reviewed: false,
             });
+        } else if self
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| !handoff.abandoned && handoff.reviewer.is_some())
+        {
+            let token = self.number();
+            if let Some(handoff) = &mut self.handoff {
+                handoff.id = token;
+            }
         }
         self.phase = None;
         let request = self.number();
@@ -135,13 +158,18 @@ impl State {
         self.running = None;
         let abandoned = std::mem::take(&mut self.abandoned);
         self.abandon_at = None;
+        if touched {
+            self.touch = Some(Touch {
+                ended: now,
+                skipped: self.skipped_unlock,
+            });
+        }
         if abandoned {
             return false;
         }
         if let Some(handoff) = &mut self.handoff {
             handoff.ready_at = now;
         }
-        self.touch_ended = (touched && !self.timed_out).then_some(now);
         let wanted = self.phase == Some(Phase::Unlocking(attempt));
         if wanted {
             self.phase = success.then_some(Phase::Unlocked(attempt));
@@ -155,10 +183,9 @@ impl State {
         if let Some(abandon_at) = self.abandon_at {
             Some(abandon_at)
         } else if handoff.reviewer.is_none() {
-            Some(
-                self.touch_ended
-                    .map_or(handoff.ready_at, |ended| ended + TOUCH_GRACE),
-            )
+            Some(self.touch.as_ref().map_or(handoff.ready_at, |touch| {
+                handoff.ready_at.max(touch.ended + TOUCH_GRACE)
+            }))
         } else if handoff.reviewed {
             Some(handoff.ready_at)
         } else {
@@ -181,8 +208,12 @@ impl State {
 
     fn end_handoff(&mut self, permission: Permission) {
         if self.handoff.take().is_some() {
-            // A pending cancellation still needs its bound after Skip.
-            self.touch_ended = None;
+            if permission == Permission::Unanswered {
+                self.skipped_unlock = self.running.is_some();
+                if let Some(touch) = &mut self.touch {
+                    touch.skipped = true;
+                }
+            }
             for held in self.requests.values_mut() {
                 if *held == Permission::Hold {
                     *held = permission;
@@ -261,7 +292,7 @@ impl Gate {
 
     #[cfg(test)]
     pub(crate) fn age_touch_for_test(&self) {
-        self.state().touch_ended = None;
+        self.state().touch = None;
     }
 
     pub async fn changed(&self) {
@@ -314,16 +345,11 @@ impl Viewer {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn timeout_unlock(&self, attempt: u64) {
         let mut state = self.gate.state();
-        if state.viewer == Some(self.id) {
-            if state.running == Some(attempt) {
-                state.timed_out = true;
-                state.phase = None;
-            } else if state.phase == Some(Phase::Unlocked(attempt)) {
-                // The key call can finish between the viewer's timeout
-                // check and its decision to cover the display.
-                state.phase = None;
-                state.touch_ended = None;
-            }
+        // Completion may cross the timeout after the viewer checks its phase.
+        if state.viewer == Some(self.id)
+            && (state.running == Some(attempt) || state.phase == Some(Phase::Unlocked(attempt)))
+        {
+            state.phase = None;
         }
         drop(state);
         self.gate.changed.notify_waiters();
@@ -442,8 +468,12 @@ impl PendingApproval {
 impl Drop for PendingApproval {
     fn drop(&mut self) {
         let mut state = self.gate.state();
-        state.requests.remove(&self.id);
-        if state.requests.is_empty() {
+        if state.requests.remove(&self.id) == Some(Permission::Hold)
+            && !state
+                .requests
+                .values()
+                .any(|&permission| permission == Permission::Hold)
+        {
             state.handoff = None;
         }
         drop(state);
@@ -535,7 +565,7 @@ mod tests {
         let (gate, viewer, attempt) = setup();
         let first = gate.register();
         let second = gate.register();
-        let Phase::Handoff(token) = viewer.phase() else {
+        let Phase::Handoff(token, _) = viewer.phase() else {
             panic!("handoff must be visible")
         };
         viewer.handoff_action(token + 1, true);
@@ -554,25 +584,64 @@ mod tests {
     async fn review_cannot_start_signing_before_cancellation_finishes() {
         let (gate, viewer, attempt) = setup();
         let held = gate.register();
-        let Phase::Handoff(token) = viewer.phase() else {
+        let Phase::Handoff(token, _) = viewer.phase() else {
             panic!("handoff must be visible")
         };
         viewer.handoff_action(token, false);
-        assert_eq!(viewer.phase(), Phase::Handoff(token));
+        assert_eq!(viewer.phase(), Phase::Handoff(token, 1));
         assert!(!gate.finish_unlock(attempt, true, true));
         assert_eq!(held.ready(expires()).await, ApprovalReady::Prompt);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn completion_crossing_the_timeout_does_not_stick_in_unlocked() {
-        let (gate, viewer, attempt) = setup();
-        assert!(gate.finish_unlock(attempt, true, true));
-        viewer.timeout_unlock(attempt);
-        assert_eq!(viewer.phase(), Phase::Idle);
-        assert_eq!(
-            gate.register().ready(expires()).await,
-            ApprovalReady::Prompt
-        );
+    async fn completion_crossing_the_timeout_still_starts_touch_grace() {
+        for timeout_first in [false, true] {
+            let (gate, viewer, attempt) = setup();
+            if timeout_first {
+                viewer.timeout_unlock(attempt);
+                assert!(!gate.finish_unlock(attempt, true, true));
+            } else {
+                assert!(gate.finish_unlock(attempt, true, true));
+                viewer.timeout_unlock(attempt);
+            }
+            assert_eq!(viewer.phase(), Phase::Idle);
+            viewer.away();
+            let start = Instant::now();
+            assert_eq!(
+                gate.register().ready(expires()).await,
+                ApprovalReady::Prompt
+            );
+            assert_eq!(start.elapsed(), TOUCH_GRACE);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_ends_only_its_group_and_later_requests_wait_out_touch_grace() {
+        for skip_first in [false, true] {
+            let (gate, viewer, attempt) = setup();
+            let first = gate.register();
+            let Phase::Handoff(token, _) = viewer.phase() else {
+                panic!("missing handoff")
+            };
+            if skip_first {
+                viewer.handoff_action(token, true);
+            }
+            assert!(!gate.finish_unlock(attempt, false, true));
+            if !skip_first {
+                viewer.handoff_action(token, true);
+            }
+            assert_eq!(first.ready(expires()).await, ApprovalReady::Unreviewed);
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let arrived = Instant::now();
+            let second = gate.register();
+            assert_eq!(viewer.phase(), Phase::ApprovalWaiting);
+            assert_eq!(second.ready(expires()).await, ApprovalReady::Prompt);
+            assert_eq!(
+                arrived.elapsed(),
+                TOUCH_GRACE.saturating_sub(Duration::from_secs(1))
+            );
+        }
     }
 
     #[test]

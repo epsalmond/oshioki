@@ -335,8 +335,8 @@ enum State {
     Locked,
     Unlocking,
     Unlocked,
-    ApprovalWaiting,
-    Handoff,
+    ApprovalWaiting(usize),
+    Handoff(usize),
     Refused(Refusal),
     Unreadable,
 }
@@ -364,8 +364,8 @@ impl Prototype {
         match self.state {
             State::Locked => LedgerView::Locked,
             State::Unlocking => LedgerView::Unlocking,
-            State::ApprovalWaiting => LedgerView::ApprovalWaiting,
-            State::Handoff => LedgerView::Handoff,
+            State::ApprovalWaiting(_) => LedgerView::ApprovalWaiting,
+            State::Handoff(count) => LedgerView::Handoff(count),
             State::Refused(refusal) => LedgerView::Refused(refusal),
             State::Unreadable => LedgerView::Unreadable,
             State::Unlocked => LedgerView::unlocked(&self.facts),
@@ -374,7 +374,7 @@ impl Prototype {
 
     /// Whether a simulated approval is on screen.
     pub fn approval_is_live(&self) -> bool {
-        self.state == State::ApprovalWaiting
+        matches!(self.state, State::ApprovalWaiting(_))
     }
 
     /// Whether a simulated Touch ID prompt is waiting for a finger.
@@ -387,7 +387,7 @@ impl Prototype {
     }
 
     pub fn review_is_waiting(&self) -> bool {
-        self.state == State::Handoff
+        matches!(self.state, State::Handoff(_))
     }
 
     // ---- What a viewer asks for ----
@@ -404,7 +404,7 @@ impl Prototype {
 
     /// Locking during an unlock cancels it. A waiting request stays.
     pub fn lock(&mut self) {
-        if !matches!(self.state, State::ApprovalWaiting | State::Handoff) {
+        if !matches!(self.state, State::ApprovalWaiting(_) | State::Handoff(_)) {
             self.state = State::Locked;
         }
     }
@@ -487,25 +487,36 @@ impl Prototype {
             (Event::TouchRefused(refusal), State::Unlocking) => {
                 self.state = State::Refused(refusal);
             }
-            // Each request ends before the next one arrives.
-            (Event::RequestArrives { .. }, State::ApprovalWaiting | State::Handoff) => {}
+            (Event::RequestArrives { .. }, State::ApprovalWaiting(_)) => {}
+            (Event::RequestArrives { .. }, State::Handoff(count)) => {
+                self.state = State::Handoff(count + 1);
+            }
             (Event::RequestArrives { soon }, state) => {
                 self.state = if soon || state == State::Unlocking {
                     let now = std::time::Instant::now();
                     self.handoff_until = Some(now + std::time::Duration::from_secs(10));
                     self.away_until = soon.then(|| now + std::time::Duration::from_secs(3));
-                    State::Handoff
+                    State::Handoff(1)
                 } else {
-                    State::ApprovalWaiting
+                    State::ApprovalWaiting(1)
                 };
             }
-            (Event::ReviewRequest, State::Handoff) => {
+            (Event::ReviewRequest, State::Handoff(count)) => {
                 self.handoff_until = None;
                 self.away_until = None;
-                self.state = State::ApprovalWaiting;
+                self.state = State::ApprovalWaiting(count);
             }
-            (Event::SkipRequest, State::Handoff) => self.end_request(Outcome::NoDecision),
-            (Event::RequestEnds(outcome), State::ApprovalWaiting) => self.end_request(outcome),
+            (Event::SkipRequest, State::Handoff(count)) => {
+                for _ in 0..count {
+                    self.end_request(Outcome::NoDecision);
+                }
+            }
+            (Event::RequestEnds(outcome), State::ApprovalWaiting(count)) => {
+                self.end_request(outcome);
+                if count > 1 {
+                    self.state = State::ApprovalWaiting(count.saturating_sub(1));
+                }
+            }
             (Event::Relock, _) => self.lock(),
             // A touch that arrives late, or with nothing waiting, does nothing.
             _ => {}

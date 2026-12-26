@@ -165,7 +165,7 @@ impl Host for Client {
         }
         if screen
             .as_ref()
-            .is_some_and(|view| !matches!(view, Screen::Handoff(_)))
+            .is_some_and(|view| !matches!(view, Screen::Handoff(..)))
         {
             self.handoff = None;
         }
@@ -173,9 +173,9 @@ impl Host for Client {
             Screen::Locked => (LedgerView::Locked, None),
             Screen::Unlocking(attempt) => (LedgerView::Unlocking, Some(Attempt(attempt))),
             Screen::Waiting => (LedgerView::ApprovalWaiting, None),
-            Screen::Handoff(token) => {
+            Screen::Handoff(token, count) => {
                 self.handoff = Some(token);
-                (LedgerView::Handoff, None)
+                (LedgerView::Handoff(count), None)
             }
             Screen::Wake(attempt) => (LedgerView::ApprovalWaiting, Some(Attempt(attempt))),
             Screen::Challenge(_) => (

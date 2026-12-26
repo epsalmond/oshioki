@@ -92,7 +92,7 @@ pub fn run(host: &mut impl Host) -> Result<()> {
     loop {
         let mut new_handoff = false;
         if let Some((view, attempt)) = host.news()? {
-            new_handoff = matches!(view, LedgerView::Handoff);
+            new_handoff = matches!(view, LedgerView::Handoff(_));
             if new_handoff {
                 // Key presses already queued for the previous screen cannot
                 // count as consent for the handoff the user has yet to see.
@@ -188,7 +188,7 @@ fn lose_focus(
 ) -> Result<()> {
     if let Some(Request::Lock(reason)) = screen.focus(false, now) {
         lock(session, screen, host, reason)?;
-    } else if matches!(screen.view, LedgerView::Handoff) {
+    } else if matches!(screen.view, LedgerView::Handoff(_)) {
         host.ask(Request::Lock(LockReason::FocusLost))?;
     }
     Ok(())

@@ -204,16 +204,16 @@ fn cover(view: &LedgerView) -> LedgerCover {
         // Unlocked views never get here; showing the lock is the safe answer.
         LedgerView::Locked | LedgerView::Unlocked(_) => LedgerState::Locked,
         LedgerView::Unlocking => LedgerState::Unlocking,
-        LedgerView::ApprovalWaiting | LedgerView::Handoff => LedgerState::Approval,
+        LedgerView::ApprovalWaiting | LedgerView::Handoff(_) => LedgerState::Approval,
         LedgerView::Refused(_) => LedgerState::Refused,
         LedgerView::Unreadable => LedgerState::Unreadable,
     };
     let cover = view.cover();
     LedgerCover {
         state,
-        message: cover.map_or_else(
+        message: cover.as_ref().map_or_else(
             || message(view::LOCKED_LABEL, ""),
-            |cover| message(cover.title, cover.message),
+            |cover| message(&cover.title, cover.message),
         ),
         // A request is reviewed in the approval window, never from here.
         action: cover

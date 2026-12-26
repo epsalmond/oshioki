@@ -98,8 +98,9 @@ If an approval interrupts an unlock, Ledger covers the history while it
 cancels the touch. Press Ctrl-R to review the approval once cancellation ends.
 If you leave Ledger open, the approval opens on its own after ten seconds.
 If you close or suspend Ledger, the approval opens once cancellation and
-any recent-touch grace have ended. Ctrl-S skips the approval on this Mac.
-Each approval keeps its original deadline.
+any recent-touch grace have ended. Ctrl-S skips the requests shown on the
+cover. Each skipped request ends without an answer from this Mac, and a
+local `sudo` may be refused at once. Each approval keeps its original deadline.
 
 Recording starts off. Ledger keeps the receipts this Mac can gather after you
 enable it. The Connections view shows devices as reported by the requesting
@@ -116,4 +117,7 @@ its permission for tmux.
 
 A process running as your user can forge or delete local receipts. Ledger is
 a convenience record. Code injected into the viewer or terminal app can read
-the content those processes receive.
+the content those processes receive. A process started directly by a GUI app
+can also host a private terminal if the process has no controlling terminal
+of its own. Unlocking there still requires the app to be in front and a real
+Touch ID touch.

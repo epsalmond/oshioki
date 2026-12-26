@@ -624,7 +624,7 @@ impl LedgerScreen {
         if !self.is_unlocked() {
             return match self.view {
                 LedgerView::Unlocking => vec![("Esc", CANCEL_LABEL), ("q", "Quit")],
-                LedgerView::Handoff => vec![("Ctrl-C", "Quit")],
+                LedgerView::Handoff(_) => vec![("Ctrl-C", "Quit")],
                 _ => vec![("q", "Quit")],
             };
         }
@@ -727,7 +727,7 @@ fn draw_cover(view: &LedgerView, area: Rect, buffer: &mut Buffer) {
     let mut pane = Pane::default();
     // The actions come before the explanation when there is no room for both.
     let roomy = area.height >= 9;
-    pane.prose(cover.title, columns, Theme::strong());
+    pane.prose(&cover.title, columns, Theme::strong());
     if roomy {
         pane.gap();
         pane.prose(cover.message, columns, Style::new());

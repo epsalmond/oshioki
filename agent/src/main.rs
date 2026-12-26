@@ -2536,7 +2536,7 @@ mod tests {
         let Claim::Attach(mut retry) = admission.reserve().unwrap().claim("held", body) else {
             panic!("second transport must attach");
         };
-        let oshioki_agent::ledger_gate::Phase::Handoff(token) = viewer.phase() else {
+        let oshioki_agent::ledger_gate::Phase::Handoff(token, _) = viewer.phase() else {
             panic!("the request must be held");
         };
         viewer.handoff_action(token, true);

@@ -39,15 +39,19 @@ fn a_request_during_an_unlock_waits_for_a_deliberate_review() {
     let mut prototype = Prototype::new(Scenario::Everyday);
     prototype.request_unlock();
     prototype.event(Event::RequestArrives { soon: false });
-    assert!(matches!(prototype.view(), LedgerView::Handoff));
+    assert!(matches!(prototype.view(), LedgerView::Handoff(1)));
     // The finger that was reaching for the unlock lands now.
     prototype.event(Event::TouchAccepted);
     prototype.request_unlock();
-    assert!(matches!(prototype.view(), LedgerView::Handoff));
+    assert!(matches!(prototype.view(), LedgerView::Handoff(1)));
 
+    prototype.event(Event::RequestArrives { soon: false });
+    assert!(matches!(prototype.view(), LedgerView::Handoff(2)));
     prototype.event(Event::ReviewRequest);
     assert!(matches!(prototype.view(), LedgerView::ApprovalWaiting));
     prototype.event(Event::RequestEnds(Outcome::Signed(Decision::Approve)));
+    assert!(matches!(prototype.view(), LedgerView::ApprovalWaiting));
+    prototype.event(Event::RequestEnds(Outcome::Dismissed));
     assert!(matches!(prototype.view(), LedgerView::Locked));
 }
 

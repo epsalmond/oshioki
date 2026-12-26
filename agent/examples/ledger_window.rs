@@ -152,9 +152,7 @@ mod interactive {
                 LedgerView::Unlocked(_) => {
                     "Unlocked. Clicking another app or closing Ledger locks it."
                 }
-                LedgerView::Handoff => {
-                    "A request interrupted the unlock. Review it now or let it open shortly."
-                }
+                LedgerView::Handoff(_) => "Review the waiting requests or let them open shortly.",
                 LedgerView::ApprovalWaiting => {
                     "A simulated approval is on screen. Choose how it ends."
                 }
@@ -169,7 +167,7 @@ mod interactive {
             .map(|(_, _, control)| match control {
                 Control::Simulate(event) => match event {
                     Event::TouchAccepted | Event::TouchRefused(_) => prototype.unlock_is_waiting(),
-                    Event::RequestArrives { .. } => idle,
+                    Event::RequestArrives { .. } => !prototype.approval_is_live(),
                     Event::ReviewRequest | Event::SkipRequest => prototype.review_is_waiting(),
                     Event::RequestEnds(_) => prototype.approval_is_live(),
                     Event::Relock => prototype.is_unlocked() || prototype.unlock_is_waiting(),
@@ -369,7 +367,7 @@ mod pictures {
                 },
             ),
             ("03-approval-waiting", LedgerView::ApprovalWaiting, PLAIN),
-            ("03-review-first", LedgerView::Handoff, PLAIN),
+            ("03-review-first", LedgerView::Handoff(1), PLAIN),
             (
                 "04-refused-cancelled",
                 LedgerView::Refused(Refusal::Cancelled),

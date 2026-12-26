@@ -23,6 +23,11 @@ struct Controls {
     offset: AtomicU64,
     calls: AtomicUsize,
     stalled: AtomicBool,
+    key_entered: tokio::sync::Notify,
+    key_cancelled: tokio::sync::Notify,
+    pause_inspection: AtomicBool,
+    inspecting: tokio::sync::Notify,
+    resume_inspection: tokio::sync::Notify,
 }
 
 impl PeerChecks for Arc<Controls> {
@@ -36,8 +41,12 @@ impl PeerChecks for Arc<Controls> {
     fn same_peer(&self, _: &UnixStream) -> bool {
         self.terminal.load(Ordering::SeqCst) != CHANGED_PEER
     }
-    fn inspect(&self, _: &UnixStream, _: bool) -> impl Future<Output = Result<Terminal, Refusal>> {
-        std::future::ready(match self.terminal.load(Ordering::SeqCst) {
+    async fn inspect(&self, _: &UnixStream, _: bool) -> Result<Terminal, Refusal> {
+        if self.pause_inspection.swap(false, Ordering::SeqCst) {
+            self.inspecting.notify_one();
+            self.resume_inspection.notified().await;
+        }
+        match self.terminal.load(Ordering::SeqCst) {
             DETACHED => Err(Refusal::NotLocalTerminal),
             UNFOCUSED => Ok(Terminal {
                 tmux: false,
@@ -47,7 +56,7 @@ impl PeerChecks for Arc<Controls> {
                 tmux: terminal == TMUX,
                 focused: true,
             }),
-        })
+        }
     }
 }
 
@@ -76,10 +85,12 @@ impl HistoryKeyBackend for Controls {
         cancel: &UnlockCanceller,
     ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.key_entered.notify_one();
         while self.stalled.load(Ordering::SeqCst) && !cancel.is_cancelled() {
             std::thread::sleep(Duration::from_millis(2));
         }
         if cancel.is_cancelled() {
+            self.key_cancelled.notify_one();
             return Err(UnlockError::Cancelled);
         }
         Ok(Zeroizing::new(key.wrapped.clone()))
@@ -92,16 +103,25 @@ struct Fixture {
     socket: UnixStream,
     task: JoinHandle<io::Result<()>>,
     path: PathBuf,
+    _isolated: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         let (server, socket) = UnixStream::pair().unwrap();
-        Self::with_sockets(server, socket)
+        Self::with_sockets(server, socket).await
     }
 
-    fn with_sockets(server: UnixStream, socket: UnixStream) -> Self {
+    async fn with_sockets(server: UnixStream, socket: UnixStream) -> Self {
+        Self::start(server, socket, "test".into()).await
+    }
+
+    async fn start(server: UnixStream, socket: UnixStream, fingerprint: String) -> Self {
+        // Each fixture is a separate agent. Keep them from competing for
+        // the same process-wide worker slots as libtest runs in parallel.
+        static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let isolated = SESSION.lock().await;
         let path = std::env::temp_dir().join(format!(
             "ledger-view-{}-{}",
             std::process::id(),
@@ -115,7 +135,7 @@ impl Fixture {
             server,
             gate.clone(),
             ledger,
-            (path.join("agent.json"), "test".into()),
+            (path.join("agent.json"), fingerprint),
             Arc::new(PromptReservation::default()),
             controls.clone(),
             controls.clone(),
@@ -126,6 +146,7 @@ impl Fixture {
             socket,
             task,
             path,
+            _isolated: isolated,
         }
     }
 
@@ -178,7 +199,7 @@ impl Drop for Fixture {
 
 #[tokio::test]
 async fn opening_during_approval_answers_the_attempt_without_biometrics() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     let pending = f.gate.register();
     assert!(matches!(f.hello().await, Screen::Waiting));
     f.send(Command::Request(Request::Unlock(Attempt(13)))).await;
@@ -192,7 +213,7 @@ async fn opening_during_approval_answers_the_attempt_without_biometrics() {
 
 #[tokio::test]
 async fn rejects_wrong_nonce_before_allocating_a_viewer_or_prompting() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     let Screen::Challenge(mut nonce) = f.read().await else {
         panic!("missing nonce")
     };
@@ -205,7 +226,7 @@ async fn rejects_wrong_nonce_before_allocating_a_viewer_or_prompting() {
 
 #[tokio::test]
 async fn timeout_replies_by_number_and_cancel_allows_an_immediate_retry() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     f.hello().await;
     f.controls.stalled.store(true, Ordering::SeqCst);
     f.unlock(1).await;
@@ -237,7 +258,7 @@ async fn timeout_replies_by_number_and_cancel_allows_an_immediate_retry() {
 #[tokio::test]
 async fn tmux_tag_and_changed_peer_both_block_private_frames() {
     for terminal in [TMUX, CHANGED_PEER] {
-        let mut f = Fixture::new();
+        let mut f = Fixture::new().await;
         f.controls.stalled.store(true, Ordering::SeqCst);
         f.hello().await;
         f.unlock(1).await;
@@ -254,7 +275,7 @@ async fn tmux_tag_and_changed_peer_both_block_private_frames() {
 #[tokio::test]
 async fn detach_focus_sleep_screen_lock_and_idle_cover_an_unlocked_view() {
     for terminal in [DETACHED, UNFOCUSED, SLEEPING, SCREEN_LOCKED, LOCAL] {
-        let mut f = Fixture::new();
+        let mut f = Fixture::new().await;
         f.hello().await;
         f.unlock(1).await;
         assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
@@ -266,9 +287,136 @@ async fn detach_focus_sleep_screen_lock_and_idle_cover_an_unlocked_view() {
     }
 }
 
+async fn soon<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), work)
+        .await
+        .unwrap()
+}
+
+async fn stalled_handoff(f: &mut Fixture) -> (crate::ledger_gate::PendingApproval, u64) {
+    f.hello().await;
+    f.controls.stalled.store(true, Ordering::SeqCst);
+    f.unlock(1).await;
+    soon(f.controls.key_entered.notified()).await;
+    let pending = f.gate.register();
+    let controls = f.controls.clone();
+    let (screen, ()) =
+        soon(async { tokio::join!(f.read(), controls.key_cancelled.notified()) }).await;
+    let Screen::Handoff(token, 1) = screen else {
+        panic!("expected handoff")
+    };
+    (pending, token)
+}
+
+#[tokio::test]
+async fn arrival_cancels_the_live_call_then_review_and_skip_go_through_the_open_socket() {
+    for (skip, expected) in [
+        (false, ApprovalReady::Prompt),
+        (true, ApprovalReady::Unreviewed),
+    ] {
+        let mut f = Fixture::new().await;
+        let (pending, token) = stalled_handoff(&mut f).await;
+        f.send(Command::HandoffAction { token, skip }).await;
+        assert_eq!(
+            soon(pending.ready(super::super::unix_now() + 60)).await,
+            expected
+        );
+        assert!(matches!(f.read().await, Screen::Waiting));
+        drop(pending);
+        assert!(matches!(f.read().await, Screen::Locked));
+    }
+}
+
+#[tokio::test]
+async fn focus_loss_during_a_handoff_releases_the_request_on_the_open_socket() {
+    let mut f = Fixture::new().await;
+    let (pending, _) = stalled_handoff(&mut f).await;
+    f.controls.terminal.store(UNFOCUSED, Ordering::SeqCst);
+    f.send(Command::Request(Request::Lock(LockReason::FocusLost)))
+        .await;
+    assert_eq!(
+        soon(pending.ready(super::super::unix_now() + 60)).await,
+        ApprovalReady::Prompt
+    );
+    assert!(matches!(f.read().await, Screen::Waiting));
+    drop(pending);
+    assert!(matches!(f.read().await, Screen::Locked));
+}
+
+#[tokio::test]
+async fn a_second_request_refreshes_the_handoff_and_invalidates_the_old_skip() {
+    let mut f = Fixture::new().await;
+    let (first, old_token) = stalled_handoff(&mut f).await;
+    let second = f.gate.register();
+    let Screen::Handoff(new_token, 2) = f.read().await else {
+        panic!("expected updated handoff")
+    };
+    assert_ne!(old_token, new_token);
+    f.send(Command::HandoffAction {
+        token: old_token,
+        skip: true,
+    })
+    .await;
+    let deadline = super::super::unix_now() + 60;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), first.ready(deadline))
+            .await
+            .is_err()
+    );
+    assert!(!second.skipped());
+    f.send(Command::HandoffAction {
+        token: new_token,
+        skip: true,
+    })
+    .await;
+    assert_eq!(soon(first.ready(deadline)).await, ApprovalReady::Unreviewed);
+    assert_eq!(
+        soon(second.ready(deadline)).await,
+        ApprovalReady::Unreviewed
+    );
+}
+
+#[tokio::test]
+async fn wake_from_an_approval_arriving_during_preflight_is_followed_by_locked() {
+    let mut f = Fixture::new().await;
+    assert!(matches!(f.hello().await, Screen::Locked));
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    f.send(Command::Request(Request::Unlock(Attempt(1)))).await;
+    soon(f.controls.inspecting.notified()).await;
+    let pending = f.gate.register();
+    f.controls.resume_inspection.notify_one();
+    assert!(matches!(f.read().await, Screen::Wake(1)));
+    drop(pending);
+    assert!(matches!(f.read().await, Screen::Locked));
+}
+
+#[tokio::test]
+async fn an_approval_interrupts_a_large_view_write_after_the_short_write_deadline() {
+    let (server, socket) = UnixStream::pair().unwrap();
+    // Use a synthetic field to fill the real send queue with a private frame.
+    let mut f = Fixture::start(server, socket, "v".repeat(wire::VIEW_LIMIT / 2)).await;
+    f.hello().await;
+    f.unlock(1).await;
+    let size = soon(f.socket.read_u32()).await.unwrap() as usize;
+    assert!(size >= wire::VIEW_LIMIT / 2);
+    assert!(soon(f.socket.read_u8()).await.is_ok());
+    // This receiver deliberately stops draining the frame past the deadline
+    // for a short cover. The session must still be writing the private view.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(!f.task.is_finished());
+    f.gate.age_touch_for_test();
+    let pending = f.gate.register();
+    assert_eq!(
+        soon(pending.ready(super::super::unix_now() + 60)).await,
+        ApprovalReady::Prompt
+    );
+    let failure = soon(&mut f.task).await.unwrap().unwrap_err();
+    assert_eq!(failure.to_string(), "Ledger locked during transfer");
+}
+
 #[tokio::test]
 async fn disconnected_socket_releases_a_cancelled_call_without_skipping() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     f.hello().await;
     f.controls.stalled.store(true, Ordering::SeqCst);
     f.unlock(1).await;
@@ -292,7 +440,8 @@ async fn a_viewer_that_stops_reading_cannot_hold_an_ordinary_approval() {
     let mut f = Fixture::with_sockets(
         UnixStream::from_std(server).unwrap(),
         UnixStream::from_std(client).unwrap(),
-    );
+    )
+    .await;
     f.hello().await;
     f.unlock(1).await;
     assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
