@@ -797,7 +797,15 @@ def scenario_14():
                 assert process.wait(timeout=8) != 0 and not marker.exists()
             close_window(pid)
 
-        for end in ("escape", "ctrl-c", "cancel", "skip", "review", "touch"):
+        # A tool that tints the whole screen hides nothing.
+        ready = WORK / "14-tint-ready"
+        tint = spawn(DRIVER, "tint-screen", ready, name="14-tint")
+        until(ready.is_file, "the tint did not become visible")
+        unlock_window(pid, opening=True)
+        stop(tint)
+        close_window(pid)
+
+        for end in ("escape", "ctrl-c", "cancel", "click", "skip", "review", "touch"):
             after = len(ui_events())
             window = launch_terminal()
             history = prompt("history", after)
@@ -811,6 +819,10 @@ def scenario_14():
                 type_key(8, 1 << 18)
             elif end == "cancel":
                 press(pid, "Cancel", "AXButton")
+            elif end == "click":
+                screen("14-terminal-panel")
+                button = next(item for item in elements(pid) if item.get("AXTitle") == "Cancel")
+                command(DRIVER, "click", *button["point"].split(","))
             elif end == "touch":
                 sensor = next(item for item in elements(pid) if item.get("AXRole") == "AXImage"
                               and "This approves nothing." in item.get("AXDescription", ""))

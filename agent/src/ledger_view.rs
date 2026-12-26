@@ -258,7 +258,6 @@ pub enum Refusal {
     Failed,
     TimedOut,
     TouchIdUnavailable,
-    NoAppLoop,
     OtherViewer,
     OpenInTerminal,
     OpenInWindow,
@@ -278,12 +277,11 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 15] = [
         Self::Cancelled,
         Self::Failed,
         Self::TimedOut,
         Self::TouchIdUnavailable,
-        Self::NoAppLoop,
         Self::OtherViewer,
         Self::OpenInTerminal,
         Self::OpenInWindow,
@@ -395,11 +393,6 @@ impl Refusal {
                 "The unlock timed out",
                 "Nobody used Touch ID within 30 seconds.",
                 true,
-            ),
-            Self::NoAppLoop => (
-                "Ledger needs the Mac approval window",
-                "Start the agent with its Mac approval window enabled to use Ledger.",
-                false,
             ),
             Self::TouchIdUnavailable => (
                 "Touch ID isn’t available",

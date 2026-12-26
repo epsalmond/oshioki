@@ -21,7 +21,7 @@ typedef struct {
     CFErrorRef error;
 } HistoryReply;
 
-typedef NS_ENUM(int32_t, SensorCoverage) { SensorCovered, SensorClear, SensorOverlapsDock };
+typedef NS_ENUM(int32_t, SensorCoverage) { SensorCovered, SensorClear, SensorUnderOverlay };
 
 // AppKit occlusion tells us whether any of the window is visible. Check the
 // sensor's own rectangle against windows in front of it, off the AppKit thread.
@@ -41,17 +41,11 @@ static SensorCoverage SensorCoverageForWindow(CGWindowID window, CGRect sensor, 
                 CGRect bounds;
                 if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds],
                                                             &bounds) || !CGRectIntersectsRect(sensor, bounds)) continue;
-                if (CGRectContainsRect(bounds, display)) {
-                    pid_t owner = [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue];
-                    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:owner];
-                    // The Dock owns display-sized surfaces with transparent
-                    // areas at several levels. Ask AppKit to hit-test the sensor.
-                    if ([app.bundleIdentifier isEqualToString:@"com.apple.dock"]) {
-                        coverage = SensorOverlapsDock;
-                        continue;
-                    }
-                }
-                return SensorCovered;
+                // The Dock and brightness or color tools keep see-through
+                // surfaces over the whole display. An opaque one ends the
+                // window's own occlusion state. AppKit hit-tests the rest.
+                if (!CGRectContainsRect(bounds, display)) return SensorCovered;
+                coverage = SensorUnderOverlay;
             }
         } @catch (NSException *exception) {
             (void)exception;
@@ -189,7 +183,7 @@ static void CancelFromView(void *state) {
                 CGWindowID currentWindow;
                 BOOL visible = coverage != SensorCovered && [self sensorRect:&currentRect windowNumber:&currentWindow] &&
                     currentWindow == window && CGRectEqualToRect(currentRect, rect);
-                if (visible && coverage == SensorOverlapsDock) {
+                if (visible && coverage == SensorUnderOverlay) {
                     NSRect sensor = [self.window convertRectToScreen:[self.sensor convertRect:self.sensor.bounds toView:nil]];
                     NSInteger front = [NSWindow windowNumberAtPoint:NSMakePoint(NSMidX(sensor), NSMidY(sensor))
                                belowWindowWithWindowNumber:0];
@@ -264,6 +258,7 @@ static void CancelFromView(void *state) {
             } else if (visible) {
                 if (!live) [self evaluate];
             } else if (live || elapsed >= 2) {
+                if (!live) NSLog(@"Oshioki Ledger could not show its Touch ID sensor: another window covers it or Ledger is not in front");
                 [self finish:live ? HistoryCancelled : HistoryUnavailable error:nil];
             }
         }];

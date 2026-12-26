@@ -1082,6 +1082,7 @@ impl History for ScriptHistory {
 struct WindowFixture {
     agent: Agent,
     ledger: Ledger,
+    identity: PathBuf,
     controls: Arc<Controls>,
     window: Arc<ScriptWindow>,
     output: mpsc::Receiver<Screen>,
@@ -1123,6 +1124,7 @@ impl WindowFixture {
         Self {
             agent,
             ledger,
+            identity: path.join("agent.json"),
             controls,
             window,
             output,
@@ -1347,6 +1349,21 @@ async fn close_and_reopen_never_delivers_a_late_backend_success() {
     f.touch(2);
     assert!(matches!(f.screen().await, Screen::Unlocking(2)));
     assert!(matches!(f.screen().await, Screen::Unlocked(2, _)));
+}
+
+#[tokio::test]
+async fn a_cancelled_touch_keeps_other_processes_from_prompting_at_once() {
+    let mut f = WindowFixture::new().await;
+    f.controls.stalled.store(true, Ordering::SeqCst);
+    f.open().await;
+    soon(f.controls.key_entered.notified()).await;
+    f.input(Input::Request(Command::Request(Request::CancelUnlock)));
+    assert!(matches!(f.screen().await, Screen::Locked));
+    soon(f.controls.key_cancelled.notified()).await;
+    // The finger may still be on its way to the sensor.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other = crate::prompt_lock::try_lock(&f.identity).unwrap();
+    assert!(other.is_none());
 }
 
 #[tokio::test]

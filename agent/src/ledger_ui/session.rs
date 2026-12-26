@@ -234,7 +234,9 @@ pub(super) fn start_key_call(
                     let (sheet, used_system_sheet) = cancel.prompt_outcome(touched);
                     system_sheet = used_system_sheet;
                     accepted = completed.finish_unlock(id, success, sheet);
-                    if sheet == Sheet::Touched {
+                    // A finger may be on its way to a sensor that was cancelled,
+                    // and `pair` in another process could take that touch.
+                    if sheet != Sheet::NotShown {
                         handle.spawn(async move {
                             tokio::time::sleep(TOUCH_GRACE).await;
                             drop(lock);

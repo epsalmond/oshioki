@@ -131,6 +131,26 @@ case "touch-panel":
 case "move-pointer":
     let point = CGPoint(x: Double(args[1])!, y: Double(args[2])!)
     CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+case "click":
+    click(CGPoint(x: Double(args[1])!, y: Double(args[2])!))
+case "tint-screen":
+    // Like a brightness or color tool: over everything, and clicks pass through.
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let tint = NSPanel(contentRect: NSScreen.screens.first!.frame,
+                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    tint.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.1)
+    tint.isOpaque = false
+    tint.ignoresMouseEvents = true
+    tint.level = .screenSaver
+    tint.orderFrontRegardless()
+    let shown = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer in
+        if tint.occlusionState.contains(.visible) {
+            FileManager.default.createFile(atPath: args[1], contents: Data())
+            timer.invalidate()
+        }
+    }
+    withExtendedLifetime((tint, shown)) { app.run() }
 case "cover-history":
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
