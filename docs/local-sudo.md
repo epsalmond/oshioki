@@ -37,7 +37,11 @@ request. The plugin skips fallback with `sudo -n` or without a foreground
 terminal.
 
 On Linux, the plugin displays the PAM module's prompt, which may ask for a
-PIN. A configured hardware authenticator can also finish without a password.
+PIN. Press Enter to skip it and keep waiting for approval, without using up
+a password attempt. A module that needs no prompt, such as a fingerprint
+reader or an SSH agent, can also finish first. If your sudo policy lets it
+authenticate without any action from you, commands can run before you review
+them, just as they would without Oshioki.
 If the sudo stack includes Oshioki or cannot be resolved, the plugin warns
 before using the `login` service. Check both policies if you require a second
 factor for sudo. The `login` policy may require only a password.

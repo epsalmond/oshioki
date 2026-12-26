@@ -1556,7 +1556,15 @@ fn spawn_password_process(username: &str, uid: u32) -> Option<PasswordWorker> {
             let fd = child_tty.as_raw_fd();
             let tty_name = resolve_tty_name(fd).unwrap_or_else(fallback_tty_name);
             let result = pam::authenticate(&username, uid, &tty_name, &|message| {
-                read_password(fd, ready_write.as_raw_fd(), message)
+                let reply = read_password(fd, ready_write.as_raw_fd(), message);
+                if reply.is_none() {
+                    // Enter skips the password. Returning to PAM would count
+                    // a failed attempt, and a few could lock the account.
+                    // SAFETY: this is the forked child, and the parent
+                    // restores the terminal.
+                    unsafe { libc::_exit(2) }
+                }
+                reply
             });
             let code = match result {
                 PasswordResult::Approved => 0,
