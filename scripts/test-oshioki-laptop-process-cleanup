@@ -187,7 +187,7 @@ fi
 
 class ApprovalTests(unittest.TestCase):
     def test_inputs_are_fixed_at_approval(self):
-        failures = ("decline", "dry", "apply", "status", "signal", "pin", "server-signal", "server-dry", "server-pair")
+        failures = ("decline", "dry", "apply", "status", "signal", "pin", "server-signal", "server-dry", "server-pair", "server-pair-retry")
         for change in (*failures, "server", "setup", "installer", "manifest", "hook", "plugin", "pam", "values", "record", "none"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -199,7 +199,11 @@ class ApprovalTests(unittest.TestCase):
                 setup.write_text(SETUP_SOURCE)
                 agent = direct / "oshioki-agent"
                 agent.write_text("""#!/bin/bash
-if [ "$1" = show ] && [ "$CHANGE" = server-pair ]; then exit 1; fi
+if [ "$1" = init ]; then : > "$HOME/identity"; fi
+if [ "$1" = show ]; then
+  if [ "$CHANGE" = server-pair ] && [ ! -e "$HOME/identity" ]; then exit 1; fi
+  printf 'test\\nsigner: enclave\\n'
+fi
 if [ "$1" = device-record ]; then echo '{"fingerprint":"test"}'; fi
 """)
                 installer = direct / "install-oshioki-hook"
@@ -281,6 +285,10 @@ exec "$@"
                 if change.startswith("server-"):
                     flags = ["--contextual-pam"]
                     config.write_text("OSHIOKI_ORIGIN=https://host.test\n")
+                pending = root / "agent-state/.laptop-pair-pending"
+                env["OSHIOKI_AGENT_STATE"] = str(pending.parent)
+                if change == "server-pair-retry":
+                    pending.mkdir(parents=True)
                 if change not in failures:
                     flags.append("--yes")
                 run = subprocess.run([str(setup), *flags], text=True, capture_output=True,
@@ -289,10 +297,11 @@ exec "$@"
                 if change in failures:
                     events = (root / "events").read_text()
                     self.assertNotEqual(run.returncode, 0, run.stderr)
-                    if change == "server-pair":
+                    if change.startswith("server-pair"):
                         self.assertIn("enrollment produced no URL", run.stderr)
                         self.assertIn("--prelaunch --refresh-only", events)
                         self.assertNotIn("--prelaunch --config-file", events)
+                        self.assertTrue(pending.is_dir())
                         continue
                     self.assertEqual(events.count("bootstrap"), 1, run.stderr)
                     if change.startswith("server-"):

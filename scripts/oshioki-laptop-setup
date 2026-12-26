@@ -1225,15 +1225,17 @@ else
 info "step 2/$TOTAL_STEPS: prelaunch install"
 # A Mac with no identity cannot answer a prompt yet. Install the hook for
 # enrollment, leaving new plugin activation until pairing and startup succeed.
+# The same goes for an identity whose first pairing was interrupted.
 refresh=""
-if [ "$(uname -s)" = Darwin ] && [ "$agent_show_ok" = 0 ]; then refresh=--refresh-only; fi
+pending_pair="$AGENT_STATE/.laptop-pair-pending"
+if [ "$(uname -s)" = Darwin ] && { [ "$agent_show_ok" = 0 ] || [ -d "$pending_pair" ]; }; then refresh=--refresh-only; fi
 run_prelaunch --dry-run ${refresh:+"$refresh"}
 if [ "$YES" -eq 0 ]; then
   printf 'Apply the plan above? [y/N]: ' >&2
   IFS= read -r answer || true
   [ "$answer" = "y" ] || [ "$answer" = "Y" ] || die "aborted; re-run when ready"
 fi
-if [ "$(uname -s)" = Darwin ] && [ "$agent_show_ok" = 1 ]; then
+if [ "$(uname -s)" = Darwin ] && [ -z "$refresh" ]; then
   start_agent
   require_agent_socket
 fi
@@ -1246,7 +1248,6 @@ info "step 3/$TOTAL_STEPS: agent identity"
 mkdir -p "$AGENT_STATE"
 if [ "$(uname -s)" != Darwin ]; then probe_agent_identity; fi
 # An interrupted first pairing leaves a usable identity. Retry it on the next run.
-pending_pair="$AGENT_STATE/.laptop-pair-pending"
 if [ "$agent_show_ok" -eq 0 ] || [ -d "$pending_pair" ]; then
   info "enrolling a new device (needs the server reachable)"
   mkdir -p "$pending_pair"
@@ -1255,7 +1256,7 @@ if [ "$agent_show_ok" -eq 0 ] || [ -d "$pending_pair" ]; then
     agent_keychain_blocked "$init_out" && die_keychain_locked
     die "agent init failed: $init_out"
   fi
-  identity="$("$AGENT_BIN" show)"
+  identity="$("$AGENT_BIN" show)" || die "cannot read the new agent identity"
   fingerprint="${identity%%$'\n'*}"
   [ -n "$fingerprint" ] || die "agent returned no fingerprint"
   case "${identity##*$'\n'}" in
