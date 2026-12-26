@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod approval_view;
+pub mod ledger;
 pub mod ledger_view;
 pub mod secret_store;
 pub mod touchid;
@@ -640,7 +641,15 @@ impl Identity {
         {
             bail!("sealed request does not match its envelope");
         }
-        Ok(Some(OpenedRequest { request, raw }))
+        Ok(Some(OpenedRequest {
+            request,
+            raw,
+            recipients: envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.clone())
+                .collect(),
+        }))
     }
 
     /// Signs an approval over the retained raw bytes of an opened request.
@@ -788,6 +797,9 @@ impl Identity {
 pub struct OpenedRequest {
     pub request: RequestV1,
     pub raw: Vec<u8>,
+    /// Fingerprint of every device the envelope was sealed to, this one
+    /// included. Unsigned routing data: a record of what the host sent.
+    pub recipients: Vec<String>,
 }
 
 /// Parses the enrollment URL printed by `oshioki enroll`:

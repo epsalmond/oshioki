@@ -1,0 +1,327 @@
+//! What the Ledger stores about a request, and how stored records combine.
+//!
+//! These types have no field for the environment, nonce, signature, session
+//! label, process chain or terminal, so none of those can be stored. `Debug`
+//! prints no contents, which keeps receipts out of logs and panics.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
+
+use oshioki_protocol::{AuthInvocationV1, OpenedAuthRequestV1};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::{command_word::typed_command, outcome::ReceiptOutcome};
+use crate::OpenedRequest;
+
+const CLAIM_KEY_DOMAIN: &[u8] = b"oshioki/ledger/claim-key/v1\0";
+
+/// Which kind of request a receipt is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    /// Approval of one exact command.
+    Command,
+    /// A sudo login, which authorizes no particular command.
+    Authentication,
+}
+
+/// How a request arrived, or how its answer left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Socket,
+    Nats,
+}
+
+/// Identifies one claimed request: its lane, its id and its exact contents.
+/// The contents include the host, so two hosts never share a key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ClaimKey([u8; 32]);
+
+impl ClaimKey {
+    pub fn new(lane: Lane, request_id: &str, payload_hash: &[u8; 32]) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(CLAIM_KEY_DOMAIN);
+        hash.update([match lane {
+            Lane::Command => 0_u8,
+            Lane::Authentication => 1,
+        }]);
+        // Fixed length and first, so the id needs no length of its own.
+        hash.update(payload_hash);
+        hash.update(request_id.as_bytes());
+        Self(hash.finalize().into())
+    }
+}
+
+/// An account on the requesting host. The name is absent when the host sent
+/// only a number.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub uid: u32,
+}
+
+/// What is known about the program.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Executable {
+    /// The path sudo resolved.
+    Resolved(String),
+    /// The command word from the typed line. Sudo may have run another path.
+    AsTyped(String),
+    NotKnown,
+}
+
+/// The command line and directory, stored only while the user has separately
+/// turned command capture on: arguments can hold secrets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedCommand {
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// One request this device claimed, and how it ended here.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub key: ClaimKey,
+    /// Unix seconds when the request ended here.
+    pub at: i64,
+    pub lane: Lane,
+    /// The PAM service, for an authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub host: String,
+    pub requester: Account,
+    /// The account a command would run as. For an authentication, the account
+    /// sudo authenticated, which is often the requester's own.
+    pub target: Account,
+    pub outcome: ReceiptOutcome,
+    /// The transport whose delivery owned the request.
+    pub transport: Transport,
+    pub executable: Executable,
+    /// Fingerprints of every device the host sent this request to. The list is
+    /// unsigned, and an authentication leaves out software-key devices.
+    pub recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured: Option<CapturedCommand>,
+}
+
+/// One attempt to hand an answer to a transport. "Sent" means the local
+/// socket or NATS server took it, not that the host acted on it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryEvent {
+    pub key: ClaimKey,
+    pub at: i64,
+    pub transport: Transport,
+    pub sent: bool,
+}
+
+/// One stored record.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Record {
+    Receipt(Box<Receipt>),
+    Delivery(DeliveryEvent),
+}
+
+impl Record {
+    pub(super) fn at(&self) -> i64 {
+        match self {
+            Self::Receipt(receipt) => receipt.at,
+            Self::Delivery(event) => event.at,
+        }
+    }
+}
+
+macro_rules! redacted_debug {
+    ($($name:ident),+) => {$(
+        impl fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+redacted_debug!(
+    ClaimKey,
+    Account,
+    Executable,
+    CapturedCommand,
+    Receipt,
+    DeliveryEvent,
+    Record,
+    ActivityEntry
+);
+
+/// The claimed request a receipt describes.
+#[derive(Clone, Copy)]
+pub enum ClaimedRequest<'a> {
+    Command(&'a OpenedRequest),
+    Authentication(&'a OpenedAuthRequestV1),
+}
+
+impl ClaimedRequest<'_> {
+    pub(super) fn claim_key(self, payload_hash: &[u8; 32]) -> ClaimKey {
+        match self {
+            Self::Command(opened) => {
+                ClaimKey::new(Lane::Command, &opened.request.request_id, payload_hash)
+            }
+            Self::Authentication(opened) => ClaimKey::new(
+                Lane::Authentication,
+                &opened.request.request_id,
+                payload_hash,
+            ),
+        }
+    }
+
+    pub(super) fn receipt(
+        self,
+        key: ClaimKey,
+        at: i64,
+        outcome: ReceiptOutcome,
+        transport: Transport,
+        capture: bool,
+    ) -> Receipt {
+        match self {
+            Self::Command(opened) => {
+                let request = &opened.request;
+                Receipt {
+                    key,
+                    at,
+                    lane: Lane::Command,
+                    service: None,
+                    host: request.host.clone(),
+                    requester: Account {
+                        name: Some(request.user.clone()),
+                        uid: request.uid,
+                    },
+                    target: Account {
+                        name: None,
+                        uid: request.runas_uid,
+                    },
+                    outcome,
+                    transport,
+                    executable: Executable::Resolved(request.command.clone()),
+                    recipients: opened.recipients.clone(),
+                    captured: capture.then(|| CapturedCommand {
+                        argv: request.argv.clone(),
+                        cwd: Some(request.cwd.clone()),
+                    }),
+                }
+            }
+            Self::Authentication(opened) => {
+                let trusted = &opened.request.trusted;
+                let (argv, cwd): (&[String], Option<&String>) =
+                    match &opened.request.submitted.invocation {
+                        AuthInvocationV1::Available { argv, cwd, .. } => (argv, Some(cwd)),
+                        AuthInvocationV1::Truncated { argv, cwd, .. } => (argv, cwd.as_ref()),
+                        AuthInvocationV1::Unavailable => (&[], None),
+                    };
+                Receipt {
+                    key,
+                    at,
+                    lane: Lane::Authentication,
+                    service: Some(trusted.service.clone()),
+                    host: trusted.host.clone(),
+                    requester: Account {
+                        name: trusted.invoking_user.clone(),
+                        uid: trusted.invoking_uid,
+                    },
+                    target: Account {
+                        name: Some(trusted.pam_user.clone()),
+                        uid: trusted.pam_uid,
+                    },
+                    outcome,
+                    transport,
+                    executable: typed_command(argv).map_or(Executable::NotKnown, |word| {
+                        Executable::AsTyped(word.to_owned())
+                    }),
+                    recipients: opened.recipients.clone(),
+                    captured: (capture && !argv.is_empty()).then(|| CapturedCommand {
+                        argv: argv.to_vec(),
+                        cwd: cwd.cloned(),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// Whether the answer left this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// At least one transport took it.
+    Sent,
+    /// Every recorded attempt failed.
+    Failed,
+    /// There was nothing to send, or no attempt was recorded.
+    NotRecorded,
+}
+
+/// One row of Activity: a receipt with its delivery attempts folded in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActivityEntry {
+    pub receipt: Receipt,
+    pub delivery: Delivery,
+}
+
+/// The moments whose receipts are shown.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Window {
+    /// Receipts at or before this have expired.
+    pub(super) after: i64,
+    /// Receipts later than this carry a date that cannot be right now.
+    pub(super) until: i64,
+}
+
+/// Combines stored records into one entry per claimed request, newest first,
+/// and counts the requests left out because their receipt is dated after
+/// `window`. Expired records are left out without a count.
+pub(super) fn merge(records: Vec<Record>, window: Window) -> (Vec<ActivityEntry>, usize) {
+    let mut receipts: HashMap<ClaimKey, Receipt> = HashMap::new();
+    let mut deliveries: HashMap<ClaimKey, bool> = HashMap::new();
+    let mut ahead: HashSet<ClaimKey> = HashSet::new();
+    for record in records
+        .into_iter()
+        .filter(|record| record.at() > window.after)
+    {
+        if record.at() > window.until {
+            if let Record::Receipt(receipt) = record {
+                ahead.insert(receipt.key);
+            }
+            continue;
+        }
+        match record {
+            Record::Receipt(receipt) => {
+                let replaces = receipts
+                    .get(&receipt.key)
+                    .is_none_or(|earlier| receipt.outcome.replaces(earlier.outcome));
+                if replaces {
+                    receipts.insert(receipt.key, *receipt);
+                }
+            }
+            Record::Delivery(event) => {
+                *deliveries.entry(event.key).or_default() |= event.sent;
+            }
+        }
+    }
+    ahead.retain(|key| !receipts.contains_key(key));
+    let mut entries: Vec<ActivityEntry> = receipts
+        .into_values()
+        .map(|receipt| ActivityEntry {
+            delivery: match deliveries.get(&receipt.key) {
+                Some(true) => Delivery::Sent,
+                Some(false) => Delivery::Failed,
+                None => Delivery::NotRecorded,
+            },
+            receipt,
+        })
+        .collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse((entry.receipt.at, entry.receipt.key.0)));
+    (entries, ahead.len())
+}

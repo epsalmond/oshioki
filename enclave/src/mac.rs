@@ -1,7 +1,7 @@
 //! `Security.framework` and `LocalAuthentication` bindings.
 //!
-//! The workspace denies `unsafe_code`; this module is the one place that lifts
-//! it, because every call here is a raw framework call. Each `unsafe` block
+//! The workspace denies `unsafe_code`; this module and `history` are the places
+//! that lift it, because every call here is a raw framework call. Each `unsafe` block
 //! names the invariant it relies on.
 //!
 //! The design comes from the issue #9 spike:
@@ -456,7 +456,7 @@ fn is_true(value: &CFType) -> bool {
 }
 
 /// The enclave-encrypted key blob from a live key's attributes.
-fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
+pub(crate) fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
     let attributes = key.attributes();
     let (keys, values) = attributes.get_keys_and_values();
     for (name, value) in keys.iter().zip(values.iter()) {
@@ -472,7 +472,7 @@ fn key_blob(key: &SecKey) -> Result<Vec<u8>> {
 }
 
 /// The 65-byte SEC1 uncompressed public point of an enclave key.
-fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
+pub(crate) fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
     let public = key
         .public_key()
         .context("SecKeyCopyPublicKey returned no public key")?;
@@ -482,10 +482,26 @@ fn public_key_sec1(key: &SecKey) -> Result<Vec<u8>> {
     Ok(sec1.to_vec())
 }
 
+/// Why the framework would not take a blob, for callers that sort the codes.
+#[derive(Debug)]
+pub(crate) struct BlobRefused {
+    message: String,
+    pub(crate) domain: String,
+    pub(crate) code: isize,
+}
+
+impl std::fmt::Display for BlobRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BlobRefused {}
+
 /// Rebuilds a usable `SecKey` from a stored blob, with an `LAContext` carrying
 /// the reason the sheet will show. The context is returned so the caller can
 /// invalidate it at a deadline.
-fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContext>)> {
+pub(crate) fn key_from_blob(blob: &[u8], reason: &str) -> Result<(SecKey, Retained<LAContext>)> {
     let context = fresh_context(reason);
     Ok((key_with_context(blob, &context)?, context))
 }
@@ -555,7 +571,12 @@ fn key_with_context(blob: &[u8], context: &LAContext) -> Result<SecKey> {
     if key.is_null() {
         // SAFETY: a NULL return means the framework wrote an error we own.
         let error = unsafe { CFError::wrap_under_create_rule(error) };
-        bail!("SecKeyCreateWithData failed: {error}");
+        return Err(BlobRefused {
+            message: format!("SecKeyCreateWithData failed: {error}"),
+            domain: error.domain().to_string(),
+            code: error.code(),
+        }
+        .into());
     }
     // SAFETY: SecKeyCreateWithData follows the create rule.
     Ok(unsafe { SecKey::wrap_under_create_rule(key) })
