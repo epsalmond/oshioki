@@ -567,6 +567,21 @@ async function enrollment() {
   }, { once: true });
 }
 
+function executionDetails(context) {
+  const lines = [];
+  if (context.caller_cwd != null) lines.push(`Caller folder: ${quoteReviewString(context.caller_cwd)}`);
+  if (context.cwd_optional) lines.push("Working folder change is optional");
+  for (const [key, label] of [["runas_euid", "Effective UID"], ["runas_gid", "GID"], ["runas_egid", "Effective GID"]]) {
+    if (context[key] != null) lines.push(`${label}: ${context[key]}`);
+  }
+  if (context.preserve_groups) lines.push("Keep caller’s supplementary groups");
+  if (context.runas_groups != null) lines.push(`Supplementary groups: [${context.runas_groups.join(", ")}]`);
+  for (const [key, label] of [["chroot", "Root folder"], ["selinux_role", "SELinux role"], ["selinux_type", "SELinux type"], ["apparmor_profile", "AppArmor profile"]]) {
+    if (context[key] != null) lines.push(`${label}: ${quoteReviewString(context[key])}`);
+  }
+  return lines.join("\n");
+}
+
 async function approval() {
   await sodium.ready; const id = requestId(); let selected;
   for (const device of await allDevices()) {
@@ -578,13 +593,18 @@ async function approval() {
   const sealed = selected.payload.sealed; const shared = sodium.crypto_scalarmult(unb64(selected.device.boxSecret), unb64(sealed.ephemeral_pub));
   if (shared.every(value => value === 0)) throw new Error("invalid shared secret");
   const raw = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(null, unb64(sealed.ciphertext), null, unb64(sealed.nonce), shared);
-  const request = JSON.parse(dec.decode(raw)); if (request.version !== 1 || request.request_id !== id) throw new Error("request mismatch");
+  const request = JSON.parse(dec.decode(raw)); if (request.version !== (request.execution ? 4 : 1) || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
   text("host", request.host); text("user", `${request.user} / ${request.uid}`); text("runas", runAsLabel(request.runas_uid));
   if (request.session) { text("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
   text("command", request.command);
   text("argv", request.argv.map(quoteArgument).join("\n")); text("cwd", request.cwd); text("process-chain", request.pid_chain.join("\n"));
+  if (request.execution) {
+    text("execution", executionDetails(request.execution));
+    document.getElementById("execution-label").hidden = false;
+    document.getElementById("execution").hidden = false;
+  }
   text("env", formatEnvironment(request.env ?? []));
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };

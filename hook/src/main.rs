@@ -35,6 +35,7 @@ use oshioki_protocol::auth_v1::{
     AuthInvocationV1, AuthRequestV1, SubmittedAuthContextV1, TrustedAuthContextV1,
     hardware_auth_recipients, verify_native_authentication_v1, verify_webauthn_authentication_v1,
 };
+use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext, request_digest};
 use oshioki_protocol::{
     ActivationV1, DecisionV1, DenyV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1,
     EnrollmentIntentV1, EnrollmentSubmissionV1, EnvEntryV1, HookConfigV1,
@@ -765,7 +766,9 @@ async fn cmd_check(plugin_protocol_version: Option<u8>) -> Result<()> {
     if plugin_protocol_version != Some(PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION) {
         bail!("plugin/hook protocol handshake failed");
     }
-    let request = build_request(&parse_sudo_stdin()?)?;
+    let request = parse_sudo_stdin()
+        .and_then(|values| build_request(&values))
+        .map_err(|error| host_fault("read the sudo command", &error))?;
     execute_request_at(request, APPROVAL_TIMEOUT, check_config_dir(), true).await
 }
 
@@ -783,12 +786,6 @@ async fn execute_request_at(
     directory: &Path,
     announce_url: bool,
 ) -> Result<()> {
-    let _ = writeln!(
-        io::stderr(),
-        "Oshioki is trying: {}",
-        escape_for_terminal(&request.command)
-    );
-    let _ = io::stderr().flush();
     // Everything up to the transport wait is host-local, exactly as on the
     // authentication lane: root's own configuration and registry, and a
     // request this process just built. None of it is an answer about the
@@ -802,6 +799,19 @@ async fn execute_request_at(
     let raw_request = request
         .raw_json()
         .map_err(|error| host_fault("serialize the approval request", &error.into()))?;
+    let _ = writeln!(
+        io::stderr(),
+        "Oshioki is trying: {} [#{}]",
+        escape_for_terminal(&request.command),
+        request_digest(&raw_request)
+    );
+    let _ = io::stderr().flush();
+    if request.execution.is_some() {
+        let _ = writeln!(
+            io::stderr(),
+            "Execution details require an updated approver. Use your password if unavailable."
+        );
+    }
     let snapshot = registry::decision_snapshot(directory)
         .await
         .map_err(|error| host_fault("read the device registry", &error))?;
@@ -2321,9 +2331,10 @@ async fn execute_auth_request_at(
     // reason to refuse an authentication either.
     let _ = writeln!(
         io::stderr(),
-        "Oshioki is authenticating {} for {}",
+        "Oshioki is authenticating {} for {} [#{}]",
         escape_for_terminal(&request.trusted.pam_user),
-        escape_for_terminal(&request.trusted.service)
+        escape_for_terminal(&request.trusted.service),
+        request_digest(&raw_request)
     );
     let _ = io::stderr().flush();
     let progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync> =
@@ -3513,6 +3524,128 @@ fn opener_command(opener: &str, url: &str) -> Command {
     command
 }
 
+#[cfg(target_os = "linux")]
+fn default_groups(user: &nix::unistd::User) -> Option<Vec<u32>> {
+    let name = std::ffi::CString::new(user.name.as_str()).ok()?;
+    let groups = nix::unistd::getgrouplist(&name, user.gid).ok()?;
+    Some(groups.iter().map(|gid| gid.as_raw()).collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_groups(user: &nix::unistd::User) -> Option<Vec<u32>> {
+    // nix does not expose getgrouplist on Darwin. Ask for a numeric account
+    // in a fixed environment, never for the hook process's own groups.
+    let output = Command::new("/usr/bin/id")
+        .env_clear()
+        .args(["-G", &user.uid.as_raw().to_string()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .split_whitespace()
+        .map(|gid| gid.parse().ok())
+        .collect()
+}
+
+/// Only omit the groups we can prove are the target's defaults. A slow
+/// directory service must not hold up sudo or erase supplied credentials.
+fn omit_default_groups(uid: u32, context: &mut ExecutionContext) {
+    if context.runas_gid.is_none() && context.runas_groups.is_none() {
+        return;
+    }
+    let need_groups = context.runas_groups.is_some();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)) {
+            let groups = if need_groups {
+                default_groups(&user)
+            } else {
+                None
+            };
+            let _ = tx.send((user.gid.as_raw(), groups));
+        }
+    });
+    let Ok((primary, defaults)) = rx.recv_timeout(NAME_LOOKUP_BUDGET) else {
+        return;
+    };
+    if context.runas_gid == Some(primary) {
+        context.runas_gid = None;
+    }
+    if let (Some(groups), Some(mut defaults)) = (&context.runas_groups, defaults) {
+        let mut actual = groups.clone();
+        actual.sort_unstable();
+        defaults.sort_unstable();
+        if actual == defaults {
+            context.runas_groups = None;
+        }
+    }
+}
+
+fn execution_context<'a>(
+    values: &[(String, String)],
+    get: impl Fn(&str) -> Option<&'a str>,
+) -> Result<(u32, String, Option<ExecutionContext>)> {
+    let id = |key: &str| {
+        get(key)
+            .map(str::parse::<u32>)
+            .transpose()
+            .map_err(|_| approval_unavailable(format!("invalid sudo {key}")))
+    };
+    let flag = |key: &str| match get(key) {
+        None | Some("false" | "no" | "0" | "off") => Ok(false),
+        Some("true" | "yes" | "1" | "on" | "") => Ok(true),
+        _ => Err(approval_unavailable(format!("invalid sudo {key}"))),
+    };
+    // The previous plugin wrote policy fields first and caller fields last.
+    let cwd = values
+        .iter()
+        .find_map(|(key, value)| (key == "info.cwd").then_some(value.as_str()))
+        .or_else(|| get("caller.cwd"))
+        .filter(|folder| !folder.is_empty())
+        .ok_or_else(|| approval_unavailable("sudo did not supply a working folder"))?;
+    let caller_cwd = get("caller.cwd")
+        .or_else(|| get("info.cwd"))
+        .filter(|dir| *dir != cwd);
+    let uid = id("info.runas_uid")?
+        .ok_or_else(|| approval_unavailable("sudo did not supply a target UID"))?;
+    let gid = id("info.runas_gid")?;
+    let preserve_groups = flag("info.preserve_groups")?;
+    let runas_groups = match get("info.runas_groups").filter(|_| !preserve_groups) {
+        None => None,
+        Some("") => Some(Vec::new()),
+        Some(list) => Some(
+            list.split(',')
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()
+                .map_err(|_| approval_unavailable("invalid sudo supplementary groups"))?,
+        ),
+    };
+    let mut context = ExecutionContext {
+        caller_cwd: caller_cwd.map(str::to_owned),
+        cwd_optional: flag("info.cwd_optional")?,
+        runas_euid: id("info.runas_euid")?.filter(|effective| *effective != uid),
+        runas_gid: gid,
+        runas_egid: id("info.runas_egid")?.filter(|effective| Some(*effective) != gid),
+        runas_groups,
+        preserve_groups,
+        chroot: get("info.chroot").map(str::to_owned),
+        selinux_role: get("info.selinux_role").map(str::to_owned),
+        selinux_type: get("info.selinux_type").map(str::to_owned),
+        apparmor_profile: get("info.apparmor_profile").map(str::to_owned),
+    };
+    // With separate real and effective users, neither one's groups are
+    // implicit to the reviewer. Keep the complete supplied group context.
+    if context.runas_euid.is_none() {
+        omit_default_groups(uid, &mut context);
+    }
+    let execution = (context != ExecutionContext::default()).then_some(context);
+    Ok((uid, cwd.to_owned(), execution))
+}
+
 fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
     let issued_at = now();
     let mut nonce = [0_u8; 16];
@@ -3525,8 +3658,7 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
     };
     // A current plugin emits this marker and the exact environment count.
     // Requiring it prevents a new hook from silently accepting the partial
-    // environment produced by an older plugin. This is private framing; the
-    // RequestV1 wire version remains unchanged.
+    // environment produced by an older plugin. This is private framing.
     if last_value("meta.env_complete") != Some("1") {
         bail!("plugin payload does not attest to a complete environment");
     }
@@ -3568,21 +3700,31 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
             env.len()
         );
     }
-    let uid: u32 = last_value("info.uid")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(u32::MAX);
+    let (runas_uid, cwd, execution) = execution_context(values, last_value)?;
+    let caller = |key: &str| {
+        if last_value("caller.uid").is_some() {
+            last_value(&format!("caller.{key}"))
+        } else {
+            last_value(&format!("info.{key}"))
+        }
+    };
     let request = RequestV1 {
-        version: VERSION_V1,
+        version: if execution.is_some() {
+            EXECUTION_VERSION
+        } else {
+            VERSION_V1
+        },
         request_id: Uuid::new_v4().to_string(),
         nonce: URL_SAFE_NO_PAD.encode(nonce),
         host: hostname(),
-        user: last_value("info.user").map_or_else(|| "unknown".into(), str::to_owned),
-        uid,
-        runas_uid: last_value("info.runas_uid")
+        user: caller("user").unwrap_or("unknown").to_owned(),
+        uid: caller("uid")
             .and_then(|value| value.parse().ok())
-            .unwrap_or(0),
-        cwd: last_value("info.cwd").map_or_else(|| "/".into(), str::to_owned),
-        tty: last_value("info.tty")
+            .unwrap_or(u32::MAX),
+        runas_uid,
+        execution,
+        cwd,
+        tty: caller("tty")
             .map(str::to_owned)
             .filter(|value| !value.is_empty()),
         command,
@@ -3593,7 +3735,9 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
         issued_at,
         expires_at: issued_at + 90,
     };
-    request.validate()?;
+    request
+        .validate()
+        .map_err(|error| host_fault("build the approval request", &error.into()))?;
     Ok(request)
 }
 
@@ -3646,6 +3790,7 @@ fn build_synthetic_request() -> RequestV1 {
         user: std::env::var("USER").unwrap_or_else(|_| "unknown".into()),
         uid: nix::unistd::getuid().as_raw(),
         runas_uid: 0,
+        execution: None,
         cwd: std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("/"))
             .display()
@@ -4357,6 +4502,123 @@ mod tests {
             );
         }
     }
+    fn command_context(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        [
+            ("info.command", "/bin/pwd"),
+            ("info.uid", "12345"),
+            ("info.user", "caller"),
+            ("info.runas_uid", "0"),
+            ("meta.protocol_version", "2"),
+            ("meta.env_complete", "1"),
+            ("meta.env_count", "0"),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn previous_plugin_binds_execution_folder_and_credentials() {
+        let request = build_request(&command_context(&[
+            ("info.cwd", "/srv"),
+            ("info.cwd", "/home/caller"),
+            ("info.runas_euid", "42"),
+            ("info.runas_gid", "12345"),
+            ("info.runas_egid", "12346"),
+            ("info.runas_groups", "123,456"),
+            ("info.chroot", "/jail"),
+            ("info.selinux_role", "staff_r"),
+            ("info.selinux_type", "staff_t"),
+            ("info.apparmor_profile", "restricted"),
+        ]))
+        .unwrap();
+        assert_eq!(request.cwd, "/srv");
+        let signed: serde_json::Value =
+            serde_json::from_slice(&request.raw_json().unwrap()).unwrap();
+        let execution = &signed["execution"];
+        assert_eq!(execution["caller_cwd"], "/home/caller");
+        assert_eq!(execution["runas_euid"], 42);
+        assert_eq!(execution["runas_gid"], 12345);
+        assert_eq!(execution["runas_egid"], 12346);
+        assert_eq!(execution["runas_groups"], serde_json::json!([123, 456]));
+        assert_eq!(execution["chroot"], "/jail");
+        assert_eq!(execution["selinux_role"], "staff_r");
+        assert_eq!(execution["selinux_type"], "staff_t");
+        assert_eq!(execution["apparmor_profile"], "restricted");
+    }
+
+    #[test]
+    fn ordinary_target_defaults_keep_the_original_body() {
+        let root = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(0))
+            .unwrap()
+            .unwrap();
+        let groups = default_groups(&root)
+            .unwrap()
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let gid = root.gid.as_raw().to_string();
+        let request = build_request(&command_context(&[
+            ("caller.uid", "12345"),
+            ("caller.user", "caller"),
+            ("caller.cwd", "/home/caller"),
+            ("info.runas_euid", "0"),
+            ("info.runas_gid", &gid),
+            ("info.runas_egid", &gid),
+            ("info.runas_groups", &groups),
+            ("info.preserve_groups", "false"),
+        ]))
+        .unwrap();
+        assert_eq!(request.cwd, "/home/caller");
+        assert_eq!(request.version, VERSION_V1);
+        assert!(request.execution.is_none());
+        assert!(
+            !String::from_utf8(request.raw_json().unwrap())
+                .unwrap()
+                .contains("execution")
+        );
+    }
+
+    #[test]
+    fn separate_caller_namespace_and_preserved_groups_take_precedence() {
+        let request = build_request(&command_context(&[
+            ("caller.user", "real"),
+            ("caller.uid", "321"),
+            ("caller.cwd", "/from"),
+            ("info.cwd", "/to"),
+            ("info.cwd_optional", "true"),
+            ("info.preserve_groups", "true"),
+            ("info.runas_groups", "ignored"),
+        ]))
+        .unwrap();
+        assert_eq!(request.uid, 321);
+        assert_eq!(request.user, "real");
+        assert_eq!(request.cwd, "/to");
+        assert_eq!(request.version, EXECUTION_VERSION);
+        let context = request.execution.unwrap();
+        assert_eq!(context.caller_cwd.as_deref(), Some("/from"));
+        assert!(context.cwd_optional && context.preserve_groups);
+        assert!(context.runas_groups.is_none());
+    }
+
+    #[test]
+    fn malformed_credentials_leave_password_available() {
+        for extra in [
+            vec![],
+            vec![("info.cwd", "/"), ("info.runas_euid", "invalid")],
+            vec![("info.cwd", "/"), ("info.runas_groups", "1,bad")],
+            vec![("info.cwd", "/"), ("info.preserve_groups", "unknown")],
+        ] {
+            let result = build_request(&command_context(&extra));
+            assert_eq!(
+                check_error_exit_code(&result.unwrap_err()),
+                CHECK_RC_UNAVAILABLE
+            );
+        }
+    }
+
     /// The complete effective environment reaches the signed request in its
     /// original order, including variables not in the finite display
     /// classification and duplicate names.
@@ -4364,6 +4626,8 @@ mod tests {
     fn build_request_binds_complete_environment() {
         let values = vec![
             ("info.command".into(), "/usr/bin/python3".into()),
+            ("info.cwd".into(), "/".into()),
+            ("info.runas_uid".into(), "0".into()),
             ("argv.1".into(), "/usr/bin/python3".into()),
             ("env.PYTHONINSPECT".into(), "1".into()),
             ("env.PERL5OPT".into(), "-M/tmp/attacker".into()),

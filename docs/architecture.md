@@ -24,6 +24,11 @@ and neither substitutes for Google's own authentication.
 The hook serializes `RequestV1` once, derives its challenge from those bytes,
 and seals the same bytes to each active pinned device. It includes the complete
 effective environment in original order, including duplicate names.
+The working folder comes from sudo policy when supplied, otherwise from
+the caller. The sealed command can also carry the caller’s distinct folder,
+effective IDs, group changes, chroot and SELinux or AppArmor settings.
+[Older approvers](compatibility.md#command-execution-details) can read
+ordinary commands and reject commands that need these extra fields.
 Unrepresentable private-protocol input is rejected.
 
 The plugin's private payload carries an environment-complete marker and count.

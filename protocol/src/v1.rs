@@ -96,6 +96,43 @@ pub fn is_approval_env(name: &str) -> bool {
     )
 }
 
+/// Only the sealed command body changes version. Earlier approvers must
+/// decline a purpose they cannot display, even though they ignore new keys.
+pub const EXECUTION_VERSION: u8 = 4;
+
+/// Differences from the target account's usual execution context. An empty
+/// supplementary vector explicitly clears groups, unlike an absent vector.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cwd_optional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_euid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_egid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_groups: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_groups: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selinux_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selinux_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparmor_profile: Option<String>,
+}
+
+/// Short comparison code for the exact bytes retained by the signer and hook.
+pub fn request_digest(raw: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(raw))[..12].to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestV1 {
     pub version: u8,
@@ -105,6 +142,8 @@ pub struct RequestV1 {
     pub user: String,
     pub uid: u32,
     pub runas_uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionContext>,
     pub cwd: String,
     pub tty: Option<String>,
     pub command: String,
@@ -136,13 +175,33 @@ pub struct RequestV1 {
 
 impl RequestV1 {
     pub fn validate(&self) -> Result<(), Error> {
-        if self.version != VERSION_V1 || !valid_id(&self.request_id) {
+        let version = if self.execution.is_some() {
+            EXECUTION_VERSION
+        } else {
+            VERSION_V1
+        };
+        if self.version != version || !valid_id(&self.request_id) {
             return Err(Error::InvalidRequest(
                 "unsupported version or request id".into(),
             ));
         }
         if decode_base64url(&self.nonce)?.len() != 16 || self.expires_at <= self.issued_at {
             return Err(Error::InvalidRequest("invalid nonce or expiry".into()));
+        }
+        if let Some(context) = &self.execution
+            && ((context.preserve_groups && context.runas_groups.is_some())
+                || [
+                    &context.caller_cwd,
+                    &context.chroot,
+                    &context.selinux_role,
+                    &context.selinux_type,
+                    &context.apparmor_profile,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|s| s.is_empty() || s.len() > 64 * 1024 || s.contains('\0')))
+        {
+            return Err(Error::InvalidRequest("invalid execution context".into()));
         }
         if self.host.is_empty()
             || self.host.len() > 255
@@ -916,6 +975,7 @@ mod tests {
             user: "eric".into(),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: "/home/eric".into(),
             tty: None,
             command: "/usr/bin/apt".into(),

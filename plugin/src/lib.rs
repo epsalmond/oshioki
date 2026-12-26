@@ -428,14 +428,19 @@ unsafe fn gather_context(
 
     let mut payload = Vec::new();
 
+    // Keep info.* readable by the previous hook. Only sudo itself supplies
+    // the caller's identity, and the policy's working folder takes priority.
     for (k, v) in &info {
-        push_kv(&mut payload, "info.", k, v);
+        if !matches!(k.as_str(), "user" | "uid" | "tty") {
+            push_kv(&mut payload, "info.", k, v);
+        }
     }
-    // `user_info` is supplied by sudo itself, whereas a policy plugin builds
-    // `command_info`. Serialize the trusted identity second so the hook's
-    // last-value-wins parser cannot accept a colliding command_info value.
+    let has_cwd = info.iter().any(|(key, _)| key == "cwd");
     for (k, v) in user_info {
-        push_kv(&mut payload, "info.", k, v);
+        push_kv(&mut payload, "caller.", k, v);
+        if matches!(k.as_str(), "user" | "uid" | "tty") || (k == "cwd" && !has_cwd) {
+            push_kv(&mut payload, "info.", k, v);
+        }
     }
     // argv is positional — write each entry unambiguously. This binds the
     // exact command-line arguments to the approval. A positional encoding
@@ -2520,6 +2525,29 @@ mod tests {
     }
 
     #[test]
+    fn separate_caller_and_execution_folders_even_for_an_older_hook() {
+        let _serial = identity_test();
+        assert!(capture_test_identity(&[
+            b"user=caller",
+            b"uid=12345",
+            b"cwd=/home/caller"
+        ]));
+        let context = gather_after_captured_identity(
+            &[b"command=/bin/pwd", b"cwd=/srv"],
+            &[b"/bin/pwd"],
+            &[],
+        )
+        .unwrap();
+        let payload = String::from_utf8(context.payload).unwrap();
+        let parsed: HashMap<_, _> = payload
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        assert_eq!(parsed.get("info.cwd"), Some(&"/srv"));
+        assert_eq!(parsed.get("caller.cwd"), Some(&"/home/caller"));
+    }
+
+    #[test]
     fn gather_context_preserves_positional_argv() {
         let context = gather_test_context(
             &[b"command=/usr/bin/echo"],
@@ -2532,7 +2560,9 @@ mod tests {
             String::from_utf8(context.payload).unwrap(),
             concat!(
                 "info.command=/usr/bin/echo\n",
+                "caller.user=approvalcaller\n",
                 "info.user=approvalcaller\n",
+                "caller.uid=12345\n",
                 "info.uid=12345\n",
                 "argv.1=/usr/bin/echo\n",
                 "argv.2=hello\n",

@@ -1119,6 +1119,7 @@ mod tests {
             user: "eric".into(),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: "/".into(),
             tty: None,
             command: "/bin/true".into(),
@@ -1352,6 +1353,32 @@ mod tests {
         let mut unsigned = denial.clone();
         unsigned.signature = None;
         assert!(verify_deny_v1(&unsigned, &device).is_err());
+    }
+
+    #[test]
+    fn native_approval_binds_the_execution_context_in_a_v1_envelope() {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+
+        let identity = identity();
+        let device = identity.device_record("laptop");
+        let mut request = request();
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            runas_gid: Some(20),
+            ..ExecutionContext::default()
+        });
+        let (envelope, raw) = envelope(&request, std::slice::from_ref(&device));
+        let opened = identity.open_request_at(&envelope, 1_000).unwrap().unwrap();
+        assert_eq!(opened.request, request);
+        let DecisionV1::ApproveNative(approval) = identity.approve(&opened, "run true").unwrap()
+        else {
+            panic!("expected native approval");
+        };
+        verify_native_approval_v1(&approval, &raw, &device).unwrap();
+        request.execution.as_mut().unwrap().runas_gid = Some(21);
+        assert!(
+            verify_native_approval_v1(&approval, &request.raw_json().unwrap(), &device).is_err()
+        );
     }
 
     #[test]

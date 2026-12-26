@@ -23,7 +23,7 @@ use clap::ValueEnum;
 use clap::{CommandFactory as _, Parser, Subcommand};
 use futures::StreamExt as _;
 use oshioki_agent::approval_view::{
-    invocation_label, invoking_user_label, quote_argv, runas_label,
+    execution_details, invocation_label, invoking_user_label, quote_argv, runas_label,
 };
 use oshioki_agent::{
     Identity, OpenedRequest, SignerKind,
@@ -33,6 +33,7 @@ use oshioki_agent::{
     ledger_gate::{ApprovalReady, Gate, PendingApproval},
     parse_enrollment_url, remaining_until,
 };
+use oshioki_protocol::v1::request_digest;
 use oshioki_protocol::{
     ALLOW_PLAINTEXT_NATS_ENV, AUTH_ENVELOPE_TYPE, ActivationV1, AliveV1, AuthDecisionV1,
     AuthEnvelopeV1, AuthRequestV1, DecisionV1, DeviceKindV1, OpenedAuthRequestV1,
@@ -1271,15 +1272,20 @@ async fn decide_authentication(
             Ok(LocalOutcome::Failed)
         }
         Decider::Prompt(prompter) => {
-            let summary = authentication_summary(request);
+            let summary = format!(
+                "{}  #{}\n",
+                authentication_summary(request),
+                request_digest(&opened.raw)
+            );
             let unanswered = match prompter
                 .ask_authentication(&request.request_id, &summary, request.expires_at)
                 .await?
             {
                 AuthenticationAnswer::Authenticate => {
-                    return Ok(LocalOutcome::Signed(
-                        identity.authenticate(opened, &authentication_reason(request))?,
-                    ));
+                    return Ok(LocalOutcome::Signed(identity.authenticate(
+                        opened,
+                        &authentication_reason_for_raw(request, &opened.raw),
+                    )?));
                 }
                 AuthenticationAnswer::Skipped => LocalOutcome::Dismissed,
                 AuthenticationAnswer::Expired => LocalOutcome::Expired,
@@ -1302,39 +1308,71 @@ async fn decide_authentication(
 /// finally run — PAM does not know that yet — so its status is shown as it
 /// is, including when it is missing or cut short.
 fn authentication_summary(request: &AuthRequestV1) -> String {
+    use oshioki_protocol::AuthInvocationV1;
     let trusted = &request.trusted;
-    format!(
-        "Authenticate sudo on {} for {} (invoked by {}, {}, tty {})\n  invocation: {}\n",
+    let submitted = &request.submitted;
+    let (command, cwd) = match &submitted.invocation {
+        AuthInvocationV1::Available { command, cwd, .. } => (Some(command), Some(cwd)),
+        AuthInvocationV1::Truncated { command, cwd, .. } => (command.as_ref(), cwd.as_ref()),
+        AuthInvocationV1::Unavailable => (None, None),
+    };
+    let mut summary = format!(
+        "Authenticate sudo on {} for {} (uid {}) (invoked by {}, {}, tty {})\n  invocation: {}\n",
         escape_for_terminal(&trusted.host),
         escape_for_terminal(&trusted.pam_user),
+        trusted.pam_uid,
         escape_for_terminal(&invoking_user_label(request)),
         escape_for_terminal(&trusted.service),
         escape_for_terminal(trusted.tty.as_deref().unwrap_or("unknown")),
-        escape_for_terminal(&invocation_label(&request.submitted.invocation)),
+        escape_for_terminal(&invocation_label(&submitted.invocation)),
+    );
+    for (label, value) in [
+        ("submitted command", command),
+        ("cwd", cwd),
+        ("session", submitted.session.as_ref()),
+        ("agent", submitted.agent_label.as_ref()),
+    ] {
+        if let Some(value) = value {
+            use std::fmt::Write as _;
+            let _ = writeln!(summary, "  {label}: {}", escape_for_terminal(value));
+        }
+    }
+    summary
+}
+
+fn authentication_reason_for_raw(request: &AuthRequestV1, raw: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let trusted = &request.trusted;
+    let short = |value: &str, limit| truncate_chars(&escape_for_terminal(value), limit);
+    let mut head = format!(
+        "authenticate sudo: {}@{} uid {}",
+        short(&trusted.pam_user, 14),
+        short(&trusted.host, 16),
+        trusted.pam_uid
+    );
+    if trusted.invoking_uid != trusted.pam_uid
+        || trusted.invoking_user.as_ref() != Some(&trusted.pam_user)
+    {
+        let caller = trusted
+            .invoking_user
+            .as_deref()
+            .map(|name| format!("{} ", short(name, 12)))
+            .unwrap_or_default();
+        let _ = write!(head, " by {caller}uid {}", trusted.invoking_uid);
+    }
+    let service = short(&trusted.service, 12);
+    let tty = short(trusted.tty.as_deref().unwrap_or("unknown"), 16);
+    sheet_reason(
+        &format!("{head} {service} tty {tty}"),
+        &escape_for_terminal(&invocation_label(&request.submitted.invocation)),
+        None,
+        raw,
     )
 }
 
-/// What a signer backend that asks the operator puts on screen. The same
-/// character budget as the command lane's reason applies, and the same rule:
-/// nothing shown here can change what is verified, which is the exact bytes.
+#[cfg(test)]
 fn authentication_reason(request: &AuthRequestV1) -> String {
-    let trusted = &request.trusted;
-    let head = format!(
-        "authenticate sudo: {}@{}",
-        escape_for_terminal(&trusted.pam_user),
-        escape_for_terminal(&trusted.host)
-    );
-    let room = MAX_APPROVAL_REASON_CHARS.saturating_sub(head.chars().count() + 1);
-    if room == 0 {
-        return truncate_chars(&head, MAX_APPROVAL_REASON_CHARS);
-    }
-    format!(
-        "{head} {}",
-        truncate_chars(
-            &escape_for_terminal(&invocation_label(&request.submitted.invocation)),
-            room
-        )
-    )
+    authentication_reason_for_raw(request, &request.raw_json().unwrap())
 }
 
 /// Publishes one authentication assertion on the shared verdict subject the
@@ -1452,7 +1490,11 @@ async fn decide(
         }
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
-            let summary = terminal_approval_summary(request);
+            let summary = format!(
+                "{}  #{}\n",
+                terminal_approval_summary(request),
+                request_digest(&opened.raw)
+            );
             // No answer means no signed verdict: the hook fails closed when
             // the deadline passes, and a Deny nobody typed would be a lie
             // about a request nobody read.
@@ -1470,7 +1512,7 @@ async fn decide(
             answer
         }
     };
-    let reason = approval_reason_for_raw(request);
+    let reason = approval_reason_for_raw(request, &opened.raw);
     let decision = if approve {
         identity.approve(opened, &reason)?
     } else {
@@ -1859,68 +1901,80 @@ enum Decider {
     TouchId(oshioki_agent::touchid::TouchIdPrompt),
 }
 
-/// Summary for the fallback Touch ID sheet. The full request bytes are
-/// verified independently of this display string.
-///
-/// Format: `<session>: <user>@<host> sudo <argv...>`, with the `<session>: `
-/// prefix dropped when no session name resolves, and `sudo` omitted when
-/// `argv[0]` already names it. Host and user are never dropped; the argv
-/// tail is truncated with "…" to fit the cap, and the session prefix is the
-/// first thing dropped under pressure.
-fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1) -> String {
-    let target = format!(
-        "{}@{}",
-        escape_for_terminal(&request.user),
-        escape_for_terminal(&request.host)
-    );
-    let argv = quote_argv(&request.argv);
-    let wants_sudo_prefix = !matches!(request.argv.first(), Some(first) if first == "sudo");
-    let command = if argv.is_empty() {
-        escape_for_terminal(&request.command)
-    } else if wants_sudo_prefix {
-        format!("sudo {}", escape_for_terminal(&argv))
-    } else {
-        escape_for_terminal(&argv)
-    };
-    let session = session_name_for(request);
-
-    // The target (`<user>@<host>`) is never truncated or dropped. The
-    // session prefix is the first thing dropped under pressure: the command
-    // is more useful than the session label when space is tight, so the
-    // session is shown only when the full command fits alongside it too —
-    // never as a surviving label next to a chopped-up command.
-    let target_only_room = MAX_APPROVAL_REASON_CHARS.saturating_sub(target.chars().count() + 1);
-    if target_only_room == 0 {
-        // The target alone overflows the cap (an implausibly long
-        // user/host): show as much of it as fits rather than nothing.
-        return truncate_chars(&target, MAX_APPROVAL_REASON_CHARS);
-    }
-    if let Some(name) = &session {
-        let prefix = format!("{name}: ");
-        let fixed_len = prefix.chars().count() + target.chars().count() + 1;
-        if fixed_len + command.chars().count() <= MAX_APPROVAL_REASON_CHARS {
-            return format!("{prefix}{target} {command}");
+/// The system sheet is a summary. Leave room for the comparison code
+/// even when a long command, environment or session cannot be shown.
+fn sheet_reason(head: &str, body: &str, session: Option<&str>, raw: &[u8]) -> String {
+    let suffix = format!(" … #{}", request_digest(raw));
+    let room = MAX_APPROVAL_REASON_CHARS - suffix.encode_utf16().count();
+    let summary = format!("{head} {body}");
+    if let Some(name) = session {
+        let with_session = format!("{name}: {summary}");
+        if with_session.encode_utf16().count() <= room {
+            return format!("{with_session}{suffix}");
         }
-        // The session plus the full command does not fit: drop the session
-        // rather than show a truncated command next to an intact label.
     }
-    format!("{target} {}", truncate_chars(&command, target_only_room))
+    let shown = truncate_chars(&summary, room);
+    format!("{}{suffix}", shown.strip_suffix('…').unwrap_or(&shown))
 }
 
-/// Shrinks `value` to at most `max_chars` characters, replacing a dropped
-/// tail with "…" so the operator can tell the text was cut rather than
-/// reading a command that happens to end early.
-fn truncate_chars(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
+fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1, raw: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut target = format!(
+        "{}@{} sudo",
+        truncate_chars(&escape_for_terminal(&request.user), 26),
+        truncate_chars(&escape_for_terminal(&request.host), 22)
+    );
+    if request.runas_uid != 0 {
+        let _ = write!(target, " as uid {}", request.runas_uid);
+    }
+    if let Some(euid) = request.execution.as_ref().and_then(|ctx| ctx.runas_euid) {
+        let _ = write!(target, " euid {euid}");
+    }
+    let mut folder = truncate_chars(&escape_for_terminal(&request.cwd), 32);
+    if let Some(context) = &request.execution {
+        if context.cwd_optional {
+            folder.push_str(" (optional)");
+        }
+        if let Some(caller) = &context.caller_cwd {
+            let _ = write!(
+                folder,
+                " from {}",
+                truncate_chars(&escape_for_terminal(caller), 20)
+            );
+        }
+    }
+    let argv = quote_argv(&request.argv);
+    let command = if argv.is_empty() {
+        request.command.clone()
+    } else if request.argv[0] == request.command {
+        argv
+    } else {
+        format!("{} (argv {argv})", request.command)
+    };
+    sheet_reason(
+        &format!("{target} in {folder}"),
+        &escape_for_terminal(&command),
+        session_name_for(request).as_deref(),
+        raw,
+    )
+}
+
+/// Count UTF-16 units as `NSString` does, without splitting a surrogate pair.
+fn truncate_chars(value: &str, limit: usize) -> String {
+    if value.encode_utf16().count() <= limit {
         return value.to_owned();
     }
-    if max_chars == 0 {
-        return String::new();
+    let mut room = limit.saturating_sub(1);
+    let mut text = String::new();
+    for character in value.chars() {
+        let Some(left) = room.checked_sub(character.len_utf16()) else {
+            break;
+        };
+        text.push(character);
+        room = left;
     }
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = value.chars().take(keep).collect();
-    truncated.push('…');
-    truncated
+    text.push('…');
+    text
 }
 
 /// Names the session a request came from, using only fields carried on the
@@ -2006,15 +2060,20 @@ const MAX_APPROVAL_REASON_CHARS: usize = 160;
 /// request. Production paths use the exact retained bytes directly.
 #[cfg(test)]
 fn approval_reason(request: &oshioki_protocol::RequestV1) -> String {
-    approval_reason_for_raw(request)
+    approval_reason_for_raw(request, &request.raw_json().unwrap())
 }
 
 fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
+    use std::fmt::Write as _;
+    let mut details = String::new();
+    for line in execution_details(request) {
+        let _ = writeln!(details, "  {}", escape_for_terminal(&line));
+    }
     let session = session_name_for(request)
         .map(|name| format!("  session: {name}\n"))
         .unwrap_or_default();
     format!(
-        "sudo on {}: {} (uid {}) wants to run as {}: {} {}\n  cwd: {}\n  callers: {}\n{session}{}",
+        "sudo on {}: {} (uid {}) wants to run as {}: {}\n  argv: {}\n  cwd: {}\n{details}  tty: {}\n  callers: {}\n{session}{}",
         escape_for_terminal(&request.host),
         escape_for_terminal(&request.user),
         request.uid,
@@ -2022,6 +2081,7 @@ fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
         escape_for_terminal(&request.command),
         escape_for_terminal(&quote_argv(&request.argv)),
         escape_for_terminal(&request.cwd),
+        escape_for_terminal(request.tty.as_deref().unwrap_or("unknown")),
         escape_for_terminal(&request.pid_chain.join(" <- ")),
         format_env(request),
     )
@@ -2263,7 +2323,7 @@ mod mac {
     use oshioki_protocol::{AuthDecisionV1, DecisionV1, OpenedAuthRequestV1, escape_for_terminal};
     use tracing::{error, info};
 
-    use super::{PendingApproval, approval_reason_for_raw, authentication_reason};
+    use super::{PendingApproval, approval_reason_for_raw, authentication_reason_for_raw};
 
     /// The login session's lock state, read fresh each time it is asked for.
     pub struct Screen;
@@ -2295,7 +2355,7 @@ mod mac {
         approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<DecisionV1>> {
         let request = &opened.request;
-        let reason = approval_reason_for_raw(request);
+        let reason = approval_reason_for_raw(request, &opened.raw);
         let expires_at = request.expires_at;
         let sign = {
             let (identity, opened) = (Arc::clone(identity), opened.clone());
@@ -2345,7 +2405,7 @@ mod mac {
         approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<AuthDecisionV1>> {
         let request = &opened.request;
-        let reason = authentication_reason(request);
+        let reason = authentication_reason_for_raw(request, &opened.raw);
         let expires_at = request.expires_at;
         let sign = {
             let (identity, opened) = (Arc::clone(identity), opened.clone());
@@ -3200,6 +3260,7 @@ mod tests {
             user: "eric".into(),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: "/home/eric".into(),
             tty: None,
             command: "/usr/bin/apt".into(),
@@ -3263,13 +3324,91 @@ mod tests {
         assert!(summary.contains("  session: maintenance\\u{202e}\n  env[0] LANG=C\n"));
     }
 
-    /// With no session name, the reason is `<user>@<host> sudo <argv>` and
-    /// stays within the cap.
+    #[test]
+    fn sheet_codes_cover_retained_bytes_even_when_the_display_is_full() {
+        let mut command = request_for_reason();
+        command.cwd = "🌱".repeat(128);
+        command.argv.push("🌱".repeat(128));
+        let raw = command.raw_json().unwrap();
+        let other = [raw.as_slice(), b" "].concat();
+        let reason = super::approval_reason_for_raw(&command, &other);
+        assert_ne!(reason, approval_reason(&command));
+        assert!(reason.ends_with(&super::request_digest(&other)));
+        assert!(reason.encode_utf16().count() <= MAX_APPROVAL_REASON_CHARS);
+
+        let auth = auth_request_for_tests();
+        let mut raw = auth.raw_json().unwrap();
+        raw.push(b' ');
+        let reason = super::authentication_reason_for_raw(&auth, &raw);
+        assert_ne!(reason, authentication_reason(&auth));
+        assert!(reason.ends_with(&super::request_digest(&raw)));
+    }
+
+    #[test]
+    fn command_displays_include_escaped_execution_details() {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+        let mut request = request_for_reason();
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            runas_euid: Some(42),
+            runas_groups: Some(vec![10, 20]),
+            caller_cwd: Some("/home/me".into()),
+            chroot: Some("/jail\u{202e}".into()),
+            ..ExecutionContext::default()
+        });
+        let view = oshioki_agent::approval_view::ApprovalView::command(&request);
+        assert!(approval_reason(&request).contains("in /home/eric from /home/me"));
+        assert_eq!(view.title, "Run as UID 42 on host.example");
+        for display in [view.command, super::terminal_approval_summary(&request)] {
+            for field in ["Effective UID 42", "[10, 20]", "/home/me", r"/jail\u{202e}"] {
+                assert!(display.contains(field), "{display}");
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_distinguishes_execution_details_and_long_suffixes() {
+        let mut request = request_for_reason();
+        let initial = approval_reason(&request);
+        request.runas_uid = 501;
+        let target = approval_reason(&request);
+        assert_ne!(initial, target);
+        assert!(target.contains("uid 501") && target.contains("/home/eric"));
+        request.env.push(EnvEntryV1 {
+            name: "LANG".into(),
+            value: "C".into(),
+        });
+        let env = approval_reason(&request);
+        assert_ne!(target, env);
+        request.command = "/other/apt".into();
+        assert_ne!(env, approval_reason(&request));
+        request.argv.push("a".repeat(300));
+        let long = approval_reason(&request);
+        request.argv.push("b".into());
+        assert_ne!(long, approval_reason(&request));
+        assert!(long.contains('…') && long.chars().count() <= MAX_APPROVAL_REASON_CHARS);
+    }
+
+    #[test]
+    fn authentication_sheet_distinguishes_principal_invoker_and_terminal() {
+        let mut request = auth_request_for_tests();
+        let reason = authentication_reason(&request);
+        for part in ["root", "uid 0", "eric", "uid 1000", "sudo", "/dev/pts/3"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+        assert!(authentication_summary(&request).contains("uid 0"));
+        request.trusted.tty = Some("/dev/pts/4".into());
+        assert_ne!(reason, authentication_reason(&request));
+    }
+
+    /// The executable and argv are separate when their names differ.
     #[test]
     fn reason_without_session_shows_user_host_and_command() {
         let request = request_for_reason();
         let reason = approval_reason(&request);
-        assert_eq!(reason, "eric@host.example sudo apt update");
+        assert!(reason.starts_with(
+            "eric@host.example sudo in /home/eric /usr/bin/apt (argv apt update) … #"
+        ));
         assert!(reason.chars().count() <= MAX_APPROVAL_REASON_CHARS);
     }
 
@@ -3283,9 +3422,9 @@ mod tests {
             name: "OSHIOKI_SESSION".into(),
             value: "laptop-ghostty".into(),
         }];
-        assert_eq!(
-            approval_reason(&request),
-            "oshioki-1b: eric@host.example sudo apt update"
+        assert!(
+            approval_reason(&request)
+                .starts_with("oshioki-1b: eric@host.example sudo in /home/eric ")
         );
     }
 
@@ -3298,9 +3437,9 @@ mod tests {
             name: "OSHIOKI_SESSION".into(),
             value: "laptop-ghostty".into(),
         }];
-        assert_eq!(
-            approval_reason(&request),
-            "laptop-ghostty: eric@host.example sudo apt update"
+        assert!(
+            approval_reason(&request)
+                .starts_with("laptop-ghostty: eric@host.example sudo in /home/eric ")
         );
     }
 
@@ -3357,7 +3496,9 @@ mod tests {
         request.tty = None;
         let reason = approval_reason(&request);
         assert!(!reason.contains(':') || reason.starts_with("eric@"));
-        assert_eq!(reason, "eric@host.example sudo apt update");
+        assert!(reason.starts_with(
+            "eric@host.example sudo in /home/eric /usr/bin/apt (argv apt update) … #"
+        ));
     }
 
     /// `sudo` is not repeated when the caller's argv already names it.
@@ -3365,15 +3506,12 @@ mod tests {
     fn reason_does_not_double_sudo() {
         let mut request = request_for_reason();
         request.argv = vec!["sudo".into(), "apt".into(), "update".into()];
-        assert_eq!(
-            approval_reason(&request),
-            "eric@host.example sudo apt update"
-        );
+        let reason = approval_reason(&request);
+        assert!(reason.contains("(argv sudo apt update)"));
+        assert!(!reason.contains("sudo sudo"));
     }
 
-    /// Host and user are never truncated or dropped, even when the argv is
-    /// far too long to fit alongside them; the tail shrinks with "…" rather
-    /// than overflowing the cap or cutting into user/host.
+    /// Long arguments leave room for the caller, host and comparison code.
     #[test]
     fn reason_truncates_long_argv_without_touching_user_host() {
         let mut request = request_for_reason();
@@ -3393,7 +3531,10 @@ mod tests {
         let reason = approval_reason(&request);
         assert!(reason.chars().count() <= MAX_APPROVAL_REASON_CHARS);
         assert!(reason.starts_with("eric@host.example sudo "));
-        assert!(reason.ends_with('…'));
+        assert!(reason.ends_with(&format!(
+            "… #{}",
+            super::request_digest(&request.raw_json().unwrap())
+        )));
     }
 
     /// Under the same pressure, a session-carrying request still shows the
@@ -3420,7 +3561,10 @@ mod tests {
             !reason.contains("a-very-long-session-label"),
             "the session prefix should be dropped, not truncated into noise: {reason}"
         );
-        assert!(reason.ends_with('…'));
+        assert!(reason.ends_with(&format!(
+            "… #{}",
+            super::request_digest(&request.raw_json().unwrap())
+        )));
     }
 
     /// Changing the target account changes the reason: it is not a fixed
@@ -3917,6 +4061,7 @@ mod tests {
             user: format!("user-{LOG_PROBE}"),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: format!("/tmp/{LOG_PROBE}"),
             tty: None,
             command: format!("/tmp/{LOG_PROBE}/do"),

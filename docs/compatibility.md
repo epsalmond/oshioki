@@ -75,6 +75,28 @@ On Linux, a decode/unavailable fault on the plugin lane leaves PAM password
 fallback eligible. That is not a substitute for a restore path on Darwin
 passwordless installs.
 
+### Command execution details
+
+| Writer and reader | Result |
+| --- | --- |
+| Previous plugin → updated hook | The first working folder is the execution folder. A different last folder identifies the caller. |
+| Updated plugin → previous hook | The hook receives one execution folder and the caller’s identity. It still cannot sign extra credentials or isolation settings. Upgrade the hook first. |
+| Previous hook → updated agent or browser | Ordinary v1 requests, including pending requests, still work. |
+| Updated hook → previous agent or browser | Default requests remain byte-compatible v1. A command with extra execution details needs an updated approver. Older readers reject its sealed body before approval. |
+
+An execution change alters what approval authorizes. Only those sealed
+command bodies use version 4 and include `execution`. The envelope, decision,
+signature domain, device keys and server database stay at their existing
+versions. The hook omits group defaults only when it can confirm them on
+the sudo host. If lookup fails, the supplied numbers remain visible.
+
+Update the approver first, then the hook and plugin. Reload the browser
+page to get the current bundle. If no updated approver answers, use the
+interactive password path where available. For restore, keep a root shell
+open and restore the plugin and hook together. An older hook lacks the
+additional execution checks. Retry any pending version 4 request with
+an updated approver. No device needs re-enrollment.
+
 ## Wire rule
 
 Additive fields stay on the current numeric version. A semantic or

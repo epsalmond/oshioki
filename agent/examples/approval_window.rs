@@ -70,6 +70,18 @@ mod demo {
         raw: Vec<u8>,
     }
 
+    fn add_archive_context(request: &mut RequestV1) {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            caller_cwd: Some("/home/codex".into()),
+            runas_gid: Some(20),
+            runas_groups: Some(vec![20, 80]),
+            chroot: Some("/archive".into()),
+            ..ExecutionContext::default()
+        });
+    }
+
     fn samples(now: i64) -> Result<Vec<Sample>> {
         let long_arguments = [
             "-a",
@@ -123,7 +135,7 @@ mod demo {
                 "windows" => ("win11-vm", r"C:\Windows", "Check access"),
                 _ => ("nas", "/var/tmp", "Check build output"),
             };
-            let request = RequestV1 {
+            let mut request = RequestV1 {
                 version: VERSION_V1,
                 request_id: format!("sample-{name}"),
                 nonce: nonce.clone(),
@@ -131,6 +143,7 @@ mod demo {
                 user: "codex".into(),
                 uid: 501,
                 runas_uid: 0,
+                execution: None,
                 cwd: cwd.into(),
                 tty: None,
                 command: command.into(),
@@ -156,6 +169,9 @@ mod demo {
                 issued_at: now,
                 expires_at: now + 60,
             };
+            if name == "long" {
+                add_archive_context(&mut request);
+            }
             request.validate()?;
             samples.push(Sample {
                 name,

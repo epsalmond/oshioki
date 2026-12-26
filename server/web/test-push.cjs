@@ -473,7 +473,7 @@ async function testCompatibilityAndPermission() {
   await assert.rejects(failed.push.enablePushForDevice(null), /could not create a notification subscription/);
   assert.equal(failed.posts().length, 0);
 }
-async function testApprovalUsesAuthorizedEnrollment() {
+async function testApprovalUsesAuthorizedEnrollment(execution) {
   const sodium = require("libsodium-wrappers");
   await sodium.ready;
   const h = pushHarness({ subscription: false });
@@ -483,6 +483,7 @@ async function testApprovalUsesAuthorizedEnrollment() {
   h.stores.devices.set("second", { fingerprint: "second", apiToken: "second-token", boxSecret: encode(secondBox.privateKey), credentialId: encode([2, 2]) });
   const request = { version: 1, request_id: "second-request", host: "second-host", user: "eric", uid: 1000, runas_uid: 0,
     command: "/usr/bin/true", argv: ["/usr/bin/true"], cwd: "/tmp", pid_chain: [], expires_at: 1900000000 };
+  if (execution) Object.assign(request, { version: 4, runas_uid: 501, execution });
   const raw = Buffer.from(JSON.stringify(request));
   const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
   const shared = sodium.crypto_scalarmult(ephemeral.privateKey, secondBox.publicKey);
@@ -519,6 +520,14 @@ async function testApprovalUsesAuthorizedEnrollment() {
   };
   await vm.runInContext("approval()", h.sandbox);
   assert.equal(elements.get("host").textContent, "second-host");
+  if (execution) {
+    assert.equal(elements.get("execution").hidden, false);
+    const details = elements.get("execution").textContent;
+    for (const field of ['Caller folder: "/home/me"', "Effective UID: 0", "GID: 42", "Effective GID: 43",
+      "Supplementary groups: [42, 44]", 'Root folder: "/jail"', "staff_r", "staff_t", "restricted"]) {
+      assert.ok(details.includes(field), details);
+    }
+  }
   await elements.get("approve").click();
   assert.equal(credentialCalls, 1);
   assert.deepEqual(calls.filter(call => call.options.method === "POST").map(call => call.options.headers.authorization), ["Bearer second-token", "Bearer second-token"]);
@@ -540,5 +549,7 @@ async function testApprovalUsesAuthorizedEnrollment() {
   await testAtomicBootstrapAndStaleSuccess();
   await testCompatibilityAndPermission();
   await testApprovalUsesAuthorizedEnrollment();
+  const extended = JSON.parse(fs.readFileSync(`${__dirname}/../../tests/compat/goldens/request-execution.json`, "utf8"));
+  await testApprovalUsesAuthorizedEnrollment({ ...extended.execution, caller_cwd: "/home/me", runas_euid: 0 });
   console.log("multi-enrollment push lifecycle and approval identity tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -74,6 +74,7 @@ fn request() -> RequestV1 {
         user: "eric".into(),
         uid: 1000,
         runas_uid: 0,
+        execution: None,
         cwd: "/home/eric".into(),
         tty: None,
         command: "/usr/bin/apt".into(),
@@ -124,6 +125,36 @@ fn webauthn_device() -> DevicePublicRecordV1 {
         sign_count: 0,
         active: true,
     }
+}
+
+#[test]
+fn execution_requires_a_reader_that_displays_it() {
+    use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+    let mut extended = request();
+    extended.execution = Some(ExecutionContext {
+        caller_cwd: Some("/tmp".into()),
+        runas_euid: Some(501),
+        runas_gid: Some(42),
+        runas_egid: Some(43),
+        runas_groups: Some(vec![42, 44]),
+        chroot: Some("/jail".into()),
+        selinux_role: Some("staff_r".into()),
+        selinux_type: Some("staff_t".into()),
+        apparmor_profile: Some("restricted".into()),
+        ..ExecutionContext::default()
+    });
+    assert!(extended.validate().is_err());
+    extended.version = EXECUTION_VERSION;
+    let raw = extended.raw_json().unwrap();
+    write_or_compare(
+        "request-execution.json",
+        &serde_json::from_slice(&raw).unwrap(),
+    );
+    let previous: PreSessionRequest = serde_json::from_slice(&raw).unwrap();
+    assert_ne!(previous.version, VERSION_V1);
+    let current: RequestV1 = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(current, extended);
+    assert_eq!(current.raw_json().unwrap(), raw);
 }
 
 #[test]

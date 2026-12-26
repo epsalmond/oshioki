@@ -233,6 +233,7 @@ fn command(id: &str) -> OpenedRequest {
         user: "eric".into(),
         uid: 1000,
         runas_uid: 0,
+        execution: None,
         cwd: format!("/home/{SECRET}"),
         tty: Some(SECRET.into()),
         command: "/usr/bin/mysql".into(),

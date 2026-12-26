@@ -25,7 +25,10 @@ The prototypes below run the same interfaces with sample history.
 The `ledger` prototypes simulate every unlock and request. They use no Touch
 ID, keys, agent, socket, network or saved history, and forget every change on
 exit. `approval-window` is different: it asks for a real touch and signs its
-sample request with a throwaway key.
+sample request with a throwaway key. Use `scripts/prototype approval-window long`
+to review a folder change, group settings and a changed root folder at the
+end of a scrolling command. Check that every line is readable before
+Touch ID becomes available.
 
 Both `ledger` prototypes offer a simulated touch on opening when history is
 readable and no approval is waiting. After a cancelled touch or a relock,

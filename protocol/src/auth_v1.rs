@@ -829,6 +829,7 @@ mod tests {
             user: "eric".into(),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: "/tmp".into(),
             tty: None,
             command: "/usr/bin/id".into(),
