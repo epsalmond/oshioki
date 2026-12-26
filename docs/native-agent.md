@@ -26,8 +26,12 @@ also prompts on a terminal. In scripts, send one line to `pair -` on stdin.
 Keep the link out of shell arguments, environment variables and logs.
 The positional URL form is deprecated and prints a warning.
 
-On the host, check the reported kind and type the first 12 characters of the
-fingerprint shown by the trusted agent. For unattended enrollment, obtain
+Check the reported kind on the host. Type the three groups of four characters
+shown by the trusted agent. Spaces are optional and case matters. If no
+fingerprint appears, press Enter to cancel and update the agent. The host
+shows the full fingerprint after confirmation.
+
+For unattended enrollment, obtain
 the full fingerprint independently with `oshioki-agent init` or
 `oshioki-agent show` on the device, then use
 `sudo oshioki enroll --expect-fingerprint <fingerprint>` on the host.

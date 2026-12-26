@@ -1049,7 +1049,10 @@ if [ "$agent_show_ok" -eq 0 ] || [ -d "$pending_pair" ]; then
   info "enrolling a new device (needs the server reachable)"
   mkdir -p "$pending_pair"
   # Obtain both values here, independently of the server.
-  "$AGENT_BIN" init >/dev/null
+  if ! init_out="$("$AGENT_BIN" init 2>&1)"; then
+    agent_keychain_blocked "$init_out" && die_keychain_locked
+    die "agent init failed: $init_out"
+  fi
   identity="$("$AGENT_BIN" show)"
   fingerprint="${identity%%$'\n'*}"
   [ -n "$fingerprint" ] || die "agent returned no fingerprint"

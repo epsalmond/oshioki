@@ -131,7 +131,9 @@ while it is empty. Devices enrolled as `secure-enclave` or `webauthn` qualify
 for the managed passwordless rule. The operator checks this reported kind
 at enrollment. While the rule is present, software devices cannot approve
 commands, even alongside an eligible device. Software-only installs without
-the rule retain the normal sudo password.
+the rule retain the normal sudo password. Use the default
+`/etc/sudoers.d/oshioki` path. The hook cannot detect a custom sudoers
+directory or passwordless grants in other files.
 The opt-in [PAM mode](local-sudo.md#sudo-authentication-through-pam) uses
 sudo's authentication and timestamp behavior instead.
 

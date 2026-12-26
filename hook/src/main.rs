@@ -833,8 +833,14 @@ async fn execute_request_at(
         .map_err(|error| host_fault("read the device registry", &error))?;
     let active = command_recipients(directory, &snapshot.registry);
     if active.is_empty() {
+        if snapshot.registry.devices.iter().any(|device| device.active) {
+            return Err(approval_unavailable(format!(
+                "no active approval devices are eligible. {}",
+                registry::SOFTWARE_EXCLUDED
+            )));
+        }
         return Err(approval_unavailable(
-            "no active approval devices are eligible on this host",
+            "no active approval devices are enrolled on this host",
         ));
     }
     // This is the hook's trusted capability decision. A server delivery
@@ -2880,9 +2886,7 @@ fn show_reported_kind(directory: &Path, device: &DevicePublicRecordV1) {
         device.kind
     );
     if device.kind == DeviceKindV1::Software && registry::requires_hardware(directory) {
-        eprintln!(
-            "Warning: software devices cannot approve commands while the managed passwordless sudo rule is present or cannot be checked."
-        );
+        eprintln!("Warning: {}", registry::SOFTWARE_EXCLUDED);
     }
 }
 
@@ -2923,12 +2927,12 @@ fn confirm_enrollment(
     if let Some(parent) = path.parent() {
         fs::File::open(parent)?.sync_all()?;
     }
-    println!("Fingerprint: {}", device.fingerprint);
     show_reported_kind(directory, device);
     io::stdout().flush()?;
-    let mut line = String::new();
+    require_activation_time(state)?;
     let matches = match expected {
         Some("-") => {
+            let mut line = String::new();
             input.read_line(&mut line)?;
             line.trim() == device.fingerprint
         }
@@ -2936,23 +2940,54 @@ fn confirm_enrollment(
             value == device.fingerprint
                 || value == format!("{}:{}", device.kind, device.fingerprint)
         }
-        None => {
-            // Twelve base64url characters compare 72 bits of the device fingerprint.
-            eprint!(
-                "If you trust this device and its reported kind matches, type the first 12 fingerprint characters from the device (Enter cancels): "
-            );
-            io::stderr().flush()?;
-            input.read_line(&mut line)?;
-            line.trim() == &device.fingerprint[..12]
-        }
+        None => prompt_for_fingerprint(state, &device.fingerprint, input, &mut io::stderr())?,
     };
     if !matches {
         bail!("fingerprint confirmation failed or cancelled; start a new enrollment");
     }
-    if state.expires_at <= now() {
-        bail!("enrollment expired before confirmation");
+    require_activation_time(state)?;
+    println!("Fingerprint: {}", device.fingerprint);
+    Ok(())
+}
+
+fn require_activation_time(state: &EnrollmentStateV1) -> Result<()> {
+    if state.expires_at.saturating_sub(now()) <= ACTIVATION_TIMEOUT.as_secs().cast_signed() {
+        bail!("too little time left to activate the device. Start a new enrollment");
     }
     Ok(())
+}
+
+fn prompt_for_fingerprint(
+    state: &EnrollmentStateV1,
+    fingerprint: &str,
+    input: &mut impl io::BufRead,
+    output: &mut impl io::Write,
+) -> Result<bool> {
+    // The operator must get these 72 bits from the trusted device.
+    writeln!(
+        output,
+        "If the device shows no fingerprint, press Enter and update its server or agent."
+    )?;
+    writeln!(
+        output,
+        "If you trust the device and its reported kind matches, type the first 12 fingerprint characters from the device. Keep case. Enter cancels."
+    )?;
+    for attempt in 1..=3 {
+        require_activation_time(state)?;
+        write!(output, "Fingerprint ({attempt}/3): ")?;
+        output.flush()?;
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+        line.retain(|c| !c.is_whitespace());
+        if line.is_empty() {
+            return Ok(false);
+        }
+        if line.as_str() == &fingerprint[..12] {
+            return Ok(true);
+        }
+        writeln!(output, "Fingerprint did not match.")?;
+    }
+    Ok(false)
 }
 
 fn verify_submission(
@@ -3249,6 +3284,67 @@ fn revoke_failure(
     })
 }
 
+fn approval_plugin_configured(directory: &Path) -> bool {
+    #[cfg(test)]
+    let path = directory.join("sudo.conf");
+    #[cfg(not(test))]
+    let path = {
+        let _ = directory;
+        Path::new("/etc/sudo.conf")
+    };
+    match fs::read_to_string(path) {
+        Ok(config) => config.lines().any(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("Plugin")
+                && words.next() == Some("approval_exec")
+                && words
+                    .next()
+                    .is_some_and(|path| Path::new(path).ends_with("oshioki.dylib"))
+        }),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+// Called under the registry lock, before either the tombstone or the remote request.
+fn check_revocation_path(
+    directory: &Path,
+    registry: &DeviceRegistryV1,
+    fingerprint: &str,
+) -> Result<()> {
+    let mut remaining = registry
+        .devices
+        .iter()
+        .filter(|d| d.active && d.fingerprint != fingerprint);
+    if !registry
+        .devices
+        .iter()
+        .any(|d| d.active && d.fingerprint == fingerprint)
+        || remaining
+            .clone()
+            .any(oshioki_protocol::auth_v1::is_hardware_auth_device)
+    {
+        return Ok(());
+    }
+    let no_devices = remaining.next().is_none();
+    let managed = registry::requires_hardware(directory);
+    // Removing only the rule still leaves the plugin requiring approval after
+    // sudo's password check. Disable both before revoking the last device.
+    if cfg!(target_os = "macos")
+        && (managed || (no_devices && approval_plugin_configured(directory)))
+    {
+        bail!(
+            "revoking this device could lock you out of sudo. First run `sudo install-oshioki-hook --disable-prelaunch` to restore ordinary sudo, then run `sudo oshioki revoke {fingerprint}`. If the device is lost, run both from a recovery root shell without sudo"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if managed || no_devices {
+        eprintln!(
+            "After this device is disabled, use your password for interactive sudo. No eligible device will remain."
+        );
+    }
+    Ok(())
+}
+
 async fn revoke_with<F, Fut, W>(
     directory: &Path,
     fingerprint: &str,
@@ -3268,6 +3364,7 @@ where
     let pending = (|| -> Result<_> {
         let transaction = registry::Transaction::acquire(directory)?;
         let mut state = transaction.load()?;
+        check_revocation_path(directory, &state.registry, fingerprint)?;
         if let Some(device) = state
             .registry
             .devices
@@ -4404,6 +4501,14 @@ mod tests {
         let fingerprint = device.fingerprint.as_str();
         let short = &fingerprint[..12];
         let other = other_test_device();
+        let grouped = format!(
+            "bad\nbad\n {} {}\t{} \n",
+            &short[..4],
+            &short[4..8],
+            &short[8..]
+        );
+        let late = format!("bad\nbad\nbad\n{short}\n");
+        let cancelled = format!(" \n{short}\n");
         let software = format!("software:{fingerprint}");
         let enclave = format!("secure-enclave:{fingerprint}");
         validate_confirmation(Some(&enclave), false, false).unwrap();
@@ -4412,6 +4517,9 @@ mod tests {
             (None, "\n", false),
             (None, "yes", false),
             (None, short, true),
+            (None, grouped.as_str(), true),
+            (None, late.as_str(), false),
+            (None, cancelled.as_str(), false),
             (Some(other.fingerprint.as_str()), "", false),
             (Some(fingerprint), "", true),
             (Some(software.as_str()), "", false),
@@ -4437,6 +4545,45 @@ mod tests {
                 &expired,
                 &device,
                 Some(fingerprint),
+                &mut io::empty()
+            )
+            .is_err()
+        );
+        fs::remove_dir(directory.join("enrollments")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn prompt_does_not_supply_the_answer_and_preserves_case() {
+        let state = EnrollmentStateV1 {
+            version: VERSION_V1,
+            enrollment_id: Uuid::new_v4().to_string(),
+            secret: String::new(),
+            expires_at: now() + 60,
+        };
+        let fingerprint = "fVtK99-gAtnR6gm_opbLPg";
+        let mut output = Vec::new();
+        let mut input = "fvtk99-gatnr\nfVtK 99-g AtnR\n".as_bytes();
+        assert!(prompt_for_fingerprint(&state, fingerprint, &mut input, &mut output).unwrap());
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(!prompt.contains(&fingerprint[..12]));
+        assert!(prompt.contains("update its server or agent"));
+        assert!(prompt.contains("2/3"));
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn enrollment_refuses_to_pin_with_too_little_activation_time() {
+        let directory = private_socket_test_dir();
+        let (device, _) = deny_test_device();
+        let mut state = create_enrollment_state_at(&directory).unwrap();
+        state.expires_at = now() + 14;
+        assert!(
+            confirm_enrollment(
+                &directory,
+                &state,
+                &device,
+                Some(&device.fingerprint),
                 &mut io::empty()
             )
             .is_err()
@@ -8051,6 +8198,86 @@ mod auth_tests {
         })
     }
 
+    #[tokio::test]
+    async fn last_hardware_revocation_preserves_a_working_sudo_path() {
+        let (hardware, _) = webauthn_test_device();
+        let (other, _) = super::tests::deny_test_device();
+        for keep_software in [false, true] {
+            let dir = revocation_directory("last-hardware");
+            let mut devices = vec![hardware.clone(), other.clone()];
+            if keep_software {
+                devices.push(software_device());
+            }
+            seed_registry(&dir, devices);
+            fs::create_dir(dir.join("sudoers.d")).unwrap();
+            let rule = dir.join("sudoers.d/oshioki");
+            let plugin = dir.join("sudo.conf");
+            fs::write(&rule, "").unwrap();
+            fs::write(
+                &plugin,
+                "Plugin approval_exec /usr/local/libexec/sudo/oshioki.dylib\n",
+            )
+            .unwrap();
+            revocation_success(&dir, &other.fingerprint).await;
+            let before = registry::snapshot(&dir).unwrap();
+            assert_eq!(
+                command_recipients(&dir, &before.registry),
+                vec![hardware.clone()]
+            );
+            if cfg!(target_os = "macos") {
+                let error = revoke_with(
+                    &dir,
+                    &hardware.fingerprint,
+                    || async { panic!("contacted server before disable") },
+                    |_, _| panic!("wrote registry before disable"),
+                )
+                .await
+                .unwrap_err();
+                let message = error.to_string();
+                assert!(message.contains("sudo install-oshioki-hook --disable-prelaunch"));
+                assert!(message.contains(&format!("sudo oshioki revoke {}", hardware.fingerprint)));
+                let after = registry::snapshot(&dir).unwrap();
+                assert_eq!(after.revocation_epoch, before.revocation_epoch);
+                assert_eq!(after.registry.devices, before.registry.devices);
+                fs::remove_file(&rule).unwrap();
+                if !keep_software {
+                    assert!(
+                        revoke_with(
+                            &dir,
+                            &hardware.fingerprint,
+                            || async { panic!("contacted server with plugin still enabled") },
+                            |_, _| panic!("wrote registry before plugin removal")
+                        )
+                        .await
+                        .is_err()
+                    );
+                }
+                fs::write(&plugin, "# unrelated configuration\n").unwrap();
+            }
+            revocation_success(&dir, &hardware.fingerprint).await;
+            let state = registry::snapshot(&dir).unwrap();
+            assert_eq!(state.registry.devices.len(), usize::from(keep_software));
+            assert_eq!(
+                command_recipients(&dir, &state.registry).len(),
+                usize::from(cfg!(target_os = "macos") && keep_software)
+            );
+            if cfg!(target_os = "linux") {
+                fs::remove_file(&rule).unwrap();
+            }
+            for path in [
+                plugin,
+                dir.join("devices.json"),
+                dir.join("hook.json"),
+                dir.join(".devices.lock"),
+                dir.join(".devices-lifecycle.lock"),
+            ] {
+                fs::remove_file(path).unwrap();
+            }
+            fs::remove_dir(dir.join("sudoers.d")).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+    }
+
     #[test]
     fn mixed_commands_use_only_hardware_when_the_rule_is_present_or_unknown() {
         let (hardware, _) = super::tests::deny_test_device();
@@ -8152,6 +8379,8 @@ mod auth_tests {
             display_error(&error).contains("no active approval devices"),
             "{error:#}"
         );
+        assert!(display_error(&error).contains("/etc/sudoers.d/oshioki"));
+        assert!(display_error(&error).contains("cannot be checked"));
         remove_command_fixture(&directory);
     }
 

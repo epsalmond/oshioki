@@ -283,7 +283,7 @@ cat > "$TEST_ROOT/fake-bin/oshioki-agent" <<'SH'
 #!/usr/bin/env bash
 # AGENT_KEYCHAIN_LOCKED reproduces what every verb does in a session with no
 # unlocked login keychain: the Security framework's own wording, on stderr.
-if [ -n "${AGENT_KEYCHAIN_LOCKED:-}" ]; then
+if [ "${AGENT_KEYCHAIN_LOCKED:-}" = 1 ] || [ "${AGENT_KEYCHAIN_LOCKED:-}" = "$1" ]; then
   cat >&2 <<'ERR'
 Error: read the box secret for /home/test/.config/oshioki/agent.json
 
@@ -942,6 +942,18 @@ if grep -Fq 'enrolling a new device' "$TEST_ROOT/keychain.log"; then
   fail "a locked login keychain still enrolled a device"
 fi
 [ ! -e "$AGENT_STATE/paired-url" ] || fail "a locked login keychain still paired"
+
+# On a retry the identity may already exist even though init now needs a
+# keychain that was locked after show succeeded.
+for identity in absent present; do
+  if [ "$identity" = present ]; then : > "$AGENT_STATE/agent.json"; fi
+  if AGENT_KEYCHAIN_LOCKED=init DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/init-$identity.log" 2>&1; then
+    fail "setup continued when init failed with identity $identity"
+  fi
+  grep -Fq 'security unlock-keychain' "$TEST_ROOT/init-$identity.log" ||
+    fail "missing keychain advice for init failure with identity $identity"
+  [ ! -e "$AGENT_STATE/paired-url" ] || fail "paired after init failed"
+done
 
 # An enrollment that produces no URL says which of the two failures it was,
 # so the operator knows whether to read the hook's reason or go looking for

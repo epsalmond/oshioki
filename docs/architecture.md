@@ -26,8 +26,9 @@ and seals the same bytes to each eligible active pinned device. If the managed
 `/etc/sudoers.d/oshioki` rule exists or its absence is uncertain, only devices
 pinned as `secure-enclave` or `webauthn` receive the command. The hook checks
 again at final authorization. No eligible device means approval is unavailable
-and the Linux password fallback remains eligible. The hook does not inspect
-other administrator-defined sudoers rules.
+and the Linux password fallback remains eligible. The hook checks only this
+fixed path. It cannot detect a custom sudoers directory or passwordless rules
+defined elsewhere. Keep the managed grant at its default path.
 
 The request includes the complete effective environment in original order,
 including duplicate names.
@@ -109,9 +110,11 @@ binds registration and proof of key possession with an HMAC transcript.
 For a browser, the hook verifies origin, RP ID, user presence and verification,
 and the ES256 key. The host spends the invitation before asking the operator
 to confirm the reported device kind and the first 12 base64url characters
-(72 bits) of the fingerprint shown on the device. An automated enrollment
-compares the full fingerprint from an independent source. A mismatch, refusal
-or expiry leaves the registry unchanged and sends no activation.
+(72 bits) of the fingerprint shown on the device. The host reveals the
+fingerprint only after confirmation. Three attempts are available, with the
+last 15 seconds reserved for activation. Automated enrollment compares the
+full fingerprint from an independent source. A failed confirmation,
+cancellation or expiry leaves the registry unchanged and sends no activation.
 
 Device kind is a claim by the enrollment client. Native key possession and
 WebAuthn user verification do not attest hardware provenance, key export

@@ -103,6 +103,23 @@ Do not delete `agent.json` as an upgrade step.
 | `sudo oshioki revoke <fingerprint>` | Disable locally, then request server revocation. |
 | `sudo oshioki watch` | Open browser pages for incoming requests. |
 
+On macOS, before revoking the last hardware device with the managed
+passwordless rule, disable the approval plugin and its rule together.
+The same order applies when removing the last device from a plugin
+installation that already asks for passwords.
+
+```sh
+sudo install-oshioki-hook --disable-prelaunch
+sudo oshioki revoke <fingerprint>
+```
+
+The first command restores ordinary sudo and keeps the hook and registry
+available. The second can leave the registry empty without affecting sudo.
+If the device was lost or stolen and cannot approve the first command,
+use a retained or recovery root shell and omit `sudo` on both commands.
+On Linux you can revoke directly. Interactive sudo falls back to a
+password when no eligible device remains.
+
 To complete [revocation](docs/configuration.md#device-revocation), configure
 hook-role NATS credentials and a reachable server. On a socket-only host
 the command can exit with an error after disabling the device locally.

@@ -81,11 +81,12 @@ On iPhone or iPad:
 3. On **Enroll this browser**, tap **Continue** again. Follow the prompts to
    create and use a passkey. If you cancel, tap **Continue** to retry while
    the URL is still valid.
-4. Check that the host shows `webauthn` and the fingerprint shown on the
-   phone. The host relies on you to trust the device and browser. Type the
-   first 12 fingerprint characters from the phone on the host. If the value
-   is missing or different, press Enter to cancel and get a new invitation.
-   If an older server does not show a fingerprint, update it before retrying.
+4. Check that the host shows `webauthn` and that you trust the phone and
+   browser. Type the three groups of four characters from the phone on the
+   host. Keep the case. Spaces are optional. You have three attempts until
+   the last 15 seconds of the invitation. If the kind is wrong or the phone
+   shows no fingerprint, press Enter to cancel. Update an older server
+   before getting a new invitation.
 5. After activation, tap Enable notifications.
 
 Other supported browsers can open the enrollment URL directly. Enroll each

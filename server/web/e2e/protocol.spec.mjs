@@ -153,16 +153,23 @@ async function navigate(page, url) {
   }
 }
 
+async function deviceFingerprint(page) {
+  const full = page.locator("#full-value");
+  await expect(full).toHaveText(/^[a-zA-Z0-9_-]{22}$/);
+  const fingerprint = await full.textContent();
+  await expect(page.locator("#fingerprint")).toHaveText(fingerprint.slice(0, 12).match(/.{4}/g).join(" "));
+  return fingerprint;
+}
+
 async function confirmFingerprint(page, processHandle) {
   // Compatibility tests also exercise an older host and page.
   if (!processHandle.child.stdin) return;
-  const shown = page.locator("#fingerprint");
-  await expect(shown).toHaveText(/^[a-zA-Z0-9_-]{22}$/);
-  const fingerprint = await shown.textContent();
+  const fingerprint = await deviceFingerprint(page);
+  await waitForMatch(processHandle, /Device kind: webauthn .*not independently verified/);
+  expect(processHandle.output()).not.toContain(fingerprint.slice(0, 12));
+  processHandle.child.stdin.end(fingerprint + "\n");
   const host = await waitForMatch(processHandle, /Fingerprint: ([A-Za-z0-9_-]{22})/);
   expect(host[1]).toBe(fingerprint);
-  await waitForMatch(processHandle, /Device kind: webauthn .*not independently verified/);
-  processHandle.child.stdin.end(fingerprint + "\n");
 }
 
 async function completeEnrollment(profile, processHandle, url) {
@@ -931,8 +938,7 @@ test("a mismatched device is neither pinned nor activated and the invitation is 
   const id = new URL(url).pathname.split("/").at(-1);
   await navigate(page, url);
   await page.locator("#enroll").click();
-  await expect(page.locator("#fingerprint")).toHaveText(/^[a-zA-Z0-9_-]{22}$/);
-  const fingerprint = await page.locator("#fingerprint").textContent();
+  const fingerprint = await deviceFingerprint(page);
   operator.child.stdin.end((fingerprint.startsWith("A") ? "B" : "A") + fingerprint.slice(1) + "\n");
   const result = await operator.exited;
   expect(result.code).not.toBe(0);

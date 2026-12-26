@@ -715,10 +715,13 @@ async fn cmd_pair(
     .await
     .context("publish submission")?;
     nats.flush().await?;
+    let fingerprint = identity.fingerprint();
     println!(
-        "Device kind: {}\nFingerprint: {}\nConfirm these on the host before activation.",
+        "Device kind: {}\nType this fingerprint on the host: {} {} {}",
         identity.device_kind(),
-        identity.fingerprint()
+        &fingerprint[..4],
+        &fingerprint[4..8],
+        &fingerprint[8..12]
     );
     io::stdout().flush()?;
     let message = tokio::time::timeout(PAIR_TIMEOUT, activations.next())

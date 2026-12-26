@@ -547,8 +547,13 @@ async function enrollment() {
       const response = await fetch(`/api/v1/enrollments/${enrollmentId}/submission`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(submission) });
       if (!response.ok) throw new Error(`submission failed ${response.status}`);
       button.hidden = true;
-      text("status", "Check that the host shows webauthn and this fingerprint. Type its first 12 characters on the host to confirm.");
-      text("fingerprint", fingerprint);
+      text("status", "Check that the host shows webauthn. Type this fingerprint on the host, keeping upper and lower case.");
+      text("fingerprint", [fingerprint.slice(0, 4), fingerprint.slice(4, 8), fingerprint.slice(8, 12)].join(" "));
+      const full = document.getElementById("full-fingerprint");
+      if (full) {
+        full.hidden = false;
+        text("full-value", fingerprint);
+      }
       for (let attempt = 0; attempt < 300; attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, 1000));
         const statusResponse = await fetch(`/api/v1/enrollments/${enrollmentId}/status`);
@@ -558,6 +563,7 @@ async function enrollment() {
           const device = { fingerprint, credentialId: b64(credential.rawId), boxSecret: b64(box.privateKey), apiToken };
           await putDevice(device);
           text("fingerprint", "");
+          if (full) full.hidden = true;
           text("status", `Enrolled as ${fingerprint}. Passkey enrollment is complete.`); button.hidden = true;
           const panel = document.getElementById("push-panel"); if (panel) panel.hidden = false;
           await updatePushUi(device);
@@ -576,6 +582,8 @@ async function enrollment() {
       }
       button.hidden = true;
       text("fingerprint", "");
+      const full = document.getElementById("full-fingerprint");
+      if (full) full.hidden = true;
       if (String(error?.message || error).includes("enrollment expired")) {
         text("status", "This enrollment URL expired. Run sudo oshioki enroll again to get a fresh five-minute URL.");
       } else if (String(error?.message || error).includes("enrollment rejected")) {

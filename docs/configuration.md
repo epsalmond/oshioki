@@ -22,7 +22,11 @@ unknown keys. Setup helpers preserve existing identities and device records.
 
 ## Device revocation
 
-`oshioki revoke <fingerprint>` first durably disables the local device, then
+Follow the [Mac recovery steps](../RUNBOOK.md#device-management) before
+removing the last eligible device from a Mac using the approval plugin.
+A refusal at this check changes neither the local registry nor the server.
+
+Once the check passes, `oshioki revoke <fingerprint>` disables the local device, then
 waits for remote confirmation and removes its local record. A remote failure
 leaves an inactive record; retry the same command to finish. Pinning or enrolling
 that fingerprint is refused while revocation is pending. A cleanup write can

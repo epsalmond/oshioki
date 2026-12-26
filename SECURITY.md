@@ -40,8 +40,8 @@ provide hardware attestation. A signature alone cannot establish where a key
 is stored, whether it can be copied, or which local check unlocked it.
 
 The operator decides whether to trust the device and its pairing software.
-Keep the invitation private. Check the reported kind and compare the fingerprint
-with the trusted device before confirming. Automation must obtain its expected
+Keep the invitation private. Check the reported kind and type the fingerprint
+from the trusted device to confirm. Automation must obtain its expected
 fingerprint independently of the server. Browser enrollment also requires
 trust in the code served by the configured HTTPS origin.
 

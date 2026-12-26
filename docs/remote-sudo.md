@@ -62,10 +62,12 @@ oshioki-agent pair - --label my-mac
 ```
 
 Paste the complete enrollment URL at the Mac prompt and use Touch ID.
-Compare the fingerprint and reported kind (`secure-enclave`) on both screens.
-The host relies on you to verify the device and its signing backend. Type
-the first 12 characters shown by the Mac on the host. If anything differs,
-press Enter to cancel and start a new enrollment. After pairing finishes,
+Check that both screens show `secure-enclave`. The host relies on you to
+verify the device and its signing backend. Type the three groups of four
+characters shown by the Mac on the host. Keep the case. Spaces are optional.
+You have three attempts until the last 15 seconds of the invitation.
+If the kind is wrong or no fingerprint appears on the Mac, press Enter to
+cancel. Update the agent if necessary and start over. After pairing finishes,
 start the agent on the Mac.
 
 ```sh
