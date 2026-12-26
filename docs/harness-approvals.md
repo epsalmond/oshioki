@@ -89,6 +89,9 @@ request. The browser signs an approve or deny response for that one request.
 Oshioki verifies the signature against the user's pinned browser registry before
 returning the native decision. It does not edit the input, remember the result,
 or add persistent permission rules.
+Browser approval requires [trust in the server operator and any TLS
+terminator](../SECURITY.md#who-you-trust-for-browser-approvals) that can change
+the review page.
 
 Only Codex and Claude Code `PermissionRequest` events are handled. Malformed,
 duplicate-key, unsupported, oversized, expired, cancelled, or unverifiable

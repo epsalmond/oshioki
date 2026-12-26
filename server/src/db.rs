@@ -1709,7 +1709,7 @@ impl Store {
 
     pub fn cleanup(&self, now: i64) -> Result<()> {
         self.expire_stale_deliveries(now)?;
-        let connection = self.lock()?;
+        let mut connection = self.lock()?;
         connection.execute(
             "UPDATE enrollments SET status='expired' WHERE status='pending' AND expires_at<=?1",
             [now],
@@ -1736,11 +1736,33 @@ impl Store {
              COALESCE(sent_at, abandoned_at) < ?1",
             [now - SERVER_REQUEST_RETENTION_SECS],
         )?;
-        connection.execute(
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM push_subscriptions WHERE disabled_at IS NOT NULL AND disabled_at < ?1
              AND endpoint_id IN (SELECT id FROM push_endpoints WHERE installation_token_hash IS NULL)",
             [now - PUSH_DISABLED_RETENTION_SECS],
         )?;
+        // Keep one rotation's worth of disabled IDs for browser retries, even
+        // for protected endpoints. A browser can register again after eviction.
+        tx.execute(
+            "DELETE FROM push_subscriptions WHERE rowid IN (
+                 SELECT membership FROM (
+                     SELECT rowid AS membership, ROW_NUMBER() OVER (
+                         PARTITION BY device_fingerprint ORDER BY disabled_at DESC, rowid DESC
+                     ) AS position
+                     FROM push_subscriptions WHERE disabled_at IS NOT NULL
+                 ) WHERE position > ?1
+             )",
+            [PUSH_MEMBERSHIPS_PER_DEVICE],
+        )?;
+        // A shared endpoint still protects its remaining members. Deleting
+        // an endpoint would also cascade to any retained delivery receipts.
+        tx.execute(
+            "DELETE FROM push_endpoints WHERE id NOT IN (SELECT endpoint_id FROM push_subscriptions)
+             AND id NOT IN (SELECT endpoint_id FROM push_outbox)",
+            [],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2537,6 +2559,71 @@ mod tests {
         assert_eq!(f.register(b"multi-a", Some(&f.capability)).unwrap(), shared);
         assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
         assert_eq!(f.register(b"multi-a", None).unwrap(), shared);
+    }
+
+    #[test]
+    fn cleanup_bounds_disabled_memberships_and_removes_unused_endpoints() {
+        let f = MultiPush::new();
+        let (_, second) = f.both();
+        let register = |index: i64| {
+            f.store
+                .register_push_membership(
+                    b"multi-a",
+                    &format!("https://push.example/rotation/{index}"),
+                    &f.key,
+                    &f.auth,
+                    None,
+                    Some(&f.capability),
+                    21 + index,
+                )
+                .unwrap()
+        };
+        for index in 0..16 {
+            register(index);
+        }
+        let recent = register(16);
+        f.store
+            .delete_push_subscription(b"multi-a", &recent, 38)
+            .unwrap();
+        let legacy = f
+            .store
+            .register_push_subscription(
+                b"multi-a",
+                "https://push.example/legacy",
+                &f.key,
+                &f.auth,
+                None,
+                39,
+            )
+            .unwrap();
+        f.store
+            .delete_push_subscription(b"multi-a", &legacy, 40)
+            .unwrap();
+        f.store.cleanup(41).unwrap();
+        let count = |sql| {
+            f.store
+                .lock()
+                .unwrap()
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM push_subscriptions WHERE disabled_at IS NOT NULL"),
+            4
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM push_endpoints"), 8);
+        f.store.cleanup(41 + PUSH_DISABLED_RETENTION_SECS).unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM push_endpoints WHERE installation_token_hash IS NULL"),
+            0
+        );
+        assert_eq!(f.store.push_status(b"multi-b").unwrap().count, 1);
+        assert_eq!(f.register(b"multi-b", Some(&f.capability)).unwrap(), second);
+        assert_eq!(register(16), recent);
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
+        // A retired browser can still register its endpoint again.
+        register(0);
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
     }
 
     #[test]

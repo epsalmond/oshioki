@@ -136,10 +136,12 @@ active server owns each database. Unsupported schema versions prevent startup;
 breaking migrations first write a verified restore snapshot.
 [Compatibility](compatibility.md) specifies migration and rollback rules.
 
-Web Push keeps up to four subscriptions per enrolled device. A browser usually
-needs one, leaving room for endpoint rotation. Registration keeps the current
+Web Push keeps up to four active subscriptions per enrolled device. A browser
+usually needs one, leaving room for rotation. Registration keeps the current
 endpoint and favors recently refreshed, usable subscriptions. Startup applies
-the same limit to older databases. Removing one membership leaves other
+the same limit to older databases. Cleanup retains up to four recently
+disabled memberships per device for retries and drops endpoints once no
+membership or outbox row refers to them. Removing one membership leaves other
 enrollments on that endpoint intact. Delivery uses leased outbox work with
 bounded attempts. Revocation disables subscriptions and abandons work with no
 remaining recipient. Preserve the private VAPID key across restarts and updates.

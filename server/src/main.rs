@@ -2137,7 +2137,9 @@ mod tests {
         let script = String::from_utf8(script.to_vec()).unwrap();
         assert!(script.contains(r"oshioki/tool-approval/approve/v1\0"));
         assert!(script.contains(r"oshioki/tool-approval/deny/v1\0"));
-        assert!(script.contains(r#"review("tool-input", request.native_event_json)"#));
+        assert!(
+            script.contains(r#"review("tool-input", request.native_event_json, escapeHidden)"#)
+        );
         assert!(!script.contains("getElementById(\"tool-input\").innerHTML"));
 
         let worker_response = tool_service_worker().await;

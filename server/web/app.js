@@ -449,19 +449,37 @@ function initializePushPage() {
 function requestId() { return location.pathname.split("/").filter(Boolean).at(-1); }
 // Match protocol/src/terminal.rs, including format controls outside the BMP.
 // Only escape display text. Challenges always use the original bytes.
-const REVIEW_ESCAPE = /[\\\p{Cc}\p{Cf}\u2028\u2029]/gu;
-function escapeReview(value) {
-  return String(value).replace(REVIEW_ESCAPE, character => character === "\\" ? "\\\\"
-    : "\\u{" + character.codePointAt(0).toString(16).padStart(4, "0") + "}");
+const REVIEW_ESCAPE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]/gu;
+function escapeHidden(value) {
+  return value.replace(REVIEW_ESCAPE, character =>
+    "\\u{" + character.codePointAt(0).toString(16).padStart(4, "0") + "}");
 }
-function isolated(display) {
+function escapeReview(value) {
+  // As in the native view, escape only the brace in a literal escape prefix.
+  return escapeHidden(String(value).replaceAll("\\u{", "\\u\\u{007b}"));
+}
+function ltrElement() {
   const element = document.createElement("bdi");
   element.dir = "ltr";
-  element.textContent = display;
   return element;
 }
-function review(id, value) {
-  document.getElementById(id).replaceChildren(isolated(escapeReview(value)));
+function isolated(display) {
+  const element = ltrElement();
+  // Adjacent RTL words can trade places even in an LTR field. Isolate each
+  // word from its neighbours and punctuation, without adding text to copies.
+  let start = 0;
+  for (const match of display.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+    if (!/[^\x00-\x7f]/.test(match[0])) continue;
+    const word = ltrElement();
+    word.textContent = match[0];
+    element.append(display.slice(start, match.index), word);
+    start = match.index + match[0].length;
+  }
+  element.append(display.slice(start));
+  return element;
+}
+function review(id, value, escape = escapeReview) {
+  document.getElementById(id).replaceChildren(isolated(escape(value)));
 }
 // Only the formatter supplies line breaks. Keep each argument or process
 // separate so right-to-left text cannot affect the next value.
@@ -696,9 +714,9 @@ async function toolApproval() {
   review("cwd", request.cwd);
   review("permission-mode", context.permission_mode || "not supplied");
   review("session", context.session_id || "not supplied");
-  // Escape the retained text directly. Reserializing JSON can round large
-  // integers and lose the spelling of strings in the signed event.
-  review("tool-input", request.native_event_json);
+  // Keep the original JSON's numbers and backslashes. JSON allows no
+  // unescaped \u{ prefix, so inserted escapes are already distinct.
+  review("tool-input", request.native_event_json, escapeHidden);
   if (request.description) {
     review("description", request.description);
     document.getElementById("description").hidden = false;

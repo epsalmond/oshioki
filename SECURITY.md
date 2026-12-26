@@ -45,13 +45,17 @@ For sensitive hosts, enroll only native Mac Secure Enclave approvers and
 revoke existing browser enrollments. The native app displays and signs
 requests locally without loading review code from the server.
 
+If a device token is stolen, revoke that device on the host and enroll it
+again to get a new token. Removing a push subscription leaves the token valid.
+
 ## Scope notes for reviewers
 
 - Plaintext sudo commands must never enter SQLite, logs, notifications, or
   metrics. ntfy messages may carry host, user, request ID, and `/r/<id>` URL
   only.
-- The routing server stores metadata and ciphertext. The hook must require a
-  valid signature from a pinned device for approval.
+- The server alone must never be able to produce an approval the hook accepts.
+  The hook must verify a pinned device's signature over the request, even
+  when the server also delivers the browser's review page.
 - The sudo lanes (`oshioki check`, `oshioki authenticate`) never consult the
   caller's environment or working directory for configuration, transport, or
   helper execution: they restart in `/` with only a fixed `PATH`, read only

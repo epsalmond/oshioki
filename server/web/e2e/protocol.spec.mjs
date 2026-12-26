@@ -345,7 +345,8 @@ async function toolRequestEnvelope(requestId, device, publicDevice) {
   const issuedAt = Math.floor(Date.now() / 1000);
   const input = {
     command: "printf '<img src=x onerror=alert(1)>'",
-    description: "Print \u202eexact\u202c text\\u202e",
+    description: "mv אב גד \u202eexact\u202c text\\u202e",
+    output: "one\ntwo\\u{202e}",
     large_value: Number("9007199254740993"),
   };
   const nativeEvent = {
@@ -438,16 +439,26 @@ async function exerciseToolDecision(profile, device, action) {
   await expect(profile.page.locator("#tool-input")).toContainText("<img src=x onerror=alert(1)>");
   await expect(profile.page.locator("#tool-input")).toContainText("agent-subtask-1");
   await expect(profile.page.locator("#tool-input")).toContainText("PermissionRequest");
-  await expect(profile.page.locator("#description")).toHaveText("Print \\u{202e}exact\\u{202c} text\\\\u202e");
+  await expect(profile.page.locator("#description")).toHaveText("mv אב גד \\u{202e}exact\\u{202c} text\\u202e");
   await expect(profile.page.locator("#cwd")).toHaveText("/tmp/שלום\\u{200b}-project");
-  const displayed = request.native_event_json.replaceAll("\\", "\\\\")
+  const displayed = request.native_event_json
     .replaceAll("\u202e", "\\u{202e}").replaceAll("\u202c", "\\u{202c}").replaceAll("\u200b", "\\u{200b}");
   expect(await profile.page.locator("#tool-input").textContent()).toBe(displayed);
   for (const field of ["description", "cwd", "tool-input"]) {
-    const value = profile.page.locator("#" + field + " bdi");
+    const value = profile.page.locator("#" + field + " > bdi");
     await expect(value).toHaveAttribute("dir", "ltr");
     await expect(value).toHaveCSS("direction", "ltr");
     await expect(value).toHaveCSS("unicode-bidi", "isolate");
+  }
+  for (const field of ["description", "tool-input"]) {
+    const words = profile.page.locator("#" + field + " bdi > bdi");
+    const positions = await words.evaluateAll(nodes => nodes
+      .filter(node => ["אב", "גד"].includes(node.textContent))
+      .map(node => node.getBoundingClientRect().toJSON()));
+    expect(positions).toHaveLength(2);
+    const [first, second] = positions;
+    if (first.top === second.top) expect(first.left).toBeLessThan(second.left);
+    else expect(first.top).toBeLessThan(second.top);
   }
   expect(request.native_event_json).toContain('"large_value":9007199254740993');
   expect(requestJson).toContain('"large_value":9007199254740993');

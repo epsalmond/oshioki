@@ -18,33 +18,37 @@ use std::fmt::Write as _;
 
 /// Formatting characters that render as nothing, or reorder what follows.
 ///
-/// This is the Cf (format) category plus line and paragraph separators, listed as
-/// explicit ranges to avoid a Unicode table dependency. Everything else that
-/// can rewrite a line is a control character and is caught by
-/// [`char::is_control`].
+/// Match the browser's format and default-ignorable characters, line and
+/// paragraph separators and blank braille without a Unicode table dependency.
+/// [`char::is_control`] covers C0 and C1.
 const INVISIBLE_RANGES: &[(u32, u32)] = &[
     (0x00ad, 0x00ad),   // soft hyphen
+    (0x034f, 0x034f),   // combining grapheme joiner
     (0x0600, 0x0605),   // Arabic number signs
     (0x061c, 0x061c),   // Arabic letter mark
     (0x06dd, 0x06dd),   // Arabic end of ayah
     (0x070f, 0x070f),   // Syriac abbreviation mark
     (0x0890, 0x0891),   // Arabic pound and piastre marks
     (0x08e2, 0x08e2),   // Arabic disputed end of ayah
-    (0x180e, 0x180e),   // Mongolian vowel separator
+    (0x115f, 0x1160),   // Hangul fillers
+    (0x17b4, 0x17b5),   // Khmer inherent vowels
+    (0x180b, 0x180f),   // Mongolian variation selectors and vowel separator
     (0x200b, 0x200f),   // zero width space, joiners, LRM, RLM
     (0x2028, 0x2029),   // line and paragraph separators
     (0x202a, 0x202e),   // bidirectional embeddings and overrides
-    (0x2060, 0x2064),   // word joiner and invisible operators
-    (0x2066, 0x206f),   // bidirectional isolates and deprecated formatting
+    (0x2060, 0x206f),   // invisible operators, reserved mark and bidi isolates
+    (0x2800, 0x2800),   // blank braille
+    (0x3164, 0x3164),   // Hangul filler
+    (0xfe00, 0xfe0f),   // variation selectors
     (0xfeff, 0xfeff),   // byte order mark
-    (0xfff9, 0xfffb),   // interlinear annotation marks
+    (0xffa0, 0xffa0),   // halfwidth Hangul filler
+    (0xfff0, 0xfffb),   // reserved characters and interlinear annotation marks
     (0x110bd, 0x110bd), // Kaithi number sign
     (0x110cd, 0x110cd), // Kaithi number sign above
     (0x13430, 0x1343f), // Egyptian hieroglyph format controls
     (0x1bca0, 0x1bca3), // Shorthand format controls
     (0x1d173, 0x1d17a), // musical notation format controls
-    (0xe0001, 0xe0001), // language tag
-    (0xe0020, 0xe007f), // tag characters
+    (0xe0000, 0xe0fff), // tags, supplementary variation selectors and reserved slots
 ];
 
 fn is_invisible(character: char) -> bool {
@@ -128,7 +132,8 @@ mod tests {
         );
         // The soft hyphen prints as nothing in most terminals.
         assert_eq!(escape_for_terminal("su\u{ad}do"), "su\\u{00ad}do");
+        assert_eq!(escape_for_terminal("\u{2065}"), r"\u{2065}");
         // Characters just outside the escaped ranges still pass through.
-        assert_eq!(escape_for_terminal("\u{2065}\u{2010}"), "\u{2065}\u{2010}");
+        assert_eq!(escape_for_terminal("\u{2010}\u{2070}"), "\u{2010}\u{2070}");
     }
 }
