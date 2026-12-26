@@ -351,6 +351,17 @@ impl Ledger {
         });
     }
 
+    /// The system's touch sheet has closed, which can leave another app in
+    /// front of the window it was shown for.
+    pub fn sheet_ended(&self, touched: bool) {
+        on_main(move || {
+            // SAFETY: called on the main thread.
+            if !unsafe { oshioki_ledger_sheet_ended_safely(touched) } {
+                native_failed();
+            }
+        });
+    }
+
     /// Does what the menu bar item does. Call it only for a user's own action,
     /// because it brings the window forward.
     pub fn open(&self) {
@@ -1031,6 +1042,7 @@ unsafe extern "C" {
     fn oshioki_ledger_apply_safely(screen: *const RawScreen) -> bool;
     fn oshioki_ledger_open_safely() -> bool;
     fn oshioki_ledger_open_ready_safely() -> bool;
+    fn oshioki_ledger_sheet_ended_safely(touched: bool) -> bool;
     fn oshioki_ledger_approval_waiting_safely() -> bool;
     fn oshioki_ledger_approval_closed_safely(has_viewer: bool) -> bool;
     fn oshioki_ledger_restore_detached_safely() -> bool;

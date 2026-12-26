@@ -40,6 +40,7 @@ pub(super) trait Window: Send + Sync + 'static {
     fn record_wake(&self);
     fn available(&self) -> bool;
     fn opened(&self);
+    fn sheet_ended(&self, touched: bool);
     fn set_attached(&self, _attached: bool) {}
     fn show(&self, screen: Screen) -> bool;
 
@@ -107,6 +108,10 @@ impl<W: Window> Frontend for WindowFrontend<W> {
 
     fn opened(&self) {
         self.0.opened();
+    }
+
+    fn sheet_ended(&self, touched: bool) {
+        self.0.sheet_ended(touched);
     }
 }
 

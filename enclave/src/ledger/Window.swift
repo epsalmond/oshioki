@@ -159,6 +159,10 @@ final class RootView: FlippedView {
     private var isOpen = false
     private var openingPending = false
     private var deferredOpenActivation = false
+    /// When another app last came to the front.
+    private var otherAppSince = -TimeInterval.infinity
+    /// Until then, another app coming to the front is the sheet closing.
+    private var sheetClosingUntil = -TimeInterval.infinity
     /// Set only by the offscreen renderer; otherwise the system decides.
     var forcesReducedMotion = false
 
@@ -273,9 +277,7 @@ final class RootView: FlippedView {
             // A closed window may still have the old approval cover. Only
             // retry activation for the original menu click, after its owner
             // has supplied the current screen.
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            refreshFocus()
+            bringForward()
         }
         consumeOpening()
     }
@@ -289,7 +291,40 @@ final class RootView: FlippedView {
     @objc func otherAppActivated(_ notice: Notification) {
         guard let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        otherAppCameForward()
+    }
+
+    func otherAppCameForward(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        otherAppSince = now
+        if now < sheetClosingUntil {
+            sheetClosingUntil = -.infinity
+            if takeFrontBack() { return }
+        }
         lostApplicationFocus()
+    }
+
+    /// The system's touch sheet belongs to another process. When it closes,
+    /// macOS can bring forward whichever ordinary app was last in use instead
+    /// of this one, just before or just after the unlock reports its result.
+    /// A touch says the user wants the Ledger. Without one, an app that came
+    /// forward earlier than that is one the user chose, so leave it alone.
+    func sheetEnded(touched: Bool, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let limit = 0.5
+        guard touched || NSApp.isActive || now - otherAppSince < limit else { return }
+        sheetClosingUntil = now + limit
+        if !NSApp.isActive || !window.isKeyWindow { _ = takeFrontBack() }
+    }
+
+    private func takeFrontBack() -> Bool {
+        guard needsKeyboard, isOpen, window.isVisible, !panelVisible, mayTakeKeyboard else { return false }
+        bringForward()
+        return true
+    }
+
+    private func bringForward() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        refreshFocus()
     }
 
     func lostApplicationFocus() {
@@ -543,6 +578,7 @@ final class RootView: FlippedView {
     }
 
     func beginOpening() {
+        sheetClosingUntil = -.infinity
         isOpen = true
         deferredOpenActivation = false
     }
@@ -558,9 +594,7 @@ final class RootView: FlippedView {
             ask(OSHIOKI_LEDGER_REQUEST_OPEN)
             return
         }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        refreshFocus()
+        bringForward()
         ask(OSHIOKI_LEDGER_REQUEST_OPEN)
     }
 

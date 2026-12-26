@@ -66,6 +66,16 @@ func click(_ point: CGPoint) {
     }
 }
 
+/// Apple's unlock sheet belongs to another process. When it closes, macOS has
+/// been seen to pass over a menu bar app and bring the ordinary app behind it
+/// to the front, even though the sheet was shown for the menu bar app.
+func nextInFront(after kind: String, _ previous: NSRunningApplication?) -> NSRunningApplication? {
+    guard kind == "Ledger", previous?.activationPolicy == .accessory,
+          let directory = ProcessInfo.processInfo.environment["OSHIOKI_VM_TOUCH_DIR"],
+          !FileManager.default.fileExists(atPath: directory + "/sheet-returns-focus") else { return previous }
+    return NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first ?? previous
+}
+
 func panel(_ kind: String, owner: pid_t, ready: String, hold: String?) {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -93,7 +103,7 @@ func panel(_ kind: String, owner: pid_t, ready: String, hold: String?) {
     interrupt.setEventHandler {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         window.orderOut(nil)
-        if front == getpid() { previous?.activate(options: []) }
+        if front == getpid() { nextInFront(after: kind, previous)?.activate(options: []) }
         exit(0)
     }
     interrupt.resume()

@@ -216,6 +216,7 @@ void oshioki_ledger_destroy_window(void *window, void *status_item, void *observ
 void oshioki_ledger_apply(const OshiokiLedgerScreen *screen);
 void oshioki_ledger_open(void);
 void oshioki_ledger_open_ready(void);
+void oshioki_ledger_sheet_ended(bool touched);
 void oshioki_ledger_approval_waiting(void);
 void oshioki_ledger_approval_closed(bool has_viewer);
 void oshioki_ledger_restore_detached(void);
@@ -224,6 +225,7 @@ bool oshioki_ledger_install_safely(const OshiokiLedgerCopy *copy, OshiokiLedgerC
 bool oshioki_ledger_apply_safely(const OshiokiLedgerScreen *screen);
 bool oshioki_ledger_open_safely(void);
 bool oshioki_ledger_open_ready_safely(void);
+bool oshioki_ledger_sheet_ended_safely(bool touched);
 bool oshioki_ledger_approval_waiting_safely(void);
 bool oshioki_ledger_approval_closed_safely(bool has_viewer);
 bool oshioki_ledger_restore_detached_safely(void);

@@ -100,6 +100,10 @@ impl Window for NativeWindow {
         self.window.ready_to_unlock();
     }
 
+    fn sheet_ended(&self, touched: bool) {
+        self.window.sheet_ended(touched);
+    }
+
     fn show(&self, screen: Screen) -> bool {
         match presentation(&screen) {
             Some(Presentation::Cover(view, attempt)) => self.window.show(view, attempt),

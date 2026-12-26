@@ -202,6 +202,12 @@ def unlock_window(pid, *, opening=False):
           "Ledger did not display the unlocked view")
 
 
+def front_pid():
+    """The process macOS has in front, which gets the keyboard."""
+    info = command("lsappinfo", "info", "-only", "pid", command("lsappinfo", "front").strip())
+    return int(info.strip().rsplit("=", 1)[1])
+
+
 def close_window(pid):
     press(pid, "*", "AXButton", "close")
 
@@ -407,6 +413,8 @@ def scenario_1():
         touch_result(touch, "yes")
         showing(pid, "Recording is off")
         assert sum(row[2:] == ["history", "prompt"] for row in ui_events()[start:]) == 1
+        # The touch panel left Finder in front, as Apple's sheet can.
+        until(lambda: front_pid() == pid, "Ledger did not come back to the front")
         screen("01-recording-off")
         record(pid)
         screen("01-settings")
@@ -591,6 +599,37 @@ def scenario_5():
             touch_result(history, "yes" if reply.startswith("ignore") else "cancel", seconds=18)
             showing(pid, "Ledger is locked")
             close_window(pid)
+
+
+def scenario_13():
+    """Which app is in front once the touch sheet has closed."""
+    returns_focus = WORK / "sheet-returns-focus"
+    with agent() as pid:
+        returns_focus.touch()
+        try:
+            unlock_window(pid, opening=True)
+        finally:
+            returns_focus.unlink()
+        time.sleep(1.5)
+        assert front_pid() == pid and "Ledger is locked" not in text(pid)
+        close_window(pid)
+        # Someone who went to another app while the sheet was up stays there.
+        start = len(ui_events())
+        open_window(pid)
+        history = prompt("history", start)
+        time.sleep(1)
+        command("open", "-a", "Finder")
+        until(lambda: front_pid() != pid, "Finder did not come to the front")
+        finder = front_pid()
+        time.sleep(1)
+        process, marker = request("13-other-app")
+        touch_result(history, "cancel")
+        for _ in range(10):
+            assert front_pid() == finder, "Ledger took the keyboard from another app"
+            time.sleep(0.1)
+        prompt("signature", start, seconds=13)
+        press(pid, "Deny")
+        assert process.wait(timeout=8) != 0 and not marker.exists()
 
 
 def scenario_12():
@@ -998,10 +1037,10 @@ if __name__ == "__main__":
     prepare_desktop(5)
     scenarios = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4,
                  5: scenario_5, 6: scenario_6, 7: scenario_7, 8: scenario_8,
-                 9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12,
+                 9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12, 13: scenario_13,
                  "7-lock": scenario_7_lock}
     selected = [int(value) if value.isdecimal() else value for value in sys.argv[4:]]
-    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 7]
+    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 7]
     failed = False
     for number in selected:
         prepare_desktop(0)

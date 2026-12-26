@@ -72,6 +72,9 @@ pub(super) trait Frontend: Send + Sync {
         attempt: u64,
     ) -> impl Future<Output = io::Result<bool>> + Send;
     fn opened(&self) {}
+    /// The system's touch sheet is gone and there is something to read.
+    /// `touched` means the viewer has just unlocked with it.
+    fn sheet_ended(&self, _touched: bool) {}
 }
 
 pub(super) trait History: Clone + Send + Sync + 'static {
@@ -423,6 +426,18 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                     .await
                     .map_err(|_| io::Error::other("Ledger unlock stopped"))?;
                 unlock.cancel = None;
+                // macOS may give the keyboard to another app when its sheet
+                // closes. A sheet the viewer dismissed needs no answer.
+                match (&result, self.viewer.phase()) {
+                    (Some(Ok(_)), Phase::Unlocked(id)) if id == unlock.id => {
+                        self.frontend.sheet_ended(true);
+                    }
+                    (_, Phase::Handoff(..)) => self.frontend.sheet_ended(false),
+                    (Some(Err(error)), Phase::Idle) if !matches!(error, UnlockError::Cancelled) => {
+                        self.frontend.sheet_ended(false);
+                    }
+                    _ => {}
+                }
                 if let Some(result) = result {
                     match result {
                         Ok(key) if self.viewer.phase() == Phase::Unlocked(unlock.id) => {

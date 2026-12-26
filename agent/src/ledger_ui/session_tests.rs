@@ -1024,6 +1024,7 @@ struct ScriptWindow {
     opened: tokio::sync::Notify,
     controls: Arc<Controls>,
     reject_unlocking: AtomicBool,
+    sheets_ended: std::sync::Mutex<Vec<bool>>,
 }
 
 impl Window for ScriptWindow {
@@ -1040,6 +1041,14 @@ impl Window for ScriptWindow {
 
     fn opened(&self) {
         self.opened.notify_one();
+    }
+
+    fn sheet_ended(&self, touched: bool) {
+        self.sheets_ended.lock().unwrap().push(touched);
+        // After a touch the real window always takes the keyboard back.
+        if touched {
+            self.controls.terminal.store(LOCAL, Ordering::SeqCst);
+        }
     }
 
     fn show(&self, screen: Screen) -> bool {
@@ -1099,6 +1108,7 @@ impl WindowFixture {
             opened: tokio::sync::Notify::new(),
             controls: controls.clone(),
             reject_unlocking: AtomicBool::new(false),
+            sheets_ended: std::sync::Mutex::default(),
         });
         let host = tokio::spawn(window_host::run(
             window.clone(),
@@ -1194,6 +1204,18 @@ async fn a_menu_click_requests_opening_again_after_relock() {
 }
 
 #[tokio::test]
+async fn an_unlock_that_left_another_app_in_front_still_opens() {
+    let mut f = WindowFixture::new().await;
+    f.controls.stalled.store(true, Ordering::SeqCst);
+    f.open().await;
+    soon(f.controls.key_entered.notified()).await;
+    f.controls.terminal.store(UNFOCUSED, Ordering::SeqCst);
+    f.controls.stalled.store(false, Ordering::SeqCst);
+    assert!(matches!(f.screen().await, Screen::Unlocked(1, _)));
+    assert_eq!(*f.window.sheets_ended.lock().unwrap(), [true]);
+}
+
+#[tokio::test]
 async fn window_relocks_for_notifications_idle_polling_and_recording_off() {
     for scenario in 0..7 {
         let mut f = WindowFixture::new().await;
@@ -1245,6 +1267,12 @@ async fn window_handoff_review_and_skip_reach_the_same_gate_as_terminal_actions(
             panic!("missing handoff cover")
         };
         soon(f.controls.key_cancelled.notified()).await;
+        soon(async {
+            while *f.window.sheets_ended.lock().unwrap() != [false] {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
         f.input(Input::Request(Command::HandoffAction { token, skip }));
         assert_eq!(
             soon(pending.ready(super::super::unix_now() + 60)).await,

@@ -111,7 +111,9 @@ as its logged-in desktop user. The guest needs passwordless sudo, Accessibility,
 screen recording, and permission to automate Terminal. Pass scenario numbers to
 run them individually. The runner installs and disables the real sudo plugin
 with the repository installer. It saves each run’s evidence under
-`OUT/results/run.*`. Terminal scenarios require the terminal to support
+`OUT/results/run.*`. When the simulated touch panel for the Ledger window
+closes, it puts Finder in front, because macOS can do the same with the app
+behind its own sheet. Terminal scenarios require the terminal to support
 Ledger’s focus-reporting check. Screenshots and Accessibility dumps capture
 what the guest can observe, including when macOS excludes Ledger from captures.
 Run `7-lock` in a fresh guest to check screen lock separately from display sleep.

@@ -134,6 +134,10 @@ impl LedgerWindow {
         self.0.ready_to_unlock();
     }
 
+    pub fn sheet_ended(&self, touched: bool) {
+        self.0.sheet_ended(touched);
+    }
+
     /// Does what the menu bar item does. Call it only for the user's own
     /// action, because it brings the window forward.
     pub fn open(&self) {

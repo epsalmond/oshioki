@@ -98,7 +98,9 @@ Ledger asks for Touch ID once on opening. After a relock or cancelled touch,
 use **Unlock with Touch ID** in the window or Return in the terminal. Ledger
 locks when you close it, switch away, lock the screen, switch users, put
 the Mac or its display to sleep, turn recording off, or leave it idle for
-60 seconds. A live approval also covers Ledger.
+60 seconds. A live approval also covers Ledger. After your touch, the window
+comes to the front, even if macOS brings another app forward as its Touch ID
+prompt closes.
 
 If a request interrupts an unlock, Ledger cancels the unlock and shows how
 many requests are waiting. Choose **Review request** in the window or press

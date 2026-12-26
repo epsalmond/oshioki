@@ -50,6 +50,12 @@ import AppKit
     LedgerController.shared?.readyAfterOpening()
 }
 
+@_cdecl("oshioki_ledger_sheet_ended")
+@MainActor public func sheetEnded(_ touched: Bool) {
+    guard Thread.isMainThread else { return }
+    LedgerController.shared?.sheetEnded(touched: touched)
+}
+
 @_cdecl("oshioki_ledger_approval_waiting")
 @MainActor public func approvalWaiting() {
     guard Thread.isMainThread else { return }

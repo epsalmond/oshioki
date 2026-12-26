@@ -62,6 +62,10 @@ bool oshioki_ledger_open_ready_safely(void) {
     return Safely(^{ oshioki_ledger_open_ready(); });
 }
 
+bool oshioki_ledger_sheet_ended_safely(bool touched) {
+    return Safely(^{ oshioki_ledger_sheet_ended(touched); });
+}
+
 bool oshioki_ledger_approval_waiting_safely(void) {
     return Safely(^{ oshioki_ledger_approval_waiting(); });
 }
