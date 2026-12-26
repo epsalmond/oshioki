@@ -26,6 +26,12 @@ any requested PAM module before writing system files. It removes the copy
 on exit. If you selected PAM, you review that migration before the agent
 restarts. See [what setup verifies](install.md#what-setup-verifies).
 
+If you decline the PAM migration or its preview fails, setup still starts
+the Mac agent and exits with an error. The preceding sudo configuration
+remains in effect. If applying or verifying the migration fails, keep the
+second root shell open. Check both `install-oshioki-hook --prelaunch-status`
+and `install-oshioki-hook --contextual-pam-status` there before closing it.
+
 Linux source users run `scripts/oshioki-laptop-setup --local`;
 their software agent needs an open terminal and the normal sudo password.
 

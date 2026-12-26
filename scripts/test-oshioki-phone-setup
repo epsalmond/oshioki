@@ -76,7 +76,7 @@ class PhoneSetupTests(unittest.TestCase):
     def test_external_mode_never_queries_tailscale_and_stages_real_values(self) -> None:
         sudo_calls: list[tuple[Path, Path]] = []
 
-        def fake_sudo(staging: Path, config_dir: Path, sudo_bin: str, digest: str) -> None:
+        def fake_sudo(staging: Path, config_dir: Path, args, digest: str) -> None:
             self.assertEqual(digest, hashlib.sha256(staging.read_bytes()).hexdigest())
             sudo_calls.append((staging, config_dir))
             staged = json.loads(staging.read_text(encoding="utf-8"))
@@ -103,6 +103,11 @@ class PhoneSetupTests(unittest.TestCase):
         def approve(argv, **kwargs):
             self.assertEqual(argv[0], "fake-sudo")
             self.assertNotIn(secret, " ".join(argv))
+            command = " ".join(argv)
+            self.assertIn("oshioki-phone-setup: install configuration", command[:120])
+            self.assertLess(len(command.encode()), 4096)
+            self.assertLess(command.index(hashlib.sha256(staging.read_bytes()).hexdigest()), command.index(str(script)))
+            self.assertNotIn(json.loads(staging.read_bytes())["nonce"], command)
             if change == "script":
                 with script.open("a") as out:
                     out.write("\n# different script\n")
@@ -121,8 +126,9 @@ class PhoneSetupTests(unittest.TestCase):
                     "--server-url", "https://phone.example", "--nats-config", str(self.nats_env),
                     "--state-dir", str(self.state), "--sudo-bin", "fake-sudo",
                 ])
-                with mock.patch.object(phone, "_script_path", return_value=script), \
-                     mock.patch.object(phone, "_health_request"), mock.patch.object(phone, "_nats_probe"), \
+                with mock.patch.object(phone, "_script_path", return_value=script):
+                    phone._prepare_install(args)
+                with mock.patch.object(phone, "_health_request"), mock.patch.object(phone, "_nats_probe"), \
                      mock.patch.object(phone, "_run", side_effect=approve) as sudo:
                     if change == "none":
                         phone._external_mode(args, self.config)
@@ -133,6 +139,43 @@ class PhoneSetupTests(unittest.TestCase):
                         self.assertFalse(self.config.exists())
                     sudo.assert_called_once()
                     self.assertFalse(staging.exists())
+
+    def test_approval_pins_startup_bytes_before_probing(self) -> None:
+        script = self.root / "phone"
+        script.write_bytes(SOURCE.read_bytes())
+        def change(*args, **kwargs):
+            script.write_bytes(script.read_bytes() + b"\n# changed before approval\n")
+            return {}
+
+        def run(argv, **kwargs):
+            if argv[0] == "fake-sudo":
+                return subprocess.run(argv[1:], capture_output=True, timeout=5)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.object(phone, "_script_path", return_value=script), \
+             mock.patch.object(phone, "_health_request", side_effect=change), \
+             mock.patch.object(phone, "_nats_probe"), mock.patch.object(phone, "_run", side_effect=run), \
+             mock.patch.object(phone.os, "geteuid", return_value=501), redirect_stderr(io.StringIO()) as err:
+            result = phone.main(["--server-url", "https://phone.example", "--nats-config", str(self.nats_env),
+                                 "--state-dir", str(self.state), "--config-dir", str(self.config), "--sudo-bin", "fake-sudo"])
+        self.assertEqual(result, 1)
+        self.assertIn("script checksum mismatch", err.getvalue())
+        self.assertFalse(self.config.exists())
+
+    def test_missing_system_python_stops_before_setup(self) -> None:
+        with mock.patch.object(phone.os, "geteuid", return_value=501), \
+             mock.patch.object(phone, "_run", return_value=subprocess.CompletedProcess([], 1, b"", b"")) as run, \
+             mock.patch.object(phone, "_local_mode") as setup, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(phone.main(["--tailscale"]), 1)
+        setup.assert_not_called()
+        run.assert_called_once_with(["/usr/bin/python3", "-I", "-S", "-c", ""])
+        self.assertIn("Command Line Tools", err.getvalue())
+
+    def test_staging_digests_are_randomized(self) -> None:
+        path, first = phone._staging_file(self.state, {"nats_pass": "secret"})
+        self.assertRegex(json.loads(path.read_bytes())["nonce"], "^[0-9a-f]{32}$")
+        _, second = phone._staging_file(self.state, {"nats_pass": "secret"})
+        self.assertNotEqual(first, second)
 
     def test_check_is_read_only_and_does_not_create_credentials(self) -> None:
         fake_binary = self.root / "fake"
@@ -201,7 +244,7 @@ class PhoneSetupTests(unittest.TestCase):
         devices.chmod(0o600)
         devices_before = devices.read_bytes()
         staging = self.root / "staging.json"
-        staging.write_text(json.dumps({"version": 1, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "hook", "nats_pass": "secret"}), encoding="utf-8")
+        staging.write_text(json.dumps({"version": 1, "nonce": "0" * 32, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "hook", "nats_pass": "secret"}), encoding="utf-8")
         staging.chmod(0o600)
         phone._install_config(staging, self.config, hashlib.sha256(staging.read_bytes()).hexdigest())
         self.assertIn(b"OSHIOKI_AGENT_SOCKET=/tmp/agent.sock", config_env.read_bytes())
@@ -220,7 +263,7 @@ class PhoneSetupTests(unittest.TestCase):
         devices.write_text('{"version":1,"devices":[{"kind":"webauthn","active":true}]}', encoding="utf-8")
         devices.chmod(0o600)
         staging = self.root / "staging.json"
-        staging.write_text(json.dumps({"version": 1, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "hook", "nats_pass": "secret"}), encoding="utf-8")
+        staging.write_text(json.dumps({"version": 1, "nonce": "0" * 32, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "hook", "nats_pass": "secret"}), encoding="utf-8")
         staging.chmod(0o600)
         self.assert_setup_error(phone._install_config, staging, self.config, hashlib.sha256(staging.read_bytes()).hexdigest())
 
@@ -232,7 +275,7 @@ class PhoneSetupTests(unittest.TestCase):
         staging = self.root / "staging.json"
         staging.symlink_to(real)
         self.assert_setup_error(phone._install_config, staging, self.config, hashlib.sha256(staging.read_bytes()).hexdigest())
-        real.write_text(json.dumps({"version": 1, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "u", "nats_pass": "p", "unexpected": 1}), encoding="utf-8")
+        real.write_text(json.dumps({"version": 1, "nonce": "0" * 32, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "u", "nats_pass": "p", "unexpected": 1}), encoding="utf-8")
         self.assert_setup_error(phone._install_config, real, self.config, hashlib.sha256(real.read_bytes()).hexdigest())
 
     def test_config_write_failure_restores_original_bytes(self) -> None:
@@ -242,7 +285,7 @@ class PhoneSetupTests(unittest.TestCase):
         hook.write_bytes(hook_before)
         hook.chmod(0o600)
         staging = self.root / "staging.json"
-        staging.write_text(json.dumps({"version": 1, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "u", "nats_pass": "p"}), encoding="utf-8")
+        staging.write_text(json.dumps({"version": 1, "nonce": "0" * 32, "origin": "https://phone.example", "rp_id": "phone.example", "nats_url": "nats://127.0.0.1:4222", "nats_user": "u", "nats_pass": "p"}), encoding="utf-8")
         staging.chmod(0o600)
         original_atomic = phone._atomic_write
         calls = 0

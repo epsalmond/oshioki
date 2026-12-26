@@ -28,8 +28,9 @@ that happened, verify the [release](releases.md) independently and reinstall
 before running setup.
 
 The administrator prompt can show `/bin/bash` for laptop setup or
-`/usr/bin/python3` for phone setup, with verification code and SHA-256
-digests. Setup checks the inputs against those digests before applying them.
+`/usr/bin/python3` for phone setup. Look for the setup name and action
+near the start of the command. The full command includes verification code
+and SHA-256 digests. Setup checks the inputs against those digests before applying them.
 If a check fails, investigate the change and restart from a trusted copy.
 Running `sudo install-oshioki-hook` directly skips this setup check. Use a
 trusted, administrator-controlled copy for manual maintenance.

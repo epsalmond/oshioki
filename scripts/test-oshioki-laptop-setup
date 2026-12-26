@@ -915,7 +915,7 @@ rm -f "$TEST_ROOT/etc/install.env"
 rm -rf "$TEST_ROOT/tmp"/oshioki-*
 tmp_before="$(find "$TEST_ROOT/tmp" -name 'oshioki-*' 2>/dev/null | wc -l | tr -d '[:space:]')"
 [ "$tmp_before" = 0 ] || fail "the scenario started with oshioki-* temp files"
-if SUDO_DENY_MATCH='install -m 0600' DEVICES_ACTIVE=1 \
+if SUDO_DENY_MATCH='oshioki-laptop-setup: write configuration' DEVICES_ACTIVE=1 \
   run_setup --yes --reconfigure >"$TEST_ROOT/denied-sudo.log" 2>&1; then
   fail "a denied sudo did not fail the run"
 fi

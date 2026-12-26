@@ -1388,9 +1388,11 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
         value = json.loads(data.decode("utf-8"))
     except (OSError, ValueError) as exc:
         fail(f"invalid configuration staging file {staging}: {exc}")
-    required = {"version", "origin", "rp_id", "nats_url", "nats_user", "nats_pass"}
+    required = {"version", "nonce", "origin", "rp_id", "nats_url", "nats_user", "nats_pass"}
     if not isinstance(value, dict) or set(value) != required or value.get("version") != VERSION:
         fail("configuration staging file has unknown or missing fields")
+    if not isinstance(value["nonce"], str) or not re.fullmatch("[0-9a-f]{32}", value["nonce"]):
+        fail("invalid configuration staging nonce")
     for key in ("origin", "rp_id", "nats_url", "nats_user", "nats_pass"):
         if not isinstance(value[key], str) or not value[key] or "\n" in value[key] or "\r" in value[key]:
             fail(f"configuration staging value is invalid: {key}")
@@ -1470,9 +1472,9 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
 
 # Only system Python and its standard library run before verification.
 # Execute the verified bytes directly, without reopening the script by name.
-_INSTALL_BOOTSTRAP = """
+_INSTALL_BOOTSTRAP = """# oshioki-phone-setup: install configuration
 import hashlib, os, stat, sys
-_, script, expected, *args = sys.argv
+_, expected, staging_digest, script, *args = sys.argv
 fd = os.open(script, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 with os.fdopen(fd, "rb") as stream:
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -1480,20 +1482,30 @@ with os.fdopen(fd, "rb") as stream:
     source = stream.read(1024 * 1024 + 1)
 if len(source) > 1024 * 1024 or hashlib.sha256(source).hexdigest() != expected:
     sys.exit("setup script checksum mismatch; run setup again")
-sys.argv = [script, *args]
+sys.argv = [script, "--install-config", "--staging-sha256", staging_digest, *args]
 exec(compile(source, "<oshioki-phone-setup>", "exec"), {"__name__": "__main__", "__file__": script})
 """
 
 
-def _sudo_install(staging: Path, config_dir: Path, sudo_bin: str, expected: str) -> None:
+def _prepare_install(args: argparse.Namespace) -> None:
+    # Freeze the script before discovery, network probes or service changes.
     try:
-        script = _script_path().resolve(strict=True)
-        digest = hashlib.sha256(script.read_bytes()).hexdigest()
+        args.setup_path = _script_path().resolve(strict=True)
+        args.setup_digest = hashlib.sha256(args.setup_path.read_bytes()).hexdigest()
     except OSError as exc:
         fail(f"cannot read phone setup script: {exc}")
+    try:
+        if _run(["/usr/bin/python3", "-I", "-S", "-c", ""]).returncode == 0:
+            return
+    except SetupError:
+        pass
+    fail("setup requires a working /usr/bin/python3 with -I -S. On macOS, install or select trusted Command Line Tools.")
+
+
+def _sudo_install(staging: Path, config_dir: Path, args: argparse.Namespace, expected: str) -> None:
     result = _run([
-        sudo_bin, "/usr/bin/python3", "-I", "-S", "-c", _INSTALL_BOOTSTRAP, str(script), digest,
-        "--install-config", "--staging", str(staging), "--staging-sha256", expected,
+        args.sudo_bin, "/usr/bin/python3", "-I", "-S", "-c", _INSTALL_BOOTSTRAP,
+        args.setup_digest, expected, str(args.setup_path), "--staging", str(staging),
         "--config-dir", str(config_dir),
     ], timeout=30)
     if result.returncode != 0:
@@ -1507,7 +1519,8 @@ def _staging_file(state: Path, payload: dict[str, str]) -> tuple[Path, str]:
     _owned_directory(state, "phone setup state", 0o700)
     path = state / ".config-staging.json"
     _private_file(path, "configuration staging file")
-    data = _json_bytes({"version": VERSION, **payload})
+    # A public digest of predictable configuration could reveal a weak password.
+    data = _json_bytes({"version": VERSION, **payload, "nonce": secrets.token_hex(16)})
     _atomic_write(path, data, 0o600)
     return path, hashlib.sha256(data).hexdigest()
 
@@ -1527,7 +1540,7 @@ def _external_mode(args: argparse.Namespace, config_dir: Path) -> None:
     state = _owned_directory(Path(args.state_dir or os.environ.get(STATE_ENV, Path.home() / ".local" / "share" / "oshioki" / "phone-server")), "phone setup state", 0o700)
     staging, digest = _staging_file(state, {"origin": origin, "rp_id": host, "nats_url": nats["NATS_URL"], "nats_user": nats["NATS_USER"], "nats_pass": nats["NATS_PASS"]})
     try:
-        _sudo_install(staging, config_dir, args.sudo_bin, digest)
+        _sudo_install(staging, config_dir, args, digest)
     finally:
         try:
             staging.unlink()
@@ -1603,7 +1616,7 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
         health = _wait_health(origin, origin, rp_id, tls=True)
         staging, digest = _staging_file(state, {"origin": origin, "rp_id": rp_id, "nats_url": nats_url, "nats_user": credentials["hook_user"], "nats_pass": credentials["hook_pass"]})
         try:
-            _sudo_install(staging, config_dir, args.sudo_bin, digest)
+            _sudo_install(staging, config_dir, args, digest)
         finally:
             try:
                 staging.unlink()
@@ -1666,6 +1679,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.role:
                 fail("service mode requires --role")
             return _run_service(args.role, Path(args.state_dir))
+        _prepare_install(args)
         for value, name in ((args.nats_port, "NATS port"), (args.server_port, "server port")):
             _port(value, name)
         if args.https_port is not None:

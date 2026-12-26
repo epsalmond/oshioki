@@ -42,6 +42,10 @@ RECORD = {
 
 
 def main() -> None:
+    if len(sys.argv) == 1:
+        # The integration test builds the hook and calls this fixture with its path.
+        os.chdir(SOURCE.parent.parent)
+        os.execlp("cargo", "cargo", "test", "--locked", "-p", "oshioki-hook", "--test", "registry_setup_upgrade")
     hook = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="oshioki-registry-upgrade-") as temporary:
         root = Path(temporary)
@@ -86,6 +90,7 @@ def main() -> None:
             json.dumps(
                 {
                     "version": 1,
+                    "nonce": "0" * 32,
                     "origin": "https://phone.example",
                     "rp_id": "phone.example",
                     "nats_url": "nats://127.0.0.1:4222",

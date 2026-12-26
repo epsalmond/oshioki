@@ -23,8 +23,10 @@ PHONE_SETUP=/usr/sbin/oshioki-phone-setup
 For Homebrew, use `PHONE_SETUP=oshioki-phone-setup`. From the root of a
 source checkout, use `PHONE_SETUP="$PWD/scripts/oshioki-phone-setup"`.
 
-Both modes use the system Python 3 at `/usr/bin/python3` for the final
-administrator step. On macOS, install the Command Line Tools if needed.
+Both modes check `/usr/bin/python3` before changing files or services.
+On macOS, the Python interpreter that runs as root is only as trustworthy
+as the selected developer tools. Use `xcode-select -p` to check the selected
+directory and install or select trusted Command Line Tools if needed.
 The [setup check](install.md#what-setup-verifies) covers the script and the
 exact configuration prepared for this run. The broker password stays out
 of the command line.
