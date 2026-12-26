@@ -267,6 +267,8 @@ pub enum Refusal {
     Unavailable,
     /// Terminal only: remote, shared, redirected or unverifiable.
     NotLocalTerminal,
+    /// Terminal only: verification ran out of time and can be retried.
+    TerminalCheckTimedOut,
     /// Terminal only: inside tmux without the setting that allows it.
     TmuxNotAllowed,
     /// Terminal only: Ledger could not lock itself on focus loss.
@@ -274,7 +276,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Cancelled,
         Self::Failed,
         Self::TimedOut,
@@ -287,6 +289,7 @@ impl Refusal {
         Self::OtherPrompt,
         Self::Unavailable,
         Self::NotLocalTerminal,
+        Self::TerminalCheckTimedOut,
         Self::TmuxNotAllowed,
         Self::NoFocusReports,
     ];
@@ -435,6 +438,11 @@ impl Refusal {
                 "Open Ledger in a terminal window on this Mac or in Rex. Ledger needs a \
                  terminal it can verify and refuses redirected input or output.",
                 false,
+            ),
+            Self::TerminalCheckTimedOut => (
+                "Terminal check timed out",
+                "Ledger couldn’t check this terminal in time. Try again.",
+                true,
             ),
             Self::TmuxNotAllowed => (
                 "Ledger isn’t allowed in tmux",
@@ -1524,6 +1532,10 @@ mod tests {
             actions(LedgerView::Handoff(1)) == Some(vec![CoverAction::Review, CoverAction::Skip])
         );
         assert!(actions(LedgerView::Refused(Refusal::TmuxNotAllowed)) == Some(vec![]));
+        assert!(
+            actions(LedgerView::Refused(Refusal::TerminalCheckTimedOut))
+                == Some(vec![CoverAction::Unlock])
+        );
         assert!(actions(LedgerView::Unreadable) == Some(vec![CoverAction::Reset]));
         for refusal in Refusal::ALL {
             assert!(LedgerView::Refused(refusal).cover().is_some());

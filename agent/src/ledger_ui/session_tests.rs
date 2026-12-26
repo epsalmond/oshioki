@@ -25,6 +25,7 @@ const UNFOCUSED: u8 = 3;
 const SLEEPING: u8 = 4;
 const SCREEN_LOCKED: u8 = 5;
 const CHANGED_PEER: u8 = 6;
+static FIXTURE_TERMINAL_WORKER: TerminalWorker = TerminalWorker::new();
 
 #[derive(Default)]
 struct Controls {
@@ -38,6 +39,8 @@ struct Controls {
     pause_prepare: AtomicBool,
     preparing: tokio::sync::Notify,
     pause_inspection: AtomicBool,
+    blocked_inspection: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    use_terminal_worker: AtomicBool,
     inspection_calls: AtomicUsize,
     inspecting: tokio::sync::Notify,
     resume_inspection: tokio::sync::Notify,
@@ -62,21 +65,39 @@ impl PeerChecks for Arc<Controls> {
         let controls = self.clone();
         async move {
             controls.inspection_calls.fetch_add(1, Ordering::SeqCst);
-            if controls.pause_inspection.swap(false, Ordering::SeqCst) {
+            let blocked = controls.blocked_inspection.lock().unwrap().take();
+            if let Some(blocked) = blocked {
+                let entered = controls.clone();
+                FIXTURE_TERMINAL_WORKER
+                    .run(move || {
+                        entered.inspecting.notify_one();
+                        // A watchdog lets the regression fail even if the check
+                        // is accidentally run inline on the test's Tokio worker.
+                        let _ = blocked.recv_timeout(Duration::from_secs(3));
+                    })
+                    .await?;
+            } else if controls.use_terminal_worker.load(Ordering::SeqCst) {
                 controls.inspecting.notify_one();
-                controls.resume_inspection.notified().await;
+                FIXTURE_TERMINAL_WORKER.run(|| ()).await?;
             }
-            match controls.terminal.load(Ordering::SeqCst) {
-                DETACHED => Err(Refusal::NotLocalTerminal),
-                UNFOCUSED => Ok(Terminal {
-                    tmux: false,
-                    focused: false,
-                }),
-                terminal => Ok(Terminal {
-                    tmux: terminal == TMUX,
-                    focused: true,
-                }),
-            }
+            inspect_within_limit(async {
+                if controls.pause_inspection.swap(false, Ordering::SeqCst) {
+                    controls.inspecting.notify_one();
+                    controls.resume_inspection.notified().await;
+                }
+                match controls.terminal.load(Ordering::SeqCst) {
+                    DETACHED => Err(Refusal::NotLocalTerminal),
+                    UNFOCUSED => Ok(Terminal {
+                        tmux: false,
+                        focused: false,
+                    }),
+                    terminal => Ok(Terminal {
+                        tmux: terminal == TMUX,
+                        focused: true,
+                    }),
+                }
+            })
+            .await
         }
     }
 }
@@ -287,6 +308,65 @@ async fn timeout_replies_by_number_and_cancel_allows_an_immediate_retry() {
 }
 
 #[tokio::test]
+async fn admission_timeout_offers_retry_without_claiming_the_viewer() {
+    let mut f = Fixture::new().await;
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.hello().await,
+        Screen::Refused(Refusal::TerminalCheckTimedOut, None)
+    ));
+    assert!(f.gate.connect().is_some());
+    f.unlock(1).await;
+    assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
+}
+
+#[tokio::test]
+async fn slow_inspection_covers_open_history_with_a_retryable_refusal() {
+    let mut f = Fixture::new().await;
+    f.hello().await;
+    f.unlock(1).await;
+    assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    f.controls.offset.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        f.read().await,
+        Screen::Refused(Refusal::TerminalCheckTimedOut, None)
+    ));
+    f.unlock(2).await;
+    assert!(matches!(f.read().await, Screen::Unlocked(2, _)));
+}
+
+#[tokio::test]
+async fn brief_inspection_contention_keeps_open_history_unlocked() {
+    let mut f = Fixture::new().await;
+    f.hello().await;
+    f.unlock(1).await;
+    assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
+    let slot = soon(FIXTURE_TERMINAL_WORKER.slot.acquire()).await.unwrap();
+    f.controls.use_terminal_worker.store(true, Ordering::SeqCst);
+    f.controls.offset.store(2, Ordering::SeqCst);
+    soon(f.controls.inspecting.notified()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), f.socket.read_u8())
+            .await
+            .is_err()
+    );
+    drop(slot);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), f.socket.read_u8())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        f.gate.connect_viewer(ViewerKind::Terminal),
+        Err(ViewerKind::Terminal)
+    ));
+    f.send(Command::Request(Request::Lock(LockReason::Key)))
+        .await;
+    assert!(matches!(f.read().await, Screen::Locked));
+}
+
+#[tokio::test]
 async fn tmux_tag_and_changed_peer_both_block_private_frames() {
     for terminal in [TMUX, CHANGED_PEER] {
         let mut f = Fixture::new().await;
@@ -368,7 +448,12 @@ async fn focus_loss_during_a_handoff_releases_the_request_on_the_open_socket() {
     f.send(Command::Request(Request::Lock(LockReason::FocusLost)))
         .await;
     assert_eq!(
-        soon(pending.ready(super::super::unix_now() + 60)).await,
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            pending.ready(super::super::unix_now() + 60),
+        )
+        .await
+        .unwrap(),
         ApprovalReady::Prompt
     );
     assert!(matches!(f.read().await, Screen::Waiting));
@@ -377,12 +462,30 @@ async fn focus_loss_during_a_handoff_releases_the_request_on_the_open_socket() {
 }
 
 #[tokio::test]
+async fn sleep_or_loss_of_console_session_releases_a_handoff_without_settling() {
+    for terminal in [SLEEPING, SCREEN_LOCKED] {
+        let mut f = Fixture::new().await;
+        let (pending, _) = stalled_handoff(&mut f).await;
+        f.controls.terminal.store(terminal, Ordering::SeqCst);
+        let ready = tokio::time::timeout(
+            Duration::from_millis(300),
+            pending.ready(super::super::unix_now() + 60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready, ApprovalReady::Prompt);
+        assert!(matches!(f.read().await, Screen::Waiting));
+    }
+}
+
+#[tokio::test]
 async fn an_approval_covers_open_history_while_terminal_inspection_never_returns() {
     let mut f = Fixture::new().await;
     f.hello().await;
     f.unlock(1).await;
     assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
-    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    let (release, blocked) = std::sync::mpsc::channel();
+    *f.controls.blocked_inspection.lock().unwrap() = Some(blocked);
     f.controls.offset.store(2, Ordering::SeqCst);
     soon(f.controls.inspecting.notified()).await;
 
@@ -397,6 +500,9 @@ async fn an_approval_covers_open_history_while_terminal_inspection_never_returns
     })
     .await
     .expect("the approval waited for a stuck terminal check");
+    release
+        .send(())
+        .expect("the check finished before the approval was released");
 }
 
 #[tokio::test]
@@ -438,33 +544,106 @@ async fn handoff_polls_terminal_focus_at_most_once_a_second() {
 
 #[tokio::test]
 async fn a_timed_out_check_keeps_its_worker_slot_until_it_exits() {
-    static WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static WORKER: TerminalWorker = TerminalWorker::new();
     let (started, entered) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::channel();
-    let check = tokio::spawn(inspect_within_limit(async {
-        super::super::session::blocking_on(&WORKER, move || {
-            started.send(()).unwrap();
-            let _ = held.recv();
-            Terminal {
-                tmux: false,
-                focused: true,
-            }
-        })
-        .await
-        .map_err(|_| Refusal::NotLocalTerminal)
+    let check = tokio::spawn(WORKER.run(move || {
+        started.send(()).unwrap();
+        let _ = held.recv();
+        Terminal {
+            tmux: false,
+            focused: true,
+        }
     }));
     soon(entered).await.unwrap();
     assert!(matches!(
         soon(check).await.unwrap(),
-        Err(Refusal::NotLocalTerminal)
+        Err(Refusal::TerminalCheckTimedOut)
     ));
+    assert!(matches!(
+        WORKER
+            .run(|| panic!("another stalled check was queued"))
+            .await,
+        Err(Refusal::TerminalCheckTimedOut)
+    ));
+    release.send(()).unwrap();
+    drop(soon(WORKER.slot.acquire()).await.unwrap());
+}
+
+#[tokio::test]
+async fn busy_inspection_waits_then_runs_when_the_slot_opens() {
+    static WORKER: TerminalWorker = TerminalWorker::new();
+    let slot = WORKER.slot.acquire().await.unwrap();
+    let check = WORKER.run(|| 42);
+    tokio::pin!(check);
     assert!(
-        super::super::session::blocking_on(&WORKER, || panic!("another stalled check was queued"))
+        tokio::time::timeout(Duration::from_millis(40), &mut check)
             .await
             .is_err()
     );
-    release.send(()).unwrap();
-    drop(soon(WORKER.acquire()).await.unwrap());
+    drop(slot);
+    assert_eq!(soon(check).await.unwrap(), 42);
+}
+
+#[tokio::test]
+async fn a_busy_inspection_times_out_without_starting_work() {
+    static WORKER: TerminalWorker = TerminalWorker::new();
+    let slot = WORKER.slot.acquire().await.unwrap();
+    let check = WORKER.run(|| panic!("no slot was available"));
+    assert!(matches!(
+        soon(check).await,
+        Err(Refusal::TerminalCheckTimedOut)
+    ));
+    drop(slot);
+    assert_eq!(soon(WORKER.run(|| 42)).await.unwrap(), 42);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inspection_slot_released_at_the_deadline_does_not_start_work() {
+    static WORKER: TerminalWorker = TerminalWorker::new();
+    let slot = WORKER.slot.acquire().await.unwrap();
+    let (started, ran) = tokio::sync::oneshot::channel();
+    let check = WORKER.run(move || started.send(()).unwrap());
+    tokio::pin!(check);
+    tokio::select! {
+        biased;
+        result = &mut check => panic!("inspection returned while the slot was held: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(TERMINAL_CHECK_LIMIT).await;
+    drop(slot);
+    assert!(matches!(check.await, Err(Refusal::TerminalCheckTimedOut)));
+    assert!(ran.await.is_err());
+}
+
+#[tokio::test]
+async fn stale_handoff_action_waits_for_verification_and_only_runs_if_it_passes() {
+    for skip in [false, true] {
+        for outcome in [Some(LOCAL), Some(DETACHED), None] {
+            let mut f = Fixture::new().await;
+            let (pending, token) = stalled_handoff(&mut f).await;
+            f.controls.pause_inspection.store(true, Ordering::SeqCst);
+            soon(f.controls.inspecting.notified()).await;
+            f.send(Command::HandoffAction { token, skip }).await;
+            let deadline = super::super::unix_now() + 60;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), pending.ready(deadline))
+                    .await
+                    .is_err()
+            );
+            if let Some(terminal) = outcome {
+                f.controls.terminal.store(terminal, Ordering::SeqCst);
+                f.controls.resume_inspection.notify_one();
+            }
+            let expected = if skip && outcome == Some(LOCAL) {
+                ApprovalReady::Unreviewed
+            } else {
+                ApprovalReady::Prompt
+            };
+            assert_eq!(soon(pending.ready(deadline)).await, expected);
+            assert!(matches!(f.read().await, Screen::Waiting));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1042,19 +1221,64 @@ async fn an_unfocused_window_with_a_live_unlock_releases_the_handoff_without_loc
 }
 
 #[tokio::test]
-async fn terminal_focus_reports_during_unlock_release_handoff_without_a_lock() {
+async fn terminal_focus_loss_during_unlock_releases_only_after_the_handoff_settles() {
     let mut f = Fixture::new().await;
     f.hello().await;
     f.controls.stalled.store(true, Ordering::SeqCst);
     f.unlock(1).await;
     soon(f.controls.key_entered.notified()).await;
     f.send(Command::Focus(false)).await;
+    let started = Instant::now();
     let pending = f.gate.register();
+    assert!(matches!(f.read().await, Screen::Handoff(_, 1)));
     soon(f.controls.key_cancelled.notified()).await;
+    let deadline = super::super::unix_now() + 60;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), pending.ready(deadline))
+            .await
+            .is_err()
+    );
     assert_eq!(
-        soon(pending.ready(super::super::unix_now() + 60)).await,
+        tokio::time::timeout(Duration::from_millis(600), pending.ready(deadline))
+            .await
+            .unwrap(),
         ApprovalReady::Prompt
     );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn touch_id_focus_loss_then_return_preserves_review_and_skip() {
+    for (skip, expected) in [
+        (false, ApprovalReady::Prompt),
+        (true, ApprovalReady::Unreviewed),
+    ] {
+        let mut f = Fixture::new().await;
+        f.hello().await;
+        f.controls.stalled.store(true, Ordering::SeqCst);
+        f.unlock(1).await;
+        soon(f.controls.key_entered.notified()).await;
+        f.send(Command::Focus(false)).await;
+        let pending = f.gate.register();
+        let Screen::Handoff(token, 1) = f.read().await else {
+            panic!("missing handoff")
+        };
+        soon(f.controls.key_cancelled.notified()).await;
+        let deadline = super::super::unix_now() + 60;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(180), pending.ready(deadline))
+                .await
+                .is_err()
+        );
+        f.send(Command::Focus(true)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), pending.ready(deadline))
+                .await
+                .is_err()
+        );
+        f.send(Command::HandoffAction { token, skip }).await;
+        assert_eq!(soon(pending.ready(deadline)).await, expected);
+    }
 }
 
 #[tokio::test]

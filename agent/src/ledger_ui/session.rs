@@ -8,7 +8,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{Semaphore, oneshot},
+    sync::{Semaphore, SemaphorePermit, oneshot},
     task::JoinHandle,
     time::Instant,
 };
@@ -171,18 +171,18 @@ impl PromptReservation {
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
-    blocking_on(&LEDGER_WORKERS, work).await
+    let slot = LEDGER_WORKERS
+        .try_acquire()
+        .map_err(|_| io::Error::other("Ledger is busy"))?;
+    blocking_with_slot(slot, work).await
 }
 
-pub(super) async fn blocking_on<T: Send + 'static>(
-    workers: &'static Semaphore,
+pub(super) async fn blocking_with_slot<T: Send + 'static>(
+    slot: SemaphorePermit<'static>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
     // Ledger work must not fill Tokio's blocking pool, which also runs
     // native signing. A timed-out worker keeps its slot until it returns.
-    let slot = workers
-        .try_acquire()
-        .map_err(|_| io::Error::other("Ledger is busy"))?;
     let (done, result) = oneshot::channel();
     std::thread::Builder::new()
         .name("ledger operation".into())
@@ -528,6 +528,17 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         self.viewer.lock();
     }
 
+    async fn cover_inspection_timeout(&mut self) -> io::Result<()> {
+        self.viewer.away();
+        self.lock();
+        if self.viewer.phase() != Phase::Idle {
+            return self.sync().await;
+        }
+        self.seen = Some(Phase::Idle);
+        self.send(Screen::Refused(Refusal::TerminalCheckTimedOut, None))
+            .await
+    }
+
     async fn valid_terminal(&self) -> Result<Terminal, Refusal> {
         self.inspection_preconditions()?;
         self.frontend
@@ -720,6 +731,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                 self.verified_focus_at = Some(now);
                 terminal
             }
+            Err(Refusal::TerminalCheckTimedOut) => return self.cover_inspection_timeout().await,
             _ => {
                 self.viewer.away();
                 self.lock();
@@ -734,19 +746,21 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
     }
 
     async fn refresh_handoff(&mut self, now: Instant) {
-        if !self.frontend.reported_focus()
-            || !self.frontend.awake()
+        let handoff = self
+            .handoff
+            .get_or_insert_with(|| HandoffInspection::new(now));
+        let settled = now.duration_since(handoff.since) >= FOCUS_GRACE;
+        // The Ledger touch sheet can take focus during cancellation. Give the
+        // terminal a chance to regain it before releasing a waiting approval.
+        if !self.frontend.awake()
             || !self.frontend.session_available()
+            || (settled && !self.frontend.reported_focus())
         {
             self.viewer.away();
             self.lock();
             self.handoff = None;
             return;
         }
-        let handoff = self
-            .handoff
-            .get_or_insert_with(|| HandoffInspection::new(now));
-        let settled = now.duration_since(handoff.since) >= FOCUS_GRACE;
         if handoff.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             let worker = handoff.worker.take().expect("inspection completed");
             if matches!(worker.await, Ok(Ok(terminal)) if terminal.focused)
@@ -809,10 +823,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         let snapshot = tokio::select! {
             biased;
             () = self.gate.until_covered(id) => return self.sync().await,
-            () = self.until_terminal_changes(terminal.tmux) => {
-                self.lock();
-                return self.sync().await;
-            },
+            refusal = self.until_terminal_changes(terminal.tmux) => return self.cover_terminal_change(refusal).await,
             result = tokio::time::timeout(DISK_LIMIT, read) => result??,
         };
         if self.viewer.phase() != Phase::Unlocked(id) {
@@ -832,8 +843,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             return self.sync().await;
         };
         if !checked.is_ok_and(|check| check.focused && check.tmux == terminal.tmux) {
-            self.lock();
-            return self.sync().await;
+            return self.cover_terminal_change(checked.err()).await;
         }
         let reading = self.reading.as_mut().expect("reading still active");
         reading.needs_view = false;
@@ -862,15 +872,20 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         Ok(())
     }
 
-    async fn until_terminal_changes(&self, tmux: bool) {
+    async fn cover_terminal_change(&mut self, refusal: Option<Refusal>) -> io::Result<()> {
+        if refusal == Some(Refusal::TerminalCheckTimedOut) {
+            return self.cover_inspection_timeout().await;
+        }
+        self.lock();
+        self.sync().await
+    }
+
+    async fn until_terminal_changes(&self, tmux: bool) -> Option<Refusal> {
         loop {
             tokio::time::sleep(TERMINAL_TICK).await;
-            if !self
-                .valid_terminal()
-                .await
-                .is_ok_and(|terminal| terminal.focused && terminal.tmux == tmux)
-            {
-                return;
+            let check = self.valid_terminal().await;
+            if !check.is_ok_and(|terminal| terminal.focused && terminal.tmux == tmux) {
+                return check.err();
             }
         }
     }
@@ -886,6 +901,9 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         let Some(terminal) = self.inspect_unlocked(id).await else {
             return self.sync().await;
         };
+        if matches!(terminal, Err(Refusal::TerminalCheckTimedOut)) {
+            return self.cover_inspection_timeout().await;
+        }
         let Ok(terminal) = terminal else {
             return Ok(());
         };
@@ -935,10 +953,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             tokio::select! {
                 biased;
                 () = self.gate.until_covered(id) => return self.sync().await,
-                () = self.until_terminal_changes(terminal.tmux) => {
-                    self.lock();
-                    return self.sync().await;
-                },
+                refusal = self.until_terminal_changes(terminal.tmux) => return self.cover_terminal_change(refusal).await,
                 result = apply => result??,
             }
         };

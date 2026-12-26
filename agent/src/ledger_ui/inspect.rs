@@ -2,7 +2,10 @@
 //! evidence. Tmux metadata is queried only on the ancestor server's socket.
 
 use std::{
-    os::unix::fs::{FileTypeExt as _, MetadataExt as _},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::fs::{FileTypeExt as _, MetadataExt as _},
+    },
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -10,9 +13,9 @@ use std::{
 use crate::ledger_view::Refusal;
 use nix::unistd::geteuid;
 use oshioki_enclave::ledger_terminal as mac;
-use tokio::{io::AsyncReadExt as _, net::UnixStream, process::Command, sync::Semaphore};
+use tokio::{io::AsyncReadExt as _, net::UnixStream, process::Command};
 
-static INSPECTION_WORKER: Semaphore = Semaphore::const_new(1);
+static INSPECTION_WORKER: TerminalWorker = TerminalWorker::new();
 const OUTPUT_LIMIT: u64 = 32 * 1024;
 const TMUX_PATHS: [&str; 3] = [
     "/opt/homebrew/bin/tmux",
@@ -24,6 +27,7 @@ use super::policy::{
     self, Check, Client, Endpoint, REX_SERVER_NAME, UNVERIFIED, pane_session, single_client,
 };
 
+#[derive(Clone)]
 pub struct Peer {
     pid: i32,
     started: (u64, u64),
@@ -33,8 +37,8 @@ pub struct Peer {
 }
 
 use super::{
-    server::PeerChecks,
-    session::{Terminal, blocking_on},
+    server::{PeerChecks, TerminalWorker, inspect_within_limit},
+    session::Terminal,
 };
 
 impl Peer {
@@ -60,6 +64,17 @@ impl Peer {
             sleep: mac::sleep_ticks(),
         })
     }
+
+    fn same_process(&self, socket: &impl AsFd) -> bool {
+        mac::peer_version(socket, self.pid) == Some(self.version)
+            && mac::process(self.pid).is_some_and(|process| {
+                process.started == self.started && process.executable == self.executable
+            })
+    }
+
+    fn console_available(&self, socket: &impl AsFd) -> bool {
+        mac::console_peer(socket, self.pid) && !oshioki_enclave::screen_is_locked()
+    }
 }
 
 impl PeerChecks for Peer {
@@ -74,14 +89,11 @@ impl PeerChecks for Peer {
     }
 
     fn session_available(&self, socket: &UnixStream) -> bool {
-        mac::console_peer(socket, self.pid) && !oshioki_enclave::screen_is_locked()
+        self.console_available(socket)
     }
 
     fn same_peer(&self, socket: &UnixStream) -> bool {
-        mac::peer_version(socket, self.pid) == Some(self.version)
-            && mac::process(self.pid).is_some_and(|process| {
-                process.started == self.started && process.executable == self.executable
-            })
+        self.same_process(socket)
     }
 
     fn inspect(
@@ -89,14 +101,9 @@ impl PeerChecks for Peer {
         socket: &UnixStream,
         tmux_allowed: bool,
     ) -> impl Future<Output = Check<Terminal>> + Send + 'static {
-        let eligible = self.same_peer(socket) && self.session_available(socket);
-        let pid = self.pid;
-        async move {
-            if !eligible {
-                return Err(UNVERIFIED);
-            }
-            inspect_terminal(pid, tmux_allowed).await
-        }
+        let peer = self.clone();
+        let socket = socket.as_fd().try_clone_to_owned();
+        async move { inspect_terminal(peer, socket.map_err(|_| UNVERIFIED)?, tmux_allowed).await }
     }
 }
 
@@ -109,31 +116,37 @@ enum Inspection {
     },
 }
 
-async fn inspect_terminal(pid: i32, tmux_allowed: bool) -> Check<Terminal> {
-    let endpoint = blocking_on(&INSPECTION_WORKER, move || {
-        let tty = mac::controlling_terminal(pid).ok_or(UNVERIFIED)?;
-        match ancestry(pid)?.admit(tmux_allowed)? {
-            Endpoint::Tmux { pid, executable } => {
-                let (bin, socket) = tmux_connection(pid, &executable)?;
-                Ok(Inspection::Tmux { bin, socket, tty })
+async fn inspect_terminal(peer: Peer, connection: OwnedFd, tmux_allowed: bool) -> Check<Terminal> {
+    let endpoint = INSPECTION_WORKER
+        .run(move || {
+            let eligible = peer.same_process(&connection) && peer.console_available(&connection);
+            // The worker needs the connection only for the peer and console
+            // checks, never while it is walking the tree or verifying a signer.
+            drop(connection);
+            if !eligible {
+                return Err(UNVERIFIED);
             }
-            app => Ok(Inspection::Direct(focused(app)?)),
-        }
-    })
-    .await
-    .map_err(|_| UNVERIFIED)??;
+            let pid = peer.pid;
+            let tty = mac::controlling_terminal(pid).ok_or(UNVERIFIED)?;
+            match ancestry(pid)?.admit(tmux_allowed)? {
+                Endpoint::Tmux { pid, executable } => {
+                    let (bin, socket) = tmux_connection(pid, &executable)?;
+                    Ok(Inspection::Tmux { bin, socket, tty })
+                }
+                app => Ok(Inspection::Direct(focused(app)?)),
+            }
+        })
+        .await??;
     match endpoint {
         Inspection::Direct(focused) => Ok(Terminal {
             tmux: false,
             focused,
         }),
         Inspection::Tmux { bin, socket, tty } => {
-            let client = tmux(bin, &socket, &tty).await?;
-            let focused = blocking_on(&INSPECTION_WORKER, move || {
-                focused(client.endpoint(mac::controlling_terminal, ancestry)?)
-            })
-            .await
-            .map_err(|_| UNVERIFIED)??;
+            let client = inspect_within_limit(tmux(bin, &socket, &tty)).await?;
+            let focused = INSPECTION_WORKER
+                .run(move || focused(client.endpoint(mac::controlling_terminal, ancestry)?))
+                .await??;
             Ok(Terminal {
                 tmux: true,
                 focused,

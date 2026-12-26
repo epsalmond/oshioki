@@ -1,12 +1,17 @@
 //! Terminal admission, framing and bounded writes for Ledger.
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-#[cfg(target_os = "macos")]
-use tokio::sync::Semaphore;
 use tokio::{
     io::AsyncWriteExt as _,
     net::{UnixStream, unix::OwnedWriteHalf},
-    sync::{mpsc, watch},
+    sync::{Semaphore, mpsc, watch},
 };
 use tracing::warn;
 
@@ -14,13 +19,16 @@ use tracing::warn;
 use crate::ledger::Ledger;
 use crate::{
     ledger_gate::{Gate, ViewerKind},
+    ledger_terminal::{Attempt, Request},
     ledger_view::Refusal,
 };
 
 #[cfg(target_os = "macos")]
 use super::session::SystemClock;
 use super::{
-    session::{Agent, Clock, Frontend, History, Launch, Session, Terminal, blocking},
+    session::{
+        Agent, Clock, Frontend, History, Launch, Session, Terminal, blocking, blocking_with_slot,
+    },
     wire::{self, Command, Screen},
 };
 
@@ -28,12 +36,68 @@ const WRITE_LIMIT: Duration = Duration::from_millis(200);
 const VIEW_WRITE_LIMIT: Duration = Duration::from_secs(3);
 const TERMINAL_CHECK_LIMIT: Duration = Duration::from_millis(350);
 
-async fn inspect_within_limit(
-    check: impl Future<Output = Result<Terminal, Refusal>>,
-) -> Result<Terminal, Refusal> {
+pub(super) async fn inspect_within_limit<T>(
+    check: impl Future<Output = Result<T, Refusal>>,
+) -> Result<T, Refusal> {
     tokio::time::timeout(TERMINAL_CHECK_LIMIT, check)
         .await
-        .map_err(|_| Refusal::NotLocalTerminal)?
+        .map_err(|_| {
+            warn!(
+                kind = "terminal-check-timeout",
+                "Ledger terminal check timed out"
+            );
+            Refusal::TerminalCheckTimedOut
+        })?
+}
+
+pub(super) struct TerminalWorker {
+    slot: Semaphore,
+    warned: AtomicBool,
+}
+
+impl TerminalWorker {
+    pub const fn new() -> Self {
+        Self {
+            slot: Semaphore::const_new(1),
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &'static self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Refusal> {
+        let deadline = tokio::time::Instant::now() + TERMINAL_CHECK_LIMIT;
+        let check = async {
+            let slot = self
+                .slot
+                .acquire()
+                .await
+                .map_err(|_| Refusal::NotLocalTerminal)?;
+            // Acquisition and expiry can both be ready on the same poll.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Refusal::TerminalCheckTimedOut);
+            }
+            self.warned.store(false, Ordering::Relaxed);
+            blocking_with_slot(slot, work)
+                .await
+                .map_err(|_| Refusal::NotLocalTerminal)
+        };
+        let result = tokio::time::timeout_at(deadline, check)
+            .await
+            .unwrap_or(Err(Refusal::TerminalCheckTimedOut));
+        // A stalled worker can outlive its caller. Later waiters share its
+        // warning until that worker gives up its slot.
+        if matches!(result, Err(Refusal::TerminalCheckTimedOut))
+            && !self.warned.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                kind = "terminal-check-timeout",
+                "Ledger terminal worker check timed out"
+            );
+        }
+        result
+    }
 }
 
 pub(super) trait PeerChecks: Send + Sync {
@@ -68,7 +132,7 @@ impl<P: PeerChecks> Frontend for Socket<P> {
         &self,
         allow_tmux: bool,
     ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
-        inspect_within_limit(self.peer.inspect(self.writer.as_ref(), allow_tmux))
+        self.peer.inspect(self.writer.as_ref(), allow_tmux)
     }
     fn reported_focus(&self) -> bool {
         *self.focused.borrow()
@@ -193,11 +257,9 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
         }),
     )
     .await??;
-    // An active approval can have application focus. An eligible terminal
-    // can still show its cover. Focus is required when asking for a touch.
-    if let Err(reason) = inspect_within_limit(peer.inspect(&socket, allow_tmux)).await {
-        return send(&mut socket, &Screen::Refused(reason, None)).await;
-    }
+    let Some(admission) = admit_terminal(&mut socket, &peer, allow_tmux).await? else {
+        return Ok(());
+    };
     let viewer = match agent.gate.connect_viewer(ViewerKind::Terminal) {
         Ok(viewer) => viewer,
         Err(kind) => {
@@ -205,13 +267,13 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
                 ViewerKind::Terminal => Refusal::OtherViewer,
                 ViewerKind::Window => Refusal::OpenInWindow,
             };
-            return send(&mut socket, &Screen::Refused(refusal, None)).await;
+            return send(&mut socket, &Screen::Refused(refusal, admission.attempt)).await;
         }
     };
     let viewer = Arc::new(viewer);
     let reader_viewer = viewer.clone();
     let (reader, writer) = socket.into_split();
-    let (focus_reports, focused) = watch::channel(true);
+    let (focus_reports, focused) = watch::channel(admission.focused);
     let mut session = Session::new(
         Socket {
             peer,
@@ -223,12 +285,12 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
         agent,
         viewer.clone(),
         allow_tmux,
-        false,
+        admission.reporting,
     );
     let (commands, mut inbox) = mpsc::channel(4);
     let read = tokio::spawn(async move {
         let mut reader = reader;
-        let mut reporting = false;
+        let mut reporting = admission.reporting;
         while let Ok(command) = wire::read_command(&mut reader).await {
             match command {
                 Command::FocusReporting(wire::VERSION) => {
@@ -251,10 +313,58 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
         }
         reader_viewer.disconnect();
     });
-    let result = session.run(&mut inbox, Launch::Terminal).await;
+    let launch = admission.attempt.map_or(Launch::Terminal, Launch::Unlock);
+    let result = session.run(&mut inbox, launch).await;
     viewer.disconnect();
     read.abort();
     result
+}
+
+struct Admission {
+    attempt: Option<u64>,
+    focused: bool,
+    reporting: bool,
+}
+
+async fn admit_terminal(
+    socket: &mut UnixStream,
+    peer: &impl PeerChecks,
+    allow_tmux: bool,
+) -> io::Result<Option<Admission>> {
+    let mut admission = Admission {
+        attempt: None,
+        focused: true,
+        reporting: false,
+    };
+    loop {
+        // An active approval can have application focus. An eligible terminal
+        // can still show its cover. Focus is required when asking for a touch.
+        let Err(reason) = peer.inspect(socket, allow_tmux).await else {
+            return Ok(Some(admission));
+        };
+        send(socket, &Screen::Refused(reason, admission.attempt)).await?;
+        if reason != Refusal::TerminalCheckTimedOut {
+            return Ok(None);
+        }
+        // Offer retry without taking the viewer slot before verification.
+        loop {
+            match wire::read_command(socket).await? {
+                Command::FocusReporting(wire::VERSION) => {
+                    admission.reporting = true;
+                    admission.focused = true;
+                }
+                Command::FocusReporting(_) => {
+                    return Err(io::Error::other("Ledger versions differ"));
+                }
+                Command::Focus(focused) if admission.reporting => admission.focused = focused,
+                Command::Request(Request::Unlock(Attempt(attempt))) if admission.reporting => {
+                    admission.attempt = Some(attempt);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 async fn send(

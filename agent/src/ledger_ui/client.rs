@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::{
     ledger_terminal::{self, Attempt, Host, Request},
-    ledger_view::LedgerView,
+    ledger_view::{LedgerView, Refusal},
 };
 
 use super::wire::{self, Command, Screen};
@@ -28,7 +28,9 @@ pub fn run(identity: &Path) -> Result<()> {
         stream.write_all(&wire::encode(&Command::Answer(nonce), wire::COMMAND_LIMIT)?)?;
         initial = wire::receive(&mut stream, wire::VIEW_LIMIT)?;
     }
-    if let Screen::Refused(reason, _) = initial {
+    if let Screen::Refused(reason, _) = initial
+        && reason != Refusal::TerminalCheckTimedOut
+    {
         bail!(
             "{}",
             LedgerView::Refused(reason)
@@ -38,7 +40,12 @@ pub fn run(identity: &Path) -> Result<()> {
         );
     }
     ensure!(
-        matches!(initial, Screen::Locked | Screen::Waiting),
+        matches!(
+            initial,
+            Screen::Locked
+                | Screen::Waiting
+                | Screen::Refused(Refusal::TerminalCheckTimedOut, None)
+        ),
         "unexpected initial Ledger screen"
     );
     stream.set_read_timeout(None)?;

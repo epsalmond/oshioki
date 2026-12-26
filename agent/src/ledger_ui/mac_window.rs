@@ -141,9 +141,10 @@ fn presentation(screen: &Screen) -> Option<Presentation> {
         }
         Screen::Refused(reason, attempt) => {
             let reason = match reason {
-                Refusal::NotLocalTerminal | Refusal::TmuxNotAllowed | Refusal::NoFocusReports => {
-                    Refusal::WindowUnavailable
-                }
+                Refusal::NotLocalTerminal
+                | Refusal::TerminalCheckTimedOut
+                | Refusal::TmuxNotAllowed
+                | Refusal::NoFocusReports => Refusal::WindowUnavailable,
                 other => *other,
             };
             (LedgerView::Refused(reason), *attempt)
