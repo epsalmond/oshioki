@@ -135,6 +135,7 @@ final class Button: NSButton {
 
     let kind: Kind
     var onPress: () -> Void
+    var onKeyboardPress: (() -> Void)?
     /// Up and down arrows, for a group of tabs.
     var onArrow: ((Int) -> Void)?
     var isCurrent = false {
@@ -177,10 +178,14 @@ final class Button: NSButton {
 
     override func keyDown(with event: NSEvent) {
         switch event.specialKey {
-        case .carriageReturn?, .enter?: performClick(nil)
+        case .carriageReturn?, .enter?:
+            if let press = onKeyboardPress { press() }
+            else { performClick(nil) }
         case .upArrow? where onArrow != nil: onArrow?(-1)
         case .downArrow? where onArrow != nil: onArrow?(1)
-        default: super.keyDown(with: event)
+        default:
+            if event.charactersIgnoringModifiers == " ", let press = onKeyboardPress { press() }
+            else { super.keyDown(with: event) }
         }
     }
 

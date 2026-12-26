@@ -35,6 +35,7 @@ use super::{
 const WRITE_LIMIT: Duration = Duration::from_millis(200);
 const VIEW_WRITE_LIMIT: Duration = Duration::from_secs(3);
 const TERMINAL_CHECK_LIMIT: Duration = Duration::from_millis(350);
+const ADMISSION_RETRY_LIMIT: Duration = Duration::from_secs(60);
 
 pub(super) async fn inspect_within_limit<T>(
     check: impl Future<Output = Result<T, Refusal>>,
@@ -134,8 +135,10 @@ impl<P: PeerChecks> Frontend for Socket<P> {
         allow_tmux: bool,
         verify_fallback: bool,
     ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
-        self.peer
-            .inspect(self.writer.as_ref(), allow_tmux, verify_fallback)
+        inspect_within_limit(
+            self.peer
+                .inspect(self.writer.as_ref(), allow_tmux, verify_fallback),
+        )
     }
     fn reported_focus(&self) -> bool {
         *self.focused.borrow()
@@ -349,7 +352,8 @@ async fn admit_terminal(
     loop {
         // An active approval can have application focus. An eligible terminal
         // can still show its cover. Focus is required when asking for a touch.
-        let Err(reason) = peer.inspect(socket, allow_tmux, false).await else {
+        let Err(reason) = inspect_within_limit(peer.inspect(socket, allow_tmux, false)).await
+        else {
             return Ok(Some(admission));
         };
         send(socket, &Screen::Refused(reason, admission.attempt)).await?;
@@ -357,8 +361,13 @@ async fn admit_terminal(
             return Ok(None);
         }
         // Offer retry without taking the viewer slot before verification.
+        let deadline = tokio::time::Instant::now() + ADMISSION_RETRY_LIMIT;
         loop {
-            match wire::read_command(socket).await? {
+            let Ok(command) = tokio::time::timeout_at(deadline, wire::read_command(socket)).await
+            else {
+                return Ok(None);
+            };
+            match command? {
                 Command::FocusProbe {
                     version: wire::VERSION,
                     focused,

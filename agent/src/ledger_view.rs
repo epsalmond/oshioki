@@ -271,12 +271,14 @@ pub enum Refusal {
     TerminalCheckTimedOut,
     /// Terminal only: inside tmux without the setting that allows it.
     TmuxNotAllowed,
+    /// Terminal only: the tmux client has no verified Terminal or Rex endpoint.
+    TmuxUnverifiedTerminal,
     /// Terminal only: Ledger could not lock itself on focus loss.
     NoFocusReports,
 }
 
 impl Refusal {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Cancelled,
         Self::Failed,
         Self::TimedOut,
@@ -291,6 +293,7 @@ impl Refusal {
         Self::NotLocalTerminal,
         Self::TerminalCheckTimedOut,
         Self::TmuxNotAllowed,
+        Self::TmuxUnverifiedTerminal,
         Self::NoFocusReports,
     ];
 }
@@ -447,6 +450,11 @@ impl Refusal {
             Self::TmuxNotAllowed => (
                 "Ledger isn’t allowed in tmux",
                 "To allow it, open Ledger outside tmux and change the tmux setting.",
+                false,
+            ),
+            Self::TmuxUnverifiedTerminal => (
+                "This tmux client can’t show Ledger",
+                "Open Ledger outside tmux. To use it inside tmux, connect from Apple Terminal or Rex.",
                 false,
             ),
             Self::NoFocusReports => (

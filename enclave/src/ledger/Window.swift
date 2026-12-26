@@ -9,6 +9,7 @@ import AppKit
 
 @objc(OshiokiLedgerWindow) final class LedgerWindow: NSWindow {
     weak var controller: LedgerController?
+    private(set) var isNavigatingByKeyboard = false
 
     override var canBecomeKey: Bool { controller?.mayTakeKeyboard ?? false }
     override var canBecomeMain: Bool { canBecomeKey }
@@ -16,11 +17,33 @@ import AppKit
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown { controller?.recordMouseDown(event.timestamp) }
+        if event.type == .leftMouseDown || event.type == .rightMouseDown {
+            (firstResponder as? ScrollPane)?.focusRingType = .none
+        }
         switch event.type {
         case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: controller?.userIsActive()
         default: break
         }
-        super.sendEvent(event)
+        if event.type == .keyDown && (event.keyCode == 48 || event.charactersIgnoringModifiers == "\t") {
+            withKeyboardNavigation { super.sendEvent(event) }
+        } else {
+            super.sendEvent(event)
+        }
+    }
+
+    func withKeyboardNavigation(_ action: () -> Void) {
+        let previous = isNavigatingByKeyboard
+        isNavigatingByKeyboard = true
+        defer { isNavigatingByKeyboard = previous }
+        action()
+    }
+
+    override func selectNextKeyView(_ sender: Any?) {
+        withKeyboardNavigation { super.selectNextKeyView(sender) }
+    }
+
+    override func selectPreviousKeyView(_ sender: Any?) {
+        withKeyboardNavigation { super.selectPreviousKeyView(sender) }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -155,6 +178,7 @@ final class RootView: FlippedView {
         let symbols = ["clock", "link", "gearshape"]
         for (index, title) in copy.sections.enumerated() {
             let button = Button(title, symbol: symbols[index], kind: .tab) { [weak self] in self?.show(section: index) }
+            button.onKeyboardPress = { [weak self] in self?.show(section: index, keyboard: true) }
             button.onArrow = { [weak self] step in self?.moveTab(from: index, by: step) }
             root.tabs.addSubview(button)
             root.tabButtons.append(button)
@@ -265,9 +289,15 @@ final class RootView: FlippedView {
     @objc func otherAppActivated(_ notice: Notification) {
         guard let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        lostApplicationFocus()
+    }
+
+    func lostApplicationFocus() {
         openingPending = false
         deferredOpenActivation = false
-        if phase == .unlocking {
+        if phase == .unlocking || phase == .handoff {
+            // The shared session decides when focus loss during a handoff
+            // counts as leaving. The cancelled system sheet can take focus.
             ask(OSHIOKI_LEDGER_FOCUS, 0)
         } else {
             lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
@@ -543,7 +573,11 @@ final class RootView: FlippedView {
     func windowDidMiniaturize(_ notification: Notification) { lockNow(OSHIOKI_LEDGER_LOCK_CLOSED) }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        if isOpen && !window.occlusionState.contains(.visible) && (phase == .unlocked || phase == .handoff) {
+        guard isOpen else { return }
+        if phase == .handoff {
+            if window.occlusionState.contains(.visible) { refreshFocus() }
+            else { lostApplicationFocus() }
+        } else if phase == .unlocked && !window.occlusionState.contains(.visible) {
             lockNow(OSHIOKI_LEDGER_LOCK_FOCUS)
         }
     }
@@ -568,9 +602,9 @@ final class RootView: FlippedView {
         switch event.charactersIgnoringModifiers {
         case "w": window.performClose(nil)
         case "l": lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
-        case "1" where phase == .unlocked: show(section: 0)
-        case "2" where phase == .unlocked: show(section: 1)
-        case "3" where phase == .unlocked: show(section: 2)
+        case "1" where phase == .unlocked: show(section: 0, keyboard: true)
+        case "2" where phase == .unlocked: show(section: 1, keyboard: true)
+        case "3" where phase == .unlocked: show(section: 2, keyboard: true)
         case "f" where phase == .unlocked:
             show(section: 0)
             if let pane = root.body as? ActivityPane {
@@ -614,12 +648,13 @@ final class RootView: FlippedView {
 
     // MARK: Panes
 
-    func show(section index: Int) {
+    func show(section index: Int, keyboard: Bool = false) {
         guard phase == .unlocked, copy.sections.indices.contains(index) else { return }
         confirmation = nil
         confirmed = nil
         section = index
-        rebuild()
+        if keyboard { window.withKeyboardNavigation { rebuild() } }
+        else { rebuild() }
     }
 
     private func rebuild() {

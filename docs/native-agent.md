@@ -103,8 +103,12 @@ the Mac or its display to sleep, turn recording off, or leave it idle for
 If a request interrupts an unlock, Ledger cancels the unlock and shows how
 many requests are waiting. Choose **Review request** in the window or press
 Ctrl-R in the terminal to open the approval window once cancellation ends.
-The approval opens on its own after ten seconds. If you leave Ledger first,
-it opens once cancellation and any recent-touch grace have ended.
+The approval opens on its own ten seconds after the unlock call ends.
+If you leave Ledger, it waits at least three seconds after that call ends
+so you have time to lift your finger, even if the call reported no touch.
+The same grace applies after a recent history touch when you leave Ledger.
+Review can open the approval as soon as cancellation ends. If the unlock
+call never ends, the approval can open after five seconds of cancellation.
 **Skip on this Mac** in the window or Ctrl-S in the terminal ends the
 requests shown without an answer from this Mac. A local `sudo` may be
 refused at once. Each request keeps its original deadline.
@@ -131,9 +135,11 @@ when you have just opened Ledger yourself.
 If Ledger refuses Rex after a Rex update, restart Rex and try again.
 
 To allow tmux, unlock Ledger outside tmux and enable it in Settings. It then
-requires one local client attached to the active pane, focus events, and no
-`pipe-pane` logging. A second client or an attachment change can expose up to
-about a second of pane text before the next check. Tmux scrollback and capture
+requires one local Apple Terminal or Rex client attached to the active pane,
+focus events, and no `pipe-pane` logging. The running terminal must be verified
+by the agent. With any other client, open Ledger outside tmux. A second client
+or an attachment change can expose up to about a second of pane text before the
+next check. Tmux scrollback and capture
 plugins can retain pane text. Restoring an older settings file can restore
 its permission for tmux.
 

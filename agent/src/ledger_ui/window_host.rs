@@ -7,7 +7,7 @@ use tracing::warn;
 
 use crate::{
     SignerKind,
-    ledger_gate::{Gate, Viewer, ViewerKind},
+    ledger_gate::{Gate, Phase, Viewer, ViewerKind},
     ledger_terminal::{Attempt, LockReason, Request},
     ledger_view::Refusal,
 };
@@ -203,7 +203,9 @@ pub(super) async fn run<W: Window, H: History, C: Clock + Clone + Send + 'static
                 Some(Input::Request(command)) => {
                     if let Some(open) = &active {
                         if let Command::Request(Request::Lock(reason)) = command {
-                            if reason != LockReason::Key {
+                            if reason != LockReason::Key
+                                && (reason != LockReason::FocusLost || !matches!(open.viewer.phase(), Phase::Handoff(..)))
+                            {
                                 open.viewer.away();
                             }
                             // Invalidate preflight even if the session is

@@ -38,6 +38,7 @@ codesign --force --sign - "$OUTPUT/oshioki.dylib"
 install -m 0644 "$BUILD_ROOT/$TARGET/release/liboshioki_pam.dylib" "$OUTPUT/liboshioki_pam.dylib"
 codesign --force --sign - "$OUTPUT/liboshioki_pam.dylib"
 install -m 0755 "$BUILD_ROOT/$TARGET/release/oshioki-agent" "$OUTPUT/oshioki-agent"
+bash "$ROOT/scripts/mac/assert-no-simulated-touch" "$OUTPUT/oshioki-agent"
 install -m 0755 "$BUILD_ROOT/$TARGET/release/oshioki-server" "$OUTPUT/oshioki-server"
 install -m 0755 "$BUILD_ROOT/$TARGET/release/oshioki-browser-relay" "$OUTPUT/oshioki-browser-relay"
 codesign --force --sign - "$OUTPUT/oshioki-browser-relay"
@@ -65,6 +66,7 @@ cmp -s "$OUTPUT/oshioki-agent" "$APP_BIN" ||
 # SHA256SUMS entry below rather than sharing the flat one.
 codesign --force --sign - "$OUTPUT/Oshioki.app"
 codesign --verify --deep --strict "$OUTPUT/Oshioki.app"
+bash "$ROOT/scripts/mac/assert-no-simulated-touch" "$APP_BIN"
 # Losing the icon is silent in bundle-agent (a machine with no renderer still
 # gets a working bundle), but a release without it is the whole point missed.
 [ -f "$OUTPUT/Oshioki.app/Contents/Resources/Oshioki.icns" ] ||

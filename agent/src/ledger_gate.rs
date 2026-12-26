@@ -191,12 +191,12 @@ impl State {
         let handoff = self.handoff.as_ref()?;
         if let Some(abandon_at) = self.abandon_at {
             Some(abandon_at)
-        } else if handoff.reviewer.is_none() {
-            Some(self.touch.as_ref().map_or(handoff.ready_at, |touch| {
-                handoff.ready_at.max(touch.ended + TOUCH_GRACE)
-            }))
-        } else if handoff.reviewed {
+        } else if handoff.abandoned || handoff.reviewed {
             Some(handoff.ready_at)
+        } else if handoff.reviewer.is_none() {
+            // The OS can cancel a sheet before it reports a touch. Give the
+            // finger time to leave the sensor after the call ends either way.
+            Some(handoff.ready_at + TOUCH_GRACE)
         } else {
             Some(handoff.ready_at + REVIEW_LIMIT)
         }
@@ -560,6 +560,35 @@ mod tests {
         assert!(next.begin_unlock(next.may_prepare().unwrap()).is_none());
         assert!(!gate.finish_unlock(attempt, true, true));
         assert!(next.begin_unlock(next.may_prepare().unwrap()).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leaving_waits_after_a_cancelled_unlock_even_without_a_touch() {
+        for leaves_before_end in [false, true] {
+            let (gate, viewer, attempt) = setup();
+            let held = gate.register();
+            if leaves_before_end {
+                viewer.away();
+            }
+            assert!(!gate.finish_unlock(attempt, false, false));
+            if !leaves_before_end {
+                viewer.away();
+            }
+            let ended = Instant::now();
+            assert_eq!(held.ready(expires()).await, ApprovalReady::Prompt);
+            assert_eq!(ended.elapsed(), TOUCH_GRACE);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_handoff_releases_at_the_cancellation_limit_even_with_a_viewer() {
+        let (gate, _viewer, _) = setup();
+        let at = Instant::now();
+        assert_eq!(
+            gate.register().ready(expires()).await,
+            ApprovalReady::Prompt
+        );
+        assert_eq!(at.elapsed(), CANCEL_LIMIT);
     }
 
     #[tokio::test(start_paused = true)]

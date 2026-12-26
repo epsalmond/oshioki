@@ -474,6 +474,39 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     controller.remove()
 }
 
+@MainActor private func onlyKeyboardNavigationShowsThePaneOutline() {
+    let controller = makeController()
+    unlock(controller)
+    controller.show(section: 1)
+    let opened = controller.root.body as! ScrollPane
+    require(controller.window.firstResponder === opened, "Connections must be able to scroll")
+    require(opened.focusRingType == .none, "a section opened without a key drew a pane outline")
+    controller.root.tabButtons[2].performClick(nil)
+    require((controller.root.body as? ScrollPane)?.focusRingType == NSFocusRingType.none, "a click drew a pane outline")
+    require(controller.shortcut(key("2", flags: .command, controller.window)), "Command-2 did not open Connections")
+    let pane = controller.root.body as! ScrollPane
+    require(pane.focusRingType == .exterior, "a keyboard-selected section lacks its pane outline")
+    let window = controller.window
+    require(window.makeFirstResponder(pane.previousValidKeyView), "could not focus the view before the pane")
+    window.selectNextKeyView(nil)
+    require(window.firstResponder === pane && pane.focusRingType == .exterior, "Tab into the pane lacks its outline")
+    require(window.makeFirstResponder(pane.nextValidKeyView), "could not focus the view after the pane")
+    window.selectPreviousKeyView(nil)
+    require(window.firstResponder === pane && pane.focusRingType == .exterior, "Shift-Tab into the pane lacks its outline")
+    controller.remove()
+}
+
+@MainActor private func touchSheetFocusLossDoesNotLeaveANewHandoff() {
+    let controller = makeController()
+    controller.beginOpening()
+    cover(controller, OSHIOKI_LEDGER_HANDOFF)
+    requests = []
+    controller.lostApplicationFocus()
+    controller.windowDidChangeOcclusionState(Notification(name: NSWindow.didChangeOcclusionStateNotification))
+    require(requests.isEmpty, "a touch sheet arriving during a new handoff locked Ledger")
+    controller.remove()
+}
+
 @MainActor private func reopeningAfterARefusalAsksOnce() {
     let controller = makeController()
     let unlockRequest = [Int32(OSHIOKI_LEDGER_REQUEST_UNLOCK), 0, 0]
@@ -843,6 +876,8 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         accessibilitySearchFiltersReceipts()
         searchTextClearsTheButtons()
         scrollPaneFitsItsFocusAndTakesPageKeys()
+        onlyKeyboardNavigationShowsThePaneOutline()
+        touchSheetFocusLossDoesNotLeaveANewHandoff()
         reopeningAfterARefusalAsksOnce()
         approvalCloseRestoresThePreviousCover()
         touchSheetCanTakeFocusWithoutCancellingUnlock()

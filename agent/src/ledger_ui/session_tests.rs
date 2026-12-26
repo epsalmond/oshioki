@@ -27,6 +27,7 @@ const SCREEN_LOCKED: u8 = 5;
 const CHANGED_PEER: u8 = 6;
 const APPLE_TERMINAL: u8 = 7;
 const TMUX_WITHOUT_FOCUS: u8 = 8;
+const SLOW_STAGES: u8 = 9;
 static FIXTURE_TERMINAL_WORKER: TerminalWorker = TerminalWorker::new();
 
 #[derive(Default)]
@@ -68,6 +69,10 @@ impl PeerChecks for Arc<Controls> {
         let controls = self.clone();
         async move {
             controls.inspection_calls.fetch_add(1, Ordering::SeqCst);
+            if controls.terminal.load(Ordering::SeqCst) == SLOW_STAGES {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
             let blocked = controls.blocked_inspection.lock().unwrap().take();
             if let Some(blocked) = blocked {
                 let entered = controls.clone();
@@ -547,19 +552,24 @@ async fn arrival_cancels_the_live_call_then_review_and_skip_go_through_the_open_
 }
 
 #[tokio::test]
-async fn focus_loss_during_a_handoff_releases_the_request_on_the_open_socket() {
+async fn temporary_focus_loss_during_a_handoff_preserves_review_on_the_open_socket() {
     let mut f = Fixture::new().await;
-    let (pending, _) = stalled_handoff(&mut f).await;
-    f.controls.terminal.store(UNFOCUSED, Ordering::SeqCst);
+    let (pending, token) = stalled_handoff(&mut f).await;
     f.send(Command::Request(Request::Lock(LockReason::FocusLost)))
         .await;
-    assert_eq!(
+    f.send(Command::Focus(false)).await;
+    assert!(
         tokio::time::timeout(
-            Duration::from_millis(300),
+            Duration::from_millis(100),
             pending.ready(super::super::unix_now() + 60),
         )
         .await
-        .unwrap(),
+        .is_err()
+    );
+    f.send(Command::Focus(true)).await;
+    f.send(Command::HandoffAction { token, skip: false }).await;
+    assert_eq!(
+        soon(pending.ready(super::super::unix_now() + 60)).await,
         ApprovalReady::Prompt
     );
     assert!(matches!(f.read().await, Screen::Waiting));
@@ -568,19 +578,45 @@ async fn focus_loss_during_a_handoff_releases_the_request_on_the_open_socket() {
 }
 
 #[tokio::test]
+async fn terminal_admission_has_one_budget_across_inspection_stages() {
+    let mut f = Fixture::new().await;
+    f.controls.terminal.store(SLOW_STAGES, Ordering::SeqCst);
+    assert!(matches!(
+        f.connect().await,
+        Screen::Refused(Refusal::TerminalCheckTimedOut, None)
+    ));
+}
+
+#[tokio::test]
+async fn other_frames_do_not_extend_an_admission_retry_deadline() {
+    let mut f = Fixture::new().await;
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.hello().await,
+        Screen::Refused(Refusal::TerminalCheckTimedOut, None)
+    ));
+    // The handshake uses the disk, so the clock can stop only after it.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    f.send(Command::Focus(false)).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        soon(f.socket.read_u8()).await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[tokio::test]
 async fn sleep_or_loss_of_console_session_releases_a_handoff_without_settling() {
     for terminal in [SLEEPING, SCREEN_LOCKED] {
         let mut f = Fixture::new().await;
         let (pending, _) = stalled_handoff(&mut f).await;
         f.controls.terminal.store(terminal, Ordering::SeqCst);
-        let ready = tokio::time::timeout(
-            Duration::from_millis(300),
-            pending.ready(super::super::unix_now() + 60),
-        )
-        .await
-        .unwrap();
-        assert_eq!(ready, ApprovalReady::Prompt);
-        assert!(matches!(f.read().await, Screen::Waiting));
+        let screen = tokio::time::timeout(Duration::from_millis(300), f.read())
+            .await
+            .expect("a hard lock waited for the focus grace period");
+        assert!(matches!(screen, Screen::Waiting));
+        assert_cancelled_handoff_grace(&pending).await;
     }
 }
 
@@ -619,15 +655,26 @@ async fn reported_focus_loss_releases_a_handoff_while_inspection_never_returns()
     soon(f.controls.inspecting.notified()).await;
 
     f.send(Command::Focus(false)).await;
-    tokio::time::timeout(Duration::from_millis(300), async {
-        assert!(matches!(f.read().await, Screen::Waiting));
-        assert_eq!(
-            pending.ready(super::super::unix_now() + 60).await,
-            ApprovalReady::Prompt
-        );
-    })
-    .await
-    .expect("reported focus loss waited for a stuck terminal check");
+    let screen = tokio::time::timeout(Duration::from_millis(300), f.read())
+        .await
+        .expect("reported focus loss waited for a stuck terminal check");
+    assert!(matches!(screen, Screen::Waiting));
+    assert_cancelled_handoff_grace(&pending).await;
+}
+
+async fn assert_cancelled_handoff_grace(pending: &crate::ledger_gate::PendingApproval) {
+    let deadline = super::super::unix_now() + 60;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), pending.ready(deadline))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), pending.ready(deadline))
+            .await
+            .unwrap(),
+        ApprovalReady::Prompt
+    );
 }
 
 #[tokio::test]
@@ -742,12 +789,17 @@ async fn stale_handoff_action_waits_for_verification_and_only_runs_if_it_passes(
                 f.controls.terminal.store(terminal, Ordering::SeqCst);
                 f.controls.resume_inspection.notify_one();
             }
-            let expected = if skip && outcome == Some(LOCAL) {
+            let expected = if skip && outcome != Some(DETACHED) {
                 ApprovalReady::Unreviewed
             } else {
                 ApprovalReady::Prompt
             };
-            assert_eq!(soon(pending.ready(deadline)).await, expected);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(4), pending.ready(deadline))
+                    .await
+                    .unwrap(),
+                expected
+            );
             assert!(matches!(f.read().await, Screen::Waiting));
         }
     }
@@ -852,15 +904,10 @@ async fn disconnected_socket_releases_a_cancelled_call_without_skipping() {
     f.hello().await;
     f.controls.stalled.store(true, Ordering::SeqCst);
     f.unlock(1).await;
+    soon(f.controls.key_entered.notified()).await;
     let pending = f.gate.register();
     f.socket.shutdown().await.unwrap();
-    let deadline = super::super::unix_now() + 60;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), pending.ready(deadline))
-            .await
-            .unwrap(),
-        ApprovalReady::Prompt
-    );
+    assert_cancelled_handoff_grace(&pending).await;
 }
 
 #[tokio::test]
@@ -1321,10 +1368,7 @@ async fn an_unfocused_window_with_a_live_unlock_releases_the_handoff_without_loc
     f.controls.terminal.store(UNFOCUSED, Ordering::SeqCst);
     let pending = f.agent.gate.register();
     soon(f.controls.key_cancelled.notified()).await;
-    assert_eq!(
-        soon(pending.ready(super::super::unix_now() + 60)).await,
-        ApprovalReady::Prompt
-    );
+    assert_cancelled_handoff_grace(&pending).await;
 }
 
 #[tokio::test]
@@ -1346,7 +1390,7 @@ async fn terminal_focus_loss_during_unlock_releases_only_after_the_handoff_settl
             .is_err()
     );
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(600), pending.ready(deadline))
+        tokio::time::timeout(Duration::from_secs(3), pending.ready(deadline))
             .await
             .unwrap(),
         ApprovalReady::Prompt

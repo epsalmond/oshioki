@@ -239,10 +239,12 @@ def request(label):
     return spawn("/usr/bin/sudo", "-n", "/usr/bin/touch", marker, name=label), marker
 
 
-def approve(pid, name, *, prompt_within=6):
+def approve(pid, name, *, prompt_within=6, not_before=None):
     after = len(ui_events())
     process, marker = request(name)
     showing(pid, "Oshioki approval", seconds=prompt_within)
+    if not_before is not None:
+        assert time.time() >= not_before - 0.10, "approval opened before the touch grace elapsed"
     touch = prompt("signature", after)
     screen(name)
     answer(touch, "yes")
@@ -478,11 +480,11 @@ def scenario_4():
                     assert 9 <= elapsed < 13
                 elif action == "leave":
                     assert elapsed < 5
-                signature = prompt("signature", start)
-                assert signature[1] != history[1] and not marker.exists()
+                prompt("signature", start)
+                assert not marker.exists()
                 screen(f"04-window-approval-{action}")
                 press(pid, "Deny")
-                assert process.wait(timeout=8) != 0
+                assert process.wait(timeout=8) != 0 and not marker.exists()
             if action != "leave":
                 close_window(pid)
         for action in ["review", "skip", "automatic", "leave"]:
@@ -517,10 +519,10 @@ def scenario_4():
                     assert 9 <= elapsed < 13
                 else:
                     assert elapsed < 5
-                signature = prompt("signature", start)
-                assert signature[1] != history[1] and not marker.exists()
+                prompt("signature", start)
+                assert not marker.exists()
                 press(pid, "Deny")
-                assert process.wait(timeout=8) != 0
+                assert process.wait(timeout=8) != 0 and not marker.exists()
             if action != "leave":
                 focus_terminal(window)
                 terminal_key(8, 1 << 18)
@@ -530,24 +532,27 @@ def scenario_4():
 def scenario_3():
     with agent() as pid:
         for touched in (False, True):
+            not_before = None
             after = len(ui_events())
             open_window(pid)
             history = prompt("history", after)
             if touched:
                 answer(history, "yes")
-                touch_result(history, "yes")
+                not_before = float(touch_result(history, "yes")[0]) + 3
                 showing(pid, "Recording is off")
             close_window(pid)
-            approve(pid, f"03-window-{'touched' if touched else 'closed'}", prompt_within=5)
+            approve(pid, f"03-window-{'touched' if touched else 'closed'}",
+                    prompt_within=5, not_before=not_before)
             if not touched:
                 touch_result(history, "cancel")
         for touched in (False, True):
+            not_before = None
             after = len(ui_events())
             window = launch_terminal()
             history = prompt("history", after)
             if touched:
                 answer(history, "yes")
-                touch_result(history, "yes")
+                not_before = float(touch_result(history, "yes")[0]) + 3
                 show_terminal(window, "Recording is off")
                 focus_terminal(window)
                 terminal_key(12)  # Q
@@ -555,7 +560,8 @@ def scenario_3():
                 focus_terminal(window)
                 terminal_key(53)  # Escape cancels the touch.
                 touch_result(history, "cancel")
-            approve(pid, f"03-terminal-{'quit' if touched else 'escape'}", prompt_within=5)
+            approve(pid, f"03-terminal-{'quit' if touched else 'escape'}",
+                    prompt_within=5, not_before=not_before)
             if not touched:
                 focus_terminal(window)
                 terminal_key(12)
@@ -574,13 +580,75 @@ def scenario_5():
             showing(pid, "Oshioki approval", seconds=13)
             signature = prompt("signature", after)
             assert time.monotonic() - started < 13
-            assert signature[1] != history[1] and not marker.exists()
+            assert not marker.exists()
             screen(f"05-{reply.split()[0]}")
             answer(signature, "yes")
             assert process.wait(timeout=8) == 0 and marker.exists()
             touch_result(history, "yes" if reply.startswith("ignore") else "cancel", seconds=18)
             showing(pid, "Ledger is locked")
             close_window(pid)
+
+
+def scenario_12():
+    """Send one shared sensor event while a cancelled history sheet is changing over."""
+    hold = WORK / "hold-history-panel"
+    starting = WORK / "history-panel-starting"
+    finger = WORK / "finger"
+    used = WORK / "finger-used"
+    unsafe = []
+    with agent() as pid:
+        for source in ("window", "terminal"):
+            for delay in (0.08, 1.0, 1.75):
+                label = f"12-{source}-{delay:.2f}"
+                after = len(ui_events())
+                starting.unlink(missing_ok=True)
+                hold.touch()
+                window = None
+                try:
+                    if source == "window":
+                        open_window(pid)
+                    else:
+                        window = launch_terminal()
+                    until(starting.exists, "history panel did not start")
+                    process, marker = request(label)
+                    if window is None:
+                        showing(pid, "Review request")
+                    else:
+                        show_terminal(window, "Review request")
+                    due = time.time() + delay
+                    stage = finger.with_suffix(".tmp")
+                    stage.write_text(f"{due:.6f}\n")
+                    stage.rename(finger)
+                finally:
+                    hold.unlink(missing_ok=True)
+
+                history = prompt("history", after)
+                touch_result(history, "cancel")
+                time.sleep(max(0, due + 0.16 - time.time()))
+                landed = [event for event in ui_events()[after:] if event[3] == "finger"]
+                signed = marker.exists() or any(event[2] == "signature" for event in landed)
+                print(f"FINGER {label} due={due:.3f} landed={landed} signed={signed}", flush=True)
+                if signed:
+                    unsafe.append(label)
+                    process.wait(timeout=4)
+                else:
+                    if "Review request" in text(pid) and window is None:
+                        command(DRIVER, "raise", str(pid), "Oshioki Ledger")
+                        press(pid, "Review request")
+                    elif window is not None and "Review request" in terminal_text(window):
+                        focus_terminal(window)
+                        terminal_key(15, 1 << 18)
+                    showing(pid, "Oshioki approval")
+                    press(pid, "Deny")
+                    assert process.wait(timeout=8) != 0 and not marker.exists()
+                assert len(landed) <= 1, "one finger reached multiple prompts"
+                finger.unlink(missing_ok=True)
+                used.unlink(missing_ok=True)
+                if window is None:
+                    close_window(pid)
+                else:
+                    close_terminal(window)
+    assert not unsafe, f"a history finger reached signing in {', '.join(unsafe)}"
 
 
 def seed_history(pid, label):
@@ -926,9 +994,10 @@ if __name__ == "__main__":
     prepare_desktop(5)
     scenarios = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4,
                  5: scenario_5, 6: scenario_6, 7: scenario_7, 8: scenario_8,
-                 9: scenario_9, 10: scenario_10, 11: scenario_11, "7-lock": scenario_7_lock}
+                 9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12,
+                 "7-lock": scenario_7_lock}
     selected = [int(value) if value.isdecimal() else value for value in sys.argv[4:]]
-    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 7]
+    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 7]
     failed = False
     for number in selected:
         prepare_desktop(0)

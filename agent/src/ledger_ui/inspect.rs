@@ -37,7 +37,7 @@ pub struct Peer {
 }
 
 use super::{
-    server::{PeerChecks, TerminalWorker, inspect_within_limit},
+    server::{PeerChecks, TerminalWorker},
     session::Terminal,
 };
 
@@ -162,9 +162,15 @@ async fn inspect_terminal(
     match endpoint {
         Inspection::Direct(terminal) => Ok(terminal),
         Inspection::Tmux { bin, socket, tty } => {
-            let client = inspect_within_limit(tmux(bin, &socket, &tty)).await?;
+            let client = tmux(bin, &socket, &tty).await?;
             let focused = INSPECTION_WORKER
-                .run(move || focused(client.endpoint(mac::controlling_terminal, ancestry)?))
+                .run(move || {
+                    focused(client.endpoint(
+                        mac::controlling_terminal,
+                        ancestry,
+                        mac::apple_terminal,
+                    )?)
+                })
                 .await??;
             Ok(Terminal {
                 tmux: true,

@@ -21,7 +21,7 @@ use super::{
 use crate::{
     ledger::{Fault, Ledger, PreparedUnlock, UnlockCanceller, UnlockError, UnlockedLedger},
     ledger_gate::{Gate, Phase, TOUCH_GRACE, UNLOCK_LIMIT, Viewer},
-    ledger_terminal::{Attempt, FocusProbe, IDLE_LIMIT, Request},
+    ledger_terminal::{Attempt, FocusProbe, IDLE_LIMIT, LockReason, Request},
     ledger_view::{Change, Refusal, Settings},
     prompt_lock,
 };
@@ -450,6 +450,9 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             }
         }
         let phase = self.viewer.phase();
+        if !matches!(phase, Phase::Handoff(..)) {
+            self.handoff = None;
+        }
         if let Some(reading) = &self.reading
             && phase != Phase::Unlocked(reading.id)
         {
@@ -460,7 +463,11 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             match phase {
                 Phase::Idle if self.unreadable => self.send(Screen::Unreadable(None)).await?,
                 Phase::Idle => self.send(Screen::Locked).await?,
-                Phase::Handoff(token, count) => self.send(Screen::Handoff(token, count)).await?,
+                Phase::Handoff(token, count) => {
+                    self.handoff
+                        .get_or_insert_with(|| HandoffInspection::new(self.clock.now()));
+                    self.send(Screen::Handoff(token, count)).await?;
+                }
                 Phase::ApprovalWaiting => self.send(Screen::Waiting).await?,
                 Phase::Unlocking(_) | Phase::Unlocked(_) => {}
             }
@@ -504,11 +511,18 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                 }
             }
             Command::Request(Request::Lock(reason)) => {
+                let phase = self.viewer.phase();
+                if reason == LockReason::FocusLost
+                    && matches!(phase, Phase::Handoff(..))
+                    && self.handoff.as_ref().is_none_or(|handoff| {
+                        self.clock.now().duration_since(handoff.since) < FOCUS_GRACE
+                    })
+                {
+                    return Ok(());
+                }
                 if matches!(
                     reason,
-                    crate::ledger_terminal::LockReason::Closed
-                        | crate::ledger_terminal::LockReason::Suspended
-                        | crate::ledger_terminal::LockReason::FocusLost
+                    LockReason::Closed | LockReason::Suspended | LockReason::FocusLost
                 ) {
                     self.viewer.away();
                 }
@@ -719,7 +733,6 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             self.refresh_handoff(now).await;
             return self.sync().await;
         }
-        self.handoff = None;
         let Some(reading) = &self.reading else {
             return Ok(());
         };
@@ -779,18 +792,24 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         }
         if handoff.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             let worker = handoff.worker.take().expect("inspection completed");
-            if matches!(worker.await, Ok(Ok(terminal)) if terminal.focused)
-                && self.frontend.reported_focus()
-            {
-                self.verified_focus_at = Some(now);
-            } else {
-                self.verified_focus_at = None;
-                handoff.action = None;
-                if settled {
-                    self.viewer.away();
-                    self.lock();
-                    self.handoff = None;
-                    return;
+            match worker.await {
+                Ok(Ok(terminal)) if terminal.focused && self.frontend.reported_focus() => {
+                    self.verified_focus_at = Some(now);
+                }
+                Ok(Err(Refusal::TerminalCheckTimedOut)) => {
+                    // Retry on the usual schedule. A timeout neither verifies
+                    // a queued action nor establishes that the viewer left.
+                    self.verified_focus_at = None;
+                }
+                _ => {
+                    self.verified_focus_at = None;
+                    handoff.action = None;
+                    if settled {
+                        self.viewer.away();
+                        self.lock();
+                        self.handoff = None;
+                        return;
+                    }
                 }
             }
         }

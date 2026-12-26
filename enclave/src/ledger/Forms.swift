@@ -254,7 +254,7 @@ final class ScrollPane: NSScrollView {
         hasVerticalScroller = true
         autohidesScrollers = true
         borderType = .noBorder
-        focusRingType = .exterior
+        focusRingType = .none
         documentView = column
         setAccessibilityLabel(label)
     }
@@ -270,7 +270,10 @@ final class ScrollPane: NSScrollView {
     override var acceptsFirstResponder: Bool { true }
     // NSScrollView passes the keyboard to its document, which here has no use
     // for it.
-    override func becomeFirstResponder() -> Bool { true }
+    override func becomeFirstResponder() -> Bool {
+        focusRingType = (window as? LedgerWindow)?.isNavigatingByKeyboard == true ? .exterior : .none
+        return true
+    }
     override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor }
     override func drawFocusRingMask() { focusRingMaskBounds.fill() }
     override var focusRingMaskBounds: NSRect {

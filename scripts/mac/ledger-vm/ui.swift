@@ -66,7 +66,7 @@ func click(_ point: CGPoint) {
     }
 }
 
-func panel(_ kind: String, owner: pid_t, ready: String) {
+func panel(_ kind: String, owner: pid_t, ready: String, hold: String?) {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let previous = NSWorkspace.shared.frontmostApplication
@@ -79,6 +79,13 @@ func panel(_ kind: String, owner: pid_t, ready: String) {
     window.contentView = view
     window.center()
     window.level = .modalPanel
+    if let hold = hold {
+        let limit = ProcessInfo.processInfo.systemUptime + 3
+        while FileManager.default.fileExists(atPath: hold) {
+            if kill(owner, 0) != 0 || ProcessInfo.processInfo.systemUptime >= limit { exit(1) }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
     window.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
     signal(SIGTERM, SIG_IGN)
@@ -110,7 +117,7 @@ func fail(_ message: String) -> Never {
 let args = Array(CommandLine.arguments.dropFirst())
 switch args.first {
 case "touch-panel":
-    panel(args[1], owner: pid_t(args[2])!, ready: args[3])
+    panel(args[1], owner: pid_t(args[2])!, ready: args[3], hold: args.count > 4 ? args[4] : nil)
 case "display-asleep":
     print(CGDisplayIsAsleep(CGMainDisplayID()))
 case "screen-locked":

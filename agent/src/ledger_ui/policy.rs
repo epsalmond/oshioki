@@ -155,11 +155,17 @@ impl Client {
         &self,
         controlling_terminal: impl FnOnce(i32) -> Option<PathBuf>,
         ancestry: impl FnOnce(i32) -> Check<Endpoint>,
+        apple_terminal: impl FnOnce(i32) -> bool,
     ) -> Check<Endpoint> {
         if controlling_terminal(self.pid).as_ref() != Some(&self.tty) {
             return Err(UNVERIFIED);
         }
-        ancestry(self.pid)
+        let endpoint = ancestry(self.pid).map_err(|_| Refusal::TmuxUnverifiedTerminal)?;
+        match endpoint {
+            Endpoint::Rex => Ok(endpoint),
+            Endpoint::Gui(pid) if apple_terminal(pid) => Ok(endpoint),
+            _ => Err(Refusal::TmuxUnverifiedTerminal),
+        }
     }
 }
 
@@ -414,12 +420,12 @@ mod tests {
         let client = single_client("42|/dev/ttys009|0|256,focus").unwrap();
         let chain = |client_pid| ancestry(client_pid, 501, Some(9), process);
         assert!(matches!(
-            client.endpoint(|_| Some(pane.into()), chain),
+            client.endpoint(|_| Some(pane.into()), chain, |_| false),
             Err(Refusal::NotLocalTerminal)
         ));
         for focused in [false, true] {
             let endpoint = client
-                .endpoint(|_| Some("/dev/ttys009".into()), chain)
+                .endpoint(|_| Some("/dev/ttys009".into()), chain, |_| false)
                 .unwrap();
             assert!(matches!(endpoint, Endpoint::Rex));
             assert_eq!(
@@ -427,6 +433,24 @@ mod tests {
                 Ok(focused)
             );
         }
+    }
+
+    #[test]
+    fn tmux_focus_feature_does_not_vouch_for_the_gui_terminal() {
+        let client = single_client("42|/dev/ttys009|0|256,focus").unwrap();
+        let tty = |_| Some("/dev/ttys009".into());
+        assert!(matches!(
+            client.endpoint(tty, |_| Ok(Endpoint::Gui(21)), |_| false),
+            Err(Refusal::TmuxUnverifiedTerminal)
+        ));
+        assert!(matches!(
+            client.endpoint(tty, |_| Ok(Endpoint::Gui(21)), |pid| pid == 21),
+            Ok(Endpoint::Gui(21))
+        ));
+        assert!(matches!(
+            client.endpoint(tty, |_| Ok(Endpoint::Rex), |_| false),
+            Ok(Endpoint::Rex)
+        ));
     }
 
     #[test]
