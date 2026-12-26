@@ -121,6 +121,11 @@ per host. It shows a notice when it leaves out hosts or devices. Use
 The terminal viewer needs a terminal that answers the focus-mode query and
 reports focus changes. It refuses SSH, mosh, screen, redirects, and
 terminals it cannot verify.
+Rex works when the Rex app is in front on the Mac and the pane reports focus.
+Any connected Rex client, including a remote client, can see an unlocked
+Ledger and its scrollback. Unlocking requires a Touch ID touch on the Mac
+running the agent.
+
 To allow tmux, unlock Ledger outside tmux and enable it in Settings. It then
 requires one local client attached to the active pane, focus events, and no
 `pipe-pane` logging. A second client or an attachment change can expose up to

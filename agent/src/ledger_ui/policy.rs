@@ -5,6 +5,7 @@ use crate::ledger_view::Refusal;
 
 pub(super) type Check<T> = Result<T, Refusal>;
 pub(super) const UNVERIFIED: Refusal = Refusal::NotLocalTerminal;
+pub(super) const REX_SERVER_NAME: &str = "Rex Server";
 
 fn remote_or_shared(name: &str) -> bool {
     matches!(
@@ -24,6 +25,7 @@ pub(super) struct Process {
     pub parent: i32,
     pub uid: u32,
     pub gui: bool,
+    pub rex_server: bool,
     pub tty: Option<i32>,
     pub executable: PathBuf,
     pub tmux_server: bool,
@@ -31,7 +33,30 @@ pub(super) struct Process {
 
 pub(super) enum Endpoint {
     Gui(i32),
+    Rex,
     Tmux { pid: i32, executable: PathBuf },
+}
+
+impl Endpoint {
+    pub fn admit(self, allow_tmux: bool) -> Check<Self> {
+        if matches!(self, Self::Tmux { .. }) && !allow_tmux {
+            Err(Refusal::TmuxNotAllowed)
+        } else {
+            Ok(self)
+        }
+    }
+
+    pub fn focused(
+        self,
+        gui_focused: impl FnOnce(i32) -> bool,
+        rex_focused: impl FnOnce() -> bool,
+    ) -> Check<bool> {
+        match self {
+            Self::Gui(pid) => Ok(gui_focused(pid)),
+            Self::Rex => Ok(rex_focused()),
+            Self::Tmux { .. } => Err(UNVERIFIED),
+        }
+    }
 }
 
 pub(super) fn ancestry(
@@ -62,6 +87,16 @@ pub(super) fn ancestry(
                 pid,
                 executable: process.executable,
             });
+        }
+        if process.rex_server {
+            if process.uid != uid {
+                return Err(UNVERIFIED);
+            }
+            return Ok(Endpoint::Rex);
+        }
+        // A lookalike cannot fall back to admission as a regular GUI app.
+        if name == REX_SERVER_NAME {
+            return Err(UNVERIFIED);
         }
         if process.gui {
             if process.uid != uid {
@@ -184,6 +219,7 @@ mod tests {
                     parent: 41,
                     uid: 501,
                     gui: false,
+                    rex_server: false,
                     tty: Some(4),
                     executable: "zsh".into(),
                     tmux_server: false,
@@ -192,6 +228,7 @@ mod tests {
                     parent: 1,
                     uid: 501,
                     gui,
+                    rex_server: false,
                     tty: None,
                     executable: parent.into(),
                     tmux_server: false,
@@ -216,6 +253,7 @@ mod tests {
                     parent: 41,
                     executable: login.into(),
                     gui: false,
+                    rex_server: false,
                     tty,
                     tmux_server: false,
                 }),
@@ -224,6 +262,7 @@ mod tests {
                     parent: 1,
                     executable: "/app/Terminal".into(),
                     gui: true,
+                    rex_server: false,
                     tty: None,
                     tmux_server: false,
                 }),
@@ -234,19 +273,81 @@ mod tests {
     }
 
     #[test]
+    fn rex_ancestry_requires_the_server_signature_and_same_user() {
+        for (signed, owner, gui, allowed) in [
+            (true, 501, false, true),
+            (false, 501, false, false),
+            (false, 501, true, false),
+            (true, 502, false, false),
+        ] {
+            let result = ancestry(42, 501, Some(4), |pid| {
+                let (parent, uid, executable, tty, rex_server) = match pid {
+                    42 => (41, 501, "/bin/zsh", Some(4), false),
+                    41 => (40, 0, "/usr/bin/login", None, false),
+                    40 => (
+                        1,
+                        owner,
+                        "/Users/test/Library/Application Support/com.superlogical.rex/RexServer/Versions/1/Rex Server.app/Contents/MacOS/Rex Server",
+                        None,
+                        signed,
+                    ),
+                    _ => return None,
+                };
+                Some(Process {
+                    parent,
+                    uid,
+                    gui: pid == 40 && gui,
+                    tty,
+                    executable: executable.into(),
+                    tmux_server: false,
+                    rex_server,
+                })
+            });
+            if allowed {
+                assert!(matches!(
+                    result.and_then(|endpoint| endpoint.admit(false)),
+                    Ok(Endpoint::Rex)
+                ));
+            } else {
+                assert!(matches!(result, Err(Refusal::NotLocalTerminal)));
+            }
+        }
+    }
+
+    #[test]
+    fn rex_panes_and_tmux_clients_require_the_signed_rex_app_in_front() {
+        for (frontmost_is_rex, focused) in [(false, Ok(false)), (true, Ok(true))] {
+            assert_eq!(
+                Endpoint::Rex.focused(
+                    |_| panic!("Rex Server cannot get app focus"),
+                    || frontmost_is_rex
+                ),
+                focused
+            );
+        }
+    }
+
+    #[test]
     fn the_tmux_endpoint_names_the_kernel_ancestor_server() {
-        let endpoint = ancestry(42, 501, Some(4), |_| {
-            Some(Process {
-                parent: 1,
-                uid: 501,
-                gui: false,
-                tty: None,
-                executable: "/opt/homebrew/bin/tmux".into(),
-                tmux_server: true,
+        let endpoint = || {
+            ancestry(42, 501, Some(4), |_| {
+                Some(Process {
+                    parent: 1,
+                    uid: 501,
+                    gui: false,
+                    rex_server: false,
+                    tty: None,
+                    executable: "/opt/homebrew/bin/tmux".into(),
+                    tmux_server: true,
+                })
             })
-        });
+        };
+        assert!(matches!(
+            endpoint().and_then(|endpoint| endpoint.admit(false)),
+            Err(Refusal::TmuxNotAllowed)
+        ));
         assert!(
-            matches!(endpoint, Ok(Endpoint::Tmux { pid: 42, executable })
+            matches!(endpoint().and_then(|endpoint| endpoint.admit(true)), Ok(Endpoint::Tmux { pid: 42, executable })
             if executable == Path::new("/opt/homebrew/bin/tmux"))
         );
     }

@@ -21,7 +21,9 @@ const TMUX_PATHS: [&str; 3] = [
     "/opt/local/bin/tmux",
 ];
 
-use super::policy::{self, Check, Client, Endpoint, UNVERIFIED, pane_session, single_client};
+use super::policy::{
+    self, Check, Client, Endpoint, REX_SERVER_NAME, UNVERIFIED, pane_session, single_client,
+};
 
 pub struct Peer {
     pid: i32,
@@ -85,12 +87,7 @@ impl PeerChecks for Peer {
             return Err(UNVERIFIED);
         }
         let tty = mac::controlling_terminal(self.pid).ok_or(UNVERIFIED)?;
-        match ancestry(self.pid)? {
-            Endpoint::Gui(pid) => Ok(Terminal {
-                tmux: false,
-                focused: mac::frontmost() == pid,
-            }),
-            Endpoint::Tmux { .. } if !tmux_allowed => Err(Refusal::TmuxNotAllowed),
+        match ancestry(self.pid)?.admit(tmux_allowed)? {
             Endpoint::Tmux { pid, executable } => {
                 let query = tmux(pid, &executable, &tty);
                 let client = tokio::time::timeout(LOOKUP_LIMIT, query)
@@ -99,31 +96,39 @@ impl PeerChecks for Peer {
                 if mac::controlling_terminal(client.pid).as_ref() != Some(&client.tty) {
                     return Err(UNVERIFIED);
                 }
-                let Endpoint::Gui(gui) = ancestry(client.pid)? else {
-                    return Err(UNVERIFIED);
-                };
                 Ok(Terminal {
                     tmux: true,
-                    focused: mac::frontmost() == gui,
+                    focused: focused(ancestry(client.pid)?)?,
                 })
             }
+            app => Ok(Terminal {
+                tmux: false,
+                focused: focused(app)?,
+            }),
         }
     }
 }
 
+fn focused(endpoint: Endpoint) -> Check<bool> {
+    endpoint.focused(|pid| mac::frontmost() == pid, mac::rex_frontmost)
+}
+
 fn ancestry(pid: i32) -> Check<Endpoint> {
     let tty = mac::process(pid).ok_or(UNVERIFIED)?.tty;
-    policy::ancestry(pid, geteuid().as_raw(), tty, |pid| {
+    let uid = geteuid().as_raw();
+    policy::ancestry(pid, uid, tty, |pid| {
         let process = mac::process(pid)?;
-        let tmux_server = process
-            .executable
-            .file_name()
-            .is_some_and(|name| name == "tmux")
-            && process.tty.is_none();
+        let name = process.executable.file_name();
+        let rex_server = process.parent == 1
+            && process.uid == uid
+            && (!process.gui || name.is_some_and(|name| name == REX_SERVER_NAME))
+            && mac::rex_server(pid, &process);
+        let tmux_server = name.is_some_and(|name| name == "tmux") && process.tty.is_none();
         Some(policy::Process {
             parent: process.parent,
             uid: process.uid,
             gui: process.gui,
+            rex_server,
             executable: process.executable,
             tty: process.tty,
             tmux_server,

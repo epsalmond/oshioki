@@ -710,6 +710,30 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     return report.joined(separator: ", ")
 }
 
+@MainActor private func menuBarMarkContainsARingAndUprightHash() {
+    let image = menuBarImage()
+    require(image.isTemplate && image.size == NSSize(width: 18, height: 18), "menu mark has the wrong template size")
+    for scale in [1, 2] {
+        let size = 18 * scale
+        let pixels = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        pixels.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: pixels, flipped: false)
+        image.draw(in: NSRect(origin: .zero, size: image.size))
+        NSGraphicsContext.restoreGraphicsState()
+        let bitmap = NSBitmapImageRep(cgImage: pixels.makeImage()!)
+        func alpha(_ x: Int, _ y: Int) -> CGFloat { bitmap.colorAt(x: x * scale, y: y * scale)?.alphaComponent ?? 0 }
+        for (x, y) in [(9, 1), (1, 9), (16, 9), (9, 16)] {
+            require(alpha(x, y) >= 0.6, "ring missing at \(scale)x (\(x), \(y))")
+        }
+        for (x, y) in [(6, 5), (6, 12), (11, 5), (11, 12), (9, 7), (9, 11)] {
+            require(alpha(x, y) >= 0.9, "hash stroke missing at \(scale)x (\(x), \(y))")
+        }
+        require(alpha(9, 9) == 0 && alpha(3, 9) == 0 && alpha(0, 0) == 0, "menu mark lost its open spaces at \(scale)x")
+    }
+}
+
 @MainActor private func aBrokenLedgerStaysGoneDuringApproval() {
     let controller = makeController()
     LedgerController.shared = controller
@@ -747,6 +771,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         nothingIsKept()
         theKeyboardReachesEverything()
         hostileTextFitsEverySize()
+        menuBarMarkContainsARingAndUprightHash()
         require(!NSApp.windows.contains { $0.isVisible }, "a window reached the screen")
         let timings = measureReceiptUpdates()
         aBrokenLedgerStaysGoneDuringApproval()

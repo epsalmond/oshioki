@@ -30,6 +30,8 @@ unsafe extern "C" {
     fn oshioki_ledger_console_active() -> bool;
     fn oshioki_ledger_console(fd: i32, pid: i32) -> bool;
     fn oshioki_ledger_frontmost() -> i32;
+    fn oshioki_ledger_rex_server(pid: i32) -> bool;
+    fn oshioki_ledger_rex_frontmost() -> bool;
     fn oshioki_ledger_sleep_ticks() -> u64;
     fn oshioki_ledger_tmux_socket(pid: i32, path: *mut std::ffi::c_char, len: usize) -> bool;
 }
@@ -115,6 +117,23 @@ pub fn frontmost() -> i32 {
     unsafe { oshioki_ledger_frontmost() }
 }
 
+pub fn rex_server(pid: i32, observed: &Process) -> bool {
+    // SAFETY: the native check resolves the PID's audit token and checks its code signature.
+    (unsafe { oshioki_ledger_rex_server(pid) })
+        && process(pid).is_some_and(|current| {
+            current.started == observed.started
+                && current.parent == observed.parent
+                && current.uid == observed.uid
+                && current.tty == observed.tty
+                && current.executable == observed.executable
+        })
+}
+
+pub fn rex_frontmost() -> bool {
+    // SAFETY: the native check gets the frontmost application and verifies its code signature.
+    unsafe { oshioki_ledger_rex_frontmost() }
+}
+
 pub fn sleep_ticks() -> u64 {
     // SAFETY: the function takes no arguments and returns a counter.
     unsafe { oshioki_ledger_sleep_ticks() }
@@ -133,8 +152,9 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
-        assert!(process(pid).is_some());
+        let observed = process(pid).unwrap();
         assert!(controlling_terminal(pid).is_none());
+        assert!(!rex_server(pid, &observed));
         child.stdin.take();
         assert!(child.wait().unwrap().success());
     }

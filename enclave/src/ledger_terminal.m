@@ -1,6 +1,7 @@
 // Kernel and WindowServer evidence for the Ledger's Unix socket peer.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Security/Security.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -121,6 +122,51 @@ pid_t oshioki_ledger_frontmost(void) {
     @autoreleasepool {
         return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     }
+}
+
+static bool audit_for_pid(pid_t pid, audit_token_t *token) {
+    mach_port_name_t name = MACH_PORT_NULL;
+    if (pid <= 1 || task_name_for_pid(mach_task_self(), pid, &name) != KERN_SUCCESS
+        || !MACH_PORT_VALID(name)) return false;
+    mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+    kern_return_t status = task_info(name, TASK_AUDIT_TOKEN, (task_info_t)token, &count);
+    mach_port_deallocate(mach_task_self(), name);
+    return status == KERN_SUCCESS && count == TASK_AUDIT_TOKEN_COUNT
+        && token->val[5] == (uint32_t)pid && token->val[1] == geteuid();
+}
+
+static bool rex_signature(pid_t pid, CFStringRef requirement_text) {
+    @autoreleasepool {
+        audit_token_t audit, after;
+        if (!audit_for_pid(pid, &audit)) return false;
+        NSDictionary *attributes = @{
+            (__bridge NSString *)kSecGuestAttributeAudit: [NSData dataWithBytes:&audit length:sizeof(audit)],
+        };
+        SecCodeRef code = NULL;
+        SecRequirementRef requirement = NULL;
+        bool valid = SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes,
+                                                   kSecCSDefaultFlags, &code) == errSecSuccess
+            && SecRequirementCreateWithString(requirement_text, kSecCSDefaultFlags, &requirement) == errSecSuccess
+            && SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess
+            && audit_for_pid(pid, &after) && memcmp(&audit, &after, sizeof(audit)) == 0;
+        if (requirement) CFRelease(requirement);
+        if (code) CFRelease(code);
+        return valid;
+    }
+}
+
+bool oshioki_ledger_rex_server(pid_t pid) {
+    return rex_signature(pid,
+        CFSTR("anchor apple generic and identifier \"com.superlogical.rex.server\""
+              " and certificate leaf[subject.OU] = \"AG92C3PT77\""));
+}
+
+bool oshioki_ledger_rex_frontmost(void) {
+    pid_t pid = oshioki_ledger_frontmost();
+    return rex_signature(pid,
+        CFSTR("anchor apple generic and identifier \"com.superlogical.rex\""
+              " and certificate leaf[subject.OU] = \"AG92C3PT77\""))
+        && oshioki_ledger_frontmost() == pid;
 }
 
 uint64_t oshioki_ledger_sleep_ticks(void) {
