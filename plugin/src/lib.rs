@@ -182,6 +182,8 @@ static OPEN_STATE: Mutex<Option<OpenState>> = Mutex::new(None);
 
 struct OpenState {
     user_info: Vec<(String, String)>,
+    #[cfg(target_os = "macos")]
+    conversation: SudoConv,
     noninteractive: bool,
     /// The session label, if any, pulled from `submit_envp` — the invoking
     /// user's original environment as sudo received it, before sudoers
@@ -208,7 +210,7 @@ const SESSION_ENV_VARS: &[&str] = &["OSHIOKI_SESSION"];
 /// because sudo owns the pointed-to strings and `check` runs later.
 extern "C" fn plugin_open(
     _version: c_uint,
-    _conversation: SudoConv,
+    conversation: SudoConv,
     sudo_plugin_printf: Option<SudoPrintf>,
     settings: *const *const c_char,
     user_info: *const *const c_char,
@@ -225,7 +227,7 @@ extern "C" fn plugin_open(
     // SAFETY: sudo supplies valid, callback-scoped settings, user_info, and
     // submit_envp arrays. The capture function copies all three before this
     // callback returns.
-    unsafe { capture_open_state(settings, user_info, submit_envp) }
+    unsafe { capture_open_state(conversation, settings, user_info, submit_envp) }
 }
 
 /// Capture `settings`, `user_info`, and the session label (if any) out of
@@ -235,10 +237,13 @@ extern "C" fn plugin_open(
 ///
 /// All three arrays must satisfy `parse_sudo_array`'s pointer contract.
 unsafe fn capture_open_state(
+    conversation: SudoConv,
     settings: *const *const c_char,
     user_info: *const *const c_char,
     submit_envp: *const *const c_char,
 ) -> c_int {
+    #[cfg(target_os = "linux")]
+    let _ = conversation;
     // No panics may cross the FFI boundary. A panic or poisoned state denies.
     let captured = catch_unwind(move || {
         let mut state = OPEN_STATE.lock().ok()?;
@@ -268,6 +273,8 @@ unsafe fn capture_open_state(
         });
         *state = Some(OpenState {
             user_info,
+            #[cfg(target_os = "macos")]
+            conversation,
             noninteractive,
             session_env,
         });
@@ -307,7 +314,7 @@ extern "C" fn check(
         // call. Sudo guarantees non-NULL pointers for command_info, run_argv,
         // and run_envp when calling an approval plugin.
         match unsafe { gather_context_after_open(command_info, run_argv, run_envp) } {
-            Some(info) => run_hook(&info),
+            Some((info, state)) => run_hook(&info, &state),
             None => 0,
         }
     });
@@ -342,10 +349,10 @@ unsafe fn gather_context_after_open(
     command_info: *const *const c_char,
     run_argv: *const *const c_char,
     run_envp: *const *const c_char,
-) -> Option<SudoContext> {
+) -> Option<(SudoContext, OpenState)> {
     let state = OPEN_STATE.lock().ok()?.take()?;
     // SAFETY: The caller supplies the valid sudo arrays required below.
-    unsafe {
+    let ctx = unsafe {
         gather_context(
             command_info,
             run_argv,
@@ -354,7 +361,8 @@ unsafe fn gather_context_after_open(
             state.session_env.as_deref(),
             state.noninteractive,
         )
-    }
+    }?;
+    Some((ctx, state))
 }
 
 /// Require a concrete invoking username and numeric uid. When duplicates are
@@ -662,29 +670,23 @@ const HOOK_ARGV: &[&str] = &["oshioki", "check", HOOK_PROTOCOL_ARG];
 /// and status 2 means that the approval transport was unavailable, leaving the
 /// password branch eligible to win. A hook that could not be started or
 /// executed is unavailable too; see [`hook_result`].
-fn run_hook(ctx: &SudoContext) -> c_int {
+fn run_hook(ctx: &SudoContext, state: &OpenState) -> c_int {
     INTERRUPTED.store(false, Ordering::Relaxed);
     let Some(_signals) = InterruptGuard::install() else {
         return 0;
     };
     // A hook that cannot be started (pipe or fork failure) asked no device.
     // It races as unavailable, so the password lane still decides.
-    let mut hook = spawn_hook(ctx).unwrap_or_else(|| {
-        write_fd(
-            libc::STDERR_FILENO,
-            b"[sudo/oshioki] could not start the approval hook\n",
-        );
-        HookChild {
-            pid: None,
-            stderr: None,
-        }
+    let mut hook = spawn_hook(ctx).unwrap_or(HookChild {
+        pid: None,
+        stderr: None,
     });
 
     #[cfg(target_os = "linux")]
-    return run_hook_with_password(ctx, &mut hook);
+    return run_hook_with_password(ctx, &mut hook, state);
 
-    #[cfg(not(target_os = "linux"))]
-    run_hook_without_password(&mut hook)
+    #[cfg(target_os = "macos")]
+    run_hook_then_password(&mut hook, || mac_password(state, open_tty_for_password))
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -756,63 +758,200 @@ impl Drop for InterruptGuard {
     }
 }
 
-/// The PAM service files that decide whether the contextual PAM module is
-/// live for sudo. `/etc/pam.d/sudo_local` is the macOS drop-in the installer
-/// edits there; on Linux it simply does not exist and is skipped.
-#[cfg(target_os = "linux")]
-const SUDO_PAM_SERVICE_FILES: [&str; 2] = ["/etc/pam.d/sudo", "/etc/pam.d/sudo_local"];
+/// Read a bounded service file, discarding comments before UTF-8 validation.
+fn service_file(dirs: &[&std::path::Path], service: &str) -> Option<Vec<u8>> {
+    for dir in dirs {
+        let path = dir.join(service);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 256 * 1024 => {
+                return std::fs::read(path).ok();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    None
+}
 
-/// True when any of `paths` has an uncommented `auth` line naming
-/// `liboshioki_pam`, i.e. the contextual PAM lane is live for sudo.
-///
-/// This plugin's password lane calls `pam_start("sudo", ...)`. If the
-/// contextual module were live at the same time, that call would recurse into
-/// `liboshioki_pam` and a device approval could satisfy the password branch.
-/// The installer's ordering makes the two mutually exclusive, but nothing in
-/// the binaries enforced it; this is the binary-side check.
-///
-/// Plain reads only, no exec, and a read error is treated as "not present":
-/// failing open keeps a host whose /etc/pam.d is unreadable on the password
-/// lane it already had, and such a host cannot have a live module anyway --
-/// the installer would not have been able to write one.
-#[cfg(target_os = "linux")]
-fn contextual_pam_lane_live(paths: &[&str]) -> bool {
-    paths.iter().any(|path| {
-        let Ok(contents) = std::fs::read_to_string(path) else {
+fn pam_line(line: &[u8]) -> Option<&str> {
+    let body = line.split(|&b| b == b'#').next()?;
+    std::str::from_utf8(body).ok().filter(|s| !s.contains('\0'))
+}
+
+// Apple's checkpw uses use_first_pass and cannot collect a password.
+// Accept only the login rules that require Open Directory. Never invoke a
+// custom authenticator, even if a later rule would require a password too.
+#[cfg(any(target_os = "macos", test))]
+fn password_only_login(contents: &[u8]) -> bool {
+    let mut auth = false;
+    let mut account = false;
+    for physical in contents.split(|&b| b == b'\n') {
+        let Some(line) = pam_line(physical) else {
             return false;
         };
-        contents.lines().any(|line| {
-            let line = line.trim_start();
-            if line.starts_with('#') {
-                return false;
+        if line.contains('\\') {
+            return false;
+        }
+        let mut words = line.split_ascii_whitespace();
+        let Some(kind) = words.next() else { continue };
+        let control = words.next();
+        let module = words.next();
+        match (kind, control, module) {
+            ("auth", Some("required"), Some("pam_opendirectory.so")) if !auth => {
+                if !words.all(|option| option == "try_first_pass") {
+                    return false;
+                }
+                auth = true;
             }
-            let mut fields = line.split_whitespace();
-            fields
-                .next()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("auth"))
-                && fields.any(|field| field.contains("liboshioki_pam"))
-        })
-    })
+            ("account", Some("required"), Some("pam_opendirectory.so")) if !account => {
+                account = true;
+            }
+            ("auth", Some("optional"), Some("pam_krb5.so" | "pam_ntlm.so" | "pam_mount.so"))
+            | ("account", Some("required"), Some("pam_nologin.so"))
+            | ("session" | "password", _, _) => {}
+            _ => return false,
+        }
+    }
+    auth && account
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn inspect_service(dirs: &[&std::path::Path], name: &'static CStr) -> Option<&'static CStr> {
+    // Without auth lines PAM can inherit "other", which we didn't inspect.
+    scan_pam_service(dirs, name.to_str().ok()?, 0, &mut 64)?.then_some(name)
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// Linux-PAM consults the machine directory first, then the vendor one.
+/// Includes are service names, even in a file read from the vendor directory.
+/// An absolute include is a path. Limit both recursion and total work, so
+/// cycles and repeated references cannot keep sudo busy indefinitely.
+fn scan_pam_service(
+    dirs: &[&std::path::Path],
+    service: &str,
+    depth: usize,
+    remaining: &mut usize,
+) -> Option<bool> {
+    if depth > 16 || *remaining == 0 || service.is_empty() {
+        return None;
+    }
+    *remaining -= 1;
+    let contents = service_file(dirs, service)?;
+    let mut has_auth = false;
+    let mut line = String::new();
+    for physical in contents.split_inclusive(|&b| b == b'\n') {
+        let part = pam_line(physical)?.trim_end();
+        if let Some(prefix) = part.strip_suffix('\\') {
+            line.push_str(prefix);
+            line.push(' ');
+            continue;
+        }
+        line.push_str(part);
+        let mut fields = line.as_str();
+        if !fields.trim().is_empty() {
+            let kind = pam_word(&mut fields)?;
+            let kind = kind.strip_prefix('-').unwrap_or(kind);
+            if kind.eq_ignore_ascii_case("@include") {
+                has_auth |= scan_pam_service(dirs, pam_word(&mut fields)?, depth + 1, remaining)?;
+            } else if kind.eq_ignore_ascii_case("auth") {
+                let control = pam_word(&mut fields)?;
+                let module = pam_word(&mut fields)?;
+                if control.eq_ignore_ascii_case("include")
+                    || control.eq_ignore_ascii_case("substack")
+                {
+                    has_auth |= scan_pam_service(dirs, module, depth + 1, remaining)?;
+                } else {
+                    if module.to_ascii_lowercase().contains("liboshioki_pam") {
+                        return None;
+                    }
+                    has_auth = true;
+                }
+            }
+        }
+        line.clear();
+    }
+    line.is_empty().then_some(has_auth)
+}
+
+/// A bracketed control or argument is one field, even with embedded spaces.
+#[cfg(any(target_os = "linux", test))]
+fn pam_word<'a>(fields: &mut &'a str) -> Option<&'a str> {
+    let text = fields.trim_start();
+    let (word, rest) = if let Some(bracketed) = text.strip_prefix('[') {
+        bracketed.split_once(']')?
+    } else {
+        text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()))
+    };
+    *fields = rest;
+    (!word.is_empty() && !word.contains(['\\', '\0', '"', '\''])).then_some(word)
+}
+
+fn invoking_uid(state: &OpenState) -> Option<u32> {
+    state
+        .user_info
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "uid")?
+        .1
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn password_service() -> Option<&'static CStr> {
+    if service_file(&[std::path::Path::new("/etc/pam.d")], "login")
+        .is_some_and(|file| password_only_login(&file))
+    {
+        Some(c"login")
+    } else {
+        warn_auth(c"[sudo/oshioki] no verified password-only login service. Local fallback unavailable.\n");
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn run_hook_with_password(ctx: &SudoContext, hook: &mut HookChild) -> c_int {
-    // Never run both authentication lanes on one host. The device lane below
-    // still runs; only the password lane is refused, and loudly.
-    let contextual_pam_live = contextual_pam_lane_live(&SUDO_PAM_SERVICE_FILES);
-    if contextual_pam_live {
-        write_fd(
-            libc::STDERR_FILENO,
-            b"[sudo/oshioki] the contextual PAM module is live in the sudo PAM service; \
-refusing the approval plugin's password lane (it would recurse into liboshioki_pam). \
-Run `install-oshioki-hook --contextual-pam-status` and remove one of the two lanes.\n",
-        );
-        audit_pam_lane_conflict();
+fn password_service() -> Option<&'static CStr> {
+    use std::path::Path;
+    let dirs = &[
+        Path::new("/etc/pam.d"),
+        Path::new("/usr/lib/pam.d"),
+        Path::new("/usr/etc/pam.d"),
+    ];
+    if let Some(service) = inspect_service(dirs, c"sudo") {
+        return Some(service);
     }
-    let mut password = if ctx.noninteractive || contextual_pam_live {
+    // Never submit a password to an unresolved or contextual sudo stack.
+    // A separately checked login stack can still verify the caller. Require
+    // it to actually request the password as well as accept the account.
+    warn_auth(c"[sudo/oshioki] contextual or unresolved sudo PAM stack; checking login PAM for password fallback\n");
+    if let Some(service) = inspect_service(dirs, c"login") {
+        Some(service)
+    } else {
+        warn_auth(
+            c"[sudo/oshioki] cannot verify login PAM either; password fallback unavailable\n",
+        );
+        None
+    }
+}
+
+fn warn_auth(reason: &CStr) {
+    write_fd(libc::STDERR_FILENO, reason.to_bytes());
+    // SAFETY: the format and argument are live NUL-terminated strings.
+    unsafe {
+        libc::syslog(
+            libc::LOG_AUTHPRIV | libc::LOG_WARNING,
+            c"%s".as_ptr(),
+            reason.as_ptr(),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_hook_with_password(ctx: &SudoContext, hook: &mut HookChild, state: &OpenState) -> c_int {
+    let mut password = if ctx.noninteractive {
         None
     } else {
-        spawn_password_process(&ctx.username)
+        invoking_uid(state).and_then(|uid| spawn_password_process(&ctx.username, uid))
     };
     let deadline = std::time::Instant::now() + PASSWORD_RACE_TIMEOUT;
     let mut hook_done = false;
@@ -884,45 +1023,74 @@ Run `install-oshioki-hook --contextual-pam-status` and remove one of the two lan
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn run_hook_without_password(hook: &mut HookChild) -> c_int {
+#[cfg(target_os = "macos")]
+fn run_hook_then_password(hook: &mut HookChild, authenticate: impl FnOnce() -> bool) -> c_int {
     let deadline = std::time::Instant::now() + PASSWORD_RACE_TIMEOUT;
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
-            cancel_hook(hook);
+            // Reaping after cancellation can still return a completed
+            // denial. Never overwrite it with a timeout.
+            let result = cancel_hook(hook);
             drain_hook_stderr(hook, None);
-            return 0;
+            return finish_hook(result, authenticate);
         }
         drain_hook_stderr(hook, None);
         if let Some(result) = reap_hook(hook, true) {
             drain_hook_stderr(hook, None);
-            return match result {
-                HookResult::Approved => 1,
-                HookResult::Denied | HookResult::Unavailable | HookResult::Failed => 0,
-            };
+            return finish_hook(result, authenticate);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// Record the refusal above. An operator who sees sudo stop offering a
-/// password needs the reason in the authentication log, not only on a tty
-/// that may have scrolled.
-#[cfg(target_os = "linux")]
-fn audit_pam_lane_conflict() {
-    let Ok(message) = CString::new(
-        "[oshioki] approval plugin password lane refused: liboshioki_pam is live in the sudo PAM service",
-    ) else {
-        return;
-    };
-    // SAFETY: message is NUL-terminated and is used as the format string
-    // itself; it contains no format directives and no variable input.
-    unsafe { libc::syslog(libc::LOG_AUTHPRIV | libc::LOG_WARNING, message.as_ptr()) };
+#[cfg(target_os = "macos")]
+fn finish_hook(result: HookResult, authenticate: impl FnOnce() -> bool) -> c_int {
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    match result {
+        HookResult::Approved => 1,
+        HookResult::Denied => 0,
+        HookResult::Unavailable | HookResult::Failed => {
+            i32::from(authenticate() && !INTERRUPTED.load(Ordering::Relaxed))
+        }
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn mac_password(
+    state: &OpenState,
+    open_tty: impl FnOnce() -> Option<(OwnedFd, libc::termios)>,
+) -> bool {
+    if state.noninteractive {
+        warn_auth(c"[sudo/oshioki] non-interactive sudo; no password fallback\n");
+        return false;
+    }
+    let Some((tty, _)) = open_tty() else {
+        warn_auth(c"[sudo/oshioki] no foreground terminal for password fallback\n");
+        return false;
+    };
+    let Some((_, username)) = state.user_info.iter().rev().find(|(key, _)| key == "user") else {
+        return false;
+    };
+    let tty_name = resolve_tty_name(tty.as_raw_fd()).unwrap_or_else(fallback_tty_name);
+    let Some(uid) = invoking_uid(state) else {
+        return false;
+    };
+    if pam::authenticate(username, uid, &tty_name, &|message| {
+        pam::prompt_password(state.conversation, message)
+    }) == PasswordResult::Approved
+    {
+        audit_password_fallback(username);
+        true
+    } else {
+        warn_auth(c"[sudo/oshioki] local authentication failed\n");
+        false
+    }
+}
+
 fn audit_password_fallback(username: &str) {
-    let Ok(format) = CString::new("[oshioki] password fallback approved for %s") else {
+    let Ok(format) = CString::new("[oshioki] local PAM authentication approved for %s") else {
         return;
     };
     let Ok(user) = CString::new(username) else {
@@ -948,12 +1116,12 @@ enum HookResult {
     Failed,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PasswordResult {
     Approved,
     Rejected,
     Unavailable,
+    #[cfg(target_os = "linux")]
     Failed,
 }
 
@@ -970,18 +1138,56 @@ struct PasswordWorker {
     terminal_needs_flush: bool,
     ready: Option<OwnedFd>,
     prompt: Vec<u8>,
+    pending: Vec<u8>,
     prompt_ready: bool,
+}
+
+/// Walk from root so we never follow a link or trust a child of a writable
+/// directory. Match the PAM module's rule, including its executable checks.
+fn helper_path_secure(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if !secure_component(meta.uid(), meta.mode(), current == path) {
+            return false;
+        }
+    }
+    path.is_absolute()
+}
+
+fn secure_component(uid: u32, mode: u32, helper: bool) -> bool {
+    if uid != 0 || mode & 0o022 != 0 {
+        return false;
+    }
+    let kind = mode & 0o170_000;
+    if helper {
+        kind == 0o100_000 && mode & 0o111 != 0 && mode & 0o6000 == 0
+    } else {
+        kind == 0o040_000
+    }
 }
 
 /// Spawn the hook, feed its context, and return its verified child identity.
 /// The parent owns the returned pid and must reap it on every path.
 fn spawn_hook(ctx: &SudoContext) -> Option<HookChild> {
+    if !helper_path_secure(std::path::Path::new(HOOK_PATH)) {
+        warn_auth(c"[sudo/oshioki] missing or unsafe /usr/local/sbin/oshioki; check root ownership, permissions and symlinks on the helper and its parents\n");
+        return None;
+    }
     let path = CString::new(HOOK_PATH).expect("hook path contains no NUL");
     let arg0 = CString::new(HOOK_ARGV[0]).expect("argv[0] contains no NUL");
     let arg1 = CString::new(HOOK_ARGV[1]).expect("argv[1] contains no NUL");
     let arg2 = CString::new(HOOK_ARGV[2]).expect("argv[2] contains no NUL");
     let hook_args: [&CStr; 3] = [arg0.as_c_str(), arg1.as_c_str(), arg2.as_c_str()];
-    spawn_hook_with(&ctx.payload, path.as_c_str(), &hook_args)
+    let child = spawn_hook_with(&ctx.payload, path.as_c_str(), &hook_args);
+    if child.is_none() {
+        warn_auth(c"[sudo/oshioki] could not start the approval hook\n");
+    }
+    child
 }
 
 /// The child's entire environment. Sudo hands the plugin the invoking user's
@@ -1095,6 +1301,9 @@ fn hook_result(status: nix::sys::wait::WaitStatus) -> HookResult {
     match status {
         nix::sys::wait::WaitStatus::Exited(_, 0) => HookResult::Approved,
         nix::sys::wait::WaitStatus::Exited(_, 1) => HookResult::Denied,
+        #[cfg(target_os = "macos")]
+        nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGINT, _)
+        | nix::sys::wait::WaitStatus::Exited(_, 130) => HookResult::Denied,
         nix::sys::wait::WaitStatus::Exited(_, 2 | HOOK_EXEC_FAILED) => HookResult::Unavailable,
         _ => HookResult::Failed,
     }
@@ -1155,15 +1364,22 @@ fn drain_password_ready(worker: Option<&mut PasswordWorker>) {
     let Some(ready_fd) = worker.ready.as_ref().map(std::os::fd::AsRawFd::as_raw_fd) else {
         return;
     };
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; 512];
     loop {
         // SAFETY: bytes is writable storage and ready is an open pipe
         // descriptor owned by this process.
         let read = unsafe { libc::read(ready_fd, bytes.as_mut_ptr().cast(), bytes.len()) };
         if read > 0 {
             let read = usize::try_from(read).expect("positive ready-pipe read length");
-            for state in &bytes[..read] {
-                worker.prompt_ready = *state == 1 && worker.pid.is_some();
+            // NUL ends a prompt. An empty frame stops redraws after input.
+            for &byte in &bytes[..read] {
+                if byte == 0 {
+                    worker.prompt_ready = !worker.pending.is_empty() && worker.pid.is_some();
+                    std::mem::swap(&mut worker.prompt, &mut worker.pending);
+                    worker.pending.clear();
+                } else if worker.pending.len() < 512 {
+                    worker.pending.push(byte);
+                }
             }
             // Drain all queued state transitions before forwarding hook output
             // so a submitted password cannot be followed by a redraw.
@@ -1239,32 +1455,38 @@ fn drain_hook_stderr(
     }
 }
 
-fn cancel_hook(hook: &mut HookChild) {
+fn cancel_hook(hook: &mut HookChild) -> HookResult {
     if let Some(pid) = hook.pid {
         // SAFETY: pid was returned by fork and has not been reaped yet.
         unsafe { libc::kill(pid.as_raw(), libc::SIGTERM) };
-        reap_after_signal_hook(hook);
+        reap_after_signal_hook(hook)
+    } else {
+        HookResult::Unavailable
     }
 }
 
 const CHILD_TERM_GRACE: Duration = Duration::from_millis(250);
 
-fn reap_after_signal_hook(hook: &mut HookChild) {
+fn reap_after_signal_hook(hook: &mut HookChild) -> HookResult {
     let deadline = std::time::Instant::now() + CHILD_TERM_GRACE;
     while hook.pid.is_some() && std::time::Instant::now() < deadline {
-        if reap_hook(hook, true).is_some() {
-            return;
+        if let Some(result) = reap_hook(hook, true) {
+            return result;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     let Some(pid) = hook.pid else {
-        return;
+        return HookResult::Unavailable;
     };
     // A child that ignores TERM cannot be allowed to hold sudo indefinitely.
     // The pid was retained from fork and is still unreaped, so this kill is
     // scoped to the hook child rather than an unrelated process.
     unsafe { libc::kill(pid.as_raw(), libc::SIGKILL) };
-    reap_hook_blocking(hook);
+    loop {
+        if let Some(result) = reap_hook(hook, false) {
+            return result;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1304,19 +1526,13 @@ fn reap_after_signal_password(pid: nix::unistd::Pid) {
     }
 }
 
-fn reap_hook_blocking(hook: &mut HookChild) {
-    while hook.pid.is_some() {
-        let _ = reap_hook(hook, false);
-    }
-}
-
 const PASSWORD_RACE_TIMEOUT: Duration = Duration::from_secs(95);
 
 /// Start a separate password process before any password bytes are read. A
 /// process boundary makes a stuck PAM module cancellable; the parent owns a
 /// duplicate tty fd so it can restore termios after killing that process.
 #[cfg(target_os = "linux")]
-fn spawn_password_process(username: &str) -> Option<PasswordWorker> {
+fn spawn_password_process(username: &str, uid: u32) -> Option<PasswordWorker> {
     let (tty, saved_termios) = open_tty_for_password()?;
     let child_tty = duplicate_fd(&tty)?;
     let (ready_read, ready_write) = nix::unistd::pipe().ok()?;
@@ -1325,7 +1541,6 @@ fn spawn_password_process(username: &str) -> Option<PasswordWorker> {
         return None;
     }
     let username = username.to_owned();
-    let prompt = format!("[sudo/oshioki] password for {username}: ").into_bytes();
     // SAFETY: This fork occurs before any worker threads. The child only uses
     // inherited tty/cancellation fds and exits after tty/PAM cleanup.
     let forked = unsafe { nix::unistd::fork() };
@@ -1339,7 +1554,8 @@ fn spawn_password_process(username: &str) -> Option<PasswordWorker> {
                 saved_termios,
                 terminal_needs_flush: false,
                 ready: Some(ready_read),
-                prompt,
+                prompt: Vec::new(),
+                pending: Vec::new(),
                 prompt_ready: false,
             })
         }
@@ -1347,15 +1563,26 @@ fn spawn_password_process(username: &str) -> Option<PasswordWorker> {
             drop(tty);
             drop(ready_read);
             reset_child_signals();
-            let result =
-                read_and_authenticate_password(&username, child_tty, saved_termios, &ready_write);
+            let fd = child_tty.as_raw_fd();
+            let tty_name = resolve_tty_name(fd).unwrap_or_else(fallback_tty_name);
+            let result = pam::authenticate(&username, uid, &tty_name, &|message| {
+                let reply = read_password(fd, ready_write.as_raw_fd(), message);
+                if reply.is_none() {
+                    // Enter skips the password. Returning to PAM would count
+                    // a failed attempt, and a few could lock the account.
+                    // SAFETY: this is the forked child, and the parent
+                    // restores the terminal.
+                    unsafe { libc::_exit(2) }
+                }
+                reply
+            });
             let code = match result {
                 PasswordResult::Approved => 0,
                 PasswordResult::Rejected => 1,
                 PasswordResult::Unavailable => 2,
                 PasswordResult::Failed => 3,
             };
-            // SAFETY: The child has restored its terminal before exiting.
+            // SAFETY: The parent restores the terminal after reaping us.
             unsafe { libc::_exit(code) }
         }
         Err(_) => {
@@ -1426,7 +1653,6 @@ fn duplicate_fd(fd: &OwnedFd) -> Option<OwnedFd> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn open_tty_for_password() -> Option<(OwnedFd, libc::termios)> {
     let path = CString::new("/dev/tty").expect("tty path contains no NUL");
     // SAFETY: The path is a fixed NUL-terminated string and no borrowed
@@ -1487,139 +1713,48 @@ fn restore_terminal(fd: RawFd, saved: &libc::termios, flush_input: bool) {
     }
 }
 
+/// PAM decides whether and when to ask for a secret. The parent already
+/// disabled echo and owns restoration, input flushing and the race deadline.
 #[cfg(target_os = "linux")]
-struct PasswordTtyGuard {
-    fd: RawFd,
-    saved: libc::termios,
-    flush_input: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for PasswordTtyGuard {
-    fn drop(&mut self) {
-        restore_terminal(self.fd, &self.saved, self.flush_input);
-    }
-}
-
-/// Read one password using a pollable tty and authenticate it through the
-/// system's `sudo` PAM service. The parent cancels this process with SIGTERM;
-/// the parent-held tty descriptor then restores and flushes input before the
-/// plugin returns.
-#[cfg(target_os = "linux")]
-fn read_and_authenticate_password(
-    username: &str,
-    tty: OwnedFd,
-    saved: libc::termios,
-    ready: &OwnedFd,
-) -> PasswordResult {
-    let fd = tty.as_raw_fd();
-    // Resolved once, before any password bytes are read, from the same
-    // descriptor the prompt and input are read from -- the terminal PAM
-    // should see is this session's, not a generic alias.
-    let tty_name = resolve_tty_name(fd).unwrap_or_else(fallback_tty_name);
-    let mut tty_file = unsafe { std::fs::File::from_raw_fd(tty.into_raw_fd()) };
-    // Declare the file before the guard so Rust drops the guard first; its
-    // restore operation therefore always sees a live tty descriptor.
-    let mut guard = PasswordTtyGuard {
-        fd,
-        saved,
-        flush_input: false,
-    };
-    let prompt = format!("[sudo/oshioki] password for {username}: ");
-    if tty_file.write_all(prompt.as_bytes()).is_err() || tty_file.flush().is_err() {
-        guard.flush_input = true;
-        return PasswordResult::Unavailable;
-    }
-    // The parent set quiet mode before fork. Signal readiness only after the
-    // prompt is visible, so a redraw can never precede echo suppression.
-    write_fd(ready.as_raw_fd(), &[1]);
-
-    let deadline = std::time::Instant::now() + PASSWORD_RACE_TIMEOUT;
-    let mut input = Vec::with_capacity(4096);
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            zeroize_bytes(&mut input);
-            guard.flush_input = true;
-            return PasswordResult::Unavailable;
+fn read_password(fd: RawFd, ready: RawFd, message: &CStr) -> Option<*mut c_char> {
+    write_fd(fd, message.to_bytes());
+    write_fd(ready, message.to_bytes_with_nul());
+    let mut input = [0u8; 4097];
+    let mut used = 0;
+    let answer = loop {
+        // SAFETY: the tty is open and the unused tail is writable.
+        let count =
+            unsafe { libc::read(fd, input[used..].as_mut_ptr().cast(), input.len() - used) };
+        if count < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
         }
-        let timeout_ms = remaining.as_millis().min(100) as libc::c_int;
-        let mut fds = libc::pollfd {
-            fd,
-            events: libc::POLLIN | libc::POLLHUP,
-            revents: 0,
+        let Ok(count) = usize::try_from(count) else {
+            break None;
         };
-        // SAFETY: fds points to two initialized pollfd values for this call.
-        let polled = unsafe { libc::poll(&raw mut fds, 1, timeout_ms) };
-        if polled < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            zeroize_bytes(&mut input);
-            guard.flush_input = true;
-            return PasswordResult::Unavailable;
+        if count == 0 {
+            break None;
         }
-        if fds.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            let mut bytes = [0u8; 256];
-            // SAFETY: bytes is writable storage and fd is open.
-            let read = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
-            if read <= 0 {
-                zeroize_bytes(&mut input);
-                guard.flush_input = true;
-                return PasswordResult::Unavailable;
+        used += count;
+        if let Some(end) = input[..used].iter().position(|byte| *byte == b'\n') {
+            let end = end - usize::from(end > 0 && input[end - 1] == b'\r');
+            if end == 0 || input[..end].contains(&0) {
+                break None;
             }
-            let read = usize::try_from(read).expect("positive read length");
-            if read > 4096 - input.len() {
-                zeroize_bytes(&mut bytes[..read]);
-                zeroize_bytes(&mut input);
-                guard.flush_input = true;
-                return PasswordResult::Rejected;
-            }
-            input.extend_from_slice(&bytes[..read]);
-            zeroize_bytes(&mut bytes[..read]);
-            if let Some(end) = input.iter().position(|byte| *byte == b'\n') {
-                // Stop advertising an input reader before handing the line to
-                // PAM. The child remains alive while PAM authenticates, but it
-                // no longer accepts another password line.
-                write_fd(ready.as_raw_fd(), &[0]);
-                let password_end = end
-                    .checked_sub(1)
-                    .filter(|index| input[*index] == b'\r')
-                    .unwrap_or(end);
-                let result = if input[..password_end].contains(&0) {
-                    guard.flush_input = true;
-                    PasswordResult::Rejected
-                } else {
-                    authenticate_password_line(
-                        username,
-                        &input[..password_end],
-                        |username, password| authenticate_with_pam(username, password, &tty_name),
-                    )
-                };
-                zeroize_bytes(&mut input);
-                let _ = tty_file.write_all(b"\n");
-                let _ = tty_file.flush();
-                drop(tty_file);
-                return result;
-            }
+            input[end] = 0;
+            // SAFETY: input is NUL-terminated. PAM owns the duplicate.
+            let reply = unsafe { libc::strdup(input.as_ptr().cast()) };
+            break (!reply.is_null()).then_some(reply);
         }
-    }
+        if used == input.len() {
+            break None;
+        }
+    };
+    write_fd(ready, &[0]);
+    zeroize_bytes(&mut input[..used]);
+    write_fd(fd, b"\n");
+    answer
 }
 
-#[cfg(target_os = "linux")]
-fn authenticate_password_line<F>(username: &str, password: &[u8], authenticate: F) -> PasswordResult
-where
-    F: FnOnce(&str, &[u8]) -> PasswordResult,
-{
-    // Enter means "skip". Do not send an empty password through PAM, since
-    // the host's sudo stack may count it as a failed authentication attempt.
-    if password.is_empty() {
-        return PasswordResult::Unavailable;
-    }
-    authenticate(username, password)
-}
-
-#[cfg(target_os = "linux")]
 fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: byte points into the uniquely borrowed secret buffer.
@@ -1633,7 +1768,6 @@ fn zeroize_bytes(bytes: &mut [u8]) {
 /// fails on a stripped-down `/proc`). PAM requires a non-null item, and the
 /// literal string is the best available hint at this session's controlling
 /// terminal; it is not itself opened or passed to any syscall.
-#[cfg(target_os = "linux")]
 fn fallback_tty_name() -> CString {
     CString::new("/dev/tty").expect("fallback tty path contains no NUL")
 }
@@ -1642,7 +1776,6 @@ fn fallback_tty_name() -> CString {
 /// descriptor with `ttyname_r`, so PAM's terminal-specific policies and audit
 /// records see the actual invocation terminal instead of the generic
 /// `/dev/tty` alias.
-#[cfg(target_os = "linux")]
 fn resolve_tty_name(fd: RawFd) -> Option<CString> {
     let mut buffer = [0u8; libc::PATH_MAX as usize];
     // SAFETY: buffer is stack storage of the declared length, and fd is any
@@ -1656,12 +1789,6 @@ fn resolve_tty_name(fd: RawFd) -> Option<CString> {
     CString::new(&buffer[..end]).ok()
 }
 
-#[cfg(target_os = "linux")]
-fn authenticate_with_pam(username: &str, password: &[u8], tty: &CStr) -> PasswordResult {
-    pam::authenticate(username, password, tty)
-}
-
-#[cfg(target_os = "linux")]
 mod pam {
     use super::PasswordResult;
     use alloc::ffi::CString;
@@ -1670,14 +1797,22 @@ mod pam {
     use std::ptr;
 
     const PAM_SUCCESS: c_int = 0;
+    const PAM_DISALLOW_NULL_AUTHTOK: c_int = 1;
+    #[cfg(target_os = "linux")]
     const PAM_CONV_ERR: c_int = 19;
+    #[cfg(target_os = "macos")]
+    const PAM_CONV_ERR: c_int = 6;
+    const PAM_USER: c_int = 2;
     const PAM_PROMPT_ECHO_OFF: c_int = 1;
     const PAM_PROMPT_ECHO_ON: c_int = 2;
     const PAM_ERROR_MSG: c_int = 3;
     const PAM_TEXT_INFO: c_int = 4;
     const PAM_TTY: c_int = 3;
     const PAM_RUSER: c_int = 8;
-    const PAM_SILENT: c_int = 0x8000;
+    #[cfg(target_os = "linux")]
+    const ACCOUNT_FLAGS: c_int = 0x8000; // PAM_SILENT
+    #[cfg(target_os = "macos")]
+    const ACCOUNT_FLAGS: c_int = 0;
 
     #[repr(C)]
     struct PamMessage {
@@ -1713,6 +1848,7 @@ mod pam {
     type PamAuthenticate = unsafe extern "C" fn(*mut PamHandle, c_int) -> c_int;
     type PamAcctMgmt = unsafe extern "C" fn(*mut PamHandle, c_int) -> c_int;
     type PamSetItem = unsafe extern "C" fn(*mut PamHandle, c_int, *const c_void) -> c_int;
+    type PamGetItem = unsafe extern "C" fn(*const PamHandle, c_int, *mut *const c_void) -> c_int;
     type PamEnd = unsafe extern "C" fn(*mut PamHandle, c_int) -> c_int;
 
     struct PamApi {
@@ -1721,6 +1857,7 @@ mod pam {
         authenticate: PamAuthenticate,
         acct_mgmt: PamAcctMgmt,
         set_item: PamSetItem,
+        get_item: PamGetItem,
         end: PamEnd,
     }
 
@@ -1734,7 +1871,10 @@ mod pam {
 
     impl PamApi {
         fn load() -> Option<Self> {
-            let name = CString::new("libpam.so.0").ok()?;
+            #[cfg(target_os = "linux")]
+            let name = c"libpam.so.0";
+            #[cfg(target_os = "macos")]
+            let name = c"/usr/lib/libpam.2.dylib";
             // SAFETY: name is a fixed NUL-terminated library name.
             let library = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
             if library.is_null() {
@@ -1749,8 +1889,9 @@ mod pam {
             let authenticate = symbol(b"pam_authenticate\0");
             let acct_mgmt = symbol(b"pam_acct_mgmt\0");
             let set_item = symbol(b"pam_set_item\0");
+            let get_item = symbol(b"pam_get_item\0");
             let end = symbol(b"pam_end\0");
-            if [start, authenticate, acct_mgmt, set_item, end]
+            if [start, authenticate, acct_mgmt, set_item, get_item, end]
                 .iter()
                 .any(|ptr| ptr.is_null())
             {
@@ -1761,7 +1902,7 @@ mod pam {
             }
             // SAFETY: dlsym resolved each symbol to the function type declared
             // by pam_appl.h; function and data pointers have the platform ABI
-            // representation used by this Linux target.
+            // representation used by this target.
             Some(Self {
                 library,
                 start: unsafe { std::mem::transmute::<*mut c_void, PamStart>(start) },
@@ -1770,20 +1911,81 @@ mod pam {
                 },
                 acct_mgmt: unsafe { std::mem::transmute::<*mut c_void, PamAcctMgmt>(acct_mgmt) },
                 set_item: unsafe { std::mem::transmute::<*mut c_void, PamSetItem>(set_item) },
+                get_item: unsafe { std::mem::transmute::<*mut c_void, PamGetItem>(get_item) },
                 end: unsafe { std::mem::transmute::<*mut c_void, PamEnd>(end) },
             })
         }
     }
 
-    struct ConversationData {
+    // A prompt returns malloc-owned storage for PAM or None on cancellation.
+    struct ConversationData<'a> {
         username: CString,
-        password: Vec<u8>,
+        supplied: core::cell::Cell<Option<bool>>,
+        prompt: &'a dyn Fn(&CStr) -> Option<*mut c_char>,
     }
 
-    impl Drop for ConversationData {
-        fn drop(&mut self) {
-            super::zeroize_bytes(&mut self.password);
+    fn render_prompt(text: &CStr) -> CString {
+        let bytes = text.to_bytes();
+        let bounded = &bytes[..bytes.len().min(384)];
+        let escaped = oshioki_protocol::escape_for_terminal(&String::from_utf8_lossy(bounded));
+        let mut end = escaped.len().min(384);
+        while !escaped.is_char_boundary(end) {
+            end -= 1;
         }
+        let suffix = if end < escaped.len() || bounded.len() < bytes.len() {
+            "... "
+        } else {
+            ""
+        };
+        let label = if escaped.is_empty() {
+            "Password: "
+        } else {
+            &escaped[..end]
+        };
+        CString::new(format!("[sudo/oshioki] {label}{suffix}")).expect("escaped prompt")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct SudoMessage {
+        kind: c_int,
+        timeout: c_int,
+        message: *const c_char,
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prompt_password(prompt: super::SudoConv, message: &CStr) -> Option<*mut c_char> {
+        let request = SudoMessage {
+            kind: 1, // SUDO_CONV_PROMPT_ECHO_OFF
+            timeout: 90,
+            message: message.as_ptr(),
+        };
+        // sudo_conv_reply contains one malloc-owned char pointer. Transfer
+        // that allocation directly to PAM on success.
+        let mut reply: *mut c_char = ptr::null_mut();
+        // SAFETY: one message and reply with sudo's C layout, live for this call.
+        let rc = unsafe {
+            prompt(
+                1,
+                (&raw const request).cast(),
+                (&raw mut reply).cast(),
+                ptr::null_mut(),
+            )
+        };
+        if reply.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null reply is a malloc-owned NUL-terminated C string.
+        let len = unsafe { CStr::from_ptr(reply) }.to_bytes().len();
+        if rc != 0 || len == 0 || super::INTERRUPTED.load(super::Ordering::Relaxed) {
+            // SAFETY: sudo transferred ownership of the reply to us.
+            unsafe {
+                super::zeroize_bytes(std::slice::from_raw_parts_mut(reply.cast(), len));
+                libc::free(reply.cast());
+            }
+            return None;
+        }
+        Some(reply)
     }
 
     unsafe extern "C" fn conversation(
@@ -1808,7 +2010,7 @@ mod pam {
             let Some(count) = count else {
                 return PAM_CONV_ERR;
             };
-            let data = unsafe { &*(data.cast::<ConversationData>()) };
+            let data = unsafe { &*(data.cast::<ConversationData<'_>>()) };
             // pam_conv requires the callback to allocate the response array;
             // PAM owns it after a successful return and frees it later.
             let allocated = unsafe {
@@ -1829,10 +2031,42 @@ mod pam {
                 let response = unsafe { &mut *allocated.add(index) };
                 response.resp = ptr::null_mut();
                 response.resp_retcode = 0;
-                let source = match unsafe { (*message).style } {
-                    PAM_PROMPT_ECHO_OFF => &data.password,
+                // SAFETY: PAM owns this non-null message and its optional
+                // NUL-terminated text throughout the callback.
+                let message = unsafe { &*message };
+                let text = if message.msg.is_null() {
+                    c""
+                } else {
+                    unsafe { CStr::from_ptr(message.msg) }
+                };
+                let source = match message.style {
+                    PAM_PROMPT_ECHO_OFF => {
+                        if data.supplied.get() == Some(false)
+                            || super::INTERRUPTED.load(super::Ordering::Relaxed)
+                        {
+                            unsafe { free_responses(allocated, count) };
+                            return PAM_CONV_ERR;
+                        }
+                        let Some(reply) = (data.prompt)(&render_prompt(text)) else {
+                            data.supplied.set(Some(false));
+                            // SAFETY: the response array is still ours.
+                            unsafe { free_responses(allocated, count) };
+                            return PAM_CONV_ERR;
+                        };
+                        response.resp = reply;
+                        data.supplied.set(Some(true));
+                        continue;
+                    }
                     PAM_PROMPT_ECHO_ON => data.username.as_bytes_with_nul(),
-                    PAM_ERROR_MSG | PAM_TEXT_INFO => continue,
+                    PAM_ERROR_MSG | PAM_TEXT_INFO => {
+                        // Some hardware modules send their instructions as
+                        // informational messages without requesting a secret.
+                        if !text.is_empty() {
+                            super::write_fd(libc::STDERR_FILENO, render_prompt(text).to_bytes());
+                            super::write_fd(libc::STDERR_FILENO, b"\n");
+                        }
+                        continue;
+                    }
                     _ => {
                         unsafe { free_responses(allocated, count) };
                         return PAM_CONV_ERR;
@@ -1884,25 +2118,30 @@ mod pam {
         unsafe { libc::free(responses.cast()) };
     }
 
-    pub(super) fn authenticate(username: &str, password: &[u8], tty: &CStr) -> PasswordResult {
+    pub(super) fn authenticate(
+        username: &str,
+        uid: u32,
+        tty: &CStr,
+        prompt: &dyn Fn(&CStr) -> Option<*mut c_char>,
+    ) -> PasswordResult {
         let Some(api) = PamApi::load() else {
             return PasswordResult::Unavailable;
         };
         let Ok(user) = CString::new(username) else {
             return PasswordResult::Rejected;
         };
-        let Ok(pass) = CString::new(password) else {
-            return PasswordResult::Rejected;
-        };
         let mut data = ConversationData {
             username: user,
-            password: pass.into_bytes_with_nul(),
+            supplied: core::cell::Cell::new(None),
+            prompt,
         };
         let conv = PamConv {
             conv: Some(conversation),
             data_ptr: (&raw mut data).cast(),
         };
-        let service = CString::new("sudo").expect("PAM service contains no NUL");
+        let Some(service) = super::password_service() else {
+            return PasswordResult::Unavailable;
+        };
         let mut handle = ptr::null_mut();
         // SAFETY: All strings and callback data live through the PAM calls;
         // handle is writable storage for pam_start.
@@ -1914,18 +2153,11 @@ mod pam {
                 &raw mut handle,
             )
         };
-        if start != PAM_SUCCESS {
-            if !handle.is_null() {
-                // SAFETY: PAM returned a handle even though startup failed;
-                // end it before releasing the dynamically loaded API.
-                unsafe { (api.end)(handle, start) };
-            }
+        // No valid handle is returned on failure.
+        if start != PAM_SUCCESS || handle.is_null() {
             return PasswordResult::Rejected;
         }
-        if handle.is_null() {
-            return PasswordResult::Rejected;
-        }
-        // Keep the host's sudo PAM service while supplying the same context
+        // Supply the same terminal and invoking user context
         // that sudo supplies to its own PAM conversation: the caller resolved
         // this from the actual descriptor with `ttyname_r`, falling back to
         // the literal "/dev/tty" only when that resolution failed.
@@ -1939,18 +2171,48 @@ mod pam {
             unsafe { (api.end)(handle, PAM_CONV_ERR) };
             return PasswordResult::Rejected;
         }
+        verify(&api, handle, &data, service, uid)
+    }
+
+    fn verify(
+        api: &PamApi,
+        handle: *mut PamHandle,
+        data: &ConversationData<'_>,
+        service: &CStr,
+        uid: u32,
+    ) -> PasswordResult {
         // SAFETY: handle was initialized by successful pam_start and the
         // callback remains valid for the lifetime of this handle.
-        let auth = unsafe { (api.authenticate)(handle, 0) };
-        let account = if auth == PAM_SUCCESS {
+        let auth = unsafe { (api.authenticate)(handle, PAM_DISALLOW_NULL_AUTHTOK) };
+        // Trust the local Linux sudo policy, including hardware and single
+        // sign-on modules. A recovery service must actually use a password.
+        let authenticated = data
+            .supplied
+            .get()
+            .unwrap_or(cfg!(target_os = "linux") && service == c"sudo");
+        let account = if auth == PAM_SUCCESS && authenticated {
             // SAFETY: same live PAM handle and callback data as above.
-            unsafe { (api.acct_mgmt)(handle, PAM_SILENT) }
+            unsafe { (api.acct_mgmt)(handle, ACCOUNT_FLAGS) }
         } else {
             auth
         };
+        let mut principal = ptr::null();
+        // SAFETY: the live handle owns PAM_USER, a C string valid until pam_end.
+        let same_user = unsafe {
+            (api.get_item)(handle, PAM_USER, &raw mut principal) == PAM_SUCCESS
+                && !principal.is_null()
+                && CStr::from_ptr(principal.cast())
+                    .to_str()
+                    .ok()
+                    .and_then(|name| nix::unistd::User::from_name(name).ok().flatten())
+                    .is_some_and(|user| user.uid.as_raw() == uid)
+        };
         // SAFETY: handle is ended exactly once after the final PAM operation.
         unsafe { (api.end)(handle, account) };
-        if auth == PAM_SUCCESS && account == PAM_SUCCESS {
+        if data.supplied.get() == Some(false) {
+            return PasswordResult::Unavailable;
+        }
+        if auth == PAM_SUCCESS && authenticated && account == PAM_SUCCESS && same_user {
             PasswordResult::Approved
         } else {
             PasswordResult::Rejected
@@ -1961,10 +2223,126 @@ mod pam {
     mod tests {
         use super::*;
 
-        fn conversation_data() -> ConversationData {
+        #[test]
+        fn only_the_password_and_account_pair_is_eligible_on_mac() {
+            let stock = concat!(
+                "auth optional pam_krb5.so use_kcminit\n",
+                "auth optional pam_ntlm.so try_first_pass\n",
+                "auth optional pam_mount.so try_first_pass\n",
+                "auth required pam_opendirectory.so try_first_pass\n",
+                "account required pam_nologin.so\n",
+                "account required pam_opendirectory.so\n",
+            );
+            assert!(super::super::password_only_login(stock.as_bytes()));
+            for extra in [
+                "auth sufficient pam_tid.so",
+                "auth include sudo_local",
+                "auth sufficient pam_smartcard.so",
+                "@include login",
+                "account optional pam_tid.so",
+            ] {
+                assert!(!super::super::password_only_login(
+                    format!("{extra}\n{stock}").as_bytes()
+                ));
+            }
+            assert!(!super::super::password_only_login(
+                b"auth required pam_opendirectory.so"
+            ));
+            assert!(!super::super::password_only_login(
+                b"auth required pam_opendirectory.so use_first_pass nullok\naccount required pam_opendirectory.so\n"
+            ));
+            assert_eq!(
+                simulate(c"login", None, c"root", 0),
+                PasswordResult::Rejected
+            );
+        }
+
+        // Exercise the same PAM calls as the plugin without contacting a service.
+        fn simulate(
+            service: &'static CStr,
+            supplied: Option<bool>,
+            user: &CStr,
+            uid: u32,
+        ) -> PasswordResult {
+            unsafe extern "C" fn authenticate(_: *mut PamHandle, flags: c_int) -> c_int {
+                if flags & 1 == 1 {
+                    PAM_SUCCESS
+                } else {
+                    PAM_CONV_ERR
+                }
+            }
+            unsafe extern "C" fn succeed(_: *mut PamHandle, _: c_int) -> c_int {
+                PAM_SUCCESS
+            }
+            unsafe extern "C" fn get_item(
+                handle: *const PamHandle,
+                item: c_int,
+                out: *mut *const c_void,
+            ) -> c_int {
+                if item != PAM_USER {
+                    return PAM_CONV_ERR;
+                }
+                // SAFETY: simulate passes the principal string as the handle.
+                unsafe { *out = handle };
+                PAM_SUCCESS
+            }
+            let mut api = PamApi::load().unwrap();
+            api.authenticate = authenticate;
+            api.acct_mgmt = succeed;
+            api.get_item = get_item;
+            api.end = succeed;
+            let data = conversation_data();
+            data.supplied.set(supplied);
+            verify(&api, user.as_ptr().cast_mut().cast(), &data, service, uid)
+        }
+
+        #[test]
+        fn pam_uses_the_invoking_uid_after_an_account_name_change() {
+            assert_eq!(
+                simulate(c"login", Some(true), c"root", 0),
+                PasswordResult::Approved
+            );
+            assert_eq!(
+                simulate(c"login", Some(true), c"root", 501),
+                PasswordResult::Rejected
+            );
+            assert_eq!(
+                simulate(c"login", Some(true), c"fixture", 0),
+                PasswordResult::Rejected
+            );
+        }
+
+        #[test]
+        fn recovery_requires_a_prompt_and_disallows_null_passwords() {
+            assert_eq!(
+                simulate(c"login", None, c"root", 0),
+                PasswordResult::Rejected
+            );
+            assert_eq!(
+                simulate(c"login", Some(true), c"root", 0),
+                PasswordResult::Approved
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn trusted_sudo_accepts_prompt_free_pam_but_never_a_cancelled_prompt() {
+            assert_eq!(
+                simulate(c"sudo", None, c"root", 0),
+                PasswordResult::Approved
+            );
+            assert_eq!(
+                simulate(c"sudo", Some(false), c"root", 0),
+                PasswordResult::Unavailable
+            );
+        }
+
+        fn conversation_data() -> ConversationData<'static> {
             ConversationData {
                 username: CString::new("fixture").unwrap(),
-                password: CString::new("password").unwrap().into_bytes_with_nul(),
+                supplied: core::cell::Cell::new(None),
+                // SAFETY: use the same malloc ownership as sudo.
+                prompt: &|_| Some(unsafe { libc::strdup(c"password".as_ptr()) }),
             }
         }
 
@@ -2021,9 +2399,16 @@ mod pam {
         #[test]
         fn conversation_publishes_responses_only_after_success() {
             let mut data = conversation_data();
+            data.prompt = &|label| {
+                if label != c"[sudo/oshioki] Enter PIN: " {
+                    return None;
+                }
+                // SAFETY: duplicate the fixture as PAM-owned storage.
+                Some(unsafe { libc::strdup(c"password".as_ptr()) })
+            };
             let prompt = PamMessage {
                 style: PAM_PROMPT_ECHO_OFF,
-                msg: ptr::null(),
+                msg: c"Enter PIN: ".as_ptr(),
             };
             let messages = [&raw const prompt];
             let mut responses = ptr::null_mut();
@@ -2048,24 +2433,68 @@ mod pam {
             unsafe { free_responses(responses, 1) };
         }
 
+        #[cfg(target_os = "macos")]
         #[test]
-        fn empty_password_skips_pam_but_whitespace_reaches_it() {
-            let mut calls = 0;
-            let empty = super::super::authenticate_password_line("fixture", b"", |_, _| {
-                calls += 1;
-                PasswordResult::Approved
-            });
-            assert_eq!(empty, PasswordResult::Unavailable);
-            assert_eq!(calls, 0);
+        fn native_prompt_uses_sudo_echo_off_and_handles_cancellation() {
+            unsafe extern "C" fn answer(
+                count: c_int,
+                messages: *const c_void,
+                replies: *mut c_void,
+                _: *mut c_void,
+            ) -> c_int {
+                // SAFETY: prompt_password passes one message and one reply.
+                let msg = unsafe { &*messages.cast::<SudoMessage>() };
+                if count != 1
+                    || msg.kind != 1
+                    || msg.timeout <= 0
+                    || unsafe { CStr::from_ptr(msg.message) } != c"[sudo/oshioki] Enter PIN: "
+                {
+                    return -1;
+                }
+                // SAFETY: strdup returns a malloc-owned reply as sudo does.
+                unsafe { *replies.cast::<*mut c_char>() = libc::strdup(c"secret".as_ptr()) };
+                0
+            }
+            let reply = prompt_password(answer, &render_prompt(c"Enter PIN: ")).unwrap();
+            // SAFETY: prompt_password transferred a successful response.
+            unsafe {
+                assert_eq!(CStr::from_ptr(reply), c"secret");
+                libc::free(reply.cast());
+            }
+            assert!(prompt_password(super::super::tests::noop_conversation, c"fixture").is_none());
+            assert!(PamApi::load().is_some());
+        }
 
-            let whitespace =
-                super::super::authenticate_password_line("fixture", b" ", |_, password| {
-                    calls += 1;
-                    assert_eq!(password, b" ");
-                    PasswordResult::Rejected
-                });
-            assert_eq!(whitespace, PasswordResult::Rejected);
-            assert_eq!(calls, 1);
+        #[test]
+        fn prompts_keep_the_module_label_and_escape_and_limit_untrusted_text() {
+            assert_eq!(
+                render_prompt(c"Enter PIN: \x1b\r").to_bytes(),
+                br"[sudo/oshioki] Enter PIN: \u{001b}\u{000d}"
+            );
+            let long = CString::new("鍵".repeat(200)).unwrap();
+            let prompt = render_prompt(&long);
+            assert!(prompt.to_bytes().len() < 512);
+            assert!(prompt.to_bytes().ends_with(b"... "));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn empty_password_skips_the_module_but_whitespace_reaches_it() {
+            use std::os::fd::AsRawFd as _;
+            for (line, answer) in [(b"\n".as_slice(), None), (b" \n", Some(c" "))] {
+                let (read, write) = nix::unistd::pipe().unwrap();
+                let (_receiver, ready) = nix::unistd::pipe().unwrap();
+                super::super::write_fd(write.as_raw_fd(), line);
+                let reply =
+                    super::super::read_password(read.as_raw_fd(), ready.as_raw_fd(), c"PIN: ");
+                // SAFETY: read_password returns an owned C string on success.
+                unsafe {
+                    assert_eq!(reply.map(|p| CStr::from_ptr(p)), answer);
+                    if let Some(p) = reply {
+                        libc::free(p.cast());
+                    }
+                }
+            }
         }
     }
 }
@@ -2103,7 +2532,6 @@ mod tests {
     /// A unique path under the system temp directory. The detection function
     /// takes its paths as an argument precisely so the test never has to
     /// touch /etc/pam.d.
-    #[cfg(target_os = "linux")]
     fn temp_pam_file(tag: &str, contents: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -2159,49 +2587,160 @@ mod tests {
         assert_eq!(reap_hook(&mut hook, false), Some(HookResult::Unavailable));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn contextual_pam_lane_detected_only_on_a_live_auth_line() {
-        let live = temp_pam_file(
-            "live",
-            "#%PAM-1.0\n# BEGIN oshioki pam\nauth       sufficient     /lib/security/liboshioki_pam.so\n# END oshioki pam\n@include common-auth\n",
+    fn helper_and_ancestors_must_be_trusted() {
+        assert!(secure_component(0, 0o040_755, false));
+        assert!(secure_component(0, 0o100_755, true));
+        for mode in [0o042_775, 0o040_757, 0o120_755, 0o100_755] {
+            assert!(!secure_component(0, mode, false));
+        }
+        for mode in [
+            0o100_775, 0o100_757, 0o104_755, 0o102_755, 0o100_644, 0o120_755, 0o040_755,
+        ] {
+            assert!(!secure_component(0, mode, true));
+        }
+        assert!(!secure_component(501, 0o040_755, false));
+        assert!(!secure_component(501, 0o100_755, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_hook_uses_the_local_authentication_result() {
+        for authenticated in [false, true] {
+            let mut hook = HookChild {
+                pid: None,
+                stderr: None,
+            };
+            assert_eq!(
+                run_hook_then_password(&mut hook, || authenticated),
+                i32::from(authenticated)
+            );
+        }
+    }
+
+    #[test]
+    fn contextual_pam_in_an_included_service_is_detected() {
+        let child = temp_pam_file(
+            "child",
+            "-auth [success=done default=ignore] \\\n liboshioki_pam.so\n",
         );
-        let indented = temp_pam_file(
-            "indented",
+        for directive in ["@include", "auth include", "auth substack"] {
+            let parent = temp_pam_file(
+                "parent",
+                &format!(
+                    "{directive} {}\n",
+                    child.file_name().unwrap().to_str().unwrap()
+                ),
+            );
+            assert!(
+                scan_pam_service(
+                    &[parent.parent().unwrap()],
+                    parent.to_str().unwrap(),
+                    0,
+                    &mut 64
+                )
+                .is_none(),
+                "{directive}"
+            );
+            std::fs::remove_file(parent).unwrap();
+        }
+        std::fs::remove_file(child).unwrap();
+    }
+
+    #[test]
+    fn checks_the_auth_chain_in_machine_then_vendor_order() {
+        let root = std::env::temp_dir().join(format!("oshioki-stack-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let vendor = root.join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let fallback = root.join("fallback");
+        std::fs::create_dir(&fallback).unwrap();
+        let dirs: &[&std::path::Path] = &[&root, &vendor, &fallback];
+        let safe = || inspect_service(dirs, c"sudo").is_some();
+        let write = |name: &str, contents: &str| std::fs::write(root.join(name), contents).unwrap();
+        assert!(!safe());
+        write(
+            "sudo",
+            "auth include sudo_local\nauth required pam_opendirectory.so\n",
+        );
+        assert!(!safe());
+        write("sudo_local", "auth sufficient pam_fprintd.so\n");
+        assert!(safe());
+        write("sudo_local", "auth sufficient liboshioki_pam.dylib\n");
+        assert!(!safe());
+        write("sudo", "@include common\n");
+        assert!(!safe());
+        write("fallback/common", "auth required pam_unix.so\n");
+        assert!(safe());
+        write("vendor/common", "auth include local\n");
+        assert!(!safe());
+        write(
+            "local",
+            "auth [success=1 default=ignore] pam_unix.so # liboshioki_pam\nsession optional liboshioki_pam.so\n",
+        );
+        assert!(safe());
+        write(
+            "local",
             "\tauth sufficient /usr/local/lib/pam/liboshioki_pam.dylib\n",
         );
-        let commented = temp_pam_file(
-            "commented",
-            "#%PAM-1.0\n#auth      sufficient     liboshioki_pam.so\n  # auth sufficient liboshioki_pam.so\n@include common-auth\n",
+        assert!(!safe());
+        write(
+            "common",
+            "# auth sufficient liboshioki_pam.so\nauth required pam_unix.so\n",
         );
-        let other_type = temp_pam_file("session", "session    optional       liboshioki_pam.so\n");
-        let stock = temp_pam_file(
-            "stock",
-            "#%PAM-1.0\n@include common-auth\n@include common-account\n",
+        assert!(safe());
+        write("common", "auth required pam_unix.so\nauth substack sudo\n");
+        assert!(!safe());
+        write("common", "auth [incomplete control pam_unix.so\n");
+        assert!(!safe());
+        write("common", "auth required pam_unix.so\n@include missing\n");
+        assert!(!safe());
+        write(
+            "common",
+            &format!("auth include {}\n", root.join("local").display()),
         );
-        let absent =
-            std::env::temp_dir().join(format!("oshioki-plugin-pam-absent-{}", std::process::id()));
-
-        let as_str = |path: &std::path::Path| path.to_str().unwrap().to_owned();
-        assert!(contextual_pam_lane_live(&[&as_str(&live)]));
-        assert!(contextual_pam_lane_live(&[&as_str(&indented)]));
-        assert!(!contextual_pam_lane_live(&[&as_str(&commented)]));
-        assert!(!contextual_pam_lane_live(&[&as_str(&other_type)]));
-        assert!(!contextual_pam_lane_live(&[&as_str(&stock)]));
-        // A missing or unreadable file fails open to "not present".
-        assert!(!contextual_pam_lane_live(&[&as_str(&absent)]));
-        assert!(!contextual_pam_lane_live(&[]));
-        // Any one live file in the set is enough: this is the macOS shape,
-        // where /etc/pam.d/sudo is stock and sudo_local carries the block.
-        assert!(contextual_pam_lane_live(&[
-            &as_str(&stock),
-            &as_str(&absent),
-            &as_str(&live),
-        ]));
-
-        for path in [live, indented, commented, other_type, stock] {
-            let _ = std::fs::remove_file(path);
+        assert!(!safe());
+        write("local", "auth required pam_unix.so\n");
+        assert!(safe());
+        std::fs::write(
+            root.join("common"),
+            b"auth required\\\n pam_unix.so # \xff\n",
+        )
+        .unwrap();
+        assert!(safe());
+        std::fs::write(root.join("common"), [0xff]).unwrap();
+        assert!(!safe());
+        for name in ["sudo", "sudo_local", "common", "local", "vendor/common"] {
+            std::fs::remove_file(root.join(name)).unwrap();
         }
+        std::fs::remove_file(fallback.join("common")).unwrap();
+        std::fs::remove_dir(fallback).unwrap();
+        std::fs::remove_dir(vendor).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_fallback_preserves_decisions_and_respects_noninteractive() {
+        assert_eq!(finish_hook(HookResult::Approved, || panic!()), 1);
+        assert_eq!(finish_hook(HookResult::Denied, || panic!()), 0);
+        assert_eq!(finish_hook(HookResult::Failed, || true), 1);
+        assert_eq!(finish_hook(HookResult::Failed, || false), 0);
+        let interrupted = nix::sys::wait::WaitStatus::Signaled(
+            nix::unistd::Pid::from_raw(1),
+            nix::sys::signal::Signal::SIGINT,
+            false,
+        );
+        assert_eq!(finish_hook(hook_result(interrupted), || panic!()), 0);
+        let mut state = OpenState {
+            user_info: vec![("user".into(), "fixture".into())],
+            conversation: noop_conversation,
+            noninteractive: true,
+            session_env: None,
+        };
+        assert!(!mac_password(&state, || panic!("sudo -n opened the tty")));
+        state.noninteractive = false;
+        assert!(!mac_password(&state, || None));
     }
 
     fn c_array(values: &[&[u8]]) -> (Vec<CString>, Vec<*const c_char>) {
@@ -2268,20 +2807,35 @@ mod tests {
                 envp_ptrs.as_ptr(),
             )
         }
+        .map(|(ctx, _)| ctx)
     }
 
     fn capture_test_identity(values: &[&[u8]]) -> bool {
         let (_strings, pointers) = c_array(values);
         // SAFETY: The pointer array is NUL-terminated and its C strings live
         // for the duration of the call.
-        unsafe { capture_open_state(ptr::null(), pointers.as_ptr(), ptr::null()) == SUDO_RC_OK }
+        unsafe {
+            capture_open_state(
+                noop_conversation,
+                ptr::null(),
+                pointers.as_ptr(),
+                ptr::null(),
+            ) == SUDO_RC_OK
+        }
     }
 
     fn capture_test_open_result(values: &[&[u8]]) -> c_int {
         let (_strings, pointers) = c_array(values);
         // SAFETY: The pointer array is NUL-terminated and its C strings live
         // for the duration of the call.
-        unsafe { capture_open_state(ptr::null(), pointers.as_ptr(), ptr::null()) }
+        unsafe {
+            capture_open_state(
+                noop_conversation,
+                ptr::null(),
+                pointers.as_ptr(),
+                ptr::null(),
+            )
+        }
     }
 
     fn capture_test_open_with_settings(settings: &[&[u8]], values: &[&[u8]]) -> c_int {
@@ -2289,7 +2843,14 @@ mod tests {
         let (_strings, pointers) = c_array(values);
         // SAFETY: Both pointer arrays are NUL-terminated and their C strings
         // live for the duration of the call.
-        unsafe { capture_open_state(setting_ptrs.as_ptr(), pointers.as_ptr(), ptr::null()) }
+        unsafe {
+            capture_open_state(
+                noop_conversation,
+                setting_ptrs.as_ptr(),
+                pointers.as_ptr(),
+                ptr::null(),
+            )
+        }
     }
 
     /// Captures open state with an explicit `submit_envp`, for tests that
@@ -2299,7 +2860,14 @@ mod tests {
         let (_envp_strings, envp_ptrs) = c_array(submit_envp);
         // SAFETY: Both pointer arrays are NUL-terminated and their C strings
         // live for the duration of the call.
-        unsafe { capture_open_state(ptr::null(), user_info_ptrs.as_ptr(), envp_ptrs.as_ptr()) }
+        unsafe {
+            capture_open_state(
+                noop_conversation,
+                ptr::null(),
+                user_info_ptrs.as_ptr(),
+                envp_ptrs.as_ptr(),
+            )
+        }
     }
 
     #[test]
@@ -2441,7 +3009,7 @@ mod tests {
         assert!(SUDO_PRINTF.lock().unwrap().is_none());
     }
 
-    unsafe extern "C" fn noop_conversation(
+    pub(super) unsafe extern "C" fn noop_conversation(
         _count: c_int,
         _messages: *const c_void,
         _replies: *mut c_void,

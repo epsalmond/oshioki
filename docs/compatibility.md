@@ -83,9 +83,10 @@ not silent drop of an authentication lane):
   to read.
 - NATS stream missing and uncreatable (misconfiguration, not an upgrade).
 
-On Linux, a decode/unavailable fault on the plugin lane leaves PAM password
-fallback eligible. That is not a substitute for a restore path on Darwin
-passwordless installs.
+When the hook reports unavailable, the plugin can still authenticate locally
+on a foreground terminal. Linux starts PAM alongside the hook. macOS waits
+for the hook to finish before offering a password. Keep a restore path during
+upgrades, especially with an older Mac plugin that lacks this fallback.
 
 ### Command execution details
 

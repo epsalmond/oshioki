@@ -142,6 +142,21 @@ sudo true
 The final command must produce and complete an approval. A successful
 `oshioki test` checks delivery and signing, but does not prove sudo integration.
 
+Installation and refresh require root ownership and no group or other write
+permission on the helper, the plugin and every directory leading to them.
+Symlinks are refused. Check the named path before retrying, especially on
+Debian systems with group-writable `/usr/local` or Macs with Homebrew-managed
+directories. Keep a recovery shell open and review who uses the directory
+before changing ownership or permissions. Restore trusted binaries from the
+release if someone else could have replaced them.
+
+On Debian, if the installer refuses an unsafe path before making changes,
+the package upgrade still configures the server. The existing hook and
+plugin stay at their previous versions. Review each reported directory
+before using the suggested repair commands, then run the printed
+`--prelaunch --refresh-only` command as root to update the installed files
+without activating a previously inactive plugin.
+
 The installer preserves the device registry and leaves approval disabled
 while it is empty. Devices enrolled as `secure-enclave` or `webauthn` qualify
 for the managed passwordless rule. The operator checks this reported kind

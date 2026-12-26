@@ -104,13 +104,29 @@ Native attempts require an acknowledgement within three seconds. A browser
 delivery receipt permits waiting for the browser within the overall deadline.
 See [transport rules](transports.md) for fallback behavior.
 
-On Linux, the command plugin also races an interactive password attempt through
-the system sudo PAM service. Only a verified denial, a genuine verdict that
-arrives after the request expired, a revocation found at final authorization,
+On Linux, the command plugin also starts the system sudo PAM service on
+an interactive terminal. PAM can authenticate without a prompt, for example
+with a fingerprint reader. When a module asks for a secret, the plugin
+displays its prompt with terminal controls escaped. Only a verified denial,
+a genuine verdict that arrives after the request expired, a revocation found at final authorization,
 or a hook killed by a signal or panic defeats that fallback. Invalid decisions,
 transport outages, host faults (configuration, registry, no active device),
 and a hook that cannot be executed leave it open. `sudo -n` never opens this
-plugin password prompt. Darwin has no plugin password branch.
+plugin password prompt. On macOS the plugin waits for the hook first.
+If the hook is unavailable or fails locally, it checks that Apple's
+`login` service requires Open Directory for authentication and account
+validation. Only a password entered on a foreground terminal can complete
+that fallback. Denial and interruption end the request.
+
+Both platforms check the helper and its parent directories before execution.
+A missing or unsafe helper leaves local authentication available. On Linux
+the plugin follows PAM auth includes before using `sudo`. If that stack contains
+Oshioki or cannot be verified, the plugin checks the separate login service.
+The `login` service must request a nonempty password. It can require fewer
+factors than `sudo` on hosts that enforce a second factor only for sudo.
+All local paths require successful PAM authentication and an account check,
+and the final PAM user must resolve to the invoking UID. If no eligible
+service is available, only command approval remains available.
 
 ## Contextual PAM
 
