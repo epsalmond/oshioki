@@ -20,7 +20,7 @@ members = [
 [workspace.package]
 version = "0.5.2"
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.89.0"
 repository = "https://github.com/epsalmond/oshioki"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -65,13 +65,28 @@ unnecessary_wraps = "deny"
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
-async-nats = { version = "0.50" }
+# The default features except `nkeys`: Oshioki signs in to NATS with a user and
+# password, and nkeys still needs a curve25519-dalek with RUSTSEC-2026-0620.
+async-nats = { version = "0.50", default-features = false, features = [
+    "server_2_10",
+    "server_2_11",
+    "server_2_12",
+    "server_2_14",
+    "service",
+    "ring",
+    "jetstream",
+    "crypto",
+    "object-store",
+    "kv",
+    "websockets",
+    "nuid",
+] }
 
 # Crypto / auth
 p256 = { version = "0.14.0", features = ["ecdsa", "getrandom"] }
 sha2 = { version = "0.10" }
 hmac = { version = "0.12" }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 rand = { version = "0.8" }
 chacha20poly1305 = { version = "0.10" }
 # coset = { version = "0.3" } # unused, we parse CBOR directly
@@ -121,7 +136,7 @@ uuid = { version = "1", features = ["v4"] }
 
 # Async utilities
 futures = { version = "0.3" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 # Test-only
 assert_cmd = { version = "2" }

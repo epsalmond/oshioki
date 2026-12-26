@@ -17,16 +17,19 @@ VAPID implementation and old APIs. The vendor is excluded from the application
 workspace. Its unchanged historical `Cargo.lock` is upstream source evidence;
 the root lockfile defines the product's actual build and audit graph.
 
-The server signs VAPID JWTs using the official `jwt-compact` source pinned to
-[6b410eeff261738123d6993388183fde66df5e26](https://github.com/slowli/jwt-compact/tree/6b410eeff261738123d6993388183fde66df5e26),
-with only `clock,p256` enabled. This is unpublished upstream source, still
-declaring version 0.9.0-beta.1, with its immutable git source recorded in the
-root lockfile. The removed `std` feature is not requested. No OpenSSL, AWS-LC,
-new ECE implementation, or alternative JWT backend is introduced.
+The server signs VAPID JWTs itself with `p256`, in `vapid_token` in
+`server/src/main.rs`. It only issues these tokens and never accepts one, so it
+has no JWT parser. This replaced an unpublished `jwt-compact` revision, which
+depended on the unmaintained `chrono`. A regression test signs the frozen
+claims again and requires the same bytes that release produced.
 
-Oshioki maintainers own these temporary source selections. Replace them with
-reviewed compatible upstream releases when available, preserving the source
-provenance and compatibility tests during that transition.
+`async-nats` is built without its `nkeys` feature. Oshioki signs in to NATS with
+a user and password, and `nkeys` still needs a `curve25519-dalek` version with
+RUSTSEC-2026-0620.
+
+Oshioki maintainers own the vendored source. Replace it with a reviewed
+compatible upstream release, preserving the source provenance and
+compatibility tests during that transition.
 
 Server regressions consume the frozen base-generated data documented in
 [`test-vectors/legacy-crypto-v043`](../test-vectors/legacy-crypto-v043/README.md).

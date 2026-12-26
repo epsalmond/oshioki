@@ -20,6 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Touch ID appears in the Oshioki window or in a panel over the terminal. A
   history touch approves nothing.
 
+### Security
+
+- Update third-party dependencies to versions without known advisories,
+  including the SQLite, JSON, URL and Curve25519 libraries. Stop using an
+  unmaintained date library and an unreleased JWT library. Existing devices,
+  keys, saved state and push subscriptions keep working.
+
+### Changed
+
+- Building from source needs Rust 1.89 or later.
+
 ## [0.5.2] - 2026-12-21
 
 ### Debian and Ubuntu sudo activation
