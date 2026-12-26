@@ -2287,6 +2287,84 @@ mod mac {
             _ => AttemptError::Failed(error),
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Arc;
+
+        use anyhow::{Result, anyhow};
+        use oshioki_agent::ledger::{Decision, LocalOutcome, ReceiptOutcome};
+        use oshioki_agent::touchid::{AttemptError, PromptCancel, ScreenLock, TouchIdPrompt};
+        use oshioki_enclave::SignError;
+        use oshioki_protocol::{ApproveNativeV1, DecisionV1};
+
+        use super::super::now;
+        use super::classify;
+
+        struct Unlocked;
+
+        impl ScreenLock for Unlocked {
+            fn is_locked(&self) -> bool {
+                false
+            }
+        }
+
+        struct NoSheet;
+
+        impl PromptCancel for NoSheet {
+            fn begin(&self) -> u64 {
+                1
+            }
+
+            fn cancel(&self, _attempt: u64) {}
+        }
+
+        /// What a receipt says when the approval window, or its fallback
+        /// sheet, ends in `signed`. This is the path [`super::decide`] takes,
+        /// with nothing on screen.
+        async fn recorded(signed: Result<DecisionV1>) -> ReceiptOutcome {
+            let prompt = TouchIdPrompt::new(Box::new(Unlocked), Arc::new(NoSheet));
+            let sign = move |_| signed.map_err(classify);
+            let result = prompt.ask_numbered("req-1", now() + 60, sign).await;
+            (&LocalOutcome::from_prompt(result)).into()
+        }
+
+        #[tokio::test]
+        async fn every_window_ending_has_its_own_receipt() {
+            let approval = DecisionV1::ApproveNative(ApproveNativeV1 {
+                version: 1,
+                request_id: "req-1".into(),
+                device_fingerprint: "this-mac".into(),
+                signature: String::new(),
+            });
+            assert_eq!(
+                recorded(Ok(approval)).await,
+                ReceiptOutcome::Signed(Decision::Approve)
+            );
+            // Deny, Escape, or a dismissed fallback sheet.
+            assert_eq!(
+                recorded(Err(SignError::Canceled.into())).await,
+                ReceiptOutcome::Dismissed
+            );
+            // The window closed itself at the deadline, before the agent's own
+            // timer: the request here still has a minute left.
+            assert_eq!(
+                recorded(Err(SignError::Expired.into())).await,
+                ReceiptOutcome::Expired
+            );
+            // Touch ID or the enclave failed. Nobody refused anything.
+            for error in [
+                SignError::Failed(anyhow!("embedded authentication failed")).into(),
+                anyhow!("no answer from the signer"),
+            ] {
+                assert!(matches!(classify(error), AttemptError::Failed(_)));
+            }
+            assert_eq!(
+                recorded(Err(SignError::Failed(anyhow!("refused")).into())).await,
+                ReceiptOutcome::NoDecision
+            );
+        }
+    }
 }
 
 #[cfg(test)]

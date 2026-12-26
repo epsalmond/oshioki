@@ -642,6 +642,56 @@ mod tests {
         assert!(canceller.0.lock().unwrap().cancelled);
     }
 
+    /// The history key and an armed approval have a context each. Neither one's
+    /// ending reaches the other, so neither touch can stand in for the other.
+    /// No sheet can appear: every context here forbids interaction.
+    #[test]
+    fn history_and_approvals_share_no_context() {
+        use crate::{HistoryCanceller, HistoryKey, HistoryKeyError, Interaction};
+
+        let (Ok(signer), Ok(history)) = (EnclaveSigner::create(), HistoryKey::create()) else {
+            eprintln!("skipping: this machine has no usable Secure Enclave");
+            return;
+        };
+        let wrapped = history.encrypt(&[7; 32]).unwrap();
+        let unlock = |canceller: &HistoryCanceller| {
+            history.decrypt(&wrapped, "test", Interaction::NotAllowed, canceller)
+        };
+
+        let attempt = signer.canceller.begin();
+        let context = super::fresh_context("test");
+        // SAFETY: a plain property setter on a context this test owns.
+        unsafe { context.setInteractionNotAllowed(true) };
+        assert!(signer.canceller.arm_attempt(attempt, context.clone()));
+        let sign = || {
+            let key = signer.checked_key(&context).unwrap();
+            let refused =
+                key.create_signature(super::Algorithm::ECDSASignatureMessageX962SHA256, b"test");
+            refused.unwrap_err().code()
+        };
+        // `LAErrorNotInteractive`: valid, and asking for its own touch.
+        assert_eq!(sign(), -1004);
+
+        // One history attempt ends and another is cancelled.
+        assert_eq!(
+            unlock(&HistoryCanceller::default()),
+            Err(HistoryKeyError::NotInteractive)
+        );
+        let cancelled = HistoryCanceller::default();
+        cancelled.cancel();
+        assert_eq!(unlock(&cancelled), Err(HistoryKeyError::Cancelled));
+        assert!(signer.canceller.is_current(attempt));
+        assert_eq!(sign(), -1004);
+
+        // The approval is torn down, and history still asks for its own touch.
+        signer.canceller.cancel(attempt);
+        assert_ne!(sign(), -1004);
+        assert_eq!(
+            unlock(&HistoryCanceller::default()),
+            Err(HistoryKeyError::NotInteractive)
+        );
+    }
+
     /// Reading the lock state must not panic or hang, whatever the session is.
     #[test]
     fn the_lock_state_is_readable() {

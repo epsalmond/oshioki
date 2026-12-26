@@ -1057,6 +1057,47 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    /// The real key and the real window checks, for an approval that is over
+    /// before it starts. It ends as expired, and never reaches the window or
+    /// the fallback sheet.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_approval_that_is_over_expires_without_a_prompt() {
+        use oshioki_enclave::SignError;
+
+        let Ok((signer, signing)) = new_enclave_signer() else {
+            eprintln!("skipping: this machine has no usable Secure Enclave");
+            return;
+        };
+        let identity = Identity {
+            signer,
+            signing,
+            ..identity()
+        };
+        let request = request();
+        let opened = OpenedRequest {
+            raw: serde_json::to_vec(&request).unwrap(),
+            request,
+            recipients: vec![],
+        };
+        let stale = identity.begin_prompt();
+        let current = identity.begin_prompt();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        for (attempt, expires_at) in [(current, now - 1), (stale, now + 60)] {
+            let prompt = MacApproval {
+                view: approval_view::ApprovalView::command(&opened.request),
+                sheet_reason: "test",
+                expires_at,
+                attempt,
+            };
+            let error = identity.approve_mac(&opened, prompt).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<SignError>(),
+                Some(SignError::Expired)
+            ));
+        }
+    }
+
     fn request() -> RequestV1 {
         RequestV1 {
             version: VERSION_V1,
