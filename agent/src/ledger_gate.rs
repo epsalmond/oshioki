@@ -130,8 +130,12 @@ impl State {
             .filter(|touch| now < touch.ended + TOUCH_GRACE);
         let running = self.running.is_some() && !self.abandoned;
         if self.handoff.is_none() && (running || recent.is_some()) {
-            let after_skip =
-                (running && self.skipped_unlock) || recent.is_some_and(|touch| touch.skipped);
+            // A skip covers its own unlock. Opening Ledger again starts afresh.
+            let after_skip = if running {
+                self.skipped_unlock
+            } else {
+                recent.is_some_and(|touch| touch.skipped)
+            };
             // With no unlock left to cancel and no touch reported, the request
             // waits out the grace and then opens without asking for a review.
             let reviewable = running || recent.is_some_and(|touch| touch.reported);
@@ -613,6 +617,26 @@ mod tests {
         assert_eq!(viewer.phase(), Phase::ApprovalWaiting);
         assert_eq!(held.ready(expires()).await, ApprovalReady::Prompt);
         assert_eq!(arrived.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopening_right_after_a_skip_offers_review_again() {
+        let (gate, viewer, attempt) = setup();
+        let first = gate.register();
+        let Phase::Handoff(token, _) = viewer.phase() else {
+            panic!("missing handoff")
+        };
+        assert!(!gate.finish_unlock(attempt, false, Sheet::Ended));
+        viewer.handoff_action(token, true);
+        assert_eq!(first.ready(expires()).await, ApprovalReady::Unreviewed);
+        drop(first);
+        let again = viewer.begin_unlock(viewer.may_prepare().unwrap()).unwrap();
+        let second = gate.register();
+        assert!(matches!(viewer.phase(), Phase::Handoff(_, 1)));
+        assert!(!gate.finish_unlock(again, false, Sheet::Ended));
+        let at = Instant::now();
+        assert_eq!(second.ready(expires()).await, ApprovalReady::Prompt);
+        assert_eq!(at.elapsed(), REVIEW_LIMIT);
     }
 
     #[tokio::test(start_paused = true)]
