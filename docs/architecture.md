@@ -36,9 +36,21 @@ recipient's sealed body to SQLite before acknowledging delivery. Repeated
 identical request IDs are idempotent; different bytes under the same ID are
 rejected.
 
-A browser bearer token selects one recipient's encrypted body. Decryption
-happens on the device. Plaintext commands and environments do not enter server
-storage, notifications, or logs.
+A browser bearer token selects one recipient's encrypted body. The supplied
+client decrypts it locally and keeps plaintext commands and environments out
+of server storage, notifications and logs.
+
+## Browser approval trust
+
+Browser approvers trust the server operator and any TLS terminator that can
+change the delivered HTML or JavaScript. Sealing protects requests in the
+database. Page code can read the decryption key and bearer token in IndexedDB,
+read decrypted requests and choose what to display. WebAuthn requires user
+verification, but its signature covers the request bytes, not the display.
+
+On sensitive hosts, use only native Mac Secure Enclave approvals and revoke
+browser enrollments. The installed app handles display and signing without
+relying on code served by the routing server.
 
 ## Decisions and liveness
 
@@ -124,9 +136,15 @@ active server owns each database. Unsupported schema versions prevent startup;
 breaking migrations first write a verified restore snapshot.
 [Compatibility](compatibility.md) specifies migration and rollback rules.
 
-Web Push stores device-owned subscriptions and uses leased outbox work with
-bounded delivery attempts. Revocation disables subscriptions and abandons
-pending work. Preserve the private VAPID key across restarts and updates.
+Web Push keeps up to four active subscriptions per enrolled device. A browser
+usually needs one, leaving room for rotation. Registration keeps the current
+endpoint and favors recently refreshed, usable subscriptions. Startup applies
+the same limit to older databases. Cleanup retains up to four recently
+disabled memberships per device for retries and drops endpoints once no
+membership or outbox row refers to them. Removing one membership leaves other
+enrollments on that endpoint intact. Delivery uses leased outbox work with
+bounded attempts. Revocation disables subscriptions and abandons work with no
+remaining recipient. Preserve the private VAPID key across restarts and updates.
 
 Push payloads contain only version, operation type, and request ID. The service
 worker opens a same-origin request route; approval still requires local

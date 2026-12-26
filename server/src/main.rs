@@ -69,7 +69,7 @@ const MAX_HTTP_BODY: usize = 3 * 1024 * 1024;
 /// and refusing it before reading a byte keeps one request from eating the
 /// server's memory.
 const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// How many artifact streams run at once; the rest get 503. Streaming bounds
 /// each response to its buffer, and this bounds their count (and open files).
@@ -1887,6 +1887,7 @@ fn html(body: &'static str) -> Response {
 fn asset(content_type: &str, body: &[u8], immutable: bool) -> Response {
     let mut response = Response::new(Body::from(body.to_vec()));
     let headers = response.headers_mut();
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(content_type).expect("static content type"),
@@ -2108,6 +2109,9 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("worker-src 'self'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
         assert!(csp.contains("manifest-src 'self'"));
     }
 
@@ -2134,8 +2138,7 @@ mod tests {
         assert!(script.contains(r"oshioki/tool-approval/approve/v1\0"));
         assert!(script.contains(r"oshioki/tool-approval/deny/v1\0"));
         assert!(
-            script
-                .contains("getElementById(\"tool-input\").textContent = request.native_event_json")
+            script.contains(r#"review("tool-input", request.native_event_json, escapeHidden)"#)
         );
         assert!(!script.contains("getElementById(\"tool-input\").innerHTML"));
 

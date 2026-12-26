@@ -117,8 +117,10 @@ from version 4 first verifies `state.pre-v4.sqlite3`; that snapshot retains
 original devices, subscription IDs, keys, and queued/sent delivery state in
 the old schema. Restore it using the procedure above before running the
 previous binary. Versions 0–3 likewise snapshot their original version and
-advance through version 5. Protected endpoint capability hashes and stable
-membership IDs survive disabled-registration retention cleanup. V5 also
+advance through version 5. Cleanup retains up to four disabled memberships
+per device, preserving their IDs and endpoint capability hashes. The browser
+can register again after eviction and save the new membership ID. Endpoints
+remain protected while any membership or outbox row refers to them. V5 also
 namespaces retained authentication delivery receipt keys internally; payloads,
 NATS subjects, sent state, and request-ingestion idempotency remain unchanged.
 

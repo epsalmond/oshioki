@@ -32,13 +32,30 @@ the report is confirmed. Please give us a reasonable window to fix before any
 public disclosure, and do not exfiltrate or retain other users' data while
 investigating.
 
+## Who you trust for browser approvals
+
+Browser approvers trust the Oshioki server operator and every TLS terminator
+that can change the page, including a reverse proxy. Sealing protects stored
+requests. The page itself can read the browser's decryption key, bearer token
+and plaintext, and it controls what you see when you use your passkey.
+WebAuthn requires user verification and binds the signature to the request
+bytes. It cannot verify that the page showed you those bytes faithfully.
+
+For sensitive hosts, enroll only native Mac Secure Enclave approvers and
+revoke existing browser enrollments. The native app displays and signs
+requests locally without loading review code from the server.
+
+If a device token is stolen, revoke that device on the host and enroll it
+again to get a new token. Removing a push subscription leaves the token valid.
+
 ## Scope notes for reviewers
 
 - Plaintext sudo commands must never enter SQLite, logs, notifications, or
   metrics. ntfy messages may carry host, user, request ID, and `/r/<id>` URL
   only.
-- The server stores routing data and opaque ciphertext; it must never be able
-  to produce an approval the hook accepts.
+- The server alone must never be able to produce an approval the hook accepts.
+  The hook must verify a pinned device's signature over the request, even
+  when the server also delivers the browser's review page.
 - The sudo lanes (`oshioki check`, `oshioki authenticate`) never consult the
   caller's environment or working directory for configuration, transport, or
   helper execution: they restart in `/` with only a fixed `PATH`, read only

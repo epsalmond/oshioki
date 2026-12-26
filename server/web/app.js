@@ -447,15 +447,63 @@ function initializePushPage() {
   }
 }
 function requestId() { return location.pathname.split("/").filter(Boolean).at(-1); }
+// Match protocol/src/terminal.rs, including format controls outside the BMP.
+// Only escape display text. Challenges always use the original bytes.
+const REVIEW_ESCAPE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]/gu;
+function escapeHidden(value) {
+  return value.replace(REVIEW_ESCAPE, character =>
+    "\\u{" + character.codePointAt(0).toString(16).padStart(4, "0") + "}");
+}
+function escapeReview(value) {
+  // As in the native view, escape only the brace in a literal escape prefix.
+  return escapeHidden(String(value).replaceAll("\\u{", "\\u\\u{007b}"));
+}
+function ltrElement() {
+  const element = document.createElement("bdi");
+  element.dir = "ltr";
+  return element;
+}
+function isolated(display) {
+  const element = ltrElement();
+  // Adjacent RTL words can trade places even in an LTR field. Isolate each
+  // word from its neighbours and punctuation, without adding text to copies.
+  let start = 0;
+  for (const match of display.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+    if (!/[^\x00-\x7f]/.test(match[0])) continue;
+    const word = ltrElement();
+    word.textContent = match[0];
+    element.append(display.slice(start, match.index), word);
+    start = match.index + match[0].length;
+  }
+  element.append(display.slice(start));
+  return element;
+}
+function review(id, value, escape = escapeReview) {
+  document.getElementById(id).replaceChildren(isolated(escape(value)));
+}
+// Only the formatter supplies line breaks. Keep each argument or process
+// separate so right-to-left text cannot affect the next value.
+function reviewLines(id, display) {
+  const fragment = document.createDocumentFragment();
+  for (const line of display.split("\n")) {
+    if (fragment.firstChild) fragment.append("\n");
+    fragment.append(isolated(line));
+  }
+  document.getElementById(id).replaceChildren(fragment);
+}
+function reviewAccount(id, name, uid) {
+  const number = isolated(escapeReview(uid));
+  document.getElementById(id).replaceChildren(...(name
+    ? [isolated(escapeReview(name)), " / ", number] : ["uid ", number]));
+}
 // The target account is what the approval grants, so it is always shown,
 // including sudo's implicit root default. The number is not resolved to a
 // name here: the account lives on the requesting host, not in this browser.
 function runAsLabel(uid) { return uid === 0 ? "root (uid 0)" : `uid ${uid}`; }
-// One argument per line already separates them, but an argument holding a
-// newline would still split in two. Anything not plainly printable, the empty
-// argument included, is wrapped in shell single quotes.
+// Quote empty and non-plain arguments after escaping their contents.
 const PLAIN_ARGUMENT = /^[A-Za-z0-9@%+=:,./_-]+$/;
 function quoteArgument(argument) {
+  argument = escapeReview(argument);
   return PLAIN_ARGUMENT.test(argument) ? argument : `'${argument.split("'").join("'\\''")}'`;
 }
 // JSON-like quoting makes environment names and values unambiguous without
@@ -541,7 +589,8 @@ async function enrollment() {
         if (status.status === "active") {
           const device = { fingerprint: status.fingerprint, credentialId: b64(credential.rawId), boxSecret: b64(box.privateKey), apiToken };
           await putDevice(device);
-          text("status", `Enrolled as ${status.fingerprint}. Passkey enrollment is complete.`); button.hidden = true;
+          document.getElementById("status").replaceChildren("Enrolled as ", isolated(escapeReview(status.fingerprint)), ". Passkey enrollment is complete.");
+          button.hidden = true;
           const panel = document.getElementById("push-panel"); if (panel) panel.hidden = false;
           await updatePushUi(device);
           return;
@@ -581,11 +630,13 @@ async function approval() {
   const request = JSON.parse(dec.decode(raw)); if (request.version !== 1 || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  text("host", request.host); text("user", `${request.user} / ${request.uid}`); text("runas", runAsLabel(request.runas_uid));
-  if (request.session) { text("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
-  text("command", request.command);
-  text("argv", request.argv.map(quoteArgument).join("\n")); text("cwd", request.cwd); text("process-chain", request.pid_chain.join("\n"));
-  text("env", formatEnvironment(request.env ?? []));
+  review("host", request.host); reviewAccount("user", request.user, request.uid); review("runas", runAsLabel(request.runas_uid));
+  if (request.session) { review("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
+  review("command", request.command);
+  reviewLines("argv", request.argv.map(quoteArgument).join("\n"));
+  review("cwd", request.cwd);
+  reviewLines("process-chain", request.pid_chain.map(escapeReview).join("\n"));
+  reviewLines("env", formatEnvironment(request.env ?? []));
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
   document.getElementById("deny").addEventListener("click", async () => {
@@ -658,18 +709,16 @@ async function toolApproval() {
   if (!acknowledgement.ok) throw new Error(`tool acknowledgement failed ${acknowledgement.status}`);
 
   const context = request.context || {};
-  text("harness", request.harness);
-  text("tool", request.tool_name);
-  text("cwd", request.cwd);
-  text("permission-mode", context.permission_mode || "not supplied");
-  text("session", context.session_id || "not supplied");
-  // The retained native event is a JSON string inside the signed request.
-  // Render it verbatim: parsing and re-serializing can round integers above
-  // JavaScript's exact-number range and make the review differ from the bytes
-  // the WebAuthn assertion covers.
-  document.getElementById("tool-input").textContent = request.native_event_json;
+  review("harness", request.harness);
+  review("tool", request.tool_name);
+  review("cwd", request.cwd);
+  review("permission-mode", context.permission_mode || "not supplied");
+  review("session", context.session_id || "not supplied");
+  // Keep the original JSON's numbers and backslashes. JSON allows no
+  // unescaped \u{ prefix, so inserted escapes are already distinct.
+  review("tool-input", request.native_event_json, escapeHidden);
   if (request.description) {
-    text("description", request.description);
+    review("description", request.description);
     document.getElementById("description").hidden = false;
   }
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`);
@@ -739,7 +788,7 @@ function formatInvocation(invocation) {
   if (invocation.status === "unavailable") return "unavailable (not captured)";
   if (!Array.isArray(invocation.argv)) throw new Error("invocation argv is invalid");
   const argv = invocation.argv.map(quoteArgument).join("\n");
-  const command = typeof invocation.command === "string" ? invocation.command : "";
+  const command = typeof invocation.command === "string" ? escapeReview(invocation.command) : "";
   const body = argv || command || "(none)";
   if (invocation.status === "available") return body;
   if (invocation.status === "truncated") {
@@ -749,13 +798,6 @@ function formatInvocation(invocation) {
     return `truncated: ${body}${omitted}`;
   }
   throw new Error("unknown invocation status");
-}
-// The invoking account, with its UID always shown: the name is a host-side
-// lookup that can fail, and the number is what PAM actually captured.
-function invokingLabel(trusted) {
-  return typeof trusted.invoking_user === "string" && trusted.invoking_user
-    ? `${trusted.invoking_user} / ${trusted.invoking_uid}`
-    : `uid ${trusted.invoking_uid}`;
 }
 
 async function authentication() {
@@ -778,11 +820,11 @@ async function authentication() {
   const acknowledgement = await fetch(`/api/v1/auth/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
   const trusted = request.trusted; const submitted = request.submitted ?? {};
-  text("host", trusted.host); text("principal", `${trusted.pam_user} / ${trusted.pam_uid}`);
-  text("invoking-user", invokingLabel(trusted)); text("service", trusted.service);
-  text("tty", typeof trusted.tty === "string" && trusted.tty ? trusted.tty : "unknown");
-  if (submitted.session) { text("session", submitted.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
-  text("invocation", formatInvocation(submitted.invocation));
+  review("host", trusted.host); reviewAccount("principal", trusted.pam_user, trusted.pam_uid);
+  reviewAccount("invoking-user", trusted.invoking_user, trusted.invoking_uid); review("service", trusted.service);
+  review("tty", typeof trusted.tty === "string" && trusted.tty ? trusted.tty : "unknown");
+  if (submitted.session) { review("session", submitted.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
+  reviewLines("invocation", formatInvocation(submitted.invocation));
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`);
   for (const shown of ["request", "invocation-note", "actions", "cancel-note"]) document.getElementById(shown).hidden = false;
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
@@ -819,7 +861,7 @@ async function authentication() {
 // Keep the formatter available to the small, DOM-free unit test as well as
 // the page. The approval flow still starts only in a browser document.
 if (typeof globalThis !== "undefined") {
-  globalThis.OshiokiApprovalReview = { formatEnvironment, quoteReviewString, formatInvocation };
+  globalThis.OshiokiApprovalReview = { escapeReview, formatEnvironment, quoteReviewString, formatInvocation };
   globalThis.OshiokiPush = {
     parseEnrollmentUrl, pushSupport, pushSubscriptionRequest, pushStatusText,
     deviceByFingerprint, getSetting, setSetting, createPushBinding, savePushRegistration, syncOwnedPushSubscription, enablePushForDevice,

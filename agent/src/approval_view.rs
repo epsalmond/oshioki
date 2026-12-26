@@ -1,7 +1,5 @@
 //! Platform-independent approval window copy. All host-supplied strings are escaped.
 
-use std::fmt::Write as _;
-
 use oshioki_protocol::{AuthInvocationV1, AuthRequestV1, RequestV1, escape_for_terminal};
 
 /// Names the account that invoked sudo. The numeric UID is always shown: the
@@ -93,8 +91,7 @@ struct DisplayCopy {
 }
 
 impl DisplayCopy {
-    /// Escape terminal controls and format characters, plus default-ignorable
-    /// characters outside the terminal's format ranges. Preserve backslashes
+    /// Share the terminal's hidden character list, but preserve backslashes
     /// in paths and shell quoting while disambiguating literal escape prefixes.
     fn text(&mut self, value: &str) -> String {
         let mut rendered = String::with_capacity(value.len());
@@ -107,14 +104,6 @@ impl DisplayCopy {
                     rest.next();
                     rest.next();
                 }
-            } else if matches!(character,
-                '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' |
-                '\u{180b}'..='\u{180f}' | '\u{2028}'..='\u{2029}' | '\u{2065}' |
-                '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' |
-                '\u{e0000}'..='\u{e0fff}')
-            {
-                self.escaped_hidden = true;
-                let _ = write!(rendered, "\\u{{{:04x}}}", character as u32);
             } else if character.is_ascii() && !character.is_control() {
                 rendered.push(character);
             } else {

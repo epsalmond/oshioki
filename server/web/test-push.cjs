@@ -482,15 +482,32 @@ async function testApprovalUsesAuthorizedEnrollment() {
   h.stores.devices.set("first", { fingerprint: "first", apiToken: "first-token", boxSecret: encode(firstBox.privateKey), credentialId: encode([1, 1]) });
   h.stores.devices.set("second", { fingerprint: "second", apiToken: "second-token", boxSecret: encode(secondBox.privateKey), credentialId: encode([2, 2]) });
   const request = { version: 1, request_id: "second-request", host: "second-host", user: "eric", uid: 1000, runas_uid: 0,
-    command: "/usr/bin/true", argv: ["/usr/bin/true"], cwd: "/tmp", pid_chain: [], expires_at: 1900000000 };
+    command: "/usr/\u202ebin", argv: ["true", "a\u200bb", "שלום"], cwd: "/tmp\u2029\u3164\u115f\u034f", pid_chain: ["a\nb", "c"],
+    session: "\\u{202e}", expires_at: 1900000000 };
   const raw = Buffer.from(JSON.stringify(request));
-  const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
-  const shared = sodium.crypto_scalarmult(ephemeral.privateKey, secondBox.publicKey);
-  const sealed = { device_fingerprint: "second", ephemeral_pub: encode(ephemeral.publicKey), nonce: encode(nonce),
-    ciphertext: encode(sodium.crypto_aead_chacha20poly1305_ietf_encrypt(raw, null, null, nonce, shared)) };
+  function seal(bytes) {
+    const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
+    const shared = sodium.crypto_scalarmult(ephemeral.privateKey, secondBox.publicKey);
+    return { device_fingerprint: "second", ephemeral_pub: encode(ephemeral.publicKey), nonce: encode(nonce),
+      ciphertext: encode(sodium.crypto_aead_chacha20poly1305_ietf_encrypt(bytes, null, null, nonce, shared)) };
+  }
+  let sealed = seal(raw);
   const elements = new Map();
-  h.sandbox.document = { getElementById(id) {
-    if (!elements.has(id)) elements.set(id, { hidden: true, textContent: "", addEventListener(name, action) { this[name] = action; } });
+  h.sandbox.document = { createElement: tag => ({
+      tag, textContent: "", children: [],
+      append(...items) {
+        this.children.push(...items.filter(item => typeof item !== "string"));
+        this.textContent += items.map(item => item.textContent ?? item).join("");
+      },
+    }),
+    createDocumentFragment: () => ({ items: [], get firstChild() { return this.items[0]; }, append(item) { this.items.push(item); } }),
+    getElementById(id) {
+    if (!elements.has(id)) elements.set(id, { hidden: true, textContent: "",
+      replaceChildren(...items) {
+        items = items.flatMap(item => item.items ?? item);
+        this.children = items.filter(item => typeof item !== "string");
+        this.textContent = items.map(item => item.textContent ?? item).join("");
+      }, addEventListener(name, action) { this[name] = action; } });
     return elements.get(id);
   } };
   h.sandbox.location = { pathname: "/r/second-request", hostname: "sudo.test" };
@@ -519,12 +536,51 @@ async function testApprovalUsesAuthorizedEnrollment() {
   };
   await vm.runInContext("approval()", h.sandbox);
   assert.equal(elements.get("host").textContent, "second-host");
+  assert.equal(elements.get("command").textContent, "/usr/\\u{202e}bin");
+  assert.equal(elements.get("argv").textContent, "true\n'a\\u{200b}b'\n'שלום'");
+  assert.equal(elements.get("process-chain").textContent, "a\\u{000a}b\nc");
+  assert.equal(elements.get("session").textContent, "\\u\\u{007b}202e}");
+  assert.equal(elements.get("cwd").textContent, "/tmp\\u{2029}\\u{3164}\\u{115f}\\u{034f}");
+  assert.equal(elements.get("argv").children.length, 3);
   await elements.get("approve").click();
   assert.equal(credentialCalls, 1);
   assert.deepEqual(calls.filter(call => call.options.method === "POST").map(call => call.options.headers.authorization), ["Bearer second-token", "Bearer second-token"]);
+  h.sandbox.window = { PublicKeyCredential: class {} };
+  h.sandbox.location.pathname = "/a/second-request";
+  sealed = seal(Buffer.from(JSON.stringify({
+    version: 2, type: "sudo_authentication_request", request_id: "second-request", expires_at: 1900000000,
+    trusted: { host: "host\u2066", pam_user: "אב גד", pam_uid: 42, invoking_uid: 7,
+      service: "sudo\u200f", tty: "tty\u2028" },
+    submitted: { session: "a\u202eb", invocation: { status: "available", argv: ["sudo", "x\u200dy"] } },
+  })));
+  await vm.runInContext("authentication()", h.sandbox);
+  assert.equal(elements.get("host").textContent, "host\\u{2066}");
+  assert.equal(elements.get("principal").textContent, "אב גד / 42");
+  assert.equal(elements.get("principal").children.length, 2);
+  assert.ok(elements.get("principal").children.every(child => child.tag === "bdi" && child.dir === "ltr"));
+  const words = elements.get("principal").children[0].children;
+  assert.deepEqual(words.map(word => word.textContent), ["אב", "גד"]);
+  assert.ok(words.every(word => word.tag === "bdi" && word.dir === "ltr"));
+  assert.equal(elements.get("invoking-user").textContent, "uid 7");
+  assert.equal(elements.get("service").textContent, "sudo\\u{200f}");
+  assert.equal(elements.get("tty").textContent, "tty\\u{2028}");
+  assert.equal(elements.get("session").textContent, "a\\u{202e}b");
+  assert.equal(elements.get("invocation").textContent, "sudo\n'x\\u{200d}y'");
+  h.sandbox.location.pathname = "/t/second-request";
+  const native = '{"hook_event_name":"PermissionRequest","tool_name":"Bash","cwd":"/tmp",' +
+    '"tool_input":{"line":"one\\ntwo\\\\u{202e}\u202e","id":9007199254740993}}';
+  sealed = seal(Buffer.from(JSON.stringify({
+    version: 3, type: "tool_approval_request", request_id: "second-request", expires_at: 1900000000,
+    harness: "claude", event: "PermissionRequest", tool_name: "Bash", cwd: "/tmp",
+    native_event_json: native, tool_input: JSON.parse(native).tool_input,
+  })));
+  await vm.runInContext("toolApproval()", h.sandbox);
+  assert.equal(elements.get("tool-input").textContent, native.replace("\u202e", "\\u{202e}"));
   available = false;
   const callCount = calls.length;
   await assert.rejects(vm.runInContext("approval()", h.sandbox), /no enrolled browser profile owns/);
+  await vm.runInContext("authentication()", h.sandbox);
+  assert.match(elements.get("status").textContent, /Enter your password at the terminal/);
   assert.equal(credentialCalls, 1);
   assert.ok(calls.slice(callCount).every(call => call.options.method !== "POST"));
 }
