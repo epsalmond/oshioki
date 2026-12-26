@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 
 /// Formatting characters that render as nothing, or reorder what follows.
 ///
-/// This is the Cf (format) category plus the zero-width space, listed as
+/// This is the Cf (format) category plus line and paragraph separators, listed as
 /// explicit ranges to avoid a Unicode table dependency. Everything else that
 /// can rewrite a line is a control character and is caught by
 /// [`char::is_control`].
@@ -32,6 +32,7 @@ const INVISIBLE_RANGES: &[(u32, u32)] = &[
     (0x08e2, 0x08e2),   // Arabic disputed end of ayah
     (0x180e, 0x180e),   // Mongolian vowel separator
     (0x200b, 0x200f),   // zero width space, joiners, LRM, RLM
+    (0x2028, 0x2029),   // line and paragraph separators
     (0x202a, 0x202e),   // bidirectional embeddings and overrides
     (0x2060, 0x2064),   // word joiner and invisible operators
     (0x2066, 0x206f),   // bidirectional isolates and deprecated formatting
@@ -73,6 +74,15 @@ pub fn escape_for_terminal(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::escape_for_terminal;
+
+    #[test]
+    fn matches_browser_review_vectors() {
+        let cases: Vec<(String, String)> =
+            serde_json::from_str(include_str!("../../server/web/review-vectors.json")).unwrap();
+        for (input, expected) in cases {
+            assert_eq!(escape_for_terminal(&input), expected);
+        }
+    }
 
     #[test]
     fn escapes_terminal_control_sequences() {

@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { connect } from "@nats-io/transport-node";
 import sodium from "libsodium-wrappers";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { join } from "node:path";
@@ -344,14 +345,14 @@ async function toolRequestEnvelope(requestId, device, publicDevice) {
   const issuedAt = Math.floor(Date.now() / 1000);
   const input = {
     command: "printf '<img src=x onerror=alert(1)>'",
-    description: "Print exact text",
+    description: "Print \u202eexact\u202c text\\u202e",
     large_value: Number("9007199254740993"),
   };
   const nativeEvent = {
     hook_event_name: "PermissionRequest",
     tool_name: "Bash",
     tool_input: input,
-    cwd: "/tmp/oshioki-project",
+    cwd: "/tmp/שלום\u200b-project",
     session_id: "session-tool-1",
     agent_id: "agent-subtask-1",
     agent_type: "worker",
@@ -379,7 +380,7 @@ async function toolRequestEnvelope(requestId, device, publicDevice) {
       agent_type: nativeEvent.agent_type,
       permission_mode: nativeEvent.permission_mode,
     },
-    description: null,
+    description: input.description,
     issued_at: issuedAt,
     expires_at: issuedAt + 90,
   };
@@ -437,7 +438,17 @@ async function exerciseToolDecision(profile, device, action) {
   await expect(profile.page.locator("#tool-input")).toContainText("<img src=x onerror=alert(1)>");
   await expect(profile.page.locator("#tool-input")).toContainText("agent-subtask-1");
   await expect(profile.page.locator("#tool-input")).toContainText("PermissionRequest");
-  expect(await profile.page.locator("#tool-input").textContent()).toBe(request.native_event_json);
+  await expect(profile.page.locator("#description")).toHaveText("Print \\u{202e}exact\\u{202c} text\\\\u202e");
+  await expect(profile.page.locator("#cwd")).toHaveText("/tmp/שלום\\u{200b}-project");
+  const displayed = request.native_event_json.replaceAll("\\", "\\\\")
+    .replaceAll("\u202e", "\\u{202e}").replaceAll("\u202c", "\\u{202c}").replaceAll("\u200b", "\\u{200b}");
+  expect(await profile.page.locator("#tool-input").textContent()).toBe(displayed);
+  for (const field of ["description", "cwd", "tool-input"]) {
+    const value = profile.page.locator("#" + field + " bdi");
+    await expect(value).toHaveAttribute("dir", "ltr");
+    await expect(value).toHaveCSS("direction", "ltr");
+    await expect(value).toHaveCSS("unicode-bidi", "isolate");
+  }
   expect(request.native_event_json).toContain('"large_value":9007199254740993');
   expect(requestJson).toContain('"large_value":9007199254740993');
   expect(await profile.page.locator("img").count()).toBe(0);
@@ -448,6 +459,9 @@ async function exerciseToolDecision(profile, device, action) {
   await expect(profile.page.locator("#status")).toContainText(action === "approve" ? "Approved once" : "Denied");
   const decision = JSON.parse(Buffer.from(await verdict.message).toString("utf8"));
   expect(decision.type).toBe(action === "approve" ? "tool_approval_approve_webauthn" : "tool_approval_deny_webauthn");
+  const challenge = createHash("sha256").update("oshioki/tool-approval/" + action + "/v1\0")
+    .update(requestJson).digest("base64url");
+  expect(JSON.parse(unb64url(decision.client_data_json).toString()).challenge).toBe(challenge);
   expect(decision.version).toBe(3);
   expect(decision.request_id).toBe(requestId);
   expect(decision.device_fingerprint).toBe(device.fingerprint);

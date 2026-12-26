@@ -22,6 +22,8 @@ pub const SERVER_REQUEST_RETENTION_SECS: i64 = 5 * 60;
 pub const PUSH_MAX_ENDPOINT_BYTES: usize = 2048;
 pub const PUSH_AUTH_BYTES: usize = 16;
 pub const PUSH_P256DH_BYTES: usize = 65;
+// A browser normally has one endpoint. Leave room for overlapping rotations.
+const PUSH_MEMBERSHIPS_PER_DEVICE: i64 = 4;
 pub const PUSH_MAX_ATTEMPTS: i64 = 5;
 pub const PUSH_LEASE_SECS: i64 = 30;
 pub const PUSH_DISABLED_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
@@ -115,7 +117,7 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create state directory {}", parent.display()))?;
         }
-        let connection = Connection::open(path)
+        let mut connection = Connection::open(path)
             .with_context(|| format!("open SQLite state {}", path.display()))?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -141,6 +143,24 @@ impl Store {
             SCHEMA_VERSION => {}
             newer => bail!("unsupported database schema version {newer}"),
         }
+        // Older servers can leave extra memberships, including after a rollback.
+        // Keep the v5 schema, endpoint capabilities and stable membership IDs.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let oversized = tx
+            .prepare(
+                "SELECT device_fingerprint FROM push_subscriptions WHERE disabled_at IS NULL
+                 GROUP BY device_fingerprint HAVING COUNT(*) > ?1",
+            )?
+            .query_map([PUSH_MEMBERSHIPS_PER_DEVICE], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !oversized.is_empty() {
+            let now = unix_now();
+            for fingerprint in oversized {
+                trim_push_memberships(&tx, &fingerprint, None, now)?;
+            }
+            abandon_ineligible_pushes(&tx, now)?;
+        }
+        tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -328,18 +348,15 @@ impl Store {
             id
         };
         let candidate = format!("ps_{}", uuid::Uuid::new_v4().simple());
-        transaction.execute(
+        let id: String = transaction.query_row(
             "INSERT INTO push_subscriptions(id, endpoint_id, device_fingerprint, created_at, updated_at)
              VALUES (?1,?2,?3,?4,?4) ON CONFLICT(endpoint_id,device_fingerprint)
-             DO UPDATE SET updated_at=excluded.updated_at, disabled_at=NULL",
+             DO UPDATE SET updated_at=excluded.updated_at, disabled_at=NULL RETURNING id",
             params![candidate, endpoint_id, fingerprint, now],
-        )?;
-        let id = transaction.query_row(
-            "SELECT id FROM push_subscriptions WHERE endpoint_id=?1 AND device_fingerprint=?2",
-            params![endpoint_id, fingerprint],
             |row| row.get(0),
         )?;
-        // A legacy reclaim must not revive or preserve work for a previous owner.
+        trim_push_memberships(&transaction, &fingerprint, Some(&id), now)?;
+        // Reclaims and rotations can leave queued work without a recipient.
         abandon_ineligible_pushes(&transaction, now)?;
         transaction.commit()?;
         Ok(id)
@@ -570,8 +587,31 @@ impl Store {
     }
 }
 
+// Disable memberships, never a physical endpoint shared by other devices.
+// Prefer the current registration even when timestamps tie or the clock moved
+// backwards. Count dormant memberships too, since a shared endpoint can revive.
+fn trim_push_memberships(
+    tx: &Transaction<'_>,
+    fingerprint: &str,
+    current: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE push_subscriptions SET disabled_at=?1, updated_at=?1 WHERE id IN (
+             SELECT s.id FROM push_subscriptions s JOIN push_endpoints e ON e.id=s.endpoint_id
+             WHERE s.device_fingerprint=?2 AND s.disabled_at IS NULL
+             ORDER BY (s.id=?3) DESC,
+                      (e.disabled_at IS NULL AND (e.expiration_at IS NULL OR e.expiration_at>?1)) DESC,
+                      s.updated_at DESC, s.rowid DESC
+             LIMIT -1 OFFSET ?4
+         )",
+        params![now, fingerprint, current, PUSH_MEMBERSHIPS_PER_DEVICE],
+    )?;
+    Ok(())
+}
+
 // The candidate row alias p always carries the exact lane, request and physical endpoint.
-// This single predicate is used at enqueue, claim, delete and device revoke.
+// Recheck remaining recipients at claim, delete, rotation and device revoke.
 const PUSH_ELIGIBLE: &str = "EXISTS (
     SELECT 1 FROM push_endpoints e
     JOIN push_subscriptions s ON s.endpoint_id=e.id
@@ -587,18 +627,39 @@ const PUSH_ELIGIBLE: &str = "EXISTS (
              (SELECT 1 FROM tool_sealed_bodies b WHERE b.request_id=p.request_id AND b.fingerprint=d.fingerprint)))
 )";
 
-fn enqueue_push(
+// Limit each sealed recipient before deduplicating shared endpoints, even
+// when reading an oversized membership set written by an older server.
+fn enqueue_push<'a>(
     transaction: &Transaction<'_>,
     lane: &str,
     id: &str,
-    payload: &[u8],
     now: i64,
+    recipients: impl Iterator<Item = &'a str>,
 ) -> Result<()> {
-    transaction.execute(&format!(
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "lane": lane,
+        "request_id": id,
+    }))?;
+    let mut enqueue = transaction.prepare(
         "INSERT OR IGNORE INTO push_outbox(request_kind,request_id,endpoint_id,payload,created_at,available_at)
-         SELECT ?2,?3,p.endpoint_id,?4,?1,?1
-         FROM (SELECT id AS endpoint_id, ?2 AS request_kind, ?3 AS request_id FROM push_endpoints) p
-         WHERE {PUSH_ELIGIBLE}"), params![now, lane, id, payload])?;
+         SELECT ?2,?3,s.endpoint_id,?4,?1,?1
+         FROM push_subscriptions s JOIN push_endpoints e ON e.id=s.endpoint_id
+         JOIN devices d ON d.fingerprint=s.device_fingerprint
+         WHERE s.device_fingerprint=?5 AND s.disabled_at IS NULL AND d.active=1
+           AND e.disabled_at IS NULL AND (e.expiration_at IS NULL OR e.expiration_at>?1)
+         ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?6",
+    )?;
+    for fingerprint in recipients {
+        enqueue.execute(params![
+            now,
+            lane,
+            id,
+            payload,
+            fingerprint,
+            PUSH_MEMBERSHIPS_PER_DEVICE
+        ])?;
+    }
     Ok(())
 }
 
@@ -793,17 +854,15 @@ impl Store {
                 ],
             )?;
         }
-        let push_payload = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "lane": "request",
-            "request_id": envelope.request_id,
-        }))?;
         enqueue_push(
             &transaction,
             "request",
             &envelope.request_id,
-            &push_payload,
             now,
+            envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.as_str()),
         )?;
         // Routing is part of the same durable transaction as the request:
         // only an active device record already bound to one of the sealed
@@ -895,17 +954,15 @@ impl Store {
         if usize::try_from(browser_count).ok() != Some(envelope.sealed.len()) {
             bail!("tool approval recipients must all be active WebAuthn devices");
         }
-        let push_payload = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "lane": "tool",
-            "request_id": envelope.request_id,
-        }))?;
         enqueue_push(
             &transaction,
             "tool",
             &envelope.request_id,
-            &push_payload,
             now,
+            envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.as_str()),
         )?;
         let delivery = serde_json::to_vec(&ToolDeliveryV1::for_request(&envelope.request_id))?;
         transaction.execute(
@@ -1116,17 +1173,15 @@ impl Store {
                 ],
             )?;
         }
-        let push_payload = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "lane": "auth",
-            "request_id": envelope.request_id,
-        }))?;
         enqueue_push(
             &transaction,
             "auth",
             &envelope.request_id,
-            &push_payload,
             now,
+            envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.as_str()),
         )?;
         // Same rule as the command lane: a delivery receipt is a relay
         // commitment for an enrolled browser recipient, never evidence that
@@ -2450,6 +2505,98 @@ mod tests {
         p256dh.extend_from_slice(point.x().unwrap());
         p256dh.extend_from_slice(point.y().unwrap());
         (p256dh, vec![9; PUSH_AUTH_BYTES])
+    }
+
+    #[test]
+    fn push_rotation_keeps_the_current_membership_and_other_devices() {
+        let f = MultiPush::new();
+        let (shared, _) = f.both();
+        f.queue("request", "first-only", true, false, 20);
+        f.queue("auth", "both", true, true, 20);
+        let register = |index| {
+            f.store
+                .register_push_subscription(
+                    b"multi-a",
+                    &format!("https://push.example/rotate/{index}"),
+                    &f.key,
+                    &f.auth,
+                    None,
+                    21,
+                )
+                .unwrap()
+        };
+        for index in 0..4 {
+            register(index);
+        }
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
+        assert_eq!(f.store.push_status(b"multi-b").unwrap().count, 1);
+        assert!(!f.pending("request", "first-only"));
+        assert!(f.pending("auth", "both"));
+        assert!(f.register(b"multi-a", None).is_err());
+        // The current registration wins even if the clock moves backwards.
+        assert_eq!(f.register(b"multi-a", Some(&f.capability)).unwrap(), shared);
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
+        assert_eq!(f.register(b"multi-a", None).unwrap(), shared);
+    }
+
+    #[test]
+    fn oversized_push_sets_are_bounded_at_ingest_and_on_reopen() {
+        let path = temporary_database();
+        let mut f = MultiPush::new();
+        f.store = Store::open(&path).unwrap();
+        f.store.put_device(&f.first).unwrap();
+        let now = unix_now();
+        for index in 0..6 {
+            f.store
+                .register_push_subscription(
+                    b"multi-a",
+                    &format!("https://push.example/old/{index}"),
+                    &f.key,
+                    &f.auth,
+                    None,
+                    now + index,
+                )
+                .unwrap();
+        }
+        // Reproduce a v5 database last written by a server without a limit.
+        f.store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE push_subscriptions SET disabled_at=NULL, updated_at=created_at",
+                [],
+            )
+            .unwrap();
+        for lane in ["request", "auth", "tool"] {
+            f.queue(lane, "old", true, false, now);
+            let count: i64 = f
+                .store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM push_outbox WHERE request_kind=?1",
+                    [lane],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 4, "{lane}");
+        }
+        drop(f);
+        let store = Store::open(&path).unwrap();
+        store.ready().unwrap();
+        assert_eq!(store.push_status(b"multi-a").unwrap().count, 4);
+        let oldest: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT min(created_at) FROM push_subscriptions WHERE disabled_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(oldest, now + 2);
+        drop(store);
+        remove_database(&path);
     }
 
     #[test]
