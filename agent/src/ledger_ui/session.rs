@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     ledger::{Fault, Ledger, PreparedUnlock, UnlockCanceller, UnlockError, UnlockedLedger},
-    ledger_gate::{Gate, Phase, TOUCH_GRACE, UNLOCK_LIMIT, Viewer},
+    ledger_gate::{Gate, Phase, Sheet, TOUCH_GRACE, UNLOCK_LIMIT, Viewer},
     ledger_terminal::{Attempt, FocusProbe, IDLE_LIMIT, LockReason, Request},
     ledger_view::{Change, Refusal, Settings},
     prompt_lock,
@@ -217,12 +217,17 @@ pub(super) fn start_key_call(
             match blocking(move || {
                 if !completed.can_touch(id) {
                     return completed
-                        .finish_unlock(id, false, false)
+                        .finish_unlock(id, false, Sheet::NotShown)
                         .then_some(Err(UnlockError::Cancelled));
                 }
                 let mut accepted = false;
                 let result = prepared.open("unlock Ledger history", &cancel, |success, touched| {
-                    accepted = completed.finish_unlock(id, success, touched);
+                    let sheet = if touched {
+                        Sheet::Touched
+                    } else {
+                        Sheet::Ended
+                    };
+                    accepted = completed.finish_unlock(id, success, sheet);
                     if touched {
                         handle.spawn(async move {
                             tokio::time::sleep(TOUCH_GRACE).await;
@@ -237,7 +242,7 @@ pub(super) fn start_key_call(
             {
                 Ok(result) => result,
                 Err(_) => gate
-                    .finish_unlock(id, false, false)
+                    .finish_unlock(id, false, Sheet::Ended)
                     .then_some(Err(UnlockError::Denied)),
             }
         }
@@ -505,9 +510,8 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                     let handoff = self
                         .handoff
                         .get_or_insert_with(|| HandoffInspection::new(now));
-                    if handoff.action.is_none_or(|(queued, _)| queued != token) {
-                        handoff.action = Some((token, skip));
-                    }
+                    // The latest choice wins while the terminal is checked.
+                    handoff.action = Some((token, skip));
                 }
             }
             Command::Request(Request::Lock(reason)) => {
@@ -668,7 +672,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         let shown = self.frontend.unlock_screen(display).await;
         if !matches!(shown, Ok(true)) {
             self.viewer.lock();
-            self.gate.finish_unlock(id, false, false);
+            self.gate.finish_unlock(id, false, Sheet::NotShown);
             self.seen = None;
             return shown.map(|_| ());
         }

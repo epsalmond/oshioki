@@ -578,6 +578,27 @@ async fn temporary_focus_loss_during_a_handoff_preserves_review_on_the_open_sock
 }
 
 #[tokio::test]
+async fn staying_away_after_early_focus_loss_still_releases_the_request() {
+    let mut f = Fixture::new().await;
+    let (pending, _) = stalled_handoff(&mut f).await;
+    f.controls.terminal.store(UNFOCUSED, Ordering::SeqCst);
+    f.send(Command::Request(Request::Lock(LockReason::FocusLost)))
+        .await;
+    f.send(Command::Focus(false)).await;
+    let started = Instant::now();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            pending.ready(super::super::unix_now() + 60),
+        )
+        .await
+        .expect("a viewer that left held the request for a review"),
+        ApprovalReady::Prompt
+    );
+    assert!(started.elapsed() >= Duration::from_millis(2500));
+}
+
+#[tokio::test]
 async fn terminal_admission_has_one_budget_across_inspection_stages() {
     let mut f = Fixture::new().await;
     f.controls.terminal.store(SLOW_STAGES, Ordering::SeqCst);

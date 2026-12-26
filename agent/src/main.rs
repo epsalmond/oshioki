@@ -2562,7 +2562,7 @@ mod tests {
         drop(lease);
         assert!(matches!(retry.wait(now() + 30).await, Relay::Answer(result)
             if matches!(*result, RequestOutcome::Unanswered)));
-        assert!(!gate.finish_unlock(attempt, true, true));
+        assert!(!gate.finish_unlock(attempt, true, oshioki_agent::ledger_gate::Sheet::Touched));
         assert!(matches!(
             admission.reserve().unwrap().claim("held", body),
             Claim::Duplicate

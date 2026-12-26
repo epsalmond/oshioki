@@ -106,7 +106,8 @@ Ctrl-R in the terminal to open the approval window once cancellation ends.
 The approval opens on its own ten seconds after the unlock call ends.
 If you leave Ledger, it waits at least three seconds after that call ends
 so you have time to lift your finger, even if the call reported no touch.
-The same grace applies after a recent history touch when you leave Ledger.
+The same three seconds apply to a request that arrives just after any Ledger
+Touch ID prompt has closed, even one you cancelled.
 Review can open the approval as soon as cancellation ends. If the unlock
 call never ends, the approval can open after five seconds of cancellation.
 **Skip on this Mac** in the window or Ctrl-S in the terminal ends the

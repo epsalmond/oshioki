@@ -41,9 +41,21 @@ struct Handoff {
     reviewed: bool,
 }
 
+/// How a history unlock call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    /// macOS was never asked for a touch.
+    NotShown,
+    /// The sheet went away with no touch reported. A finger may still be on
+    /// its way: macOS can cancel a sheet before it reports the touch.
+    Ended,
+    Touched,
+}
+
 struct Touch {
     ended: Instant,
     skipped: bool,
+    reported: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -120,6 +132,9 @@ impl State {
         if self.handoff.is_none() && (running || recent.is_some()) {
             let after_skip =
                 (running && self.skipped_unlock) || recent.is_some_and(|touch| touch.skipped);
+            // With no unlock left to cancel and no touch reported, the request
+            // waits out the grace and then opens without asking for a review.
+            let reviewable = running || recent.is_some_and(|touch| touch.reported);
             let ready_at = if running {
                 let until = self.abandon_at.unwrap_or(now + CANCEL_LIMIT);
                 self.abandon_at = Some(until);
@@ -129,7 +144,9 @@ impl State {
             };
             self.handoff = Some(Handoff {
                 id: self.number(),
-                reviewer: self.viewer.filter(|_| self.viewer_available && !after_skip),
+                reviewer: self
+                    .viewer
+                    .filter(|_| self.viewer_available && reviewable && !after_skip),
                 abandoned: false,
                 ready_at,
                 reviewed: false,
@@ -159,7 +176,7 @@ impl State {
         request
     }
 
-    fn finish(&mut self, attempt: u64, success: bool, touched: bool, now: Instant) -> bool {
+    fn finish(&mut self, attempt: u64, success: bool, sheet: Sheet, now: Instant) -> bool {
         self.advance(now);
         if self.running != Some(attempt) {
             return false;
@@ -167,10 +184,11 @@ impl State {
         self.running = None;
         let abandoned = std::mem::take(&mut self.abandoned);
         self.abandon_at = None;
-        if touched {
+        if sheet != Sheet::NotShown {
             self.touch = Some(Touch {
                 ended: now,
                 skipped: self.skipped_unlock,
+                reported: sheet == Sheet::Touched,
             });
         }
         if abandoned {
@@ -273,10 +291,8 @@ impl Gate {
     }
 
     /// Completes the blocking call even if the original viewer has left.
-    pub fn finish_unlock(&self, attempt: u64, success: bool, touched: bool) -> bool {
-        let accepted = self
-            .state()
-            .finish(attempt, success, touched, Instant::now());
+    pub fn finish_unlock(&self, attempt: u64, success: bool, sheet: Sheet) -> bool {
+        let accepted = self.state().finish(attempt, success, sheet, Instant::now());
         self.changed.notify_waiters();
         accepted
     }
@@ -512,18 +528,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn quit_crash_and_escape_only_wait_for_a_real_touch() {
-        for (success, touched, ends) in [
-            (true, true, true),
-            (true, true, false),
-            (false, true, true),
-            (false, false, false),
+    async fn quit_crash_and_escape_wait_whenever_a_sheet_was_shown() {
+        for (success, sheet, ends) in [
+            (true, Sheet::Touched, true),
+            (true, Sheet::Touched, false),
+            (false, Sheet::Touched, true),
+            (false, Sheet::Ended, true),
+            (false, Sheet::Ended, false),
+            (false, Sheet::NotShown, false),
         ] {
             let (gate, viewer, attempt) = setup();
-            if !touched {
+            if sheet != Sheet::Touched {
                 viewer.lock();
             }
-            gate.finish_unlock(attempt, success, touched);
+            gate.finish_unlock(attempt, success, sheet);
             if ends {
                 viewer.disconnect();
             } else {
@@ -536,7 +554,11 @@ mod tests {
             );
             assert_eq!(
                 at.elapsed(),
-                if touched { TOUCH_GRACE } else { Duration::ZERO }
+                if sheet == Sheet::NotShown {
+                    Duration::ZERO
+                } else {
+                    TOUCH_GRACE
+                }
             );
         }
     }
@@ -558,7 +580,7 @@ mod tests {
         drop(held);
         let next = gate.connect().unwrap();
         assert!(next.begin_unlock(next.may_prepare().unwrap()).is_none());
-        assert!(!gate.finish_unlock(attempt, true, true));
+        assert!(!gate.finish_unlock(attempt, true, Sheet::Touched));
         assert!(next.begin_unlock(next.may_prepare().unwrap()).is_some());
     }
 
@@ -570,7 +592,7 @@ mod tests {
             if leaves_before_end {
                 viewer.away();
             }
-            assert!(!gate.finish_unlock(attempt, false, false));
+            assert!(!gate.finish_unlock(attempt, false, Sheet::Ended));
             if !leaves_before_end {
                 viewer.away();
             }
@@ -578,6 +600,32 @@ mod tests {
             assert_eq!(held.ready(expires()).await, ApprovalReady::Prompt);
             assert_eq!(ended.elapsed(), TOUCH_GRACE);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_after_an_untouched_escape_waits_without_asking_for_review() {
+        let (gate, viewer, attempt) = setup();
+        viewer.lock();
+        assert!(!gate.finish_unlock(attempt, false, Sheet::Ended));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let arrived = Instant::now();
+        let held = gate.register();
+        assert_eq!(viewer.phase(), Phase::ApprovalWaiting);
+        assert_eq!(held.ready(expires()).await, ApprovalReady::Prompt);
+        assert_eq!(arrived.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawing_the_interrupting_request_keeps_the_grace_for_the_next() {
+        let (gate, _viewer, attempt) = setup();
+        drop(gate.register());
+        assert!(!gate.finish_unlock(attempt, false, Sheet::Ended));
+        let at = Instant::now();
+        assert_eq!(
+            gate.register().ready(expires()).await,
+            ApprovalReady::Prompt
+        );
+        assert_eq!(at.elapsed(), TOUCH_GRACE);
     }
 
     #[tokio::test(start_paused = true)]
@@ -597,7 +645,7 @@ mod tests {
         let first = gate.register();
         let second = gate.register();
         viewer.lock();
-        assert!(!gate.finish_unlock(attempt, false, false));
+        assert!(!gate.finish_unlock(attempt, false, Sheet::Ended));
         let at = Instant::now();
         assert_eq!(first.ready(expires()).await, ApprovalReady::Prompt);
         assert_eq!(at.elapsed(), REVIEW_LIMIT);
@@ -617,11 +665,13 @@ mod tests {
         assert_eq!(second.ready(0).await, ApprovalReady::Expired);
         viewer.handoff_action(token, true);
         assert_eq!(first.ready(expires()).await, ApprovalReady::Unreviewed);
-        assert!(!gate.finish_unlock(attempt, false, false));
+        assert!(!gate.finish_unlock(attempt, false, Sheet::Ended));
+        let at = Instant::now();
         assert_eq!(
             gate.register().ready(expires()).await,
             ApprovalReady::Prompt
         );
+        assert_eq!(at.elapsed(), TOUCH_GRACE);
     }
 
     #[tokio::test(start_paused = true)]
@@ -633,7 +683,7 @@ mod tests {
         };
         viewer.handoff_action(token, false);
         assert_eq!(viewer.phase(), Phase::Handoff(token, 1));
-        assert!(!gate.finish_unlock(attempt, true, true));
+        assert!(!gate.finish_unlock(attempt, true, Sheet::Touched));
         assert_eq!(held.ready(expires()).await, ApprovalReady::Prompt);
     }
 
@@ -643,9 +693,9 @@ mod tests {
             let (gate, viewer, attempt) = setup();
             if timeout_first {
                 viewer.timeout_unlock(attempt);
-                assert!(!gate.finish_unlock(attempt, true, true));
+                assert!(!gate.finish_unlock(attempt, true, Sheet::Touched));
             } else {
-                assert!(gate.finish_unlock(attempt, true, true));
+                assert!(gate.finish_unlock(attempt, true, Sheet::Touched));
                 viewer.timeout_unlock(attempt);
             }
             assert_eq!(viewer.phase(), Phase::Idle);
@@ -670,7 +720,7 @@ mod tests {
             if skip_first {
                 viewer.handoff_action(token, true);
             }
-            assert!(!gate.finish_unlock(attempt, false, true));
+            assert!(!gate.finish_unlock(attempt, false, Sheet::Touched));
             if !skip_first {
                 viewer.handoff_action(token, true);
             }

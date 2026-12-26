@@ -465,7 +465,7 @@ def scenario_4():
             started = time.monotonic()
             process, marker = request(f"04-window-{action}")
             showing(pid, "Review request")
-            touch_result(history, "cancel")
+            cancelled = float(touch_result(history, "cancel")[0])
             screen(f"04-window-{action}")
             if action == "leave":
                 close_window(pid)
@@ -478,9 +478,10 @@ def scenario_4():
                 elapsed = time.monotonic() - started
                 if action == "automatic":
                     assert 9 <= elapsed < 13
-                elif action == "leave":
-                    assert elapsed < 5
-                prompt("signature", start)
+                signature = prompt("signature", start)
+                if action == "leave":
+                    waited = float(signature[0]) - cancelled
+                    assert 2.9 <= waited < 5, f"approval opened {waited:.2f} s after the unlock ended"
                 assert not marker.exists()
                 screen(f"04-window-approval-{action}")
                 press(pid, "Deny")
@@ -500,7 +501,7 @@ def scenario_4():
             started = time.monotonic()
             process, marker = request(f"04-terminal-{action}")
             show_terminal(window, "Review request")
-            touch_result(history, "cancel")
+            cancelled = float(touch_result(history, "cancel")[0])
             screen(f"04-terminal-{action}")
             if action != "automatic":
                 focus_terminal(window)
@@ -517,9 +518,12 @@ def scenario_4():
                 elapsed = time.monotonic() - started
                 if action == "automatic":
                     assert 9 <= elapsed < 13
-                else:
+                signature = prompt("signature", start)
+                waited = float(signature[0]) - cancelled
+                if action == "leave":
+                    assert 2.9 <= waited < 5, f"approval opened {waited:.2f} s after the unlock ended"
+                elif action == "review":
                     assert elapsed < 5
-                prompt("signature", start)
                 assert not marker.exists()
                 press(pid, "Deny")
                 assert process.wait(timeout=8) != 0 and not marker.exists()
@@ -541,10 +545,10 @@ def scenario_3():
                 not_before = float(touch_result(history, "yes")[0]) + 3
                 showing(pid, "Recording is off")
             close_window(pid)
+            if not touched:
+                not_before = float(touch_result(history, "cancel")[0]) + 3
             approve(pid, f"03-window-{'touched' if touched else 'closed'}",
                     prompt_within=5, not_before=not_before)
-            if not touched:
-                touch_result(history, "cancel")
         for touched in (False, True):
             not_before = None
             after = len(ui_events())
@@ -559,7 +563,7 @@ def scenario_3():
             else:
                 focus_terminal(window)
                 terminal_key(53)  # Escape cancels the touch.
-                touch_result(history, "cancel")
+                not_before = float(touch_result(history, "cancel")[0]) + 3
             approve(pid, f"03-terminal-{'quit' if touched else 'escape'}",
                     prompt_within=5, not_before=not_before)
             if not touched:
