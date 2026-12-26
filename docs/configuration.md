@@ -28,6 +28,11 @@ unknown keys. Setup helpers preserve existing identities and device records.
 any network operation. Native approvals use local pins and can still work
 on other hosts even after the server disables the device.
 
+On a Mac using the approval plugin, follow the
+[recovery steps](../RUNBOOK.md#device-management) before revoking the last
+device that can approve. Until then the command refuses, and changes neither
+the local registry nor the server.
+
 The hook removes its inactive record after the server acknowledges the request.
 Without an acknowledgement, retry the command to finish. The inactive record
 blocks pinning or enrolling that fingerprint until cleanup. You can retry even

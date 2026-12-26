@@ -81,7 +81,13 @@ On iPhone or iPad:
 3. On **Enroll this browser**, tap **Continue** again. Follow the prompts to
    create and use a passkey. If you cancel, tap **Continue** to retry while
    the URL is still valid.
-4. After activation, tap Enable notifications.
+4. Check that the host shows `webauthn` and that you trust the phone and
+   browser. Type the three groups of four characters from the phone on the
+   host. Keep the case. Spaces are optional. You have three attempts until
+   the last 15 seconds of the invitation. If the kind is wrong or the phone
+   shows no fingerprint, press Enter to cancel. Update an older server
+   before getting a new invitation.
+5. After activation, tap Enable notifications.
 
 Other supported browsers can open the enrollment URL directly. Enroll each
 browser profile separately. An enrollment completed in a Safari tab may not

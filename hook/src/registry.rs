@@ -222,6 +222,21 @@ pub(super) fn same_identity(a: &DevicePublicRecordV1, b: &DevicePublicRecordV1) 
     same_credential(a, b) && a.api_token_hash == b.api_token_hash
 }
 
+pub(super) const SOFTWARE_EXCLUDED: &str = "Software devices cannot approve commands because the managed passwordless rule at /etc/sudoers.d/oshioki exists or cannot be checked.";
+
+/// Only a definitely absent managed grant permits a software approval.
+/// Never follow an unexpected link or take a sudoers path from the caller.
+pub(super) fn requires_hardware(directory: &Path) -> bool {
+    #[cfg(not(test))]
+    let path = {
+        let _ = directory;
+        Path::new("/etc/sudoers.d/oshioki")
+    };
+    #[cfg(test)]
+    let path = directory.join("sudoers.d/oshioki");
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
 // Caller owns lifecycle across the subsequent bounded remote activation.
 pub(super) fn pin(directory: &Path, device: &DevicePublicRecordV1) -> Result<()> {
     device.validate()?;
@@ -338,6 +353,12 @@ fn authorize_in(
         .ok_or(GateError::Denied(
             "request credential is revoked, missing, or replaced",
         ))?;
+    // The installer may have enabled passwordless sudo while the user answered.
+    if !oshioki_protocol::auth_v1::is_hardware_auth_device(stored)
+        && requires_hardware(transaction.directory)
+    {
+        return Err(GateError::Host(anyhow::anyhow!(SOFTWARE_EXCLUDED)));
+    }
     if expires_at <= clock() {
         return Err(GateError::Denied("request expired at final authorization"));
     }

@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     error::Error as StdError,
     fmt, fs,
-    io::{self, BufRead as _, Read as _, Write as _},
+    io::{self, BufRead as _, IsTerminal as _, Read as _, Write as _},
     os::fd::RawFd,
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
@@ -145,11 +145,15 @@ enum Verb {
         #[arg(long, hide = true)]
         pam_liveness_fd: Option<RawFd>,
     },
-    /// Create an enrollment URL and wait for a device to finish enrolling.
+    /// Create an enrollment URL and confirm the device before pinning it.
     Enroll {
         /// Resume an enrollment by ID.
         #[arg(long, value_name = "ENROLLMENT_ID", allow_hyphen_values = true)]
         resume: Option<String>,
+        /// Full fingerprint from the trusted device, optionally prefixed with its kind and
+        /// a colon. Use - to read the full fingerprint from stdin.
+        #[arg(long, value_name = "FINGERPRINT", allow_hyphen_values = true)]
+        expect_fingerprint: Option<String>,
         /// Permit a loopback enrollment origin for local development only.
         #[arg(long)]
         allow_localhost: bool,
@@ -246,7 +250,17 @@ async fn run(cli: Cli, checking: bool, lane: Result<()>) -> Result<()> {
         Ok(Verb::Enroll {
             resume,
             allow_localhost,
-        }) => cmd_enroll(resume.as_deref(), allow_localhost).await,
+            expect_fingerprint,
+        }) => {
+            cmd_enroll(
+                &config_dir(),
+                resume.as_deref(),
+                allow_localhost,
+                false,
+                expect_fingerprint.as_deref(),
+            )
+            .await
+        }
         Ok(Verb::Revoke { fingerprint }) => cmd_revoke(&fingerprint).await,
         Ok(Verb::Pin { fingerprint }) => cmd_pin(&fingerprint).await,
         Ok(Verb::PinRecord { path }) => cmd_pin_record(&path),
@@ -774,6 +788,18 @@ async fn execute_request(request: RequestV1, timeout: Duration) -> Result<()> {
     execute_request_at(request, timeout, &directory, true).await
 }
 
+fn command_recipients(directory: &Path, registry: &DeviceRegistryV1) -> Vec<DevicePublicRecordV1> {
+    if registry::requires_hardware(directory) {
+        return auth_recipients(registry);
+    }
+    registry
+        .devices
+        .iter()
+        .filter(|device| device.active)
+        .cloned()
+        .collect()
+}
+
 // The transport state matrix is kept in one place so each outcome maps to a
 // distinct user-visible status and exit classification.
 #[allow(clippy::single_match_else, clippy::too_many_lines)]
@@ -805,14 +831,14 @@ async fn execute_request_at(
     let snapshot = registry::decision_snapshot(directory)
         .await
         .map_err(|error| host_fault("read the device registry", &error))?;
-    let active = snapshot
-        .registry
-        .devices
-        .iter()
-        .filter(|device| device.active)
-        .cloned()
-        .collect::<Vec<_>>();
+    let active = command_recipients(directory, &snapshot.registry);
     if active.is_empty() {
+        if snapshot.registry.devices.iter().any(|device| device.active) {
+            return Err(approval_unavailable(format!(
+                "no active approval devices are eligible. {}",
+                registry::SOFTWARE_EXCLUDED
+            )));
+        }
         return Err(approval_unavailable(
             "no active approval devices are enrolled on this host",
         ));
@@ -2844,18 +2870,155 @@ async fn enrollment_transport(
     }
 }
 
-async fn cmd_enroll(resume: Option<&str>, allow_localhost: bool) -> Result<()> {
-    let directory = config_dir();
-    cmd_enroll_at(&directory, resume, allow_localhost, false).await
-}
-
+// Browser approval profiles always require an operator at the terminal.
 async fn cmd_enroll_at(
     directory: &Path,
     resume: Option<&str>,
     allow_localhost: bool,
     browser_only: bool,
 ) -> Result<()> {
+    cmd_enroll(directory, resume, allow_localhost, browser_only, None).await
+}
+
+fn show_reported_kind(directory: &Path, device: &DevicePublicRecordV1) {
+    println!(
+        "Device kind: {} (reported by the device, not independently verified)",
+        device.kind
+    );
+    if device.kind == DeviceKindV1::Software && registry::requires_hardware(directory) {
+        eprintln!("Warning: {}", registry::SOFTWARE_EXCLUDED);
+    }
+}
+
+fn validate_confirmation(expected: Option<&str>, terminal: bool, browser_only: bool) -> Result<()> {
+    if expected.is_none() && !terminal {
+        if browser_only {
+            bail!("run approvals setup in a terminal to confirm the browser fingerprint");
+        }
+        bail!(
+            "run enroll in a terminal or pass --expect-fingerprint with the full fingerprint from the device"
+        );
+    }
+    if let Some(value) = expected
+        && value != "-"
+    {
+        let fingerprint = match value.split_once(':') {
+            Some(("secure-enclave" | "webauthn" | "software", fingerprint)) => fingerprint,
+            Some(_) => bail!("unknown expected device kind"),
+            None => value,
+        };
+        if oshioki_protocol::decode_base64url(fingerprint).map_or(true, |bytes| bytes.len() != 16) {
+            bail!("--expect-fingerprint requires the full device fingerprint");
+        }
+    }
+    Ok(())
+}
+
+fn confirm_enrollment(
+    directory: &Path,
+    state: &EnrollmentStateV1,
+    device: &DevicePublicRecordV1,
+    expected: Option<&str>,
+    input: &mut impl io::BufRead,
+) -> Result<()> {
+    // Spend the invitation before prompting. Only one concurrent resume may proceed.
+    let path = enrollment_path_at(directory, &state.enrollment_id)?;
+    fs::remove_file(&path).context("consume enrollment invitation")?;
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    show_reported_kind(directory, device);
+    io::stdout().flush()?;
+    require_activation_time(state)?;
+    let matches = match expected {
+        Some("-") => {
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            line.trim() == device.fingerprint
+        }
+        Some(value) => {
+            value == device.fingerprint
+                || value == format!("{}:{}", device.kind, device.fingerprint)
+        }
+        None => prompt_for_fingerprint(state, &device.fingerprint, input, &mut io::stderr())?,
+    };
+    if !matches {
+        bail!("fingerprint confirmation failed or cancelled; start a new enrollment");
+    }
+    require_activation_time(state)?;
+    println!("Fingerprint: {}", device.fingerprint);
+    Ok(())
+}
+
+fn require_activation_time(state: &EnrollmentStateV1) -> Result<()> {
+    if state.expires_at.saturating_sub(now()) <= ACTIVATION_TIMEOUT.as_secs().cast_signed() {
+        bail!("too little time left to activate the device. Start a new enrollment");
+    }
+    Ok(())
+}
+
+fn prompt_for_fingerprint(
+    state: &EnrollmentStateV1,
+    fingerprint: &str,
+    input: &mut impl io::BufRead,
+    output: &mut impl io::Write,
+) -> Result<bool> {
+    // The operator must get these 72 bits from the trusted device.
+    writeln!(
+        output,
+        "If the device shows no fingerprint, press Enter and update its server or agent."
+    )?;
+    writeln!(
+        output,
+        "If you trust the device and its reported kind matches, type the first 12 fingerprint characters from the device. Keep case. Enter cancels."
+    )?;
+    for attempt in 1..=3 {
+        require_activation_time(state)?;
+        write!(output, "Fingerprint ({attempt}/3): ")?;
+        output.flush()?;
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+        line.retain(|c| !c.is_whitespace());
+        if line.is_empty() {
+            return Ok(false);
+        }
+        if line.as_str() == &fingerprint[..12] {
+            return Ok(true);
+        }
+        writeln!(output, "Fingerprint did not match.")?;
+    }
+    Ok(false)
+}
+
+fn verify_submission(
+    submission: &EnrollmentSubmissionV1,
+    secret_bytes: &[u8; 32],
+    config: &HookConfigV1,
+) -> Result<DevicePublicRecordV1> {
+    match submission {
+        EnrollmentSubmissionV1::Webauthn(submission) => {
+            verify_enrollment_v1(submission, secret_bytes, config).context("verify enrollment")
+        }
+        EnrollmentSubmissionV1::Software(submission) => {
+            verify_software_native_enrollment_v1(submission, secret_bytes)
+                .context("verify software native enrollment")
+        }
+        EnrollmentSubmissionV1::SecureEnclave(submission) => {
+            verify_native_enrollment_v1(submission, secret_bytes)
+                .context("verify native enrollment")
+        }
+    }
+}
+
+async fn cmd_enroll(
+    directory: &Path,
+    resume: Option<&str>,
+    allow_localhost: bool,
+    browser_only: bool,
+    expected: Option<&str>,
+) -> Result<()> {
     require_enroll_privileges(directory)?;
+    validate_confirmation(expected, io::stdin().is_terminal(), browser_only)?;
     let config = load_hook_config_from(directory)?;
     let origin = enrollment_origin(&config, allow_localhost, browser_only)?;
     preflight_enrollment_server(&config, &origin, CurlConfig::for_directory(directory)).await?;
@@ -2910,7 +3073,7 @@ async fn cmd_enroll_at(
         println!("Enrollment URL (expires in five minutes):\n  {enrollment_url}");
     } else {
         println!(
-            "Enrollment URL (expires in five minutes):\n  {enrollment_url}\nNative agent:\n  oshioki-agent pair '{enrollment_url}'"
+            "Enrollment URL (expires in five minutes):\n  {enrollment_url}\nNative agent:\n  oshioki-agent pair - --label my-device"
         );
     }
     let submission = transport
@@ -2920,20 +3083,15 @@ async fn cmd_enroll_at(
         remove_enrollment_state(&state_path);
         bail!("this profile accepts browser authenticators only");
     }
-    let device = match &submission {
-        EnrollmentSubmissionV1::Webauthn(submission) => {
-            verify_enrollment_v1(submission, &secret_bytes, &config).context("verify enrollment")?
-        }
-        EnrollmentSubmissionV1::Software(submission) => {
-            verify_software_native_enrollment_v1(submission, &secret_bytes)
-                .context("verify software native enrollment")?
-        }
-        EnrollmentSubmissionV1::SecureEnclave(submission) => {
-            verify_native_enrollment_v1(submission, &secret_bytes)
-                .context("verify native enrollment")?
-        }
-    };
-    let confirmation = enroll_device_with(directory, &device, || {
+    let device = verify_submission(&submission, &secret_bytes, &config)?;
+    confirm_enrollment(
+        directory,
+        &state,
+        &device,
+        expected,
+        &mut io::stdin().lock(),
+    )?;
+    enroll_device_with(directory, &device, || {
         activate_device(
             transport.as_ref(),
             &state.enrollment_id,
@@ -2942,12 +3100,7 @@ async fn cmd_enroll_at(
             CurlConfig::for_directory(directory),
         )
     })
-    .await;
-    // The enrollment itself is spent either way: the device is pinned here
-    // and the server has consumed the intent, so there is nothing for
-    // `--resume` to redo. What may still be missing is the server's copy.
-    remove_enrollment_state(&state_path);
-    confirmation?;
+    .await?;
     println!(
         "Device enrolled: {} ({})",
         device.fingerprint,
@@ -3143,6 +3296,67 @@ fn revoke_failure(
     })
 }
 
+fn approval_plugin_configured(directory: &Path) -> bool {
+    #[cfg(test)]
+    let path = directory.join("sudo.conf");
+    #[cfg(not(test))]
+    let path = {
+        let _ = directory;
+        Path::new("/etc/sudo.conf")
+    };
+    match fs::read_to_string(path) {
+        Ok(config) => config.lines().any(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("Plugin")
+                && words.next() == Some("approval_exec")
+                && words
+                    .next()
+                    .is_some_and(|path| Path::new(path).ends_with("oshioki.dylib"))
+        }),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+// Called under the registry lock, before either the tombstone or the remote request.
+fn check_revocation_path(
+    directory: &Path,
+    registry: &DeviceRegistryV1,
+    fingerprint: &str,
+) -> Result<()> {
+    let mut remaining = registry
+        .devices
+        .iter()
+        .filter(|d| d.active && d.fingerprint != fingerprint);
+    if !registry
+        .devices
+        .iter()
+        .any(|d| d.active && d.fingerprint == fingerprint)
+        || remaining
+            .clone()
+            .any(oshioki_protocol::auth_v1::is_hardware_auth_device)
+    {
+        return Ok(());
+    }
+    let no_devices = remaining.next().is_none();
+    let managed = registry::requires_hardware(directory);
+    // Removing only the rule still leaves the plugin requiring approval after
+    // sudo's password check. Disable both before revoking the last device.
+    if cfg!(target_os = "macos")
+        && (managed || (no_devices && approval_plugin_configured(directory)))
+    {
+        bail!(
+            "revoking this device could lock you out of sudo. First run `sudo install-oshioki-hook --disable-prelaunch` to restore ordinary sudo, then run `sudo oshioki revoke {fingerprint}`. If the device is lost, run both from a recovery root shell without sudo"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if managed || no_devices {
+        eprintln!(
+            "After this device is disabled, use your password for interactive sudo. No eligible device will remain."
+        );
+    }
+    Ok(())
+}
+
 async fn revoke_with<F, Fut, W>(
     directory: &Path,
     fingerprint: &str,
@@ -3162,6 +3376,7 @@ where
     let pending = (|| -> Result<_> {
         let transaction = registry::Transaction::acquire(directory)?;
         let mut state = transaction.load()?;
+        check_revocation_path(directory, &state.registry, fingerprint)?;
         if let Some(device) = state
             .registry
             .devices
@@ -3378,7 +3593,8 @@ fn pin_device_record(
         escape_for_terminal(&device.label),
         device.credential_id
     );
-    print!("Type the full fingerprint to confirm: ");
+    show_reported_kind(directory, device);
+    print!("Check the kind and type the full fingerprint from your trusted device to confirm: ");
     io::stdout().flush()?;
     let mut confirmation = String::new();
     input.read_line(&mut confirmation)?;
@@ -3542,9 +3758,10 @@ fn cmd_status() -> Result<()> {
     );
     let registry = load_registry()?;
     println!("Enrolled devices ({}):", registry.devices.len());
+    println!("Device kinds are reported by the device and are not independently verified.");
     for device in registry.devices {
         println!(
-            "  {}  {}  kind={}  active={}",
+            "  {}  {}  reported-kind={}  active={}",
             device.fingerprint,
             escape_for_terminal(&device.label),
             device.kind,
@@ -4354,6 +4571,121 @@ mod tests {
     use p256::ecdsa::SigningKey;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[test]
+    fn enrollment_spends_the_invitation_even_on_cancel_or_mismatch() {
+        let directory = private_socket_test_dir();
+        let (device, _) = deny_test_device();
+        let fingerprint = device.fingerprint.as_str();
+        let short = &fingerprint[..12];
+        let other = other_test_device();
+        let grouped = format!(
+            "bad\nbad\n {} {}\t{} \n",
+            &short[..4],
+            &short[4..8],
+            &short[8..]
+        );
+        let late = format!("bad\nbad\nbad\n{short}\n");
+        let cancelled = format!(" \n{short}\n");
+        let software = format!("software:{fingerprint}");
+        let enclave = format!("secure-enclave:{fingerprint}");
+        validate_confirmation(Some(&enclave), false, false).unwrap();
+        for (expected, answer, accepted) in [
+            (None, "", false),
+            (None, "\n", false),
+            (None, "yes", false),
+            (None, short, true),
+            (None, grouped.as_str(), true),
+            (None, late.as_str(), false),
+            (None, cancelled.as_str(), false),
+            (Some(other.fingerprint.as_str()), "", false),
+            (Some(fingerprint), "", true),
+            (Some(software.as_str()), "", false),
+            (Some(enclave.as_str()), "", true),
+            (Some("-"), short, false),
+            (Some("-"), fingerprint, true),
+        ] {
+            let state = create_enrollment_state_at(&directory).unwrap();
+            let mut input = answer.as_bytes();
+            let result = confirm_enrollment(&directory, &state, &device, expected, &mut input);
+            assert_eq!(result.is_ok(), accepted, "{result:?}");
+            assert!(load_enrollment_state_at(&directory, &state.enrollment_id).is_err());
+            assert!(
+                confirm_enrollment(&directory, &state, &device, Some(fingerprint), &mut input)
+                    .is_err()
+            );
+        }
+        let mut expired = create_enrollment_state_at(&directory).unwrap();
+        expired.expires_at = now();
+        assert!(
+            confirm_enrollment(
+                &directory,
+                &expired,
+                &device,
+                Some(fingerprint),
+                &mut io::empty()
+            )
+            .is_err()
+        );
+        fs::remove_dir(directory.join("enrollments")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn prompt_does_not_supply_the_answer_and_preserves_case() {
+        let state = EnrollmentStateV1 {
+            version: VERSION_V1,
+            enrollment_id: Uuid::new_v4().to_string(),
+            secret: String::new(),
+            expires_at: now() + 60,
+        };
+        let fingerprint = "fVtK99-gAtnR6gm_opbLPg";
+        let mut output = Vec::new();
+        let mut input = "fvtk99-gatnr\nfVtK 99-g AtnR\n".as_bytes();
+        assert!(prompt_for_fingerprint(&state, fingerprint, &mut input, &mut output).unwrap());
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(!prompt.contains(&fingerprint[..12]));
+        assert!(prompt.contains("update its server or agent"));
+        assert!(prompt.contains("2/3"));
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn enrollment_refuses_to_pin_with_too_little_activation_time() {
+        let directory = private_socket_test_dir();
+        let (device, _) = deny_test_device();
+        let mut state = create_enrollment_state_at(&directory).unwrap();
+        state.expires_at = now() + 14;
+        assert!(
+            confirm_enrollment(
+                &directory,
+                &state,
+                &device,
+                Some(&device.fingerprint),
+                &mut io::empty()
+            )
+            .is_err()
+        );
+        fs::remove_dir(directory.join("enrollments")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn enrollment_accepts_an_independent_expected_fingerprint() {
+        let error = validate_confirmation(None, false, false).unwrap_err();
+        assert!(error.to_string().contains("--expect-fingerprint"));
+        assert!(validate_confirmation(Some("abc"), false, false).is_err());
+        validate_confirmation(Some("-8lGYGvNFgwWqSSFS3yv1Q"), false, false).unwrap();
+        assert!(
+            Cli::try_parse_from([
+                "oshioki",
+                "enroll",
+                "--expect-fingerprint",
+                "-8lGYGvNFgwWqSSFS3yv1Q",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn fingerprint_arguments_may_start_with_a_hyphen() {
         for verb in ["revoke", "pin"] {
             let cli = Cli::try_parse_from(["oshioki", verb, "-8lGYGvNFgwWqSSFS3yv1Q"]).unwrap();
@@ -4376,6 +4708,7 @@ mod tests {
             Verb::Enroll {
                 allow_localhost: true,
                 resume: None,
+                ..
             }
         ));
     }
@@ -7987,6 +8320,192 @@ mod auth_tests {
             device_fingerprint: device.fingerprint.clone(),
             signature: URL_SAFE_NO_PAD.encode(signature.to_der()),
         })
+    }
+
+    #[tokio::test]
+    async fn last_hardware_revocation_preserves_a_working_sudo_path() {
+        let (hardware, _) = webauthn_test_device();
+        let (other, _) = super::tests::deny_test_device();
+        for keep_software in [false, true] {
+            let dir = revocation_directory("last-hardware");
+            let mut devices = vec![hardware.clone(), other.clone()];
+            if keep_software {
+                devices.push(software_device());
+            }
+            seed_registry(&dir, devices);
+            fs::create_dir(dir.join("sudoers.d")).unwrap();
+            let rule = dir.join("sudoers.d/oshioki");
+            let plugin = dir.join("sudo.conf");
+            fs::write(&rule, "").unwrap();
+            fs::write(
+                &plugin,
+                "Plugin approval_exec /usr/local/libexec/sudo/oshioki.dylib\n",
+            )
+            .unwrap();
+            revocation_success(&dir, &other.fingerprint).await;
+            let before = registry::snapshot(&dir).unwrap();
+            assert_eq!(
+                command_recipients(&dir, &before.registry),
+                vec![hardware.clone()]
+            );
+            if cfg!(target_os = "macos") {
+                let error = revoke_with(
+                    &dir,
+                    &hardware.fingerprint,
+                    || async { panic!("contacted server before disable") },
+                    |_, _| panic!("wrote registry before disable"),
+                )
+                .await
+                .unwrap_err();
+                let message = error.to_string();
+                assert!(message.contains("sudo install-oshioki-hook --disable-prelaunch"));
+                assert!(message.contains(&format!("sudo oshioki revoke {}", hardware.fingerprint)));
+                let after = registry::snapshot(&dir).unwrap();
+                assert_eq!(after.revocation_epoch, before.revocation_epoch);
+                assert_eq!(after.registry.devices, before.registry.devices);
+                fs::remove_file(&rule).unwrap();
+                if !keep_software {
+                    assert!(
+                        revoke_with(
+                            &dir,
+                            &hardware.fingerprint,
+                            || async { panic!("contacted server with plugin still enabled") },
+                            |_, _| panic!("wrote registry before plugin removal")
+                        )
+                        .await
+                        .is_err()
+                    );
+                }
+                fs::write(&plugin, "# unrelated configuration\n").unwrap();
+            }
+            revocation_success(&dir, &hardware.fingerprint).await;
+            let state = registry::snapshot(&dir).unwrap();
+            assert_eq!(state.registry.devices.len(), usize::from(keep_software));
+            assert_eq!(
+                command_recipients(&dir, &state.registry).len(),
+                usize::from(cfg!(target_os = "macos") && keep_software)
+            );
+            if cfg!(target_os = "linux") {
+                fs::remove_file(&rule).unwrap();
+            }
+            for path in [
+                plugin,
+                dir.join("devices.json"),
+                dir.join("hook.json"),
+                dir.join(".devices.lock"),
+                dir.join(".devices-lifecycle.lock"),
+            ] {
+                fs::remove_file(path).unwrap();
+            }
+            fs::remove_dir(dir.join("sudoers.d")).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn mixed_commands_use_only_hardware_when_the_rule_is_present_or_unknown() {
+        let (hardware, _) = super::tests::deny_test_device();
+        let (browser, _) = webauthn_test_device();
+        let mut inactive = hardware.clone();
+        inactive.active = false;
+        let registry = DeviceRegistryV1 {
+            version: VERSION_V1,
+            devices: vec![
+                software_device(),
+                inactive,
+                hardware.clone(),
+                browser.clone(),
+            ],
+        };
+        let directory = super::tests::private_socket_test_dir();
+        assert_eq!(command_recipients(&directory, &registry).len(), 3);
+        let parent = directory.join("sudoers.d");
+        fs::write(&parent, "").unwrap(); // ENOTDIR, not a known absence
+        let expected = vec![hardware, browser];
+        assert_eq!(command_recipients(&directory, &registry), expected);
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("oshioki"), "").unwrap();
+        assert_eq!(command_recipients(&directory, &registry), expected);
+        fs::remove_file(parent.join("oshioki")).unwrap();
+        fs::remove_dir(parent).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    fn remove_command_fixture(directory: &Path) {
+        for file in [
+            "sudoers.d/oshioki",
+            "devices.json",
+            "config.env",
+            ".devices.lock",
+        ] {
+            fs::remove_file(directory.join(file)).unwrap();
+        }
+        fs::remove_dir(directory.join("sudoers.d")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_rule_requires_hardware_even_if_installed_during_a_request() {
+        let (mut device, key) = auth_test_device();
+        device.kind = DeviceKindV1::Software;
+        let directory = h2_dir(
+            "software",
+            "OSHIOKI_AGENT_SOCKET=/missing.sock\n",
+            vec![device.clone()],
+        );
+        let request = build_synthetic_request();
+        let raw = request.raw_json().unwrap();
+        let approve = || {
+            apply_decision(
+                h2_native_approval(&key, &device, &request),
+                DecisionLane::Socket,
+                &request,
+                &raw,
+                std::slice::from_ref(&device),
+                0,
+                &directory,
+            )
+        };
+        approve().await.unwrap();
+        fs::create_dir(directory.join("sudoers.d")).unwrap();
+        fs::write(
+            directory.join("sudoers.d/oshioki"),
+            "user ALL=(ALL) NOPASSWD: ALL",
+        )
+        .unwrap();
+        assert_eq!(
+            check_error_exit_code(&approve().await.unwrap_err()),
+            CHECK_RC_UNAVAILABLE
+        );
+        remove_command_fixture(&directory);
+    }
+
+    #[tokio::test]
+    async fn passwordless_software_only_registry_skips_delivery_and_keeps_password() {
+        let directory = h2_dir(
+            "software",
+            "OSHIOKI_AGENT_SOCKET=/missing.sock\n",
+            vec![software_device()],
+        );
+        fs::create_dir(directory.join("sudoers.d")).unwrap();
+        fs::write(directory.join("sudoers.d/oshioki"), "").unwrap();
+        let error = execute_request_at(
+            build_synthetic_request(),
+            Duration::from_secs(5),
+            &directory,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(check_error_exit_code(&error), CHECK_RC_UNAVAILABLE);
+        assert!(
+            display_error(&error).contains("no active approval devices"),
+            "{error:#}"
+        );
+        assert!(display_error(&error).contains("/etc/sudoers.d/oshioki"));
+        assert!(display_error(&error).contains("cannot be checked"));
+        remove_command_fixture(&directory);
     }
 
     /// Every way to send a decision that does not verify for this request,

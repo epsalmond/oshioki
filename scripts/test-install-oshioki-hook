@@ -72,6 +72,10 @@ cat > "$TEST_ROOT/fake-bin/install" <<'SH'
 #!/usr/bin/env bash
 args=(); while [ "$#" -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
 last_arg="${args[${#args[@]}-1]}"
+if [ "${last_arg}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; then
+  echo "replacing hook before managed grant removal" >&2
+  exit 1
+fi
 if [ "${FAIL_STAGE_PLUGIN:-0}" = 1 ] && [[ "$last_arg" == */plugin/oshioki.*.* ]]; then exit 1; fi
 [ -n "${FAIL_INSTALL_TARGET:-}" ] && [ "$(basename "$last_arg")" = "$FAIL_INSTALL_TARGET" ] && exit 1
 exec /usr/bin/install "${args[@]}"
@@ -172,6 +176,10 @@ cat > "$TEST_ROOT/fake-bin/mv" <<'SH'
 #!/usr/bin/env bash
 args=("$@")
 destination="${args[${#args[@]}-1]}"
+if [ "${destination}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; then
+  echo "replacing hook before managed grant removal" >&2
+  exit 1
+fi
 if [ -n "${FAIL_REFRESH_RENAME:-}" ] && [ "${destination##*/}" = "$FAIL_REFRESH_RENAME" ]; then exit 1; fi
 if [ "${FAIL_SUDO_CONF_MOVE:-0}" = 1 ] &&
    [ "$destination" = "${FAIL_SUDO_CONF_MOVE_DEST:-}" ] &&
@@ -415,7 +423,8 @@ run_installer "$PRELAUNCH" --prelaunch
 [ "$(lock_identity "$PRELAUNCH/state")" = "$locks_before" ] || fail "reconfigure replaced registry locks"
 [ "$(sha256_file "$PRELAUNCH/state/devices.json")" = "$devices_hash" ] || fail "reconfigure changed devices/counters/epoch"
 [ "$(grep -c '^# BEGIN oshioki$' "$PRELAUNCH/sudo.conf")" -eq 1 ] || fail "rerun duplicated block"
-run_installer "$PRELAUNCH" --prelaunch-status | grep -Fq enabled || fail "status did not report enabled"
+# Drain both status lines so pipefail cannot mistake SIGPIPE for a status failure.
+run_installer "$PRELAUNCH" --prelaunch-status | grep -F enabled >/dev/null || fail "status did not report enabled"
 
 for unsafe in foreign-owner writable symlink; do
   UNSAFE_DIR="$TEST_ROOT/state-$unsafe"; mkdir -p "$UNSAFE_DIR/state"
@@ -781,12 +790,29 @@ grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "software-only
 [ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "software-only registry left a passwordless drop-in"
 grep -Fq 'hardware-backed approval' "$SOFTWARE_REGISTRY/log" || fail "software-only warning missing"
 run_installer --sudo-user testuser "$SOFTWARE_REGISTRY" --prelaunch-status \
-  | grep -Fq 'sudo password required for software-only approvals' \
+  | grep -F 'sudo password required for software-only approvals' >/dev/null \
   || fail "software-only status did not require the sudo password"
 
 run_installer --sudo-user admin "$SOFTWARE_REGISTRY" --prelaunch --refresh-only >"$SOFTWARE_REGISTRY/log" 2>&1
 grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "lost software approval plugin on refresh"
 [ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "added a software-only rule on refresh"
+
+# An installed v0.6.0 plugin can still have its grant after losing the
+# last hardware key. Check both replacement paths and the recovery command.
+for upgrade in explicit refresh; do
+  args=(--prelaunch)
+  if [ "$upgrade" = refresh ]; then args+=(--refresh-only); fi
+  printf 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL\n' > "$SOFTWARE_REGISTRY/sudoers.d/oshioki"
+  run_installer --sudo-user testuser "$SOFTWARE_REGISTRY" "${args[@]}" >"$SOFTWARE_REGISTRY/log" 2>&1 ||
+    { cat "$SOFTWARE_REGISTRY/log" >&2; fail "software-only $upgrade failed"; }
+  grep -Fq 'before replacing the hook' "$SOFTWARE_REGISTRY/log" || fail "no software-only $upgrade preflight"
+  [ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "software-only $upgrade restored the grant"
+  grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "software-only $upgrade lost the plugin"
+done
+run_installer "$SOFTWARE_REGISTRY" --disable-prelaunch
+if grep -q 'Plugin approval_exec' "$SOFTWARE_REGISTRY/sudo.conf"; then fail "disable left plugin active"; fi
+[ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "disable left the grant"
+[ -x "$SOFTWARE_REGISTRY/sbin/oshioki" ] || fail "disable removed the revoke command"
 
 # The passwordless drop-in installs next to the plugin block, visudo-gated,
 # and status couples the two.

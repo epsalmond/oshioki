@@ -542,6 +542,17 @@ function formatEnvironment(environment) {
 function text(id, value) { document.getElementById(id).textContent = value; }
 function failure(error) { console.error(error); text("status", "This request could not be verified."); }
 
+// Match device_fingerprint in protocol/src/v1.rs using the browser's own
+// registration data. The authenticator embeds the COSE key after the ID.
+async function enrollmentFingerprint(id, authData, boxKey) {
+  const end = 55 + id.length;
+  if (authData.length <= end || (authData[53] << 8 | authData[54]) !== id.length ||
+      !id.every((byte, i) => authData[55 + i] === byte)) throw new Error("invalid registration data");
+  const hash = await sha256(enc.encode("oshioki/fingerprint/v1\0"),
+    lengthPrefix(id), lengthPrefix(authData.slice(end)), boxKey);
+  return b64(hash.slice(0, 16));
+}
+
 async function enrollment() {
   const enrollmentId = requestId();
   // Remove the enrollment secret before any asynchronous initialization. A
@@ -577,20 +588,31 @@ async function enrollment() {
       const fields = [enc.encode(enrollmentId), new Uint8Array(credential.response.clientDataJSON), new Uint8Array(credential.response.attestationObject),
         new Uint8Array(proof.response.authenticatorData), new Uint8Array(proof.response.clientDataJSON), new Uint8Array(proof.response.signature),
         new Uint8Array(credential.rawId), box.publicKey, apiTokenHash, enc.encode(label)];
+      const fingerprint = await enrollmentFingerprint(fields[6], new Uint8Array(credential.response.getAuthenticatorData()), box.publicKey);
       const submission = { kind: "webauthn", version: 1, enrollment_id: enrollmentId, registration_client_data_json: b64(fields[1]), attestation_object: b64(fields[2]),
         proof_authenticator_data: b64(fields[3]), proof_client_data_json: b64(fields[4]), proof_signature: b64(fields[5]), credential_id: b64(fields[6]),
         box_public_key: b64(fields[7]), api_token_hash: b64(fields[8]), label, transcript_hmac: b64(await enrollmentMac(secret, TRANSCRIPT_DOMAIN, fields)) };
       const response = await fetch(`/api/v1/enrollments/${enrollmentId}/submission`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(submission) });
       if (!response.ok) throw new Error(`submission failed ${response.status}`);
-      for (let attempt = 0; attempt < 150; attempt += 1) {
+      button.hidden = true;
+      text("status", "Check that the host shows webauthn. Type this fingerprint on the host, keeping upper and lower case.");
+      text("fingerprint", [fingerprint.slice(0, 4), fingerprint.slice(4, 8), fingerprint.slice(8, 12)].join(" "));
+      const full = document.getElementById("full-fingerprint");
+      if (full) {
+        full.hidden = false;
+        text("full-value", fingerprint);
+      }
+      for (let attempt = 0; attempt < 300; attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, 1000));
         const statusResponse = await fetch(`/api/v1/enrollments/${enrollmentId}/status`);
         if (!statusResponse.ok) throw new Error("status failed"); const status = await statusResponse.json();
         if (status.status === "active") {
-          const device = { fingerprint: status.fingerprint, credentialId: b64(credential.rawId), boxSecret: b64(box.privateKey), apiToken };
+          if (status.fingerprint !== fingerprint) throw new Error("activation fingerprint mismatch");
+          const device = { fingerprint, credentialId: b64(credential.rawId), boxSecret: b64(box.privateKey), apiToken };
           await putDevice(device);
-          document.getElementById("status").replaceChildren("Enrolled as ", isolated(escapeReview(status.fingerprint)), ". Passkey enrollment is complete.");
-          button.hidden = true;
+          text("fingerprint", "");
+          if (full) full.hidden = true;
+          text("status", `Enrolled as ${fingerprint}. Passkey enrollment is complete.`); button.hidden = true;
           const panel = document.getElementById("push-panel"); if (panel) panel.hidden = false;
           await updatePushUi(device);
           return;
@@ -607,6 +629,9 @@ async function enrollment() {
         return;
       }
       button.hidden = true;
+      text("fingerprint", "");
+      const full = document.getElementById("full-fingerprint");
+      if (full) full.hidden = true;
       if (String(error?.message || error).includes("enrollment expired")) {
         text("status", "This enrollment URL expired. Run sudo oshioki enroll again to get a fresh five-minute URL.");
       } else if (String(error?.message || error).includes("enrollment rejected")) {

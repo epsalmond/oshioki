@@ -1043,8 +1043,24 @@ info "step 3/$TOTAL_STEPS: agent identity"
 [ -x "$INSTALLED_HOOK" ] || die "installed hook not found: $INSTALLED_HOOK (set INSTALLED_HOOK)"
 mkdir -p "$AGENT_STATE"
 if [ "$(uname -s)" != Darwin ]; then probe_agent_identity; fi
-if [ "$agent_show_ok" -eq 0 ]; then
-  info "no agent identity; enrolling a new device (needs the server reachable)"
+# An interrupted first pairing leaves a usable identity. Retry it on the next run.
+pending_pair="$AGENT_STATE/.laptop-pair-pending"
+if [ "$agent_show_ok" -eq 0 ] || [ -d "$pending_pair" ]; then
+  info "enrolling a new device (needs the server reachable)"
+  mkdir -p "$pending_pair"
+  # Obtain both values here, independently of the server.
+  if ! init_out="$("$AGENT_BIN" init 2>&1)"; then
+    agent_keychain_blocked "$init_out" && die_keychain_locked
+    die "agent init failed: $init_out"
+  fi
+  identity="$("$AGENT_BIN" show)"
+  fingerprint="${identity%%$'\n'*}"
+  [ -n "$fingerprint" ] || die "agent returned no fingerprint"
+  case "${identity##*$'\n'}" in
+    'signer: enclave') kind=secure-enclave ;;
+    'signer: software') kind=software ;;
+    *) die "cannot determine the agent signer" ;;
+  esac
   # Takes the timestamp ticket in the foreground, with this script's own shell
   # as sudo's parent. The backgrounded enroll below is a simple command, so
   # bash forks once and execs sudo directly in that child -- its parent is
@@ -1053,20 +1069,19 @@ if [ "$agent_show_ok" -eq 0 ]; then
   # brace group, a subshell) would not, and must not be introduced here.
   $SUDO -v
   enroll_log="$(run_tmp oshioki-enroll)"
-  $SUDO "$INSTALLED_HOOK" enroll >"$enroll_log" 2>&1 &
+  $SUDO "$INSTALLED_HOOK" enroll --expect-fingerprint "$kind:$fingerprint" >"$enroll_log" 2>&1 &
   enroll_pid=$!
-  url=""
+  enrollment_link() {
+    grep -Eom1 'https?://[^[:space:]]+/enroll/[a-zA-Z0-9_-]+#[a-zA-Z0-9_-]+' "$enroll_log"
+  }
   enroll_live=1
   for _ in $(seq 1 "$ENROLL_URL_TIMEOUT"); do
-    url="$(grep -oE 'https?://[^[:space:]'\'']+' "$enroll_log" 2>/dev/null | head -1 || true)"
-    [ -n "$url" ] && break
+    enrollment_link >/dev/null && break
     kill -0 "$enroll_pid" 2>/dev/null || { enroll_live=0; break; }
     sleep 1
   done
-  # The process can exit between the grep and the liveness check with the
-  # URL already written: read the log once more before giving up.
-  [ -n "$url" ] || url="$(grep -oE 'https?://[^[:space:]'\'']+' "$enroll_log" 2>/dev/null | head -1 || true)"
-  if [ -z "$url" ]; then
+  # The process can exit between the grep and the liveness check.
+  if ! enrollment_link >/dev/null; then
     cat "$enroll_log" >&2
     rm -f "$enroll_log"
     # Which of the two failures this was decides what the operator does
@@ -1079,17 +1094,19 @@ if [ "$agent_show_ok" -eq 0 ]; then
     fi
     die "enrollment produced no URL: $INSTALLED_HOOK enroll exited without printing one (its output is above)"
   fi
-  pair_out="$(NATS_URL="$NATS_URL_V" NATS_USER="$NATS_USER_V" NATS_PASS="$NATS_PASS_V" \
-    "$AGENT_BIN" pair "$url" --label "$(hostname -s 2>/dev/null || hostname)" 2>&1)" &&
+  pair_out="$(enrollment_link | NATS_URL="$NATS_URL_V" NATS_USER="$NATS_USER_V" NATS_PASS="$NATS_PASS_V" \
+    "$AGENT_BIN" pair - --label "$(hostname -s 2>/dev/null || hostname)" 2>&1)" &&
     pair_ok=1 || pair_ok=0
   printf '%s\n' "$pair_out"
   if [ "$pair_ok" -eq 0 ]; then
     agent_keychain_blocked "$pair_out" && die_keychain_locked
     die "pairing failed"
   fi
-  wait "$enroll_pid" || { cat "$enroll_log" >&2; rm -f "$enroll_log"; die "enrollment failed"; }
+  wait "$enroll_pid" || { grep -v '/enroll/' "$enroll_log" >&2 || true; die "enrollment failed"; }
+  grep '^Warning:' "$enroll_log" >&2 || true
   rm -f "$enroll_log"
   enroll_pid=""
+  rmdir "$pending_pair"
   info "device paired"
 else
   info "agent identity present"

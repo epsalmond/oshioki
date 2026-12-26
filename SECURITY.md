@@ -32,6 +32,19 @@ the report is confirmed. Please give us a reasonable window to fix before any
 public disclosure, and do not exfiltrate or retain other users' data while
 investigating.
 
+## Enrollment trust
+
+The host verifies key possession and the enrollment transcript. Device kind is
+reported by the pairing client. Neither native pairing nor browser passkeys
+provide hardware attestation. A signature alone cannot establish where a key
+is stored, whether it can be copied, or which local check unlocked it.
+
+The operator decides whether to trust the device and its pairing software.
+Keep the invitation private. Check the reported kind and type the fingerprint
+from the trusted device to confirm. Automation must obtain its expected
+fingerprint independently of the server. Browser enrollment also requires
+trust in the code served by the configured HTTPS origin.
+
 ## Who you trust for browser approvals
 
 Browser approvers trust the Oshioki server operator and every TLS terminator
@@ -58,8 +71,9 @@ again to get a new token. Removing a push subscription leaves the token valid.
   when the server also delivers the browser's review page.
 - The sudo lanes (`oshioki check`, `oshioki authenticate`) never consult the
   caller's environment or working directory for configuration, transport, or
-  helper execution: they restart in `/` with only a fixed `PATH`, read only
-  `/etc/oshioki`, and run curl with `-q`.
+  helper execution: they restart in `/` with only a fixed `PATH`, read configuration
+  from `/etc/oshioki`, and run curl with `-q`. Command approval also checks
+  whether `/etc/sudoers.d/oshioki` exists.
 - Release agent builds must offer no prompt bypass: `run --auto` exists only
   under the `unattended` cargo feature.
 - `unsafe` is confined to the macOS `enclave` crate and the existing sudo

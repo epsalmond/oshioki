@@ -2383,6 +2383,18 @@ for artifact in "$HOOK_BIN" "$PLUGIN_BIN"; do
   [ "$(hash_file "$artifact")" = "$expected" ] || die "checksum mismatch for $name"
 done
 
+# Older installations can retain a grant after the last hardware device
+# is revoked. Both upgrade paths must withdraw it before the new hook runs.
+check_upgrade_rule() {
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  if [ -e "$SUDOERS_FILE" ] || [ -L "$SUDOERS_FILE" ]; then
+    die "remove the managed rule at $SUDOERS_FILE before replacing the hook"
+  fi
+}
+if [ "$MODE" = prelaunch ] && [ -e "$SUDOERS_FILE" ] && [ "$(registry_device_state)" = software-only ]; then
+  echo "install-oshioki-hook: only software devices remain. Removing $SUDOERS_FILE before replacing the hook so sudo requires a password." >&2
+fi
+
 # Package maintenance refreshes an installed pair. Unlike an explicit
 # mode change, it never rewrites sudo.conf. Stage on the destination
 # filesystems, withdraw the blanket grant before either rename and leave
@@ -2425,6 +2437,7 @@ if [ "$refresh_active" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
   begin_refresh
   sudo_plugin_loaded || die "cannot confirm the existing approval plugin; verify sudo policy and resolve $pending"
   registry_has_active_devices || die "no active approval devices; restore enrollment or explicitly run --disable-prelaunch"
+  check_upgrade_rule
   mv -f "$hook_staged" "$SBIN_DIR/oshioki"
   hook_staged=""
   mv -f "$plugin_staged" "$PLUGIN_DEST"
@@ -2437,6 +2450,7 @@ elif [ "$refresh_active" -eq 1 ]; then
 else
   [ "$REFRESH_ONLY" -eq 1 ] || prepare_upgrade
   run install -d -m 0755 "$SBIN_DIR" "$PLUGIN_DIR"
+  if [ "$MODE" = prelaunch ]; then check_upgrade_rule; fi
   run install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$SBIN_DIR/oshioki"
   run install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$PLUGIN_DEST"
 fi
