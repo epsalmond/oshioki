@@ -21,7 +21,7 @@ The server signs VAPID JWTs itself with `p256`, in `vapid_token` in
 `server/src/main.rs`. It only issues these tokens and never accepts one, so it
 has no JWT parser. This replaced an unpublished `jwt-compact` revision, which
 depended on the unmaintained `chrono`. A regression test signs the frozen
-claims again and requires the same bytes that release produced.
+claims again and requires the bytes recorded from `jwt-compact` 0.9.0-beta.1.
 
 `async-nats` is built without its `nkeys` feature. Oshioki signs in to NATS with
 a user and password, and `nkeys` still needs a `curve25519-dalek` version with
