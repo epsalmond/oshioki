@@ -14,7 +14,7 @@ For example, run `target/release/oshioki-agent init`.
 | `oshioki-agent init` | Create an identity if none exists. |
 | `oshioki-agent pair '<enrollment-url>' --label <label>` | Pair with a host waiting in `sudo oshioki enroll`. |
 | `oshioki-agent run` | Listen on the local socket and, when configured, NATS. |
-| `oshioki-agent ui` | Open Ledger in a local terminal on the Mac running the agent. |
+| `oshioki-agent ui` | Open Oshioki in a local terminal on the Mac running the agent. |
 | `oshioki-agent show` | Show the fingerprint and signing backend. |
 | `oshioki-agent device-record --label <label>` | Export the public device record for offline pinning. |
 
@@ -85,36 +85,36 @@ Use the device role, with both `NATS_USER` and `NATS_PASS` set together.
 See [configuration](configuration.md).
 
 
-## Open Ledger
+## Open Oshioki
 
-On a Mac with a Secure Enclave identity, select **Oshioki Ledger** in the
+On a Mac with a Secure Enclave identity, select the Oshioki icon in the
 menu bar. To open the terminal viewer on that Mac, run `oshioki-agent ui`
 with the same installation and state directory as the running agent.
-Ledger allows one viewer at a time. Close the Mac window or quit the
+Oshioki allows one viewer at a time. Close the Mac window or quit the
 terminal viewer before switching between them. The menu bar item requires
 the agent's Mac approval window mode.
 
-Ledger asks for Touch ID once on opening. On macOS 12 and later, the sensor
-appears in Ledger itself. From `oshioki-agent ui`, it appears in a small
-Oshioki panel, which holds the keyboard until the touch ends. A history touch
+Oshioki asks for Touch ID once on opening. On macOS 12 and later, the sensor
+appears in the window itself. From `oshioki-agent ui`, it appears in a small
+panel, which holds the keyboard until the touch ends. A history touch
 opens this Mac’s history and approves nothing. Use **Cancel** or Esc to stop
 the touch. Ctrl-C also stops it in the panel. If the sensor becomes hidden, or
-you leave the Ledger window or the panel, the touch is cancelled. When Touch ID
-is unavailable, Ledger refuses the unlock. Older macOS and agents running without
+you leave the window or the panel, the touch is cancelled. When Touch ID
+is unavailable, Oshioki refuses the unlock. Older macOS and agents running without
 AppKit, including `OSHIOKI_APPROVAL_UI=sheet`, use the system Touch ID sheet.
 
 After a relock or cancelled touch, use **Unlock with Touch ID** in the window
-or Return in the terminal. Ledger locks when you close it, switch away, lock
+or Return in the terminal. Oshioki locks when you close it, switch away, lock
 the screen, switch users, put the Mac or its display to sleep, turn recording
-off, or leave it idle for 60 seconds. A live approval also covers Ledger.
+off, or leave it idle for 60 seconds. A live approval also covers the history.
 
-If a request interrupts an unlock, Ledger cancels the unlock and shows how
+If a request interrupts an unlock, Oshioki cancels the unlock and shows how
 many requests are waiting. Choose **Review request** in the window or press
 Ctrl-R in the terminal to open the approval window once cancellation ends.
 The approval opens on its own ten seconds after the unlock call ends.
-If you leave Ledger, it waits at least three seconds after that call ends
+If you leave Oshioki, it waits at least three seconds after that call ends
 so you have time to lift your finger, even if the call reported no touch.
-The same three seconds apply to a request that arrives just after Ledger
+The same three seconds apply to a request that arrives just after Oshioki
 ended a sensor evaluation, even one you cancelled.
 Review can open the approval as soon as cancellation ends. If the unlock
 call never ends, the approval can open after five seconds of cancellation.
@@ -122,7 +122,7 @@ call never ends, the approval can open after five seconds of cancellation.
 requests shown without an answer from this Mac. A local `sudo` may be
 refused at once. Each request keeps its original deadline.
 
-Recording starts off. Ledger keeps the receipts this Mac can gather after you
+Recording starts off. Oshioki keeps the receipts this Mac can gather after you
 enable it. The Mac window shows up to 1,000 recent receipts, with a 4 MiB
 receipt-data budget. It always shows the newest receipt when history exists,
 even if that receipt exceeds the budget. Search in the window covers the
@@ -133,20 +133,20 @@ per host. It shows a notice when it leaves out hosts or devices. Use
 
 The terminal viewer needs focus reports so it can lock when you switch away.
 Apple Terminal and verified tmux sessions can report focus without answering
-the focus-mode query. Ledger refuses SSH, mosh, screen, redirects, and
+the focus-mode query. Oshioki refuses SSH, mosh, screen, redirects, and
 terminals it cannot verify.
 Rex works when the Rex app is in front on the Mac and the pane reports focus.
-Any connected Rex client, including a remote client, can see an unlocked
-Ledger and its scrollback. Unlocking requires a Touch ID touch on the Mac
+Any connected Rex client, including a remote client, can see the unlocked
+history and its scrollback. Unlocking requires a Touch ID touch on the Mac
 running the agent.
 Programs running as your user can also control Rex, so touch the sensor only
-when you have just opened Ledger yourself.
-If Ledger refuses Rex after a Rex update, restart Rex and try again.
+when you have just opened Oshioki yourself.
+If Oshioki refuses Rex after a Rex update, restart Rex and try again.
 
-To allow tmux, unlock Ledger outside tmux and enable it in Settings. It then
+To allow tmux, unlock Oshioki outside tmux and enable it in Settings. It then
 requires one local Apple Terminal or Rex client attached to the active pane,
 focus events, and no `pipe-pane` logging. The running terminal must be verified
-by the agent. With any other client, open Ledger outside tmux. A second client
+by the agent. With any other client, open Oshioki outside tmux. A second client
 or an attachment change can expose up to about a second of pane text before the
 next check. Tmux scrollback and capture
 plugins can retain pane text. Restoring an older settings file can restore
@@ -154,7 +154,7 @@ its permission for tmux.
 
 The Mac window disables restoration and capture where macOS honors the
 window’s sharing setting. A process running as your user can forge or
-delete local receipts. Ledger is
+delete local receipts. The history is
 a convenience record. Code injected into the viewer or terminal app can read
 the content those processes receive. A process started directly by a GUI app
 can also host a private terminal if the process has no controlling terminal

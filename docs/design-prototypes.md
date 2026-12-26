@@ -15,44 +15,44 @@ scripts/prototype ledger-terminal
 
 | Name | Shows | Runs on |
 | --- | --- | --- |
-| `ledger-terminal` | Ledger with sample history in a terminal | macOS and Linux |
-| `ledger-mac` | Ledger with sample history in a Mac window | macOS |
+| `ledger-terminal` | Oshioki with sample history in a terminal | macOS and Linux |
+| `ledger-mac` | Oshioki with sample history in a Mac window | macOS |
 | `approval-window` | The [Touch ID approval window](mac-approvals.md) | macOS with Touch ID |
 
-Open live Ledger from the Oshioki menu bar item or with `oshioki-agent ui`.
+Open the real Oshioki window from its menu bar icon or with `oshioki-agent ui`.
 The prototypes below run the same interfaces with sample history.
 
-The two Ledger prototypes simulate every unlock and request. They use no Touch
+The `ledger` prototypes simulate every unlock and request. They use no Touch
 ID, keys, agent, socket, network or saved history, and forget every change on
 exit. `approval-window` is different: it asks for a real touch and signs its
 sample request with a throwaway key.
 
-Both Ledger prototypes offer a simulated touch on opening when history is
+Both `ledger` prototypes offer a simulated touch on opening when history is
 readable and no approval is waiting. After a cancelled touch or a relock,
-choose Unlock to try again. Both Ledger prototypes start with ordinary sample history. Name a scenario for
+choose Unlock to try again. Both start with ordinary sample history. Name a scenario for
 other data, for example `scripts/prototype ledger-terminal difficult`:
 `everyday`, `difficult`, `busy`, `no-history`, `recording-off`,
 `recording-stopped`, `not-recorded` or `unreadable`.
 
-### Mac Ledger
+### Mac window
 
 The window and menu bar use the shipping interface. The unlock screen shows a
 mock sensor. Choose **Preview terminal Touch ID** in the prototype controls to
 open the terminal’s panel, then **Cancel** to close it. The controls also
-end the simulated touch, make a request arrive, lock Ledger, or switch scenario.
+end the simulated touch, make a request arrive, lock Oshioki, or switch scenario.
 
-### Terminal Ledger
+### Terminal
 
 The strip along the bottom is not part of the design. Press Ctrl-P to see its
 controls, then the key for one: accept or cancel a touch, make a request
 arrive, lock the screen, switch scenario, or preview a narrow terminal.
-Switching to another window locks the Ledger if your terminal reports it. The
+Switching to another window locks Oshioki if your terminal reports it. The
 strip says "focus reports work" once it has.
 
 An interrupted simulated unlock opens the approval after ten seconds unless
 you review or explicitly skip it first.
 
-The terminal Ledger is used from the keyboard only. Its own keys:
+The terminal version is used from the keyboard only. Its own keys:
 
 | Key | Does |
 | --- | --- |
@@ -88,10 +88,10 @@ A later commit that changes what people see or how it behaves needs approval
 again. One that does not, such as a refactor or a test, keeps the approval.
 
 Tests check the parts of a design that a machine can. `scripts/test-prototype`
-drives the terminal Ledger. On a Mac, `scripts/test-mac-ledger-window` and
+drives the terminal version. On a Mac, `scripts/test-mac-ledger-window` and
 `scripts/test-mac-approval-window` check the two windows without showing them.
 
 Design approval does not replace code review, tests or the
 [Touch ID checks on real hardware](../CONTRIBUTING.md#supervised-acceptance).
-The Ledger prototypes simulate their unlocks, so they prove nothing about real
+The `ledger` prototypes simulate their unlocks, so they prove nothing about real
 ones.

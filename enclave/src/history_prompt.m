@@ -260,7 +260,7 @@ static void CancelFromView(void *state) {
             } else if (visible) {
                 if (!live) [self evaluate];
             } else if (live || elapsed >= 2) {
-                if (!live) NSLog(@"Oshioki Ledger could not show its Touch ID sensor: another window covers it or Ledger is not in front");
+                if (!live) NSLog(@"Oshioki could not show its Touch ID sensor: another window covers it or Oshioki is not in front");
                 [self finish:live ? HistoryCancelled : HistoryUnavailable error:nil];
             }
         }];

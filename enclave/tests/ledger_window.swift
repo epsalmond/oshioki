@@ -52,7 +52,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
     let copy: Copy = withArray([s("All outcomes"), s("Signed here")] as [UnsafePointer<CChar>?]) { outcomes, outcomeCount in
         withArray([s("All services"), s("Sudo command")] as [UnsafePointer<CChar>?]) { services, serviceCount in
             var raw = OshiokiLedgerCopy()
-            raw.title = s("Ledger")
+            raw.title = s("Oshioki")
             raw.sections = (s("Activity"), s("Connections"), s("Settings"))
             raw.lock = s("Lock")
             raw.locked = s("Locked")
@@ -63,7 +63,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
             raw.services = services
             raw.service_count = serviceCount
             raw.no_matches = OshiokiLedgerMessage(title: s("No matches"), message: s("Try again"))
-            raw.locked_message = OshiokiLedgerMessage(title: s("Ledger is locked"), message: s("Unlock"))
+            raw.locked_message = OshiokiLedgerMessage(title: s("Oshioki is locked"), message: s("Unlock"))
             raw.approval_waiting = OshiokiLedgerMessage(title: s("Approval waiting"), message: s("Answer first"))
             raw.unlock = s("Unlock with Touch ID")
             raw.delete_label = s("Delete history…")
@@ -531,14 +531,14 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     let controller = makeController()
     let s = Strings()
     controller.apply(OshiokiLedgerScreen(state: Int32(OSHIOKI_LEDGER_REFUSED),
-        message: OshiokiLedgerMessage(title: s("Ledger is open in a terminal"), message: s("Quit it there first.")),
+        message: OshiokiLedgerMessage(title: s("Oshioki is open in a terminal"), message: s("Quit it there first.")),
         action: s("Unlock with Touch ID"), contents: nil, handoff: 0))
     controller.approvalWillShow()
     require(controller.phase == .approval, "approval did not take over Ledger")
     cover(controller, OSHIOKI_LEDGER_LOCKED)
     require(controller.phase == .approval, "an update displaced the live approval cover")
     controller.approvalDidClose()
-    require(controller.phase == .refused && words(controller).contains("Ledger is open in a terminal"),
+    require(controller.phase == .refused && words(controller).contains("Oshioki is open in a terminal"),
             "lost the previous terminal-owner refusal")
     controller.approvalWillShow()
     controller.approvalDidClose(hasViewer: true)
@@ -791,7 +791,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
             controller.root.layoutSubtreeIfNeeded()
             touch.layoutSubtreeIfNeeded()
             require(touch.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == mode, "sensor has wrong appearance")
-            require(sensor.accessibilityLabel() == "Touch ID to open Ledger. This opens this Mac’s history and approves nothing.",
+            require(sensor.accessibilityLabel() == "Touch ID to open Oshioki. This opens this Mac’s history and approves nothing.",
                     "sensor has the wrong VoiceOver label")
             let parts = [touch.heading, touch.detail, touch.sensorSlot, touch.cancel] as [NSView]
             for view in parts {

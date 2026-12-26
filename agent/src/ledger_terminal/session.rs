@@ -85,11 +85,11 @@ impl TerminalSession {
     pub fn open() -> Result<Self> {
         ensure!(
             io::stdin().is_terminal() && io::stdout().is_terminal(),
-            "the Ledger needs an interactive terminal for both input and output"
+            "Oshioki needs an interactive terminal for both input and output"
         );
         ensure!(
             !matches!(std::env::var("TERM").as_deref(), Ok("dumb") | Err(_)),
-            "this terminal cannot clear its screen, so the Ledger will not open in it (TERM is dumb or unset)"
+            "this terminal cannot clear its screen, so Oshioki will not open in it (TERM is dumb or unset)"
         );
         // Handlers first: a signal between raw mode and here would otherwise
         // leave the terminal raw.

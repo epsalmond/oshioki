@@ -191,7 +191,7 @@ pub(super) async fn run<W: Window, H: History, C: Clock + Clone + Send + 'static
             event = events.recv() => match event {
                 None => break,
                 Some(Input::Failed) => {
-                    warn!(kind = "window-install", "Ledger window unavailable");
+                    warn!(kind = "window-install", "Oshioki window unavailable");
                     break;
                 }
                 Some(Input::Open) => {

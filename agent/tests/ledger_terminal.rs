@@ -205,7 +205,7 @@ fn locking_clears_content_search_selection_and_section() {
         Request::Lock(LockReason::Key)
     ));
     let locked = text(&mut screen, STANDARD);
-    assert!(locked.contains("Ledger is locked"));
+    assert!(locked.contains("Oshioki is locked"));
     for private in ["docker", "nas", "codex", "Activity", "sample-mac"] {
         assert!(!locked.contains(private), "{private} survived the lock");
     }

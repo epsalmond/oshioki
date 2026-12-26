@@ -39,7 +39,7 @@ use crate::mac::{BlobRefused, fresh_context, key_blob, key_with_context, public_
 const LABEL: &str = "oshioki ledger history key";
 const ALGORITHM: Algorithm = Algorithm::ECIESEncryptionCofactorVariableIVX963SHA256AESGCM;
 /// Reattaching needs a reason even where no sheet can appear.
-const NO_PROMPT_REASON: &str = "open the Oshioki Ledger";
+const NO_PROMPT_REASON: &str = "open its history";
 
 const LA_ERROR_DOMAIN: &str = "com.apple.LocalAuthentication";
 const TOKEN_ERROR_DOMAIN: &str = "CryptoTokenKit";

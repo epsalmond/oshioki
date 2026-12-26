@@ -206,7 +206,7 @@ impl Simulator {
         }
     }
 
-    /// An open Ledger stays open, to compare scenarios without unlocking each.
+    /// An open Oshioki stays open, to compare scenarios without unlocking each.
     fn start(&mut self, scenario: Scenario) {
         let reading = self.agent.is_unlocked();
         self.agent = Prototype::new(scenario);
@@ -368,7 +368,7 @@ impl Host for Simulator {
         };
         if height > 0 {
             let heading = format!(
-                " PROTOTYPE, not part of Ledger · {} · {}{}",
+                " PROTOTYPE, not part of Oshioki · {} · {}{}",
                 self.situation(),
                 self.agent.scenario().title(),
                 if self.focus_reports {

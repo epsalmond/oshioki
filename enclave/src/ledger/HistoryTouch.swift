@@ -2,7 +2,7 @@ import AppKit
 
 /// Shared by the Ledger cover and the terminal's panel.
 final class HistoryTouchView: FlippedView {
-    let heading = Label("Touch ID to open Ledger", .systemFont(ofSize: 17, weight: .semibold), Palette.ink)
+    let heading = Label("Touch ID to open Oshioki", .systemFont(ofSize: 17, weight: .semibold), Palette.ink)
     let detail: Label
     let cancel: Button
     let sensorSlot = FlippedView()
@@ -13,7 +13,7 @@ final class HistoryTouchView: FlippedView {
     init(logo: NSImage? = nil, terminal: Bool = false, preview: Bool = false,
          cancelTitle: String = "Cancel", cancel: @escaping () -> Void) {
         self.terminal = terminal
-        detail = Label(terminal ? "Requested by oshioki-agent ui in a terminal. This approves nothing."
+        detail = Label(terminal ? "Requested by oshioki-agent ui in a terminal.\nThis approves nothing."
                        : "This opens this Mac’s history and approves nothing.",
                        .systemFont(ofSize: 13), Palette.muted, wraps: true)
         self.cancel = Button(cancelTitle, cancel)
@@ -32,7 +32,7 @@ final class HistoryTouchView: FlippedView {
     func attach(_ sensor: NSView) {
         sensor.setAccessibilityRole(.image)
         sensor.setAccessibilityElement(true)
-        sensor.setAccessibilityLabel("\(heading.stringValue). \(detail.stringValue)")
+        sensor.setAccessibilityLabel("\(heading.stringValue). \(detail.stringValue.replacingOccurrences(of: "\n", with: " "))")
         sensorSlot.addSubview(sensor)
         needsLayout = true
     }
@@ -92,7 +92,7 @@ final class HistoryTouchPanel: NSPanel {
         super.init(contentRect: NSRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2,
                                       width: size.width, height: size.height),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        title = "Touch ID to open Ledger"
+        title = "Touch ID to open Oshioki"
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         hidesOnDeactivate = false

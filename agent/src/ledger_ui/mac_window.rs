@@ -32,7 +32,7 @@ pub fn start(agent: Agent, ledger: Option<Ledger>, signer: SignerKind, auto: boo
         let Ok(window) = LedgerWindow::install(move |request| {
             let _ = input.send(convert(request));
         }) else {
-            warn!(kind = "window-install", "Ledger window unavailable");
+            warn!(kind = "window-install", "Oshioki window unavailable");
             return;
         };
         let window = Arc::new(NativeWindow {

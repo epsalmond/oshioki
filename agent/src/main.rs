@@ -368,7 +368,7 @@ enum Verb {
         #[arg(long, value_enum)]
         auto: Option<Auto>,
     },
-    /// Open Ledger in a local terminal.
+    /// Open Oshioki in a local terminal.
     Ui,
     /// Print this device's fingerprint and signer.
     Show,
@@ -819,7 +819,7 @@ fn start_ledger_socket(
         if let Ok(Ok(listener)) = tokio::task::spawn_blocking(move || bind_socket(&path)).await {
             oshioki_agent::ledger_ui::serve(listener, agent, ledger).await;
         } else {
-            warn!(kind = "bind", "Ledger socket disabled");
+            warn!(kind = "bind", "history viewer socket disabled");
         }
     });
 }
@@ -4177,7 +4177,7 @@ mod tests {
         assert_eq!(ledger.status().dropped, 2);
 
         let text = logs.text();
-        assert!(text.contains("ledger fault"), "{text}");
+        assert!(text.contains("history fault"), "{text}");
         assert!(
             text.contains("req-logprobe-1"),
             "the capture missed the decision paths:\n{text}"

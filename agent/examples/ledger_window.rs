@@ -57,7 +57,7 @@ mod interactive {
 
     use super::ledger_scenarios::{Event, Prototype, Scenario};
 
-    pub const TITLE: &str = "Ledger prototype controls";
+    pub const TITLE: &str = "Oshioki prototype controls";
     pub const SUBTITLE: &str =
         " PROTOTYPE. Not part of Oshioki. Everything is simulated: sample data, no Touch ID.";
 
@@ -78,7 +78,7 @@ mod interactive {
         let end = |outcome| Simulate(Event::RequestEnds(outcome));
         vec![
             (
-                "While Ledger waits for Touch ID",
+                "While Oshioki waits for Touch ID",
                 vec![
                     ("Accept the touch", 't', Simulate(Event::TouchAccepted)),
                     ("Cancel", 'c', refuse(Refusal::Cancelled)),
@@ -91,7 +91,7 @@ mod interactive {
                 ],
             ),
             (
-                "Outside Ledger",
+                "Outside Oshioki",
                 vec![
                     (
                         "A request arrives",
@@ -146,20 +146,22 @@ mod interactive {
     /// What is being simulated, and which controls do something now.
     pub fn status(prototype: &Prototype, last: bool, dropped: bool) -> (String, Vec<bool>) {
         let text = if dropped {
-            "The late touch was ignored. Ledger stayed as it was."
+            "The late touch was ignored. Oshioki stayed as it was."
         } else {
             match prototype.view() {
-                LedgerView::Locked => "Locked. Click # in the menu bar, or Unlock in Ledger.",
+                LedgerView::Locked => "Locked. Click # in the menu bar, or Unlock in the window.",
                 LedgerView::Unlocking => "Simulated Touch ID prompt. Choose how it ends.",
                 LedgerView::Unlocked(_) => {
-                    "Unlocked. Clicking another app or closing Ledger locks it."
+                    "Unlocked. Clicking another app or closing the window locks it."
                 }
                 LedgerView::Handoff(_) => "Review the waiting requests or let them open shortly.",
                 LedgerView::ApprovalWaiting => {
                     "A simulated approval is on screen. Choose how it ends."
                 }
-                LedgerView::Refused(_) => "The unlock was refused. Try again in Ledger.",
-                LedgerView::Unreadable => "The history key no longer works. Reset it in Ledger.",
+                LedgerView::Refused(_) => "The unlock was refused. Try again in the window.",
+                LedgerView::Unreadable => {
+                    "The history key no longer works. Reset it in the window."
+                }
             }
         };
         let idle = !prototype.approval_is_live() && !prototype.review_is_waiting();

@@ -18,12 +18,12 @@ use super::wire::{self, Command, Screen};
 
 pub fn run(identity: &Path) -> Result<()> {
     let mut stream = UnixStream::connect(identity.with_file_name(super::SOCKET))
-        .context("Ledger agent is not running or its viewer socket is unavailable")?;
+        .context("the Oshioki agent is not running or cannot show its history")?;
     reexec(&stream, identity)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_millis(100)))?;
     let mut initial = wire::receive(&mut stream, wire::VIEW_LIMIT)
-        .context("the Ledger agent did not accept this terminal")?;
+        .context("the Oshioki agent did not accept this terminal")?;
     if let Screen::Challenge(nonce) = initial {
         stream.write_all(&wire::encode(&Command::Answer(nonce), wire::COMMAND_LIMIT)?)?;
         initial = wire::receive(&mut stream, wire::VIEW_LIMIT)?;
@@ -52,7 +52,7 @@ pub fn run(identity: &Path) -> Result<()> {
                     None
                 )
         ),
-        "unexpected initial Ledger screen"
+        "unexpected first screen from the Oshioki agent"
     );
     stream.set_read_timeout(None)?;
     let mut input = stream.try_clone()?;
@@ -85,13 +85,15 @@ fn reexec(stream: &UnixStream, identity: &Path) -> Result<()> {
     let uid = nix::unistd::geteuid().as_raw();
     ensure!(
         credentials.uid() == uid || credentials.uid() == 0,
-        "Ledger agent has a different owner"
+        "the Oshioki agent has a different owner"
     );
-    let pid = credentials.pid().context("Ledger agent PID unavailable")?;
+    let pid = credentials
+        .pid()
+        .context("the Oshioki agent’s process ID is unavailable")?;
     let process = oshioki_enclave::ledger_terminal::process(pid)
-        .context("Ledger agent executable unavailable")?;
+        .context("the Oshioki agent’s executable is unavailable")?;
     let own = oshioki_enclave::ledger_terminal::process(i32::try_from(std::process::id())?)
-        .context("Ledger viewer executable unavailable")?;
+        .context("this program’s own executable is unavailable")?;
     if process.executable == own.executable {
         return Ok(());
     }
@@ -105,7 +107,9 @@ fn reexec(stream: &UnixStream, identity: &Path) -> Result<()> {
         std::env::var_os("OSHIOKI_LEDGER_REEXEC").is_some(),
     )
     .map_err(|_| {
-        anyhow::anyhow!("Ledger agent executable could not be verified or changed during startup")
+        anyhow::anyhow!(
+            "the Oshioki agent’s executable could not be verified or changed during startup"
+        )
     })?;
     Err(std::process::Command::new(process.executable)
         .env("OSHIOKI_LEDGER_REEXEC", "1")
@@ -113,7 +117,7 @@ fn reexec(stream: &UnixStream, identity: &Path) -> Result<()> {
         .arg(
             identity
                 .parent()
-                .context("Ledger state directory unavailable")?,
+                .context("the Oshioki state directory is unavailable")?,
         )
         .arg("ui")
         .exec()
@@ -135,7 +139,7 @@ impl Client {
         }
         self.stream
             .write_all(&wire::encode(&command, wire::COMMAND_LIMIT)?)
-            .context("the Ledger connection closed")
+            .context("the connection to the Oshioki agent closed")
     }
 }
 
@@ -188,7 +192,7 @@ impl Host for Client {
                     Err(TryRecvError::Disconnected) => {
                         return Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
-                            "the Ledger agent disconnected",
+                            "the Oshioki agent disconnected",
                         )
                         .into());
                     }

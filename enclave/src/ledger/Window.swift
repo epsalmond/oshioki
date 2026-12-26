@@ -193,7 +193,7 @@ final class RootView: FlippedView {
         window.controller = self
         window.delegate = self
         window.contentView = root
-        window.title = "Oshioki \(copy.title)"
+        window.title = copy.title
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
@@ -698,7 +698,8 @@ final class RootView: FlippedView {
         let focused = (window.firstResponder as? NSView)?.identifier
         let editing = (window.firstResponder as? NSText)?.isFieldEditor == true
         let caret = editor?.selectedRange()
-        root.heading.stringValue = unlocked ? copy.sections[section] : copy.title
+        // The sidebar and the title already name a locked window.
+        root.heading.stringValue = unlocked ? copy.sections[section] : ""
         root.lock.title = unlocked ? copy.lock : copy.locked
         root.lock.setAccessibilityLabel(root.lock.title)
         root.lock.isEnabled = unlocked

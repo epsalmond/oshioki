@@ -32,7 +32,7 @@ func roots(_ pid: pid_t, _ scope: String) -> [AXUIElement] {
     let windows = attribute(app, "AXWindows") as? [AXUIElement] ?? []
     if scope == "close" {
         return windows.compactMap { window in
-            guard description(window)["AXTitle"] == "Oshioki Ledger",
+            guard description(window)["AXTitle"] == "Oshioki",
                   let close = attribute(window, "AXCloseButton") else { return nil }
             return (close as! AXUIElement)
         }

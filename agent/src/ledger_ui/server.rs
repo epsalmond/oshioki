@@ -45,7 +45,7 @@ pub(super) async fn inspect_within_limit<T>(
         .map_err(|_| {
             warn!(
                 kind = "terminal-check-timeout",
-                "Ledger terminal check timed out"
+                "history viewer terminal check timed out"
             );
             Refusal::TerminalCheckTimedOut
         })?
@@ -94,7 +94,7 @@ impl TerminalWorker {
         {
             warn!(
                 kind = "terminal-check-timeout",
-                "Ledger terminal worker check timed out"
+                "history viewer terminal worker check timed out"
             );
         }
         result
@@ -183,7 +183,7 @@ impl<P: PeerChecks> Frontend for Socket<P> {
 async fn accept_retry<T, F: Future<Output = io::Result<T>>>(mut accept: impl FnMut() -> F) -> T {
     loop {
         let Ok(socket) = accept().await else {
-            warn!(kind = "accept", "Ledger socket accept failed");
+            warn!(kind = "accept", "history viewer socket accept failed");
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };

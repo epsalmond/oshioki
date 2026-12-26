@@ -67,13 +67,13 @@ mod live {
         })
         .expect("the window installs");
         assert!(LedgerWindow::install(|_| {}).is_err(), "one viewer only");
-        assert!(screen.shows("Ledger is locked"));
+        assert!(screen.shows("Oshioki is locked"));
         assert!(!window.show(contents(), None), "contents need an attempt");
 
         let first = unlock(&screen, &requests);
         assert!(!window.show(LedgerView::Unlocking, None), "needs one too");
         assert!(window.show(LedgerView::Unlocking, Some(first)));
-        assert!(screen.shows("Touch ID to open Ledger"));
+        assert!(screen.shows("Touch ID to open Oshioki"));
         assert!(window.show(contents(), Some(first)));
         assert!(screen.shows(PRIVATE));
 
@@ -83,7 +83,7 @@ mod live {
         assert!(!window.show(contents(), Some(first)), "a late success");
         assert!(!window.show(LedgerView::Unlocking, Some(first)));
         assert!(!window.show(LedgerView::Locked, Some(first)));
-        assert!(screen.shows("Ledger is locked"));
+        assert!(screen.shows("Oshioki is locked"));
 
         // The old attempt can neither ride on a new one nor end it.
         let second = unlock(&screen, &requests);
@@ -91,7 +91,7 @@ mod live {
         assert!(window.show(LedgerView::Unlocking, Some(second)));
         assert!(!window.show(LedgerView::Locked, Some(first)));
         assert!(!window.show(LedgerView::Refused(Refusal::Cancelled), Some(first)));
-        assert!(screen.shows("Touch ID to open Ledger"));
+        assert!(screen.shows("Touch ID to open Oshioki"));
         assert!(window.show(contents(), Some(second)));
         assert!(screen.shows(PRIVATE));
 
@@ -115,13 +115,13 @@ mod live {
         let third = unlock(&screen, &requests);
         assert!(window.show(LedgerView::Unlocking, Some(third)));
         window.lock();
-        assert!(screen.shows("Ledger is locked"));
+        assert!(screen.shows("Oshioki is locked"));
         assert!(!window.show(contents(), Some(third)));
         assert!(!screen.shows(PRIVATE));
 
         window.open();
         assert!(!screen.anything_on_screen());
         drop(window);
-        assert!(!screen.shows("Ledger is locked"), "dropping removes it");
+        assert!(!screen.shows("Oshioki is locked"), "dropping removes it");
     }
 }

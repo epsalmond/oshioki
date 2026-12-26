@@ -283,7 +283,7 @@ impl LedgerScreen {
             _ => {}
         }
         lines.extend(wrap(
-            &format!("Ledger needs {} × {}", SMALLEST.0, SMALLEST.1),
+            &format!("Oshioki needs {} × {}", SMALLEST.0, SMALLEST.1),
             columns,
         ));
         for (row, line) in (area.top()..area.bottom()).zip(lines) {

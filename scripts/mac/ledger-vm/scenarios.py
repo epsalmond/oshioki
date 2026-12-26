@@ -156,7 +156,7 @@ def menu(pid):
 
 def open_window(pid):
     menu(pid)
-    showing(pid, "Oshioki Ledger")
+    showing(pid, "Oshioki")
 
 
 def ui_events():
@@ -191,10 +191,10 @@ def unlock_window(pid, *, opening=False):
         try:
             prompt("history", after, seconds=1)
         except AssertionError:
-            command(DRIVER, "raise", str(pid), "Oshioki Ledger")
+            command(DRIVER, "raise", str(pid), "Oshioki")
             press(pid, "Unlock with Touch ID")
     else:
-        command(DRIVER, "raise", str(pid), "Oshioki Ledger")
+        command(DRIVER, "raise", str(pid), "Oshioki")
         press(pid, "Unlock with Touch ID")
     opened = prompt("history", after)
     answer(opened, "yes")
@@ -227,7 +227,7 @@ def switch(pid, index, *, verify=True):
     setting = next(item for item in elements(pid) if item.get("AXIdentifier") == name)
     target = "0" if setting.get("AXValue") == "1" else "1"
     for _ in range(3):
-        command(DRIVER, "raise", str(pid), "Oshioki Ledger")
+        command(DRIVER, "raise", str(pid), "Oshioki")
         press(pid, name, "AXCheckBox")
         if not verify:
             return
@@ -346,7 +346,7 @@ def search(pid, value):
     selector = [str(pid), "window", "Search activity", "AXTextField"]
     if subprocess.run([DRIVER, "set-text", *selector, value], capture_output=True, timeout=4).returncode == 0:
         return
-    command(DRIVER, "raise", str(pid), "Oshioki Ledger")
+    command(DRIVER, "raise", str(pid), "Oshioki")
     for _ in range(3):
         command(DRIVER, "focus", *selector)
         subprocess.run(["/usr/bin/pbcopy"], input=value, text=True, check=True, timeout=3)
@@ -368,7 +368,7 @@ def check_receipt(pid, label, outcome):
     search(pid, label)
     showing(pid, outcome)
     if label not in text(pid):
-        command(DRIVER, "raise", str(pid), "Oshioki Ledger")
+        command(DRIVER, "raise", str(pid), "Oshioki")
         press(pid, "~" + outcome, "AXStaticText")
     for expected in (label, HOST, USER, "/usr/bin/touch"):
         showing(pid, expected)
@@ -597,7 +597,7 @@ def scenario_5():
             answer(signature, "yes")
             assert process.wait(timeout=8) == 0 and marker.exists()
             touch_result(history, "yes" if reply.startswith("ignore") else "cancel", seconds=18)
-            showing(pid, "Ledger is locked")
+            showing(pid, "Oshioki is locked")
             close_window(pid)
 
 
@@ -643,7 +643,7 @@ def history_focus(system):
         finally:
             returns_focus.unlink(missing_ok=True)
         time.sleep(1.5)
-        assert front_pid() == pid and "Ledger is locked" not in text(pid)
+        assert front_pid() == pid and "Oshioki is locked" not in text(pid)
         close_window(pid)
         # Someone who went to another app while the prompt was up stays there.
         start = len(ui_events())
@@ -655,7 +655,7 @@ def history_focus(system):
         finder = front_pid()
         if not system:
             touch_result(history, "cancel", seconds=2)
-            showing(pid, "Ledger is locked")
+            showing(pid, "Oshioki is locked")
         time.sleep(1)
         process, marker = request(f"13-{'sheet' if system else 'embedded'}-other-app")
         touch_result(history, "cancel")
@@ -723,7 +723,7 @@ def history_finger_race(system):
                     process.wait(timeout=4)
                 else:
                     if "Review request" in text(pid) and window is None:
-                        command(DRIVER, "raise", str(pid), "Oshioki Ledger")
+                        command(DRIVER, "raise", str(pid), "Oshioki")
                         press(pid, "Review request")
                     elif window is not None and "Review request" in terminal_text(window):
                         focus_terminal(window)
@@ -743,7 +743,7 @@ def history_finger_race(system):
 
 def scenario_14():
     """The history sensor uses only Oshioki windows and leaves Terminal in front."""
-    title = "Touch ID to open Ledger"
+    title = "Touch ID to open Oshioki"
 
     def history_windows(pid):
         return [item.get("AXTitle") for item in elements(pid) if item.get("AXRole") == "AXWindow"]
@@ -758,7 +758,7 @@ def scenario_14():
             open_window(pid)
             history = prompt("history", after)
             showing(pid, title)
-            assert history_windows(pid) == ["Oshioki Ledger"], "menu unlock opened another window"
+            assert history_windows(pid) == ["Oshioki"], "menu unlock opened another window"
             no_system_panel()
             assert front_pid() == pid, "menu unlock moved focus out of Oshioki"
             cover_process = None
@@ -809,7 +809,7 @@ def scenario_14():
             after = len(ui_events())
             window = launch_terminal()
             history = prompt("history", after)
-            showing(pid, "Requested by oshioki-agent ui in a terminal. This approves nothing.")
+            showing(pid, "Requested by oshioki-agent ui in a terminal.")
             assert history_windows(pid) == [title], "Terminal unlock opened more than the history panel"
             no_system_panel()
             assert command(DRIVER, "frontmost-app").strip() == "com.apple.Terminal"
@@ -880,7 +880,7 @@ def scenario_6():
         signature = prompt("signature", after)
         answer(signature, "yes")
         assert process.wait(timeout=8) == 0 and marker.exists()
-        showing(pid, "Ledger is locked")
+        showing(pid, "Oshioki is locked")
         screen("06-returned-locked")
 
 
@@ -888,21 +888,21 @@ def scenario_7():
     with agent() as pid:
         unlock_window(pid, opening=True)
         press(pid, "Lock", "AXButton")
-        showing(pid, "Ledger is locked")
+        showing(pid, "Oshioki is locked")
         screen("07-lock-button")
         unlock_window(pid)
         record(pid)
         switch(pid, 0, verify=False)
-        showing(pid, "Ledger is locked")
+        showing(pid, "Oshioki is locked")
         screen("07-recording-off")
         unlock_window(pid)
         terminal("true")
-        showing(pid, "Ledger is locked")
+        showing(pid, "Oshioki is locked")
         screen("07-other-app")
         close_window(pid)
         unlock_window(pid, opening=True)
         started = time.monotonic()
-        showing(pid, "Ledger is locked", seconds=65)
+        showing(pid, "Oshioki is locked", seconds=65)
         assert time.monotonic() - started >= 58, "Ledger locked before the idle deadline"
         screen("07-idle")
         unlock_window(pid)
@@ -914,7 +914,7 @@ def scenario_7():
         type_key(56)  # Wake the display with Shift.
         until(lambda: command(DRIVER, "display-asleep").strip() == "0", "display did not wake")
         observed_lock(pid, "DisplaySleep", offset)
-        showing(pid, "Ledger is locked")
+        showing(pid, "Oshioki is locked")
         lock_screen(pid)
 
 
@@ -946,7 +946,7 @@ def scenario_7_lock():
     with agent() as pid:
         unlock_window(pid, opening=True)
         press(pid, "Lock", "AXButton")
-        showing(pid, "Ledger is locked")
+        showing(pid, "Oshioki is locked")
         lock_screen(pid)
 
 
@@ -973,7 +973,7 @@ def scenario_8():
                 image.with_suffix(".txt").write_text(words)
                 assert "08-private-history" not in words and "Signed here" not in words, "screencapture exposed the receipt"
         window = launch_terminal()
-        show_terminal(window, "Close the Ledger window to open it in this terminal.")
+        show_terminal(window, "Close that window to open it in this terminal.")
         close_terminal(window)
         close_window(pid)
         after = len(ui_events())
@@ -983,7 +983,7 @@ def scenario_8():
         touch_result(history, "yes")
         show_terminal(window, "Signed here")
         open_window(pid)
-        showing(pid, "Ledger is open")
+        showing(pid, "Oshioki is open")
         screen("08-terminal-first")
         close_window(pid)
         focus_terminal(window)
@@ -1013,7 +1013,7 @@ def scenario_8():
                       "Finder did not take focus from Terminal")
             else:
                 other = terminal("true")
-            show_terminal(window, "Ledger is locked")
+            show_terminal(window, "Oshioki is locked")
             covered = terminal_text(window)
             assert "08-private-history" not in covered and "Signed here" not in covered
             assert "/usr/bin/touch" not in covered

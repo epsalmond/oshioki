@@ -230,7 +230,7 @@ pub(super) fn start_key_call(
                 }
                 let mut accepted = false;
                 let mut system_sheet = false;
-                let result = prepared.open("unlock Ledger history", &cancel, |success, touched| {
+                let result = prepared.open("unlock its history", &cancel, |success, touched| {
                     let (sheet, used_system_sheet) = cancel.prompt_outcome(touched);
                     system_sheet = used_system_sheet;
                     accepted = completed.finish_unlock(id, success, sheet);
@@ -1029,7 +1029,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             }
         };
         if let Err(fault) = result {
-            warn!(kind = fault.kind(), "Ledger settings could not be changed");
+            warn!(kind = fault.kind(), "history settings could not be changed");
             self.lock();
             self.seen = Some(Phase::Idle);
             return self.send(Screen::Refused(Refusal::Unavailable, None)).await;

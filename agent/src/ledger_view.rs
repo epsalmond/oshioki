@@ -19,7 +19,7 @@ use oshioki_protocol::escape_for_terminal;
 
 use crate::approval_view::quote_argv;
 
-pub const TITLE: &str = "Ledger";
+pub const TITLE: &str = "Oshioki";
 pub const LOCK_LABEL: &str = "Lock";
 pub const LOCKED_LABEL: &str = "Locked";
 pub const CANCEL_LABEL: &str = "Cancel";
@@ -103,11 +103,11 @@ impl Outcome {
     fn statement(self) -> &'static str {
         match self {
             Self::Signed(Decision::Approve) => {
-                "This Mac signed an approval. Ledger can’t tell whether the command ran."
+                "This Mac signed an approval. Oshioki can’t tell whether the command ran."
             }
             Self::Signed(Decision::Deny) => "This Mac signed a denial for this request.",
             Self::Signed(Decision::Authenticate) => {
-                "This Mac signed this sudo login. Ledger can’t tell what ran afterwards."
+                "This Mac signed this sudo login. Oshioki can’t tell what ran afterwards."
             }
             Self::Dismissed => {
                 "You or macOS closed the request on this Mac. No signed denial was sent."
@@ -341,7 +341,7 @@ impl LedgerView {
         let (title, message, actions): (_, _, &[CoverAction]) = match self {
             Self::Unlocked(_) => return None,
             Self::Locked => (
-                "Ledger is locked",
+                "Oshioki is locked",
                 "Unlock to read this Mac’s history. Reading it never approves a request.",
                 &[CoverAction::Unlock],
             ),
@@ -352,7 +352,7 @@ impl LedgerView {
             ),
             Self::ApprovalWaiting => (
                 "Approval waiting",
-                "Answer the request first. Ledger stays locked until it’s finished.",
+                "Answer the request first. Oshioki stays locked until it’s finished.",
                 &[],
             ),
             Self::Handoff(count) => {
@@ -383,10 +383,10 @@ impl LedgerView {
 impl Refusal {
     fn cover(self) -> Cover {
         let (title, message, retry) = match self {
-            Self::Cancelled => ("Unlock cancelled", "Ledger is still locked.", true),
+            Self::Cancelled => ("Unlock cancelled", "Oshioki is still locked.", true),
             Self::Failed => (
-                "Touch ID didn’t unlock Ledger",
-                "Ledger is still locked. Try again with an enrolled finger.",
+                "Touch ID didn’t unlock Oshioki",
+                "Oshioki is still locked. Try again with an enrolled finger.",
                 true,
             ),
             Self::TimedOut => (
@@ -400,22 +400,22 @@ impl Refusal {
                 true,
             ),
             Self::OtherViewer => (
-                "Ledger is already open",
-                "Close the other Ledger viewer to continue.",
+                "Oshioki is already open",
+                "Close it in the other window or terminal first.",
                 true,
             ),
             Self::OpenInWindow => (
-                "Ledger is open in the Mac window",
-                "Close the Ledger window to open it in this terminal.",
+                "Oshioki is open in the Mac window",
+                "Close that window to open it in this terminal.",
                 true,
             ),
             Self::OpenInTerminal => (
-                "Ledger is open in a terminal",
-                "Quit Ledger in the terminal to open it here.",
+                "Oshioki is open in a terminal",
+                "Quit it in the terminal to open it here.",
                 true,
             ),
             Self::WindowUnavailable => (
-                "Ledger is locked",
+                "Oshioki is locked",
                 "Bring this window to the front on the active Mac to unlock.",
                 true,
             ),
@@ -425,34 +425,34 @@ impl Refusal {
                 true,
             ),
             Self::Unavailable => (
-                "Ledger isn’t available",
+                "Oshioki isn’t available",
                 "Oshioki couldn’t open its history folder or key. Approvals still work.",
                 true,
             ),
             Self::NotLocalTerminal => (
-                "This terminal can’t show Ledger",
-                "Open Ledger in a terminal window on this Mac or in Rex. Ledger needs a \
+                "This terminal can’t show Oshioki",
+                "Open Oshioki in a terminal window on this Mac or in Rex. Oshioki needs a \
                  terminal it can verify and refuses redirected input or output.",
                 false,
             ),
             Self::TerminalCheckTimedOut => (
                 "Terminal check timed out",
-                "Ledger couldn’t check this terminal in time. Try again.",
+                "Oshioki couldn’t check this terminal in time. Try again.",
                 true,
             ),
             Self::TmuxNotAllowed => (
-                "Ledger isn’t allowed in tmux",
-                "To allow it, open Ledger outside tmux and change the tmux setting.",
+                "Oshioki isn’t allowed in tmux",
+                "To allow it, open Oshioki outside tmux and change the tmux setting.",
                 false,
             ),
             Self::TmuxUnverifiedTerminal => (
-                "This tmux client can’t show Ledger",
-                "Open Ledger outside tmux. To use it inside tmux, connect from Apple Terminal or Rex.",
+                "This tmux client can’t show Oshioki",
+                "Open Oshioki outside tmux. To use it inside tmux, connect from Apple Terminal or Rex.",
                 false,
             ),
             Self::NoFocusReports => (
-                "This terminal can’t show Ledger",
-                "Open Ledger in the Mac window or a terminal that reports focus changes. In tmux, enable focus-events and use a client with focus support.",
+                "This terminal can’t show Oshioki",
+                "Open Oshioki in the Mac window or a terminal that reports focus changes. In tmux, enable focus-events and use a client with focus support.",
                 false,
             ),
         };
@@ -1107,7 +1107,7 @@ impl Settings {
                 change: |value| Change::CaptureCommands(value != 0),
             },
             SettingRow {
-                label: "Allow Ledger in tmux",
+                label: "Allow Oshioki in tmux",
                 help: "tmux scrollback and plugins can keep what Ledger shows. SSH, mosh and \
                        screen are always refused.",
                 control: Control::Switch(self.allow_tmux),

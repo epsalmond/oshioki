@@ -311,7 +311,7 @@ fn fail(state: &mut State, fault: Fault) {
     if state.fault.replace(fault) != Some(fault) {
         warn!(
             kind = fault.kind(),
-            "ledger fault; approvals are not affected"
+            "history fault; approvals are not affected"
         );
     }
 }

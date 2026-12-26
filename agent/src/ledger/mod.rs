@@ -147,7 +147,7 @@ impl Ledger {
             .name("ledger".into())
             .spawn(move || run_writer(&writer, &jobs, WAKE_INTERVAL));
         if started.is_err() {
-            warn!(kind = "thread", "ledger fault; approvals are not affected");
+            warn!(kind = "thread", "history fault; approvals are not affected");
             return None;
         }
         Some(Self(Handle {

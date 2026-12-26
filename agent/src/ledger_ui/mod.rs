@@ -45,7 +45,7 @@ pub fn run(identity_path: &Path) -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = identity_path;
-        anyhow::bail!("Ledger needs a Mac agent with a Secure Enclave identity")
+        anyhow::bail!("`oshioki-agent ui` needs a Mac agent with a Secure Enclave identity")
     }
 }
 
