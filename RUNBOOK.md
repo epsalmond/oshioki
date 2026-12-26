@@ -115,8 +115,12 @@ sudo oshioki revoke <fingerprint>
 
 The first command restores ordinary sudo and keeps the hook and registry
 available. The second can leave the registry empty without affecting sudo.
-If the device was lost or stolen and cannot approve the first command,
-use a retained or recovery root shell and omit `sudo` on both commands.
+If the device was lost or stolen, let the approval request expire, then
+enter your password. Someone holding the device can still deny the request,
+which also ends the password fallback, so disconnect the Mac from the network
+first. Macs that enforce smart cards or have a customized `login` service
+have no password fallback. There, use a retained or recovery root shell and
+omit `sudo` on both commands.
 On Linux you can revoke directly. Interactive sudo falls back to a
 password when no eligible device remains.
 

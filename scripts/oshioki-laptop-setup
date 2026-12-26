@@ -657,24 +657,25 @@ prepare_setup() {
     [ -n "$PAM_MODULE_BIN" ] || die "no $pam_module_name found next to this script (set PAM_MODULE_BIN)"
     staged_pam="$PAM_MODULE_BIN"
   fi
-  # Keep the first line visible on short approval sheets. The rest of the
-  # command, including all digests and paths, must fit in PAM's 4096 bytes.
-  bootstrap="$(cat <<'SH'
-set -euo pipefail
-export PATH=/usr/bin:/bin:/usr/sbin:/sbin
-unset BASH_ENV ENV CDPATH
-umask 077
-base=$(mktemp -d /tmp/oshioki-setup.XXXXXXXX)
-work=$base/bin
-trap 'rm -f "$work"/*; rmdir "$work" "$base"' EXIT
-trap 'exit 1' HUP INT TERM
-mkdir "$work"
-export TMPDIR=$base
-file=$work/oshioki-laptop-setup
-[ -f "$6" ] && [ ! -L "$6" ] || exit 1
-cat < "$6" > "$file"
-if command -v sha256sum >/dev/null; then hash=$(sha256sum "$file"); else hash=$(shasum -a 256 "$file"); fi
-[ "${hash%% *}" = "$1" ] || { echo "setup script checksum mismatch" >&2; exit 1; }
+  # The approval plugin refuses arguments with line breaks, so this must
+  # stay one line: end each statement with a semicolon. The whole command,
+  # including all digests and paths, must fit in PAM's 4096 bytes.
+  bootstrap="$(tr '\n' ' ' <<'SH'
+set -euo pipefail;
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin;
+unset BASH_ENV ENV CDPATH;
+umask 077;
+base=$(mktemp -d /tmp/oshioki-setup.XXXXXXXX);
+work=$base/bin;
+trap 'rm -f "$work"/*; rmdir "$work" "$base"' EXIT;
+trap 'exit 1' HUP INT TERM;
+mkdir "$work";
+export TMPDIR=$base;
+file=$work/oshioki-laptop-setup;
+[ -f "$6" ] && [ ! -L "$6" ] || exit 1;
+cat < "$6" > "$file";
+if command -v sha256sum >/dev/null; then hash=$(sha256sum "$file"); else hash=$(shasum -a 256 "$file"); fi;
+[ "${hash%% *}" = "$1" ] || { echo "setup script checksum mismatch" >&2; exit 1; };
 /bin/bash -p "$file" --stage "$@"
 SH
 )"
@@ -697,8 +698,8 @@ sudo_setup() {
     *) die "unknown setup operation" ;;
   esac
   if [ "${2:-}" = --dry-run ]; then purpose="dry run of $purpose"; fi
-  "$SUDO" /bin/bash -p -c "# oshioki-laptop-setup: $purpose
-$bootstrap" oshioki-laptop-setup \
+  # The purpose comes first so that short approval sheets show it.
+  "$SUDO" /bin/bash -p -c ": 'oshioki-laptop-setup: $purpose'; $bootstrap" oshioki-laptop-setup \
     "$setup_digest" "$installer_digest" "$manifest_digest" "$values_hash" "$record_hash" \
     "$SCRIPT_PATH" "$INSTALLER" "$OSHIOKI_CHECKSUMS" "$HOOK_BIN" "$PLUGIN_BIN" "$staged_pam" \
     "${OSHIOKI_SUDO_USER:-$LAPTOP_USER}" "$INSTALL_ENV" "$@"

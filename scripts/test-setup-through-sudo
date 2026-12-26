@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Run both setup scripts through real sudo, before and after activation.
+
+The first laptop setup uses the host's ordinary sudo and turns the approval
+plugin on. Everything after that, a second run and the phone setup's
+administrator step, must get through the plugin. A disposable container holds
+the host, and the fixture password only ever travels over its terminal.
+
+Set OSHIOKI_E2E_SKIP_BUILD=1 to reuse the existing release artifacts.
+"""
+
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+RELEASE = ROOT / "target/release"
+IMAGE = os.environ.get("IMAGE", "ubuntu:24.04")
+SCRIPTS = ("install-oshioki-hook", "oshioki-laptop-setup", "oshioki-phone-setup")
+BINARIES = ("oshioki", "oshioki-agent", "liboshioki_plugin.so", "liboshioki_pam.so")
+PASSWORD = "through-sudo-fixture"
+NATIVE, PLUGIN = b"[sudo] password for", b"[sudo/oshioki] Password:"
+
+PREPARE = """
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq sudo python3 file >/dev/null
+useradd --create-home --shell /bin/bash fixture && chpasswd
+printf 'fixture ALL=(ALL) ALL\\n' > /etc/sudoers.d/fixture && chmod 0440 /etc/sudoers.d/fixture
+cp -r /fixture /opt/oshioki && chown -R root:root /opt/oshioki && chmod -R go-w /opt/oshioki
+cd /opt/oshioki && sha256sum oshioki oshioki-agent *.so > SHA256SUMS
+"""
+
+PHONE = """
+import argparse, importlib.machinery, importlib.util
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader("phone", "/opt/oshioki/oshioki-phone-setup")
+phone = importlib.util.module_from_spec(importlib.util.spec_from_loader("phone", loader))
+loader.exec_module(phone)
+args = argparse.Namespace(sudo_bin="sudo")
+phone._prepare_install(args)
+state = phone._owned_directory(Path.home() / "phone-state", "phone setup state", 0o700)
+staging, digest = phone._staging_file(state, dict(
+    origin="https://phone.example", rp_id="phone.example",
+    nats_url="nats://127.0.0.1:4222", nats_user="u", nats_pass="p"))
+phone._sudo_install(staging, Path("/etc/oshioki"), args, digest)
+print("phone configuration installed")
+"""
+
+
+def run_as_fixture(container, command):
+    """Run on a terminal and answer each password prompt once."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp("docker", ["docker", "exec", "-it", container, "runuser", "-u", "fixture", "--",
+                             "env", "HOME=/home/fixture", *command])
+    output, answered, deadline = b"", 0, time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.2)[0]:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk
+            if len(re.findall(re.escape(NATIVE) + b"|" + re.escape(PLUGIN), output)) > answered:
+                answered += 1
+                os.write(fd, PASSWORD.encode() + b"\n")
+    else:
+        os.kill(pid, 9)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output
+
+
+def main():
+    if os.environ.get("OSHIOKI_E2E_SKIP_BUILD") != "1":
+        subprocess.run(["cargo", "build", "--release", "--locked", "-p", "oshioki-hook", "-p", "oshioki-agent",
+                        "-p", "oshioki-plugin", "-p", "oshioki-pam"], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory(prefix="oshioki-through-sudo.") as tmp:
+        for source in [ROOT / "scripts" / name for name in SCRIPTS] + [RELEASE / name for name in BINARIES]:
+            shutil.copy(source, tmp)
+        (Path(tmp) / "phone.py").write_text(PHONE)
+        os.chmod(tmp, 0o755)
+        container = subprocess.run(["docker", "run", "-d", "--rm", "-v", f"{tmp}:/fixture:ro", IMAGE, "sleep", "600"],
+                                   check=True, capture_output=True, text=True).stdout.strip()
+        try:
+            subprocess.run(["docker", "exec", "-i", container, "bash", "-ceu", PREPARE],
+                           input=f"fixture:{PASSWORD}\n", text=True, check=True, stdout=subprocess.DEVNULL)
+            setup = ["/opt/oshioki/oshioki-laptop-setup", "--local", "--yes"]
+            for name, command, prompt, done in (
+                ("first laptop setup", setup, NATIVE, b"install complete"),
+                ("laptop setup with the plugin active", setup, PLUGIN, b"install complete"),
+                ("phone setup with the plugin active", ["python3", "-I", "/opt/oshioki/phone.py"], PLUGIN,
+                 b"phone configuration installed"),
+            ):
+                status, output = run_as_fixture(container, command)
+                if status != 0 or prompt not in output or done not in output or PASSWORD.encode() in output:
+                    sys.exit(f"FAIL: {name} (exit {status})\n{output.decode(errors='replace')[-6000:]}")
+                print(f"* PASS: {name}", flush=True)
+            config = subprocess.run(["docker", "exec", container, "cat", "/etc/oshioki/hook.json"],
+                                    check=True, capture_output=True, text=True).stdout
+            if "https://phone.example" not in config:
+                sys.exit(f"FAIL: phone setup did not update the hook: {config}")
+        finally:
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+    print("* PASS: setup through real sudo (Ubuntu 24.04)")
+
+
+if __name__ == "__main__":
+    main()

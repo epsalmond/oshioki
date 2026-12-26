@@ -1472,7 +1472,7 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
 
 # Only system Python and its standard library run before verification.
 # Execute the verified bytes directly, without reopening the script by name.
-_INSTALL_BOOTSTRAP = """# oshioki-phone-setup: install configuration
+_INSTALL_BOOTSTRAP = """
 import hashlib, os, stat, sys
 _, expected, staging_digest, script, *args = sys.argv
 fd = os.open(script, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1485,6 +1485,8 @@ if len(source) > 1024 * 1024 or hashlib.sha256(source).hexdigest() != expected:
 sys.argv = [script, "--install-config", "--staging-sha256", staging_digest, *args]
 exec(compile(source, "<oshioki-phone-setup>", "exec"), {"__name__": "__main__", "__file__": script})
 """
+# The approval plugin refuses arguments with line breaks. repr() escapes them.
+_INSTALL_BOOTSTRAP = f"'oshioki-phone-setup: install configuration'; exec({_INSTALL_BOOTSTRAP!r})"
 
 
 def _prepare_install(args: argparse.Namespace) -> None:

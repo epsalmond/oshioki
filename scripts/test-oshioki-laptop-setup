@@ -104,6 +104,10 @@ cat > "$TEST_ROOT/fake-bin/sudo" <<'SH'
 #!/usr/bin/env bash
 sudo_ppid="$PPID"
 [ -z "${SUDO_CALL_LOG:-}" ] || printf 'ppid=%s argv=%s\n' "$sudo_ppid" "$*" >> "$SUDO_CALL_LOG"
+# The approval plugin refuses line breaks in any argument.
+for arg in "$@"; do
+  case "$arg" in *$'\n'*|*$'\r'*) echo "sudo: refused a line break" >&2; exit 1 ;; esac
+done
 mode=run
 noninteractive=0
 while [ "$#" -gt 0 ]; do

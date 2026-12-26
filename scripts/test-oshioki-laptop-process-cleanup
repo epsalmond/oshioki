@@ -241,6 +241,8 @@ fi
                 sudo.write_text("""#!/bin/bash
 set -eu
 while [[ "$1" == *=* ]]; do export "$1"; shift; done
+# The approval plugin refuses line breaks in any argument.
+for arg in "$@"; do case "$arg" in *$'\\n'*|*$'\\r'*) exit 1 ;; esac; done
 echo approved >> "$HOME/approvals"
 export SETUP_PID="$PPID"
 if [ "$1" = -v ]; then exit 0; fi

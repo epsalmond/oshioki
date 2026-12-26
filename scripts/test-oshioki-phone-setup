@@ -103,6 +103,8 @@ class PhoneSetupTests(unittest.TestCase):
         def approve(argv, **kwargs):
             self.assertEqual(argv[0], "fake-sudo")
             self.assertNotIn(secret, " ".join(argv))
+            # The approval plugin refuses line breaks in any argument.
+            self.assertNotRegex("".join(argv), r"[\r\n]")
             command = " ".join(argv)
             self.assertIn("oshioki-phone-setup: install configuration", command[:120])
             self.assertLess(len(command.encode()), 4096)

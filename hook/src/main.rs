@@ -3364,7 +3364,7 @@ fn check_revocation_path(
         && (managed || (no_devices && approval_plugin_configured(directory)))
     {
         bail!(
-            "revoking this device could lock you out of sudo. First run `sudo install-oshioki-hook --disable-prelaunch` to restore ordinary sudo, then run `sudo oshioki revoke {fingerprint}`. If the device is lost, run both from a recovery root shell without sudo"
+            "revoking this device could lock you out of sudo. First run `sudo install-oshioki-hook --disable-prelaunch` to restore ordinary sudo, then run `sudo oshioki revoke {fingerprint}`. If the device is lost, let the approval request expire and enter your password. If your Mac doesn't ask for one, run both from a recovery root shell without sudo"
         );
     }
     #[cfg(target_os = "linux")]
