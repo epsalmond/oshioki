@@ -412,6 +412,68 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     controller.remove()
 }
 
+@MainActor private func searchTextClearsTheButtons() {
+    let controller = makeController()
+    unlock(controller)
+    let window = controller.window
+    let pane = controller.root.body as! ActivityPane
+    let field = pane.field
+    controller.root.layoutSubtreeIfNeeded()
+    field.stringValue = "example"
+    let clear = field.cancelButtonBounds
+    require(field.searchButtonBounds.width > 0 && clear.width > 0, "the search buttons have no geometry")
+
+    func requireRoom(_ rect: NSRect, _ state: String) {
+        let icon = field.searchButtonBounds
+        let currentClear = field.cancelButtonBounds
+        let trailing = currentClear.isEmpty ? clear : currentClear
+        require(rect.width > 0 && rect.minX >= icon.maxX && rect.maxX <= trailing.minX,
+                "\(state) overlaps the search or clear button: \(rect), buttons \(icon) and \(trailing)")
+    }
+
+    func requireEditorRoom(_ state: String) {
+        let editor = field.currentEditor() as! NSTextView
+        let viewport = (editor.superview as? NSClipView) ?? editor
+        requireRoom(field.convert(viewport.bounds, from: viewport), state)
+    }
+
+    for value in ["", "example"] {
+        field.stringValue = value
+        requireRoom(field.searchTextBounds, value.isEmpty ? "placeholder" : "displayed text")
+        require(window.makeFirstResponder(field), "search refuses keyboard focus")
+        requireEditorRoom("field editor")
+        let editor = field.currentEditor() as! NSTextView
+        let typed = "long typed search " + String(repeating: "text ", count: 40)
+        editor.insertText(typed, replacementRange: editor.selectedRange())
+        require(editor.string.contains(typed), "the field editor did not accept the long search")
+        requireEditorRoom("field editor after typing")
+        window.makeFirstResponder(pane.table)
+    }
+    controller.remove()
+}
+
+@MainActor private func scrollPaneFitsItsFocusAndTakesPageKeys() {
+    let controller = makeController()
+    let window = controller.window
+    let column = Column()
+    column.add(Rule())
+    column.insets = NSEdgeInsets(top: 1_000, left: 0, bottom: 0, right: 0)
+    let pane = ScrollPane(column, label: "Details")
+    controller.root.body = pane
+    controller.root.layoutSubtreeIfNeeded()
+
+    let mask = pane.focusRingMaskBounds
+    require(!mask.isEmpty && pane.bounds.insetBy(dx: 5, dy: 5).contains(mask),
+            "the exterior focus ring has no room inside the pane")
+    require(window.makeFirstResponder(pane) && window.firstResponder === pane,
+            "the scroll pane refuses the keyboard")
+    pane.keyDown(with: key("\u{f72d}", code: 121, flags: [.function], window))
+    require(pane.contentView.bounds.minY > 0, "Page Down did not scroll the focused pane")
+    pane.keyDown(with: key("\u{f729}", code: 115, flags: [.function], window))
+    require(pane.contentView.bounds.minY == 0, "Home did not scroll the focused pane back")
+    controller.remove()
+}
+
 @MainActor private func reopeningAfterARefusalAsksOnce() {
     let controller = makeController()
     let unlockRequest = [Int32(OSHIOKI_LEDGER_REQUEST_UNLOCK), 0, 0]
@@ -779,6 +841,8 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         contentsWaitForTheKeyboard()
         theWindowOnlyAsks()
         accessibilitySearchFiltersReceipts()
+        searchTextClearsTheButtons()
+        scrollPaneFitsItsFocusAndTakesPageKeys()
         reopeningAfterARefusalAsksOnce()
         approvalCloseRestoresThePreviousCover()
         touchSheetCanTakeFocusWithoutCancellingUnlock()

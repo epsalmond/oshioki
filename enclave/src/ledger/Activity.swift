@@ -161,6 +161,41 @@ final class ReceiptTable: NSTableView {
 
 /// The search field in a box like the approval window's command box.
 final class ActivitySearchField: NSSearchField {
+    override class var cellClass: AnyClass? {
+        get { ActivitySearchCell.self }
+        set {}
+    }
+
+    override var searchTextBounds: NSRect {
+        let text = super.searchTextBounds
+        let search = searchButtonBounds
+        let cancel = cancelButtonBounds
+        // Keep the space for the clear button even before a search is typed.
+        let reflectedSearchEdge = bounds.minX + bounds.maxX
+        let searchOnLeft = search.midX <= bounds.midX
+        let leftEdge = searchOnLeft ? search.maxX : (cancel.isEmpty ? reflectedSearchEdge - search.minX : cancel.maxX)
+        let rightEdge = searchOnLeft ? (cancel.isEmpty ? reflectedSearchEdge - search.maxX : cancel.minX) : search.minX
+        let left = max(text.minX, leftEdge + 4)
+        let right = min(text.maxX, rightEdge - 4)
+        return NSRect(x: left, y: text.minY, width: max(0, right - left), height: text.height)
+    }
+
+    override func layout() {
+        super.layout()
+        fitEditor()
+    }
+
+    func fitEditor(_ fieldEditor: NSText? = nil) {
+        guard let editor = fieldEditor ?? currentEditor(), editor.isDescendant(of: self) else { return }
+        let viewport = (editor.superview as? NSClipView) ?? editor
+        guard let parent = viewport.superview else { return }
+        let text = convert(searchTextBounds, to: parent)
+        var frame = viewport.frame
+        frame.origin.x = text.minX
+        frame.size.width = text.width
+        if viewport.frame != frame { viewport.frame = frame }
+    }
+
     override func setAccessibilityValue(_ accessibilityValue: Any?) {
         guard let text = accessibilityValue as? String else {
             super.setAccessibilityValue(accessibilityValue)
@@ -169,6 +204,22 @@ final class ActivitySearchField: NSSearchField {
         stringValue = text
         currentEditor()?.string = text
         delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: self))
+    }
+}
+
+private final class ActivitySearchCell: NSSearchFieldCell {
+    // The borderless cell installs an editor across the full control. Fit its
+    // viewport after AppKit sets it up for typing or for a mouse selection.
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor: NSText,
+                       delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: rect, in: controlView, editor: editor, delegate: delegate, event: event)
+        (controlView as? ActivitySearchField)?.fitEditor(editor)
+    }
+
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor: NSText,
+                         delegate: Any?, start: Int, length: Int) {
+        super.select(withFrame: rect, in: controlView, editor: editor, delegate: delegate, start: start, length: length)
+        (controlView as? ActivitySearchField)?.fitEditor(editor)
     }
 }
 
@@ -219,7 +270,7 @@ final class ActivityPane: FlippedView, NSTableViewDataSource, NSTableViewDelegat
     private var entries: [Entry] = []
 
     private let searchBox = SearchBox()
-    var field: NSSearchField { searchBox.field }
+    var field: ActivitySearchField { searchBox.field }
     private let outcomes: Popup
     private let services: Popup
     let table = ReceiptTable()
@@ -310,6 +361,7 @@ final class ActivityPane: FlippedView, NSTableViewDataSource, NSTableViewDelegat
     func controlTextDidEndEditing(_ notification: Notification) { searchBox.hasKeyboard = false }
 
     func controlTextDidChange(_ notification: Notification) {
+        field.fitEditor()
         search.text = field.stringValue
         searchChanged()
     }

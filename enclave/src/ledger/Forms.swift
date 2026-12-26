@@ -272,8 +272,14 @@ final class ScrollPane: NSScrollView {
     // for it.
     override func becomeFirstResponder() -> Bool { true }
     override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor }
-    override func drawFocusRingMask() { bounds.fill() }
-    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() { focusRingMaskBounds.fill() }
+    override var focusRingMaskBounds: NSRect {
+        // AppKit extends the exterior ring beyond its mask. Leave room for it
+        // inside the viewport, including when the pane meets the window edge.
+        let inset: CGFloat = 6
+        guard bounds.width > 2 * inset, bounds.height > 2 * inset else { return .zero }
+        return bounds.insetBy(dx: inset, dy: inset)
+    }
 
     override func keyDown(with event: NSEvent) {
         let page = contentSize.height - 40
