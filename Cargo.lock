@@ -1565,6 +1565,7 @@ name = "oshioki-enclave"
 version = "0.5.2"
 dependencies = [
  "anyhow",
+ "cc",
  "core-foundation",
  "core-foundation-sys",
  "objc2",

@@ -96,6 +96,7 @@ state keeps subsequent package updates on PAM even if the opt-in key is removed.
 | --- | --- |
 | `OSHIOKI_AGENT_STATE` | Identity directory, default `~/.config/oshioki`; `--state` also selects it. |
 | `OSHIOKI_AGENT_SOCKET` | Default `agent.sock` inside the identity directory. A live socket prevents a second agent. |
+| `OSHIOKI_APPROVAL_UI` | On macOS, set to `sheet` to use the system Touch ID sheet for both native approval lanes. The embedded window is the default on macOS 12 and later when available. |
 | `RUST_LOG` | Agent diagnostics. The privileged sudo hook does not honor caller-controlled `RUST_LOG`. |
 
 ## Server

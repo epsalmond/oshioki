@@ -24,6 +24,7 @@ Choose additional checks for the behavior changed:
 | `scripts/dev test --browser` | Browser protocol against local NATS and SQLite |
 | `scripts/dev test` | Quick checks plus disposable Compose and real Linux sudo integration |
 | `scripts/test-browser-relay` | Google ceremony orchestration, authenticated NATS, and subprocess cleanup with fake provider/device boundaries |
+| `scripts/test-mac-approval-window` | Offscreen Mac layout, Escape, environment disclosure, and when Touch ID can start. Uses no keys or live prompts. |
 | `scripts/test-pam-acceptance` | PAM integration in a disposable container |
 | `scripts/test-oshioki-phone-setup` | Phone setup with service and privilege boundaries replaced |
 

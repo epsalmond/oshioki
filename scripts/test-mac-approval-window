@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Offscreen only. No key, broker, installed agent or real input is involved.
+set -euo pipefail
+
+if [[ "$(uname -s)" != Darwin ]]; then
+  echo "test-mac-approval-window: SKIP (macOS only)"
+  exit 0
+fi
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+out="${CARGO_TARGET_DIR:-target}/mac-approval-tests"
+mkdir -p "$out"
+xcrun clang -fobjc-arc -mmacosx-version-min=11.0 -Wall -Werror \
+  -framework AppKit -framework CoreGraphics -framework QuartzCore \
+  -framework LocalAuthentication -framework Security \
+  enclave/tests/approval_window.m -o "$out/approval-window"
+"$out/approval-window"
