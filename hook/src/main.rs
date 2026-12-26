@@ -8646,27 +8646,43 @@ mod auth_tests {
             eprintln!("nats-server not on PATH; skipping");
             return None;
         };
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let child = std::process::Command::new(binary)
-            .args(["-a", "127.0.0.1", "-p", &port.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn nats-server");
-        let broker = super::tests::KillOnDrop(child);
-        let started = std::time::Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "nats-server never became ready"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // Another test can take the free port before the broker does, so accept
+        // only a broker's greeting and otherwise try the next port.
+        for _ in 0..5 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let child = std::process::Command::new(&binary)
+                .args(["-a", "127.0.0.1", "-p", &port.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn nats-server");
+            let mut broker = super::tests::KillOnDrop(child);
+            let started = std::time::Instant::now();
+            while broker.0.try_wait().unwrap().is_none() && started.elapsed().as_secs() < 5 {
+                if nats_greets(port) {
+                    return Some((broker, format!("nats://127.0.0.1:{port}")));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
-        Some((broker, format!("nats://127.0.0.1:{port}")))
+        panic!("nats-server never became ready");
+    }
+
+    fn nats_greets(port: u16) -> bool {
+        use std::io::Read as _;
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        let mut greeting = [0; 5];
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .is_ok()
+            && stream.read_exact(&mut greeting).is_ok()
+            && &greeting == b"INFO "
     }
 
     /// An owner-only config directory with `config` as its `config.env` and

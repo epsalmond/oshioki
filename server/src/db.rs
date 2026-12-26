@@ -2298,18 +2298,11 @@ mod tests {
         v1::{VERSION_V1, encode_base64url},
     };
     use p256::ecdsa::SigningKey;
-    use std::{
-        path::{Path, PathBuf},
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::path::{Path, PathBuf};
 
     fn temporary_database() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("oshioki-db-test-{}-{nonce}", std::process::id()));
+        // Not a clock reading: macOS counts microseconds, so two tests can collide.
+        let dir = std::env::temp_dir().join(format!("oshioki-db-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("state.sqlite3")
     }
