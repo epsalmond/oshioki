@@ -110,11 +110,13 @@ requests shown without an answer from this Mac. A local `sudo` may be
 refused at once. Each request keeps its original deadline.
 
 Recording starts off. Ledger keeps the receipts this Mac can gather after you
-enable it. The Mac window shows up to 100 recent receipts, within a 256 KiB
-receipt-data budget. Search in the window covers the receipts shown. Run
-`oshioki-agent ui` to see more. Connections uses the full history snapshot
-to show the devices each requesting host reported. Use `sudo oshioki status` on the host to confirm its enrolled devices and
-labels.
+enable it. The Mac window shows up to 1,000 recent receipts, with a 4 MiB
+receipt-data budget. It always shows the newest receipt when history exists,
+even if that receipt exceeds the budget. Search in the window covers the
+receipts shown. Run `oshioki-agent ui` to see more. Connections uses the full
+history snapshot and shows up to 32 hosts in the window, with up to 16 devices
+per host. It shows a notice when it leaves out hosts or devices. Use
+`sudo oshioki status` on the host to confirm its enrolled devices and labels.
 
 The terminal viewer needs a terminal that answers the focus-mode query and
 reports focus changes. It refuses SSH, mosh, screen, redirects, and

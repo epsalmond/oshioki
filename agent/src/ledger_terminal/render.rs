@@ -577,7 +577,7 @@ impl LedgerScreen {
                 if let Some(host) = host.and_then(|index| connections.hosts.get(index)) {
                     host_detail(host, &mut pane, columns, theme);
                     pane.gap();
-                    pane.prose(connections.note, columns, Theme::muted());
+                    pane.prose(&connections.note, columns, Theme::muted());
                 } else {
                     pane.push(THIS_MAC, Theme::strong());
                     pane.gap();

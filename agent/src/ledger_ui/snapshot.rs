@@ -39,10 +39,10 @@ impl Snapshot {
     /// from all the receipts that made it into the snapshot.
     #[cfg(any(test, target_os = "macos"))]
     pub fn limit_for_window(&self) -> view::LedgerView {
-        // Use the largest measured size whose upper samples stayed near
-        // 50 ms. The 500- and 1,000-row updates repeatedly exceeded it.
-        const MAX_ROWS: usize = 100;
-        const MAX_BYTES: usize = 256 * 1024;
+        const MAX_ROWS: usize = 1_000;
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_HOSTS: usize = 32;
+        const MAX_DEVICES_PER_HOST: usize = 16;
         let mut remaining = MAX_BYTES;
         let keep = self
             .entries
@@ -57,7 +57,23 @@ impl Snapshot {
                 true
             })
             .count();
-        self.make_view(keep, true)
+        let keep = keep.max(usize::from(!self.entries.is_empty()));
+        let mut view = self.make_view(keep, true);
+        if let view::LedgerView::Unlocked(contents) = &mut view {
+            let connections = &mut contents.connections;
+            let mut omitted = connections.hosts.len() > MAX_HOSTS;
+            connections.hosts.truncate(MAX_HOSTS);
+            for host in &mut connections.hosts {
+                omitted |= host.devices.len() > MAX_DEVICES_PER_HOST;
+                host.devices.truncate(MAX_DEVICES_PER_HOST);
+            }
+            if omitted {
+                connections.note.push_str(
+                    " Some hosts or devices aren’t shown here. Run oshioki-agent ui to see more.",
+                );
+            }
+        }
+        view
     }
 
     pub fn view(&self) -> view::LedgerView {
@@ -89,7 +105,7 @@ impl Snapshot {
             && let view::LedgerView::Unlocked(contents) = &mut view
         {
             let notice = if window {
-                "Older receipts are not shown. Search covers only the receipts shown here. Run oshioki-agent ui to see more."
+                "The window shows up to 1,000 recent receipts. Older receipts are hidden. Search covers only the receipts shown here. Run oshioki-agent ui to see more."
             } else {
                 "Older receipts are not shown because this history exceeds the viewer limit."
             };
@@ -163,9 +179,8 @@ fn account(account: &ledger::Account) -> view::Account {
 mod tests {
     use super::*;
 
-    #[test]
-    fn limiting_window_activity_keeps_connections_from_older_receipts() {
-        let model = Snapshot {
+    fn populated() -> Snapshot {
+        Snapshot {
             fingerprint: "local".into(),
             entries: (0..1_001)
                 .rev()
@@ -191,7 +206,23 @@ mod tests {
                             transport: ledger::Transport::Socket,
                             executable: ledger::Executable::NotKnown,
                             recipients: vec!["local".into()],
-                            captured: None,
+                            captured: Some(ledger::CapturedCommand {
+                                argv: vec![
+                                    "/opt/homebrew/bin/rsync".into(),
+                                    "-a".into(),
+                                    if index % 5 == 0 {
+                                        format!(
+                                            "--filter={}",
+                                            "exclude cache/artifacts/dependency/ ".repeat(100)
+                                        )
+                                    } else {
+                                        "--checksum".into()
+                                    },
+                                    "releases/".into(),
+                                    "/srv/backup/releases/".into(),
+                                ],
+                                cwd: Some("/Users/operator/projects/deployment".into()),
+                            }),
                         },
                         delivery: ledger::Delivery::NotRecorded,
                     }
@@ -203,11 +234,16 @@ mod tests {
             dated_ahead: 0,
             deletion_paused: false,
             truncated: false,
-        };
+        }
+    }
+
+    #[test]
+    fn limiting_window_activity_keeps_connections_from_older_receipts() {
+        let model = populated();
         let view::LedgerView::Unlocked(window) = model.limit_for_window() else {
             panic!("expected unlocked view")
         };
-        assert_eq!(window.activity.receipts.len(), 100);
+        assert_eq!(window.activity.receipts.len(), 1_000);
         assert!(
             window
                 .connections
@@ -232,6 +268,54 @@ mod tests {
                 .zip(&terminal.activity.receipts)
                 .all(|(window, terminal)| window.id == terminal.id)
         );
+    }
+
+    #[test]
+    fn window_keeps_an_oversized_newest_receipt() {
+        let mut model = populated();
+        model.entries.truncate(2);
+        model.entries[0].receipt.captured.as_mut().unwrap().argv[1] =
+            "long argument".repeat(1_000_000);
+        let expected = model.entries[0].receipt.key.view_id();
+        let view::LedgerView::Unlocked(window) = model.limit_for_window() else {
+            panic!("expected unlocked view")
+        };
+        assert_eq!(window.activity.receipts.len(), 1);
+        assert_eq!(window.activity.receipts[0].id, expected);
+        assert!(
+            window
+                .notices
+                .iter()
+                .any(|notice| notice.contains("Older receipts"))
+        );
+    }
+
+    #[test]
+    fn window_bounds_connections_and_explains_the_omissions() {
+        let mut model = populated();
+        model.entries.truncate(50);
+        for (index, entry) in model.entries.iter_mut().enumerate() {
+            entry.receipt.host = format!("host-{index:02}");
+            entry
+                .receipt
+                .recipients
+                .extend((0..50).map(|id| format!("device-{id:02}")));
+        }
+        let view::LedgerView::Unlocked(window) = model.limit_for_window() else {
+            panic!("expected unlocked view")
+        };
+        assert_eq!(window.connections.hosts.len(), 32);
+        assert!(window.connections.note.contains("Some hosts or devices"));
+        for (index, host) in window.connections.hosts.iter().enumerate() {
+            assert_eq!(host.name, format!("host-{index:02}"));
+            assert_eq!(host.devices.len(), 16);
+            assert_eq!(host.devices[0].name, view::THIS_MAC);
+        }
+        let view::LedgerView::Unlocked(terminal) = model.view() else {
+            panic!("expected unlocked view")
+        };
+        assert_eq!(terminal.connections.hosts.len(), 50);
+        assert_eq!(terminal.connections.hosts[0].devices.len(), 51);
     }
 
     #[test]

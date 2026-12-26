@@ -275,7 +275,7 @@ fn unlocked(contents: Box<Contents>) -> LedgerContents {
         empty: contents.activity.empty.as_ref().map(empty),
         cards: cards(&contents.connections),
         no_connections: contents.connections.empty.as_ref().map(empty),
-        connections_note: text(contents.connections.note),
+        connections_note: text(&contents.connections.note),
         settings: settings(contents.settings),
         // The view model decides what matches, as it does in the terminal.
         // The closure holds the only other copy and goes when the window locks.

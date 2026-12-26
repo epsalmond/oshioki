@@ -43,6 +43,9 @@ pub(super) trait Frontend: Send + Sync {
     fn record_wake(&mut self);
     fn session_available(&self) -> bool;
     fn inspect(&self, allow_tmux: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send;
+    fn reported_focus(&self) -> bool {
+        true
+    }
     fn unfocused_reason(&self) -> Refusal {
         Refusal::NotLocalTerminal
     }
@@ -277,25 +280,6 @@ impl Drop for Reading {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FocusReports {
-    Unknown,
-    Focused,
-    Unfocused,
-}
-
-impl FocusReports {
-    fn update(&mut self, focused: bool) {
-        if *self != Self::Unknown {
-            *self = if focused {
-                Self::Focused
-            } else {
-                Self::Unfocused
-            };
-        }
-    }
-}
-
 pub(super) struct Session<F, H, C> {
     viewer: Arc<Viewer>,
     gate: Arc<Gate>,
@@ -306,7 +290,7 @@ pub(super) struct Session<F, H, C> {
     fingerprint: String,
     frontend: F,
     allow_tmux: bool,
-    focus_reports: FocusReports,
+    focus_protocol: bool,
     unreadable: bool,
     running: Option<Unlock>,
     reading: Option<Reading>,
@@ -336,11 +320,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             clock,
             frontend,
             allow_tmux,
-            focus_reports: if focus_protocol {
-                FocusReports::Focused
-            } else {
-                FocusReports::Unknown
-            },
+            focus_protocol,
             unreadable: false,
             running: None,
             reading: None,
@@ -441,7 +421,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
 
     async fn command(&mut self, command: Command) -> io::Result<()> {
         match command {
-            Command::FocusReporting(wire::VERSION) => self.focus_reports = FocusReports::Focused,
+            Command::FocusReporting(wire::VERSION) => self.focus_protocol = true,
             Command::FocusReporting(_) => return Err(io::Error::other("Ledger versions differ")),
             Command::OpenWindow => {
                 self.sync().await?;
@@ -453,7 +433,6 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                     reading.needs_view = true;
                 }
             }
-            Command::Focus(focused) => self.focus_reports.update(focused),
             Command::Active => self.last_input = self.clock.now(),
             Command::Request(Request::Unlock(attempt)) => self.unlock(attempt).await?,
             Command::HandoffAction { token, skip } => {
@@ -489,6 +468,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                 self.settings(request).await?;
             }
             Command::Answer(_)
+            | Command::Focus(_)
             | Command::Request(Request::ResetHistory | Request::Review | Request::Skip) => {}
         }
         Ok(())
@@ -500,7 +480,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
     }
 
     async fn valid_terminal(&self) -> Result<Terminal, Refusal> {
-        if self.focus_reports == FocusReports::Unknown {
+        if !self.focus_protocol {
             return Err(Refusal::NoFocusReports);
         }
         if !self.frontend.awake() {
@@ -510,7 +490,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             .inspect(self.allow_tmux)
             .await
             .map(|mut terminal| {
-                terminal.focused &= self.focus_reports == FocusReports::Focused;
+                terminal.focused &= self.frontend.reported_focus();
                 terminal
             })
     }

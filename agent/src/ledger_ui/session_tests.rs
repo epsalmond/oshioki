@@ -413,6 +413,28 @@ async fn wake_from_an_approval_arriving_during_preflight_is_followed_by_locked()
 }
 
 #[tokio::test]
+async fn focus_burst_keeps_the_connection_and_applies_the_latest_report() {
+    let mut f = Fixture::new().await;
+    assert!(matches!(f.hello().await, Screen::Locked));
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    f.send(Command::Request(Request::Unlock(Attempt(1)))).await;
+    soon(f.controls.inspecting.notified()).await;
+    let mut reports = Vec::new();
+    for index in 0..20 {
+        let frame = wire::encode(&Command::Focus(index % 2 == 0), wire::COMMAND_LIMIT).unwrap();
+        reports.extend_from_slice(&frame);
+    }
+    f.socket.write_all(&reports).await.unwrap();
+    // The reader can drain this batch while the session is paused.
+    tokio::task::yield_now().await;
+    f.controls.resume_inspection.notify_one();
+    assert!(matches!(f.read().await, Screen::Refused(_, Some(1))));
+    assert_eq!(f.controls.calls.load(Ordering::SeqCst), 0);
+    f.send(Command::Focus(true)).await;
+    f.unlock(2).await;
+}
+
+#[tokio::test]
 async fn an_approval_interrupts_a_large_view_write_after_the_short_write_deadline() {
     let (server, socket) = UnixStream::pair().unwrap();
     // Use a synthetic field to fill the real send queue with a private frame.

@@ -22,7 +22,11 @@ if nm -u "$out/ledger.o" | grep -E '_OBJC_CLASS_\$_LA|_SecKey|_SecItem|_LAContex
   exit 1
 fi
 
-xcrun --sdk macosx clang -fobjc-arc -DOSHIOKI_LEDGER_TEST -target "$(uname -m)-apple-macosx11.0" \
+xcrun --sdk macosx clang -fobjc-arc -target "$(uname -m)-apple-macosx11.0" \
   -c enclave/src/ledger/safety.m -o "$out/safety.o"
-"${build[@]}" enclave/src/ledger/*.swift enclave/tests/ledger_window.swift "$out/safety.o" -o "$out/ledger-window"
+xcrun clang -fobjc-arc -mmacosx-version-min=11.0 -Wall -Werror -DOSHIOKI_LEDGER_TEST \
+  -DOshiokiSealPanel=OshiokiOffscreenSealPanel -Dmain=approval_test_main \
+  -c enclave/tests/approval_window.m -o "$out/approval.o"
+"${build[@]}" enclave/src/ledger/*.swift enclave/tests/ledger_window.swift "$out/safety.o" \
+  "$out/approval.o" -framework QuartzCore -framework LocalAuthentication -framework Security -o "$out/ledger-window"
 "$out/ledger-window"

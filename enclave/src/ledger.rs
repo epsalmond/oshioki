@@ -261,7 +261,7 @@ impl Ledger {
             with_copy(&copy, |copy| {
                 // SAFETY: main thread; Swift copies everything it keeps.
                 if !unsafe { oshioki_ledger_install_safely(copy, CALLBACKS, on_screen()) } {
-                    request(9, 0, 0);
+                    native_failed();
                 }
             });
         });
@@ -411,7 +411,12 @@ pub(crate) extern "C" fn after_review() {
 
 fn native_failed() {
     FOCUSED.store(false, std::sync::atomic::Ordering::Release);
-    request(1, 1, 0);
+    ATTACHED.store(false, std::sync::atomic::Ordering::Release);
+    let shared = lock(&SHARED).take();
+    *lock(&MATCHER) = None;
+    if let Some(Shared { handler, .. }) = shared {
+        handler(LedgerRequest::InstallFailed);
+    }
 }
 
 /// Only the prototype feature can hide the window, for tests.
@@ -535,6 +540,10 @@ pub fn render_ledger_menu_bar(path: &Path, dark: bool) -> Result<()> {
 const CALLBACKS: RawCallbacks = RawCallbacks { request, matches };
 
 extern "C" fn request(kind: i32, a: i32, b: i32) {
+    if kind == 9 {
+        native_failed();
+        return;
+    }
     if kind == 10 {
         FOCUSED.store(a != 0, std::sync::atomic::Ordering::Release);
         return;
@@ -583,7 +592,6 @@ extern "C" fn request(kind: i32, a: i32, b: i32) {
                     skip: kind == 8,
                 }
             }
-            (9, _) => LedgerRequest::InstallFailed,
             (11, _) => LedgerRequest::ApprovalClosed,
             _ => return,
         };

@@ -866,7 +866,7 @@ pub struct Connections {
     /// Most recently seen first.
     pub hosts: Vec<Host>,
     pub empty: Option<Empty>,
-    pub note: &'static str,
+    pub note: String,
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -921,7 +921,8 @@ impl Connections {
             }),
             hosts,
             note: "Hosts send these lists unsigned, so they don’t confirm enrollment. To confirm \
-                   it and see device labels, run sudo oshioki status on the host.",
+                   it and see device labels, run sudo oshioki status on the host."
+                .to_owned(),
         }
     }
 }

@@ -20,6 +20,18 @@ private let canary = "canary-7f3a"
     override var isVisible: Bool { pretendsToBeVisible }
 }
 
+private final class ThrowingCoverResponder: NSView {
+    var throwOnResign = false
+    override var acceptsFirstResponder: Bool { true }
+    override func resignFirstResponder() -> Bool {
+        if throwOnResign {
+            throwOnResign = false
+            NSException(name: .internalInconsistencyException, reason: "test cover", userInfo: nil).raise()
+        }
+        return super.resignFirstResponder()
+    }
+}
+
 /// Keeps every C string of a fixture alive while the window copies it.
 private final class Strings {
     private var kept: [UnsafeMutablePointer<CChar>] = []
@@ -35,7 +47,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
     items.withUnsafeBufferPointer { body($0.baseAddress, $0.count) }
 }
 
-@MainActor private func makeController() -> LedgerController {
+@MainActor private func makeController(benchmark: Bool = false) -> LedgerController {
     let s = Strings()
     let copy: Copy = withArray([s("All outcomes"), s("Signed here")] as [UnsafePointer<CChar>?]) { outcomes, outcomeCount in
         withArray([s("All services"), s("Sudo command")] as [UnsafePointer<CChar>?]) { services, serviceCount in
@@ -61,7 +73,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
             return Copy(raw)
         }
     }
-    let callbacks = OshiokiLedgerCallbacks(
+    var callbacks = OshiokiLedgerCallbacks(
         request: { kind, a, b in
             MainActor.assumeIsolated {
                 if kind != Int32(OSHIOKI_LEDGER_FOCUS) { requests.append([kind, a, b]) }
@@ -71,15 +83,62 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
             let typed = String(cString: text!)
             return (typed.isEmpty || typed == "\(index)") && outcome == 0
         })
-    return LedgerController(copy: copy, callbacks: callbacks)
+    if benchmark {
+        callbacks.matches = { index, text, _, _ in
+            MainActor.assumeIsolated {
+                let query = String(cString: text!).lowercased()
+                return performanceReceipts[index].searchable.map { $0.lowercased() }.contains { $0.contains(query) }
+            }
+        }
+    }
+    let controller = LedgerController(copy: copy, callbacks: callbacks)
+    controller.configureWindow()
+    return controller
+}
+
+private struct PerformanceReceipt {
+    let host: String
+    let day: String
+    let time: String
+    let command: String
+    let metadata: [(String, String)]
+
+    var summary: String { "\(host) · rsync" }
+    var title: String { "Sudo command on \(host)" }
+    var searchable: [String] { ["Signed here", summary, title, command, day, time] + metadata.map(\.1) }
+
+    init(_ index: Int, day: String) {
+        host = index.isMultiple(of: 4) ? "build-\(index % 18)" : "build-x\(index % 18)"
+        self.day = day
+        time = String(format: "%02d:%02d", 18 - index % 8, 59 - index % 60)
+        let filter = index == 0 || index % 5 == 1
+            ? (0..<96).map { "--filter='- build/targets/packages/shared-\($0)/cache/'" }.joined(separator: " ") + " "
+            : ""
+        command = "/opt/homebrew/bin/rsync -a --checksum \(filter)releases/ /srv/backup/releases/"
+        metadata = [
+            ("Host", host), ("Requested by", "operator (UID 501)"),
+            ("Target account", "root (UID 0)"), ("Working folder", "/Users/operator/projects/deployment"),
+            ("Service", "Sudo command"), ("Time", "\(day) \(time) UTC"),
+            ("Decision", "Approve"), ("Delivery", "Sent"), ("Received over", "Local socket"),
+        ]
+    }
+}
+
+private let performanceReceipts = (0..<1_000).map { index in
+    let days = ["Fri 25", "Thu 24", "Wed 23", "Tue 22", "Mon 21", "Sun 20", "Sat 19"]
+    return PerformanceReceipt(index, day: "\(days[index / 150]) Dec 2026")
 }
 
 /// Every private string contains the canary, so one left anywhere is found.
-@MainActor private func unlock(_ controller: LedgerController, receipts count: Int = 3, long: Bool = false, measure: ((Double) -> Void)? = nil) {
+@MainActor private func unlock(_ controller: LedgerController, receipts count: Int = 3, long: Bool = false,
+                               benchmark: Bool = false, measure: ((Double) -> Void)? = nil) {
     let s = Strings()
     let tail = long ? String(repeating: "Wمx-", count: 900) : ""
     let row = OshiokiLedgerRow(label: s("Host"), value: s("\(canary) host\(tail)"), note: s("\(canary) note"), symbol: s("display"))
-    withArray([row]) { rows, rowCount in
+    let receiptRows = benchmark ? performanceReceipts.prefix(count).flatMap { fixture in
+        fixture.metadata.map { OshiokiLedgerRow(label: s($0.0), value: s($0.1), note: nil, symbol: nil) }
+    } : []
+    withArray(receiptRows + [row]) { rows, rowCount in
         let receipts: [OshiokiLedgerReceipt] = (0..<count).map { index in
             var raw = OshiokiLedgerReceipt()
             raw.id = UInt64(index + 1)
@@ -92,11 +151,24 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
             raw.command_label = s("Command")
             raw.command = s("\(canary) command\(tail)")
             raw.symbol = s("checkmark.circle")
-            raw.rows = rows
-            raw.row_count = rowCount
+            raw.rows = rows?.advanced(by: rowCount - 1)
+            raw.row_count = 1
+            if benchmark {
+                let fixture = performanceReceipts[index]
+                raw.day = s(fixture.day)
+                raw.time = s(fixture.time)
+                raw.row_title = s("Signed here")
+                raw.row_summary = s(fixture.summary)
+                raw.title = s(fixture.title)
+                raw.statement = s("This Mac signed a decision for this request.")
+                raw.command = s(fixture.command)
+                raw.rows = rows?.advanced(by: index * fixture.metadata.count)
+                raw.row_count = fixture.metadata.count
+            }
             return raw
         }
-        let group = OshiokiLedgerGroup(title: s("\(canary) group"), note: s("\(canary) note"), rows: rows, row_count: rowCount)
+        let group = OshiokiLedgerGroup(title: s("\(canary) group"), note: s("\(canary) note"),
+                                     rows: rows?.advanced(by: rowCount - 1), row_count: 1)
         let shorter = OshiokiLedgerChoice(label: s("1 day"), confirmation: OshiokiLedgerConfirmation(title: s("Shorten?"), message: s("Gone"), confirm: s("Delete older")), value: 1)
         let current = OshiokiLedgerChoice(label: s("7 days"), confirmation: OshiokiLedgerConfirmation(), value: 7)
         let longer = OshiokiLedgerChoice(label: s("30 days"), confirmation: OshiokiLedgerConfirmation(), value: 30)
@@ -125,7 +197,7 @@ private func withArray<T, R>(_ items: [T], _ body: (UnsafePointer<T>?, Int) -> R
                                     screen.state = Int32(OSHIOKI_LEDGER_UNLOCKED)
                                     screen.contents = contents
                                     let start = DispatchTime.now().uptimeNanoseconds
-                                    controller.apply(screen)
+                                    autoreleasepool { controller.apply(screen) }
                                     if let measure = measure {
                                         controller.root.layoutSubtreeIfNeeded()
                                         measure(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
@@ -593,19 +665,69 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
 }
 
 @MainActor private func measureReceiptUpdates() -> String {
+    func elapsed(_ operation: () -> Void) -> Double {
+        let start = DispatchTime.now().uptimeNanoseconds
+        operation()
+        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    }
+    func describe(_ name: String, _ samples: [Double]) -> String {
+        let sorted = samples.sorted()
+        return String(format: "%@ %.2f/%.2f", name, sorted[sorted.count / 2], sorted.last!)
+    }
     let report = [100, 500, 1_000].map { rows -> String in
-        let controller = makeController()
-        unlock(controller, receipts: rows) { _ in }
-        var samples: [Double] = []
-        for _ in 0..<11 {
-            cover(controller, OSHIOKI_LEDGER_LOCKED)
-            autoreleasepool { unlock(controller, receipts: rows) { samples.append($0) } }
+        let controller = makeController(benchmark: true)
+        var apply: [Double] = []
+        var search: [Double] = []
+        var clear: [Double] = []
+        for run in 0...11 {
+            autoreleasepool {
+                unlock(controller, receipts: rows, benchmark: true) { if run > 0 { apply.append($0) } }
+                if let pane = controller.root.body as? ActivityPane {
+                    let typed = elapsed {
+                        pane.field.stringValue = "x"
+                        pane.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: pane.field))
+                        controller.root.layoutSubtreeIfNeeded()
+                    }
+                    require(controller.search.text == "x", "the keystroke did not invoke the search")
+                    if run > 0 { search.append(typed) }
+                    _ = pane.clearSearch()
+                } else {
+                    require(false, "applying benchmark receipts did not show Activity")
+                }
+                let cleared = elapsed {
+                    controller.approvalWillShow()
+                    controller.root.layoutSubtreeIfNeeded()
+                }
+                require(controller.contents == nil, "the benchmark cover did not clear the receipts")
+                if run > 0 { clear.append(cleared) }
+                controller.approvalDidClose()
+            }
         }
         controller.remove()
-        samples.sort()
-        return String(format: "%d rows %.2f/%.2f ms", rows, samples[samples.count / 2], samples.last!)
+        let times = [describe("apply", apply), describe("cover", clear), describe("search", search)].joined(separator: ", ")
+        return "\(rows) rows: \(times)"
     }
     return report.joined(separator: ", ")
+}
+
+@MainActor private func aBrokenLedgerStaysGoneDuringApproval() {
+    let controller = makeController()
+    LedgerController.shared = controller
+    unlock(controller)
+    let responder = ThrowingCoverResponder(frame: .zero)
+    controller.root.body?.addSubview(responder)
+    let window = controller.window
+    require(window.makeFirstResponder(responder), "could not set up the cover fault")
+    responder.throwOnResign = true
+    requests = []
+    require(!oshioki_ledger_approval_waiting_safely(), "the real cover did not throw")
+    require(window.contentView == nil && window.controller == nil, "the broken window kept its view or controller")
+    require(LedgerController.shared == nil, "the broken controller is still installed")
+    require(requests == [[Int32(OSHIOKI_LEDGER_INSTALL_FAILED), 0, 0]], "viewer loss was not reported once")
+    require(!oshioki_ledger_open_safely() && !window.isVisible, "the broken window could reopen")
+    var copy = OshiokiLedgerCopy()
+    require(!oshioki_ledger_install_safely(&copy, controller.callbacks, false), "Ledger could be reinstalled after the fault")
+    oshioki_test_approval_after_ledger_failure()
 }
 
 @main struct LedgerWindowTest {
@@ -617,7 +739,6 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         contentsWaitForTheKeyboard()
         theWindowOnlyAsks()
         reopeningAfterARefusalAsksOnce()
-        require(oshioki_ledger_catches_test_exception(), "an AppKit exception escaped the Ledger boundary")
         approvalCloseRestoresThePreviousCover()
         touchSheetCanTakeFocusWithoutCancellingUnlock()
         handoffNeedsFreshInputAndTheCurrentToken()
@@ -628,6 +749,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         hostileTextFitsEverySize()
         require(!NSApp.windows.contains { $0.isVisible }, "a window reached the screen")
         let timings = measureReceiptUpdates()
-        print("ledger window: \(checks) checks passed. Offscreen apply + layout, median/max of 11: \(timings)")
+        aBrokenLedgerStaysGoneDuringApproval()
+        print("ledger window: \(checks) checks passed. Offscreen median/max of 11 (ms): \(timings)")
     }
 }

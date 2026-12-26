@@ -752,15 +752,14 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         result = ReviewFailed;
         code = 2;
     }
-    if (self.ledgerDidClose) {
-        self.ledgerDidClose();
-        self.ledgerDidClose = NULL;
-    }
+    void (*ledgerDidClose)(void) = self.ledgerDidClose;
+    self.ledgerDidClose = NULL;
     self.terminalReply = (ReviewReply){result, code};
     // While between rounds there is no waiting worker. Remember denial so
     // the next round receives it instead of reopening.
     if (self.completion && activeReview == self) activeReview = nil;
     [self completeRound:self.terminalReply];
+    if (ledgerDidClose) ledgerDidClose();
 }
 
 - (void)interrupt {

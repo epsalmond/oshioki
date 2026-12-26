@@ -159,11 +159,9 @@ final class RootView: FlippedView {
             root.tabs.addSubview(button)
             root.tabButtons.append(button)
         }
-        configureWindow()
-        rebuild()
     }
 
-    private func configureWindow() {
+    func configureWindow() {
         window.controller = self
         window.delegate = self
         window.contentView = root
@@ -187,20 +185,18 @@ final class RootView: FlippedView {
         window.sharingType = .none
         window.isExcludedFromWindowsMenu = true
         window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+        rebuild()
     }
 
     func addMenuBarItem() -> Bool {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        guard let button = item.button else {
-            NSStatusBar.system.removeStatusItem(item)
-            return false
-        }
+        statusItem = item
+        guard let button = item.button else { return false }
         button.image = menuBarImage()
         button.toolTip = window.title
         button.setAccessibilityLabel(window.title)
         button.target = self
         button.action = #selector(openFromMenu)
-        statusItem = item
         needsKeyboard = true
         observeSession()
         return true
@@ -314,6 +310,24 @@ final class RootView: FlippedView {
         statusItem = nil
     }
 
+    /// The AppKit boundary is already closed to any further Ledger calls.
+    func retire() {
+        let item = statusItem
+        statusItem = nil
+        contents = nil
+        held = nil
+        search = Search()
+        editor = nil
+        confirmed = nil
+        window.controller = nil
+        withExtendedLifetime(item) {
+            oshioki_ledger_destroy_window(Unmanaged.passUnretained(window).toOpaque(),
+                                          item.map { Unmanaged.passUnretained($0).toOpaque() },
+                                          Unmanaged.passUnretained(self).toOpaque())
+        }
+        ask(OSHIOKI_LEDGER_INSTALL_FAILED)
+    }
+
     // MARK: State
 
     var mayTakeKeyboard: Bool { phase != .approval && !approvalIsOnScreen() }
@@ -402,10 +416,7 @@ final class RootView: FlippedView {
     /// Locks what is on screen first, then says so. The owner decides what
     /// comes next.
     func lockNow(_ reason: Int) {
-        if !oshioki_ledger_lock_safely(Unmanaged.passUnretained(self).toOpaque(), Int32(reason)) {
-            ask(OSHIOKI_LEDGER_FOCUS, 0)
-            ask(OSHIOKI_LEDGER_REQUEST_LOCK, OSHIOKI_LEDGER_LOCK_CLOSED)
-        }
+        _ = oshioki_ledger_lock_safely(Unmanaged.passUnretained(self).toOpaque(), Int32(reason))
     }
 
     func performLock(_ reason: Int) {
@@ -492,10 +503,7 @@ final class RootView: FlippedView {
     /// The user's own click, so this may take the keyboard, but never from an
     /// approval. Opening a locked Ledger goes straight to the unlock.
     @objc private func openFromMenu() {
-        if !oshioki_ledger_open_safely() {
-            ask(OSHIOKI_LEDGER_FOCUS, 0)
-            ask(OSHIOKI_LEDGER_REQUEST_LOCK, OSHIOKI_LEDGER_LOCK_CLOSED)
-        }
+        _ = oshioki_ledger_open_safely()
     }
 
     func beginOpening() {

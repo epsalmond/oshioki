@@ -8,12 +8,20 @@ import AppKit
                                _ onScreen: Bool) -> Bool {
     guard Thread.isMainThread, let copy = copy, LedgerController.shared == nil else { return false }
     let controller = LedgerController(copy: Copy(copy.pointee), callbacks: callbacks)
+    LedgerController.shared = controller
+    controller.configureWindow()
     if onScreen && !controller.addMenuBarItem() {
-        controller.remove()
+        remove()
         return false
     }
-    LedgerController.shared = controller
     return true
+}
+
+@_cdecl("oshioki_ledger_retire")
+@MainActor public func retire() {
+    guard Thread.isMainThread, let controller = LedgerController.shared else { return }
+    LedgerController.shared = nil
+    controller.retire()
 }
 
 @_cdecl("oshioki_ledger_remove")
@@ -74,6 +82,7 @@ import AppKit
     return autoreleasepool {
         _ = NSApplication.shared
         let controller = LedgerController(copy: Copy(copy.pointee), callbacks: callbacks)
+        controller.configureWindow()
         controller.forcesReducedMotion = options.reduce_motion
         controller.window.appearance = NSAppearance(named: options.dark ? .darkAqua : .aqua)
         controller.window.setContentSize(NSSize(width: options.width, height: options.height))

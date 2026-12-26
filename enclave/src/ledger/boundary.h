@@ -211,6 +211,8 @@ _Static_assert(sizeof(OshiokiLedgerRender) == 48, "render layout");
 // for tests.
 bool oshioki_ledger_install(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks, bool on_screen);
 void oshioki_ledger_remove(void);
+void oshioki_ledger_retire(void);
+void oshioki_ledger_destroy_window(void *window, void *status_item, void *observer);
 void oshioki_ledger_apply(const OshiokiLedgerScreen *screen);
 void oshioki_ledger_open(void);
 void oshioki_ledger_open_ready(void);
@@ -229,7 +231,7 @@ bool oshioki_ledger_lock_safely(void *controller, int32_t reason);
 bool oshioki_ledger_remove_safely(void);
 
 // Implemented only in the offscreen test build.
-bool oshioki_ledger_catches_test_exception(void);
+void oshioki_test_approval_after_ledger_failure(void);
 
 bool oshioki_ledger_render(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks,
                            const OshiokiLedgerScreen *screen, OshiokiLedgerRender options, const char *path);

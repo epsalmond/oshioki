@@ -2,24 +2,45 @@
 #import <AppKit/AppKit.h>
 #include "boundary.h"
 
-static void HideLedger(void) {
+// All entry points run on the main thread. A failed window can leave a
+// partially cleared view behind, so it cannot be used again.
+static bool broken;
+
+static void Cleanup(void (^operation)(void)) {
     @try {
-        Class ledger = NSClassFromString(@"OshiokiLedgerWindow");
-        for (NSWindow *window in NSApp.windows) {
-            if ([window isKindOfClass:ledger]) [window orderOut:nil];
-        }
+        operation();
     } @catch (NSException *exception) {
         (void)exception;
     }
 }
 
+void oshioki_ledger_destroy_window(void *window_pointer, void *item_pointer, void *observer_pointer) {
+    NSWindow *window = (__bridge NSWindow *)window_pointer;
+    NSStatusItem *item = (__bridge NSStatusItem *)item_pointer;
+    id observer = (__bridge id)observer_pointer;
+    // Each cleanup can fail independently. Continue removing the remaining UI.
+    Cleanup(^{ window.delegate = nil; });
+    Cleanup(^{ [window orderOut:nil]; });
+    Cleanup(^{ window.contentView = nil; });
+    Cleanup(^{ [window close]; });
+    if (item) {
+        Cleanup(^{ item.button.target = nil; });
+        Cleanup(^{ [NSStatusBar.systemStatusBar removeStatusItem:item]; });
+    }
+    Cleanup(^{ [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:observer]; });
+    Cleanup(^{ [NSNotificationCenter.defaultCenter removeObserver:observer]; });
+    Cleanup(^{ [NSDistributedNotificationCenter.defaultCenter removeObserver:observer]; });
+}
+
 static bool Safely(void (^operation)(void)) {
+    if (broken) return false;
     @try {
         operation();
-        return true;
+        return !broken;
     } @catch (NSException *exception) {
         (void)exception;
-        HideLedger();
+        broken = true;
+        oshioki_ledger_retire();
         return false;
     }
 }
@@ -60,9 +81,3 @@ bool oshioki_ledger_lock_safely(void *controller, int32_t reason) {
 bool oshioki_ledger_remove_safely(void) {
     return Safely(^{ oshioki_ledger_remove(); });
 }
-
-#ifdef OSHIOKI_LEDGER_TEST
-bool oshioki_ledger_catches_test_exception(void) {
-    return !Safely(^{ [NSException raise:NSInternalInconsistencyException format:@"test"]; });
-}
-#endif

@@ -1,6 +1,9 @@
 // Build this as a separate executable so AppKit runs on the main thread.
 // Exercise the production panel without ordering it onscreen or creating a key.
 #import "../src/approval_window.m"
+#ifdef OSHIOKI_LEDGER_TEST
+#include "../src/ledger/boundary.h"
+#endif
 
 static void Require(BOOL condition, const char *message) {
     if (!condition) {
@@ -122,6 +125,20 @@ static TestKeyPanel *AttachPanel(OshiokiReview *review) {
     return panel;
 }
 
+#ifdef OSHIOKI_LEDGER_TEST
+void oshioki_test_approval_after_ledger_failure(void) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+    Require(!oshioki_ledger_approval_waiting_safely(), "broken Ledger handled another cover");
+    TestKeyPanel *panel = AttachPanel(review);
+    [panel makeKeyAndOrderFront:nil];
+    Require(panel.reclaimedFocus && !panel.visible, "offscreen approval was not presented");
+    __block BOOL denied = NO;
+    review.completion = ^(ReviewReply reply) { denied = reply.result == ReviewDenied; };
+    [review deny:nil];
+    Require(denied, "approval did not answer after Ledger broke");
+}
+#endif
+
 static void TestFooterOrder(CGFloat width) {
     OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(width, 720));
     review.authView = [NSView new];
@@ -219,6 +236,24 @@ static void TestCurrentReply(void) {
     Require(review.closed && replies == 1, "current reply failed to complete once");
 }
 
+static BOOL reviewReplied;
+
+static void RequireReplyBeforeLedgerRedraw(void) {
+    Require(reviewReplied, "Ledger redraw began before the answer was returned");
+}
+
+static void TestReplyBeforeLedgerRedraw(void) {
+    OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
+    reviewReplied = NO;
+    review.completion = ^(ReviewReply reply) {
+        Require(reply.result == ReviewDenied, "the review did not return denial");
+        reviewReplied = YES;
+    };
+    review.ledgerDidClose = RequireReplyBeforeLedgerRedraw;
+    [review deny:nil];
+    Require(reviewReplied && !review.ledgerDidClose, "finished review retained its callback");
+}
+
 static void TestLateTerminalReply(ReviewResult result) {
     OshiokiReview *review = Fixture(@"/usr/bin/id", NSMakeSize(560, 720));
     EvaluationCounter *counter = Ready(review);
@@ -307,6 +342,7 @@ int main(void) {
         TestEscape();
         TestDisclosure(longText);
         TestCurrentReply();
+        TestReplyBeforeLedgerRedraw();
         TestLateTerminalReply(ReviewDenied);
         TestLateTerminalReply(ReviewExpired);
         TestDisplayChange(longText);

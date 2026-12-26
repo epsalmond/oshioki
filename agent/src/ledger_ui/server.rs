@@ -1,5 +1,12 @@
 //! Terminal admission, framing and bounded writes for Ledger.
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 #[cfg(target_os = "macos")]
 use tokio::sync::Semaphore;
@@ -42,6 +49,7 @@ pub(super) trait PeerChecks: Send + Sync {
 struct Socket<P> {
     peer: P,
     writer: OwnedWriteHalf,
+    focused: Arc<AtomicBool>,
 }
 
 impl<P: PeerChecks> Frontend for Socket<P> {
@@ -56,6 +64,9 @@ impl<P: PeerChecks> Frontend for Socket<P> {
     }
     fn inspect(&self, allow_tmux: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send {
         self.peer.inspect(self.writer.as_ref(), allow_tmux)
+    }
+    fn reported_focus(&self) -> bool {
+        self.focused.load(Ordering::Relaxed)
     }
 
     async fn send(&mut self, screen: Screen) -> io::Result<()> {
@@ -192,8 +203,13 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
     let viewer = Arc::new(viewer);
     let reader_viewer = viewer.clone();
     let (reader, writer) = socket.into_split();
+    let focused = Arc::new(AtomicBool::new(true));
     let mut session = Session::new(
-        Socket { peer, writer },
+        Socket {
+            peer,
+            writer,
+            focused: focused.clone(),
+        },
         history,
         clock,
         agent,
@@ -204,7 +220,22 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
     let (commands, mut inbox) = mpsc::channel(4);
     let read = tokio::spawn(async move {
         let mut reader = reader;
+        let mut reporting = false;
         while let Ok(command) = wire::read_command(&mut reader).await {
+            match command {
+                Command::FocusReporting(wire::VERSION) => {
+                    reporting = true;
+                    focused.store(true, Ordering::Relaxed);
+                }
+                Command::Focus(value) => {
+                    // Focus is current state, even while the session is busy.
+                    if reporting {
+                        focused.store(value, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if commands.try_send(command).is_err() {
                 break;
             }
