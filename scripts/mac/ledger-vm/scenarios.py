@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -23,7 +24,10 @@ DRIVER = KIT / "vm-ui"
 USER = subprocess.check_output(["id", "-un"], text=True).strip()
 HOST = socket.gethostname()
 CHILDREN = []
+TERMINAL_WINDOWS = {}
+TERMINAL_SEQUENCE = 0
 ACTIVE_AGENT = None
+TART_CAPTURE_NOTICE_CLEARED = False
 
 
 def command(*args, **kwargs):
@@ -40,9 +44,30 @@ def until(check, reason, seconds=6):
 
 
 def screen(name):
-    subprocess.run(["screencapture", "-x", str(RESULTS / f"{name}.png")], check=True, timeout=6)
+    path = RESULTS / f"{name}.png"
+    subprocess.run(["screencapture", "-x", str(path)], check=True, timeout=6)
     if ACTIVE_AGENT is not None:
         (RESULTS / f"{name}.ax.json").write_text(json.dumps(elements(ACTIVE_AGENT), indent=2))
+
+
+def prepare_desktop(seconds):
+    global TART_CAPTURE_NOTICE_CLEARED
+    if TART_CAPTURE_NOTICE_CLEARED:
+        return
+    shot = WORK / "capture-notice.png"
+    deadline = time.monotonic() + seconds
+
+    def clear_notice():
+        global TART_CAPTURE_NOTICE_CLEARED
+        subprocess.run(["screencapture", "-x", str(shot)], check=True, timeout=6)
+        status = command(DRIVER, "clear-tart-capture-notice", str(shot)).strip()
+        if status == "allowed":
+            TART_CAPTURE_NOTICE_CLEARED = True
+            print("Allowed the Tart screen-capture notice in the guest", flush=True)
+            return False
+        return TART_CAPTURE_NOTICE_CLEARED or time.monotonic() >= deadline
+
+    until(clear_notice, "Tart screen-capture notice did not close", seconds=seconds + 4)
 
 
 def spawn(*args, name):
@@ -227,10 +252,46 @@ def approve(pid, name, *, prompt_within=6):
 
 
 def terminal(script):
-    return command("osascript", "-e",
+    global TERMINAL_SEQUENCE
+    TERMINAL_SEQUENCE += 1
+    path = WORK / f"terminal-{TERMINAL_SEQUENCE}.sh"
+    pid_file = path.with_suffix(".pid")
+    ready = path.with_suffix(".ready")
+    path.write_text(f"echo $$ > {shlex.quote(str(pid_file))}\n"
+                    f"until [[ -e {shlex.quote(str(ready))} ]]; do sleep 0.05; done\n"
+                    f"exec {script}\n")
+    window = command("osascript", "-e",
                    'on run argv\ntell application "Terminal"\nactivate\n'
                    'set tabRef to do script (item 1 of argv)\n'
-                   'return id of front window\nend tell\nend run', script).strip()
+                   'return id of front window\nend tell\nend run',
+                   shlex.join(["/bin/bash", str(path)])).strip()
+    TERMINAL_WINDOWS[window] = path
+    focus_terminal(window)
+    ready.touch()
+    return window
+
+
+def close_terminal(window):
+    path = TERMINAL_WINDOWS[window]
+    pid_file = path.with_suffix(".pid")
+    if pid_file.exists():
+        pid = int(pid_file.read_text())
+        process = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],
+                                 capture_output=True, text=True, timeout=3).stdout
+        try:
+            if (str(path) in process or str(WORK / "terminal-focus.py") in process
+                    or (str(AGENT) in process and str(STATE) in process)):
+                os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    command("osascript", "-e", 'on run argv\ntell application "Terminal"\n'
+            'set targetID to (item 1 of argv) as integer\n'
+            'if exists window id targetID then\n'
+            'repeat 40 times\n'
+            'if not busy of selected tab of window id targetID then exit repeat\n'
+            'delay 0.05\nend repeat\nclose window id targetID\nend if\n'
+            'end tell\nend run', window)
+    del TERMINAL_WINDOWS[window]
 
 
 def terminal_text(window):
@@ -243,18 +304,33 @@ def focus_terminal(window):
     command("osascript", "-e", 'on run argv\ntell application "Terminal"\n'
             'set index of window id ((item 1 of argv) as integer) to 1\n'
             'activate\nend tell\nend run', window)
+    until(lambda: command(DRIVER, "frontmost-app").strip() == "com.apple.Terminal"
+          and command("osascript", "-e", 'tell application "Terminal" to return id of front window').strip() == window,
+          f"Terminal window {window} did not become frontmost")
 
 
 def type_key(code, modifiers=0):
     command(DRIVER, "key", str(code), str(modifiers))
 
 
+def terminal_key(code, modifiers=0):
+    command(DRIVER, "terminal-key", str(code), str(modifiers))
+
+
 def show_terminal(window, phrase, seconds=6):
-    until(lambda: phrase.lower() in terminal_text(window).lower(), f"Terminal did not show {phrase!r}", seconds)
+    try:
+        until(lambda: phrase.lower() in terminal_text(window).lower(), f"Terminal did not show {phrase!r}", seconds)
+    except AssertionError:
+        (RESULTS / f"{CURRENT:02}-terminal-{window}-failure.txt").write_text(terminal_text(window))
+        raise
 
 
-def write_text(value):
-    command(DRIVER, "type", value)
+def terminal_search(window, value):
+    terminal_key(44)  # Slash opens Search.
+    for char in value:
+        terminal_key({"z": 6, "1": 18}[char])
+    show_terminal(window, f"/ {value}")
+    terminal_key(36)  # Return
 
 
 def search(pid, value):
@@ -313,7 +389,9 @@ finally:
     termios.tcsetattr(0, termios.TCSADRAIN, original)
 Path(sys.argv[1]).write_text(f"{os.getenv('TERM_PROGRAM')} {os.getenv('TERM_PROGRAM_VERSION')} response {response!r}\n")
 """
-    terminal(shlex.join(["python3", "-c", snippet, str(captured)]))
+    script = WORK / "terminal-focus.py"
+    script.write_text(snippet)
+    terminal(shlex.join(["python3", str(script), str(captured)]))
     return until(lambda: captured.read_text() if captured.exists() else None, "focus probe did not return")
 
 
@@ -355,6 +433,9 @@ def scenario_2():
         unlock_window(pid, opening=True)
         check_receipt(pid, "02-approved", "Signed here")
         check_receipt(pid, "02-denied", "Dismissed")
+        search(pid, "")
+        showing(pid, "Signed here")
+        showing(pid, "Dismissed")
         screen("02-activity")
         close_window(pid)
         start = len(ui_events())
@@ -399,6 +480,7 @@ def scenario_4():
                     assert elapsed < 5
                 signature = prompt("signature", start)
                 assert signature[1] != history[1] and not marker.exists()
+                screen(f"04-window-approval-{action}")
                 press(pid, "Deny")
                 assert process.wait(timeout=8) != 0
             if action != "leave":
@@ -418,12 +500,14 @@ def scenario_4():
             show_terminal(window, "Review request")
             touch_result(history, "cancel")
             screen(f"04-terminal-{action}")
+            if action != "automatic":
+                focus_terminal(window)
             if action == "review":
-                type_key(15, 1 << 18)  # Ctrl-R
+                terminal_key(15, 1 << 18)  # Ctrl-R
             elif action == "skip":
-                type_key(1, 1 << 18)  # Ctrl-S
+                terminal_key(1, 1 << 18)  # Ctrl-S
             elif action == "leave":
-                type_key(8, 1 << 18)  # Ctrl-C
+                terminal_key(8, 1 << 18)  # Ctrl-C
             if action == "skip":
                 assert process.wait(timeout=10) != 0 and not marker.exists()
             else:
@@ -431,14 +515,16 @@ def scenario_4():
                 elapsed = time.monotonic() - started
                 if action == "automatic":
                     assert 9 <= elapsed < 13
-                elif action == "leave":
+                else:
                     assert elapsed < 5
                 signature = prompt("signature", start)
                 assert signature[1] != history[1] and not marker.exists()
                 press(pid, "Deny")
                 assert process.wait(timeout=8) != 0
             if action != "leave":
-                type_key(8, 1 << 18)
+                focus_terminal(window)
+                terminal_key(8, 1 << 18)
+            close_terminal(window)
 
 
 def scenario_3():
@@ -463,14 +549,17 @@ def scenario_3():
                 answer(history, "yes")
                 touch_result(history, "yes")
                 show_terminal(window, "Recording is off")
-                write_text("q")
+                focus_terminal(window)
+                terminal_key(12)  # Q
             else:
                 focus_terminal(window)
-                type_key(53)  # Escape cancels the touch.
+                terminal_key(53)  # Escape cancels the touch.
                 touch_result(history, "cancel")
             approve(pid, f"03-terminal-{'quit' if touched else 'escape'}", prompt_within=5)
             if not touched:
-                write_text("q")
+                focus_terminal(window)
+                terminal_key(12)
+            close_terminal(window)
 
 
 def scenario_5():
@@ -543,27 +632,31 @@ def scenario_7():
         assert time.monotonic() - started >= 58, "Ledger locked before the idle deadline"
         screen("07-idle")
         unlock_window(pid)
-        offset = (RESULTS / "agent.log").stat().st_size
+        offset = len(lock_events())
         command("/usr/bin/pmset", "displaysleepnow")
         until(lambda: command(DRIVER, "display-asleep").strip() == "1", "display did not sleep")
         screen("07-display-sleep")
         command("/usr/bin/caffeinate", "-u", "-t", "1")
         type_key(56)  # Wake the display with Shift.
         until(lambda: command(DRIVER, "display-asleep").strip() == "0", "display did not wake")
-        observed_lock("DisplaySleep", offset)
+        observed_lock(pid, "DisplaySleep", offset)
         showing(pid, "Ledger is locked")
         lock_screen(pid)
 
 
-def observed_lock(reason, offset):
-    prefix = f"VM Ledger cleared its view: {reason}"
-    until(lambda: prefix.encode() in (RESULTS / "agent.log").read_bytes()[offset:],
-          f"Ledger did not report {reason}", seconds=12)
+def lock_events():
+    path = WORK / "ledger-locks.tsv"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def observed_lock(pid, reason, offset):
+    until(lambda: f"{pid}\t{reason}" in lock_events()[offset:],
+          f"Ledger did not report {reason}")
 
 
 def lock_screen(pid):
     unlock_window(pid)
-    offset = (RESULTS / "agent.log").stat().st_size
+    offset = len(lock_events())
     type_key(12, (1 << 18) | (1 << 20))  # Ctrl-Cmd-Q.
     try:
         until(lambda: command(DRIVER, "screen-locked").strip() == "1",
@@ -572,7 +665,7 @@ def lock_screen(pid):
         subprocess.run([DRIVER, "lock-screen"], check=False, timeout=6)
     until(lambda: command(DRIVER, "screen-locked").strip() == "1", "macOS did not lock the screen")
     screen("07-screen-lock")
-    observed_lock("ScreenLocked", offset)
+    observed_lock(pid, "ScreenLocked", offset)
 
 
 def scenario_7_lock():
@@ -596,6 +689,8 @@ def scenario_8():
                                    str(RESULTS / "08-ledger-window-capture.png")],
                                   capture_output=True, text=True, timeout=6)
         (RESULTS / "08-capture-status.txt").write_text(f"{captured.returncode}\n{captured.stderr}")
+        assert captured.returncode != 0 and not (RESULTS / "08-ledger-window-capture.png").exists(), \
+            "screencapture did not refuse the protected window"
         screen("08-desktop")
         for shot in ("08-ledger-window-capture.png", "08-desktop.png"):
             image = RESULTS / shot
@@ -604,7 +699,8 @@ def scenario_8():
                 image.with_suffix(".txt").write_text(words)
                 assert "08-private-history" not in words and "Signed here" not in words, "screencapture exposed the receipt"
         window = launch_terminal()
-        show_terminal(window, "Ledger is open")
+        show_terminal(window, "Close the Ledger window to open it in this terminal.")
+        close_terminal(window)
         close_window(pid)
         after = len(ui_events())
         window = launch_terminal()
@@ -616,7 +712,41 @@ def scenario_8():
         showing(pid, "Ledger is open")
         screen("08-terminal-first")
         close_window(pid)
-        write_text("q")
+        focus_terminal(window)
+        terminal_key(12)
+        close_terminal(window)
+        for destination in ("another-app", "another-window"):
+            after = len(ui_events())
+            window = launch_terminal()
+            history = prompt("history", after)
+            answer(history, "yes")
+            touch_result(history, "yes")
+            show_terminal(window, "Signed here")
+            focus_terminal(window)
+            terminal_key(36)
+
+            def visible_receipt():
+                contents = terminal_text(window)
+                # Long commands wrap within the detail pane on an 80-column terminal.
+                details = "".join(row.partition("│")[2].strip() for row in contents.splitlines())
+                return contents if "08-private-history" in details else None
+
+            visible = until(visible_receipt, "Terminal did not show the private receipt")
+            (RESULTS / f"08-{destination}-before.txt").write_text(visible)
+            if destination == "another-app":
+                command("/usr/bin/open", "-a", "Finder")
+                until(lambda: command(DRIVER, "frontmost-app").strip() == "com.apple.finder",
+                      "Finder did not take focus from Terminal")
+            else:
+                other = terminal("true")
+            show_terminal(window, "Ledger is locked")
+            covered = terminal_text(window)
+            assert "08-private-history" not in covered and "Signed here" not in covered
+            assert "/usr/bin/touch" not in covered
+            (RESULTS / f"08-{destination}-covered.txt").write_text(covered)
+            if destination == "another-window":
+                close_terminal(other)
+            close_terminal(window)
 
 
 def scenario_9():
@@ -746,46 +876,54 @@ def scenario_11():
         answer(history, "yes")
         touch_result(history, "yes")
         show_terminal(window, "Signed here")
-        write_text("/zz-no-such-receipt")
-        type_key(36)
+        focus_terminal(window)
+        screen("11-terminal-activity")
+        terminal_search(window, "zz")
         show_terminal(window, "No matching receipts")
-        type_key(53)
-        write_text("/11-terminal-history")
-        type_key(36)
-        write_text("o")
+        terminal_key(53)
+        terminal_search(window, "11")
+        terminal_key(31)  # O cycles the outcome filter.
         show_terminal(window, "Signed here")
-        write_text("ss")
+        terminal_key(1)  # S cycles the service filter.
+        terminal_key(1)
         show_terminal(window, "No matching receipts")
-        write_text("s")
+        terminal_key(1)
         show_terminal(window, "Signed here")
-        write_text("2")
+        terminal_key(19)  # Connections
+        show_terminal(window, "This Mac")
+        terminal_key(125)  # Select the host below This Mac to show its full name.
         show_terminal(window, HOST)
+        show_terminal(window, "Sudo command")
         screen("11-terminal-connections")
-        write_text("3")
-        type_key(125)
-        type_key(124)  # Longer retention.
-        show_terminal(window, "7 days")
+        terminal_key(20)  # Settings
+        terminal_key(125)
+        terminal_key(124)  # Longer retention.
+        show_terminal(window, "› 7 days")
         screen("11-terminal-retention")
         for _ in range(4):
-            type_key(125)
-        type_key(36)
+            terminal_key(125)
+        terminal_key(36)
         show_terminal(window, "Delete all saved history?")
-        type_key(124)
-        type_key(36)
+        terminal_key(124)
+        terminal_key(36)
         until(lambda: not any((STATE / "ledger").glob("*.receipts")), "terminal deletion left receipt files")
-        write_text("1")
+        terminal_key(18)  # Activity
         show_terminal(window, "No history yet")
         screen("11-terminal-deleted")
-        write_text("q")
+        terminal_key(12)
+        close_terminal(window)
         after = len(ui_events())
         window = launch_terminal()
         reset = prompt("history", after)
         answer(reset, "yes")
         show_terminal(window, "No history yet")
-        write_text("q")
+        terminal_key(12)
 
 
 if __name__ == "__main__":
+    # Tart can ask shortly after desktop startup. Handle it before any Ledger
+    # unlock so clicking Allow cannot take focus from the touch panel.
+    prepare_desktop(5)
     scenarios = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4,
                  5: scenario_5, 6: scenario_6, 7: scenario_7, 8: scenario_8,
                  9: scenario_9, 10: scenario_10, 11: scenario_11, "7-lock": scenario_7_lock}
@@ -793,10 +931,16 @@ if __name__ == "__main__":
     selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 7]
     failed = False
     for number in selected:
+        prepare_desktop(0)
         CURRENT = number if isinstance(number, int) else 7
         started = time.monotonic()
         print(f"START {number}", flush=True)
         ledger = STATE / "ledger"
+        capture = WORK / "capture-ledger-window"
+        if number == 8:
+            capture.unlink(missing_ok=True)
+        else:
+            capture.touch()
         if ledger.exists():
             ledger.rename(WORK / f"ledger-before-{number}")
         try:
@@ -812,6 +956,12 @@ if __name__ == "__main__":
         else:
             print(f"PASS {number} in {time.monotonic() - started:.1f}s", flush=True)
         finally:
+            for window in reversed(list(TERMINAL_WINDOWS)):
+                try:
+                    close_terminal(window)
+                except Exception as error:
+                    failed = True
+                    print(f"FAIL {number} could not close its Terminal window: {error}", flush=True)
             for child in reversed(CHILDREN):
                 stop(child)
             CHILDREN.clear()

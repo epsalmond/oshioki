@@ -451,7 +451,7 @@ impl Refusal {
             ),
             Self::NoFocusReports => (
                 "This terminal can’t show Ledger",
-                "It doesn’t report when it loses focus, so Ledger couldn’t lock itself.",
+                "Open Ledger in the Mac window or a terminal that reports focus changes. In tmux, enable focus-events and use a client with focus support.",
                 false,
             ),
         };

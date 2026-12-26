@@ -118,8 +118,9 @@ history snapshot and shows up to 32 hosts in the window, with up to 16 devices
 per host. It shows a notice when it leaves out hosts or devices. Use
 `sudo oshioki status` on the host to confirm its enrolled devices and labels.
 
-The terminal viewer needs a terminal that answers the focus-mode query and
-reports focus changes. It refuses SSH, mosh, screen, redirects, and
+The terminal viewer needs focus reports so it can lock when you switch away.
+Apple Terminal and verified tmux sessions can report focus without answering
+the focus-mode query. Ledger refuses SSH, mosh, screen, redirects, and
 terminals it cannot verify.
 Rex works when the Rex app is in front on the Mac and the pane reports focus.
 Any connected Rex client, including a remote client, can see an unlocked

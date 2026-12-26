@@ -25,6 +25,8 @@ const UNFOCUSED: u8 = 3;
 const SLEEPING: u8 = 4;
 const SCREEN_LOCKED: u8 = 5;
 const CHANGED_PEER: u8 = 6;
+const APPLE_TERMINAL: u8 = 7;
+const TMUX_WITHOUT_FOCUS: u8 = 8;
 static FIXTURE_TERMINAL_WORKER: TerminalWorker = TerminalWorker::new();
 
 #[derive(Default)]
@@ -61,6 +63,7 @@ impl PeerChecks for Arc<Controls> {
         &self,
         _: &UnixStream,
         _: bool,
+        verify_fallback: bool,
     ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
         let controls = self.clone();
         async move {
@@ -87,13 +90,17 @@ impl PeerChecks for Arc<Controls> {
                 }
                 match controls.terminal.load(Ordering::SeqCst) {
                     DETACHED => Err(Refusal::NotLocalTerminal),
+                    TMUX_WITHOUT_FOCUS => Err(Refusal::NoFocusReports),
                     UNFOCUSED => Ok(Terminal {
                         tmux: false,
                         focused: false,
+                        verified_fallback: false,
                     }),
                     terminal => Ok(Terminal {
                         tmux: terminal == TMUX,
                         focused: true,
+                        verified_fallback: verify_fallback
+                            && matches!(terminal, APPLE_TERMINAL | TMUX),
                     }),
                 }
             })
@@ -160,6 +167,7 @@ fn session_dir() -> PathBuf {
 struct Fixture {
     controls: Arc<Controls>,
     gate: Arc<Gate>,
+    ledger: Ledger,
     socket: UnixStream,
     task: JoinHandle<io::Result<()>>,
     path: PathBuf,
@@ -188,13 +196,14 @@ impl Fixture {
         let task = tokio::spawn(run_session(
             server,
             Agent::new(gate.clone(), path.join("agent.json"), fingerprint),
-            ledger,
+            ledger.clone(),
             controls.clone(),
             controls.clone(),
         ));
         Self {
             controls,
             gate,
+            ledger,
             socket,
             task,
             path,
@@ -222,13 +231,27 @@ impl Fixture {
     }
 
     async fn hello(&mut self) -> Screen {
+        let initial = self.connect().await;
+        self.report_focus(crate::ledger_terminal::FocusProbe::Enabled)
+            .await;
+        initial
+    }
+
+    async fn connect(&mut self) -> Screen {
         let Screen::Challenge(nonce) = self.read().await else {
             panic!("expected challenge")
         };
         self.send(Command::Answer(nonce)).await;
-        let initial = self.read().await;
-        self.send(Command::FocusReporting(wire::VERSION)).await;
-        initial
+        self.read().await
+    }
+
+    async fn report_focus(&mut self, result: crate::ledger_terminal::FocusProbe) {
+        self.send(Command::FocusProbe {
+            version: wire::VERSION,
+            result,
+            focused: true,
+        })
+        .await;
     }
 
     async fn unlock(&mut self, number: u64) {
@@ -246,6 +269,57 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir(self.path.join("ledger"));
         let _ = std::fs::remove_file(self.path.join("prompt.lock"));
         let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+#[tokio::test]
+async fn unlock_requires_a_focus_probe_or_verified_fallback() {
+    use crate::ledger_terminal::FocusProbe::{Disabled, Enabled, Unanswered};
+    for (probe, terminal, legacy, allowed) in [
+        (Some(Enabled), LOCAL, false, true),
+        (Some(Unanswered), APPLE_TERMINAL, false, true),
+        (Some(Unanswered), TMUX, false, true), // Admitted tmux.
+        (Some(Unanswered), LOCAL, false, false),
+        (Some(Disabled), APPLE_TERMINAL, false, false),
+        (None, APPLE_TERMINAL, false, false),
+        (None, APPLE_TERMINAL, true, false),
+    ] {
+        let mut f = Fixture::new().await;
+        if terminal == TMUX {
+            f.ledger
+                .unlock("test", &UnlockCanceller::default())
+                .unwrap()
+                .set_allow_tmux(true)
+                .unwrap();
+        }
+        f.controls.terminal.store(terminal, Ordering::SeqCst);
+        assert!(matches!(f.connect().await, Screen::Locked));
+        if let Some(probe) = probe {
+            f.report_focus(probe).await;
+            if probe == Disabled {
+                f.report_focus(Enabled).await;
+            }
+        } else if legacy {
+            f.send(Command::FocusReporting(wire::VERSION)).await;
+        }
+        f.send(Command::Request(Request::Unlock(Attempt(1)))).await;
+        let response = f.read().await;
+        if allowed {
+            assert!(
+                matches!(response, Screen::Unlocking(1)),
+                "{probe:?}, {terminal}"
+            );
+            assert!(
+                matches!(f.read().await, Screen::Unlocked(1, _)),
+                "{probe:?}, {terminal}"
+            );
+        } else {
+            assert!(matches!(
+                response,
+                Screen::Refused(Refusal::NoFocusReports, Some(1))
+            ));
+            assert_eq!(f.controls.calls.load(Ordering::SeqCst), 0);
+        }
     }
 }
 
@@ -318,6 +392,38 @@ async fn admission_timeout_offers_retry_without_claiming_the_viewer() {
     assert!(f.gate.connect().is_some());
     f.unlock(1).await;
     assert!(matches!(f.read().await, Screen::Unlocked(1, _)));
+}
+
+#[tokio::test]
+async fn admission_refuses_tmux_without_focus_before_claiming_the_viewer() {
+    let mut f = Fixture::new().await;
+    f.controls
+        .terminal
+        .store(TMUX_WITHOUT_FOCUS, Ordering::SeqCst);
+    assert!(matches!(
+        f.connect().await,
+        Screen::Refused(Refusal::NoFocusReports, None)
+    ));
+    assert!(f.gate.connect().is_some());
+    assert_eq!(f.controls.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn admission_retry_refuses_a_client_without_a_focus_probe() {
+    let mut f = Fixture::new().await;
+    f.controls.pause_inspection.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.connect().await,
+        Screen::Refused(Refusal::TerminalCheckTimedOut, None)
+    ));
+    f.send(Command::FocusReporting(wire::VERSION)).await;
+    f.send(Command::Request(Request::Unlock(Attempt(1)))).await;
+    assert!(matches!(
+        f.read().await,
+        Screen::Refused(Refusal::NoFocusReports, Some(1))
+    ));
+    assert!(f.gate.connect().is_some());
+    assert_eq!(f.controls.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -553,6 +659,7 @@ async fn a_timed_out_check_keeps_its_worker_slot_until_it_exits() {
         Terminal {
             tmux: false,
             focused: true,
+            verified_fallback: false,
         }
     }));
     soon(entered).await.unwrap();

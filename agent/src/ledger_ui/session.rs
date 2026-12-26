@@ -21,7 +21,7 @@ use super::{
 use crate::{
     ledger::{Fault, Ledger, PreparedUnlock, UnlockCanceller, UnlockError, UnlockedLedger},
     ledger_gate::{Gate, Phase, TOUCH_GRACE, UNLOCK_LIMIT, Viewer},
-    ledger_terminal::{Attempt, IDLE_LIMIT, Request},
+    ledger_terminal::{Attempt, FocusProbe, IDLE_LIMIT, Request},
     ledger_view::{Change, Refusal, Settings},
     prompt_lock,
 };
@@ -36,6 +36,8 @@ static LEDGER_WORKERS: Semaphore = Semaphore::const_new(4);
 pub(super) struct Terminal {
     pub tmux: bool,
     pub focused: bool,
+    /// The agent verified Apple Terminal or tmux's own focus settings.
+    pub verified_fallback: bool,
 }
 
 pub(super) trait Frontend: Send + Sync {
@@ -45,6 +47,7 @@ pub(super) trait Frontend: Send + Sync {
     fn inspect(
         &self,
         allow_tmux: bool,
+        verify_fallback: bool,
     ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static;
     fn reported_focus(&self) -> bool {
         true
@@ -333,7 +336,7 @@ pub(super) struct Session<F, H, C> {
     fingerprint: String,
     frontend: F,
     allow_tmux: bool,
-    focus_protocol: bool,
+    focus_probe: Option<FocusProbe>,
     unreadable: bool,
     running: Option<Unlock>,
     reading: Option<Reading>,
@@ -351,7 +354,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         agent: Agent,
         viewer: Arc<Viewer>,
         allow_tmux: bool,
-        focus_protocol: bool,
+        focus_probe: Option<FocusProbe>,
     ) -> Self {
         let last_input = clock.now();
         Self {
@@ -364,7 +367,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             clock,
             frontend,
             allow_tmux,
-            focus_protocol,
+            focus_probe,
             unreadable: false,
             running: None,
             reading: None,
@@ -467,8 +470,14 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
 
     async fn command(&mut self, command: Command) -> io::Result<()> {
         match command {
-            Command::FocusReporting(wire::VERSION) => self.focus_protocol = true,
-            Command::FocusReporting(_) => return Err(io::Error::other("Ledger versions differ")),
+            Command::FocusProbe {
+                version: wire::VERSION,
+                result,
+                ..
+            } => {
+                self.focus_probe.get_or_insert(result);
+            }
+            Command::FocusProbe { .. } => return Err(io::Error::other("Ledger versions differ")),
             Command::OpenWindow => {
                 self.sync().await?;
                 self.frontend.opened();
@@ -518,6 +527,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
             }
             Command::Answer(_)
             | Command::Focus(_)
+            | Command::FocusReporting(_)
             | Command::Request(Request::ResetHistory | Request::Review | Request::Skip) => {}
         }
         Ok(())
@@ -541,17 +551,23 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
 
     async fn valid_terminal(&self) -> Result<Terminal, Refusal> {
         self.inspection_preconditions()?;
-        self.frontend
-            .inspect(self.allow_tmux)
-            .await
-            .map(|mut terminal| {
-                terminal.focused &= self.frontend.reported_focus();
-                terminal
-            })
+        let mut terminal = verify_terminal(self.inspection(), self.focus_probe).await?;
+        terminal.focused &= self.frontend.reported_focus();
+        Ok(terminal)
+    }
+
+    fn inspection(&self) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
+        self.frontend.inspect(
+            self.allow_tmux,
+            self.focus_probe == Some(FocusProbe::Unanswered),
+        )
     }
 
     fn inspection_preconditions(&self) -> Result<(), Refusal> {
-        if !self.focus_protocol {
+        if !matches!(
+            self.focus_probe,
+            Some(FocusProbe::Enabled | FocusProbe::Unanswered)
+        ) {
             return Err(Refusal::NoFocusReports);
         }
         if !self.frontend.awake() {
@@ -802,7 +818,7 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
                 self.handoff = None;
                 return;
             }
-            let inspection = self.frontend.inspect(self.allow_tmux);
+            let inspection = verify_terminal(self.inspection(), self.focus_probe);
             self.handoff.as_mut().expect("handoff still active").worker =
                 Some(tokio::spawn(inspection));
         }
@@ -995,6 +1011,15 @@ impl<F: Frontend, H: History, C: Clock> Session<F, H, C> {
         }
         Ok(())
     }
+}
+
+async fn verify_terminal(
+    inspection: impl Future<Output = Result<Terminal, Refusal>>,
+    probe: Option<FocusProbe>,
+) -> Result<Terminal, Refusal> {
+    let terminal = inspection.await?;
+    super::policy::require_focus_reports(probe, terminal.verified_fallback)?;
+    Ok(terminal)
 }
 
 fn snapshot(

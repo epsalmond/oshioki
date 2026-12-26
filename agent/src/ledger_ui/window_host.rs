@@ -63,11 +63,16 @@ impl<W: Window> Frontend for WindowFrontend<W> {
         self.0.available()
     }
 
-    fn inspect(&self, _: bool) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
+    fn inspect(
+        &self,
+        _: bool,
+        _: bool,
+    ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
         std::future::ready(if self.0.available() {
             Ok(Terminal {
                 tmux: false,
                 focused: self.0.focused(),
+                verified_fallback: false,
             })
         } else {
             Err(Refusal::WindowUnavailable)
@@ -150,7 +155,7 @@ fn start<W: Window, H: History, C: Clock + Clone + Send + 'static>(
         agent.clone(),
         viewer.clone(),
         false,
-        true,
+        Some(crate::ledger_terminal::FocusProbe::Enabled),
     );
     let (commands, mut inbox) = mpsc::unbounded_channel();
     window.set_attached(true);

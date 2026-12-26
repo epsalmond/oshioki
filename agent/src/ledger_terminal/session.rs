@@ -7,6 +7,8 @@
 //! screen is erased before it is left, because some terminals let a reader
 //! switch back to it.
 
+use super::FocusProbe;
+
 use std::{
     io::{self, IsTerminal as _, Stdout, Write as _},
     os::fd::AsFd as _,
@@ -136,17 +138,21 @@ impl TerminalSession {
 
     /// Verifies that the terminal enabled DEC focus reporting. The bounded
     /// raw read happens before crossterm starts reading events.
-    pub(super) fn verify_focus_reporting() -> Result<bool> {
+    pub(super) fn verify_focus_reporting(&mut self) -> Result<(FocusProbe, bool)> {
         use std::os::fd::AsRawFd as _;
 
         let mut out = io::stdout();
-        out.write_all(b"\x1b[?1004$p")?;
+        // DA1 follows the mode query through the same terminal. Its reply
+        // ends the probe even on terminals that do not implement DECRQM.
+        out.write_all(b"\x1b[?1004$p\x1b[c")?;
         out.flush()?;
         let stdin = io::stdin();
         let deadline = Instant::now() + Duration::from_millis(450);
-        let mut focused = true;
-        let mut answer = Vec::new();
-        while Instant::now() < deadline && answer.len() < 64 {
+        let mut reply = FocusReply::new();
+        for _ in 0..256 {
+            if Instant::now() >= deadline {
+                break;
+            }
             let mut input = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
             let left = deadline.saturating_duration_since(Instant::now());
             if poll(
@@ -160,16 +166,15 @@ impl TerminalSession {
             if nix::unistd::read(stdin.as_raw_fd(), &mut byte)? == 0 {
                 break;
             }
-            answer.push(byte[0]);
-            if answer.ends_with(b"\x1b[O") {
-                focused = false;
-            } else if answer.ends_with(b"\x1b[I") {
-                focused = true;
-            } else if answer.ends_with(b"\x1b[?1004;1$y") || answer.ends_with(b"\x1b[?1004;3$y") {
-                return Ok(focused);
+            if reply.read(byte[0]) {
+                break;
             }
         }
-        anyhow::bail!("Ledger needs a terminal that reports focus changes")
+        if reply.mode == FocusProbe::Unanswered {
+            // A terminal may print bytes from a query it does not recognize.
+            self.wipe()?;
+        }
+        Ok((reply.mode, reply.focused))
     }
 
     /// Waits up to `timeout` for something to happen.
@@ -251,6 +256,111 @@ impl TerminalSession {
             emulate_default_handler(signal)?;
         }
         Ok(())
+    }
+}
+
+struct FocusReply {
+    mode: FocusProbe,
+    focused: bool,
+    pasting: bool,
+    csi: Vec<u8>,
+}
+
+impl FocusReply {
+    fn new() -> Self {
+        Self {
+            mode: FocusProbe::Unanswered,
+            focused: true,
+            pasting: false,
+            csi: Vec::new(),
+        }
+    }
+
+    /// Consume complete CSI frames only. Ordinary keystrokes cannot supply
+    /// the prefix of a response or end the probe.
+    fn read(&mut self, byte: u8) -> bool {
+        if byte == b'\x1b' {
+            self.csi.clear();
+            self.csi.push(byte);
+            return false;
+        }
+        match self.csi.as_slice() {
+            [] => return false,
+            [b'\x1b'] if byte != b'[' => {
+                self.csi.clear();
+                return false;
+            }
+            _ => {}
+        }
+        self.csi.push(byte);
+        if self.csi.len() == 2 {
+            return false;
+        }
+        if !(0x40..=0x7e).contains(&byte) {
+            if !(0x20..=0x3f).contains(&byte) || self.csi.len() >= 64 {
+                self.csi.clear();
+            }
+            return false;
+        }
+        let frame = &self.csi[2..];
+        if self.pasting || frame == b"200~" {
+            self.pasting = frame != b"201~";
+            self.csi.clear();
+            return false;
+        }
+        let mut done = false;
+        match frame {
+            b"I" => self.focused = true,
+            b"O" => self.focused = false,
+            b"?1004;1$y" | b"?1004;3$y" => self.mode = FocusProbe::Enabled,
+            _ => {
+                if let Some(mode) = frame.strip_prefix(b"?1004;") {
+                    if let Some(digits) = mode.strip_suffix(b"$y")
+                        && !digits.is_empty()
+                        && digits.iter().all(u8::is_ascii_digit)
+                    {
+                        self.mode = FocusProbe::Disabled;
+                    }
+                } else if let Some(attributes) = frame
+                    .strip_prefix(b"?")
+                    .and_then(|params| params.strip_suffix(b"c"))
+                {
+                    done = attributes
+                        .split(|&value| value == b';')
+                        .all(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit));
+                }
+            }
+        }
+        self.csi.clear();
+        done
+    }
+}
+
+#[test]
+fn focus_probe_stops_at_da1_and_classifies_only_complete_replies() {
+    for (bytes, mode, focused) in [
+        (
+            &b"?1004;1$y?1;2c\x1b[O\x1b[?1;2c"[..],
+            FocusProbe::Unanswered,
+            false,
+        ),
+        (&b"\x1b[?1004;1$y\x1b[?1;2c"[..], FocusProbe::Enabled, true),
+        (&b"\x1b[?1004;0$y\x1b[?1;2c"[..], FocusProbe::Disabled, true),
+        (&b"\x1b[?1004;2$y\x1b[?1;2c"[..], FocusProbe::Disabled, true),
+        (
+            &b"\x1b[200~\x1b[?1004;1$y\x1b[?1;2c\x1b[O\x1b[201~\x1b[?1;2c"[..],
+            FocusProbe::Unanswered,
+            true,
+        ),
+    ] {
+        let mut reply = FocusReply::new();
+        assert!(
+            bytes[..bytes.len() - 1]
+                .iter()
+                .all(|&byte| !reply.read(byte))
+        );
+        assert!(reply.read(bytes[bytes.len() - 1]));
+        assert_eq!((reply.mode, reply.focused), (mode, focused));
     }
 }
 

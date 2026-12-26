@@ -183,6 +183,12 @@ final class RootView: FlippedView {
         window.disableSnapshotRestoration()
         window.setFrameAutosaveName("")
         window.sharingType = .none
+        #if OSHIOKI_SIMULATED_TOUCH
+        if let directory = ProcessInfo.processInfo.environment["OSHIOKI_VM_TOUCH_DIR"],
+           FileManager.default.fileExists(atPath: directory + "/capture-ledger-window") {
+            window.sharingType = .readOnly
+        }
+        #endif
         window.isExcludedFromWindowsMenu = true
         window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
         rebuild()

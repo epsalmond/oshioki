@@ -15,7 +15,7 @@ cargo build --locked -p oshioki-agent -p oshioki-hook -p oshioki-plugin
 nm "$target/debug/oshioki-agent" > "$out/normal-symbols"
 strings "$target/debug/oshioki-agent" > "$out/normal-strings"
 if grep -Eq 'oshioki_simulated_sheet|OshiokiSimulatedTouch' "$out/normal-symbols" ||
-   grep -Eq 'OSHIOKI_VM_SOFTWARE_KEY_V1|OSHIOKI SIMULATED TOUCH ID' "$out/normal-strings"; then
+   grep -Eq 'OSHIOKI_VM_SOFTWARE_KEY_V1|OSHIOKI SIMULATED TOUCH ID|capture-ledger-window' "$out/normal-strings"; then
   echo "ordinary agent contains the VM touch adapter" >&2
   exit 1
 fi

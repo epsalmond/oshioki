@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
-use crate::{ledger_terminal::Request, ledger_view::Refusal};
+use crate::{
+    ledger_terminal::{FocusProbe, Request},
+    ledger_view::Refusal,
+};
 
 use super::snapshot::Snapshot;
 
@@ -20,6 +23,11 @@ pub const VERSION: u8 = 1;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Command {
     FocusReporting(u8),
+    FocusProbe {
+        version: u8,
+        result: FocusProbe,
+        focused: bool,
+    },
     Focus(bool),
     Answer([u8; 32]),
     HandoffAction {

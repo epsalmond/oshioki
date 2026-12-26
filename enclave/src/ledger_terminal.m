@@ -166,6 +166,10 @@ bool oshioki_ledger_rex_server(pid_t pid) {
     return signature_matches(pid, RexServerRequirement);
 }
 
+bool oshioki_ledger_apple_terminal(pid_t pid) {
+    return signature_matches(pid, CFSTR("anchor apple and identifier \"com.apple.Terminal\""));
+}
+
 bool oshioki_ledger_rex_frontmost(void) {
     pid_t pid = oshioki_ledger_frontmost();
     return signature_matches(pid, RexAppRequirement)

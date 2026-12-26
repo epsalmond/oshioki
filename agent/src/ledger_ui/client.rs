@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::{
-    ledger_terminal::{self, Attempt, Host, Request},
+    ledger_terminal::{self, Attempt, FocusProbe, Host, Request},
     ledger_view::{LedgerView, Refusal},
 };
 
@@ -29,7 +29,10 @@ pub fn run(identity: &Path) -> Result<()> {
         initial = wire::receive(&mut stream, wire::VIEW_LIMIT)?;
     }
     if let Screen::Refused(reason, _) = initial
-        && reason != Refusal::TerminalCheckTimedOut
+        && !matches!(
+            reason,
+            Refusal::TerminalCheckTimedOut | Refusal::NoFocusReports
+        )
     {
         bail!(
             "{}",
@@ -44,7 +47,10 @@ pub fn run(identity: &Path) -> Result<()> {
             initial,
             Screen::Locked
                 | Screen::Waiting
-                | Screen::Refused(Refusal::TerminalCheckTimedOut, None)
+                | Screen::Refused(
+                    Refusal::TerminalCheckTimedOut | Refusal::NoFocusReports,
+                    None
+                )
         ),
         "unexpected initial Ledger screen"
     );
@@ -60,11 +66,13 @@ pub fn run(identity: &Path) -> Result<()> {
                 }
             }
         })?;
+    let focus_refused = matches!(initial, Screen::Refused(Refusal::NoFocusReports, _));
     ledger_terminal::run(&mut Client {
         stream,
         news,
         initial: Some(initial),
         handoff: None,
+        focus_refused,
     })
 }
 
@@ -117,10 +125,14 @@ struct Client {
     news: Receiver<Screen>,
     initial: Option<Screen>,
     handoff: Option<u64>,
+    focus_refused: bool,
 }
 
 impl Client {
     fn send(&mut self, command: Command) -> Result<()> {
+        if self.focus_refused {
+            return Ok(());
+        }
         self.stream
             .write_all(&wire::encode(&command, wire::COMMAND_LIMIT)?)
             .context("the Ledger connection closed")
@@ -146,24 +158,33 @@ impl Host for Client {
     }
 
     fn needs_focus_probe(&self) -> bool {
-        true
+        !self.focus_refused
     }
 
     fn focus_changed(&mut self, focused: bool) -> Result<()> {
         self.send(Command::Focus(focused))
     }
 
-    fn focus_reporting(&mut self) -> Result<()> {
-        self.send(Command::FocusReporting(wire::VERSION))
+    fn focus_reporting(&mut self, result: FocusProbe, focused: bool) -> Result<()> {
+        self.send(Command::FocusProbe {
+            version: wire::VERSION,
+            result,
+            focused,
+        })
     }
 
     fn news(&mut self) -> Result<Option<(LedgerView, Option<Attempt>)>> {
         let mut screen = self.initial.take();
-        if screen.is_none() {
+        if screen.is_none() && !self.focus_refused {
             loop {
                 match self.news.try_recv() {
                     Ok(newest) => screen = Some(newest),
                     Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected)
+                        if matches!(screen, Some(Screen::Refused(Refusal::NoFocusReports, _))) =>
+                    {
+                        break;
+                    }
                     Err(TryRecvError::Disconnected) => {
                         return Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
@@ -173,6 +194,12 @@ impl Host for Client {
                     }
                 }
             }
+        }
+        if !self.focus_refused
+            && matches!(screen, Some(Screen::Refused(Refusal::NoFocusReports, _)))
+        {
+            self.focus_refused = true;
+            let _ = self.stream.shutdown(Shutdown::Both);
         }
         if screen
             .as_ref()
@@ -198,6 +225,28 @@ impl Host for Client {
             Screen::Unlocked(attempt, snapshot) => (snapshot.view(), Some(Attempt(attempt))),
         }))
     }
+}
+
+#[test]
+fn focus_refusal_stays_visible_after_the_agent_closes_the_socket() {
+    let (stream, _) = UnixStream::pair().unwrap();
+    let (send, news) = mpsc::sync_channel(1);
+    send.send(Screen::Refused(Refusal::NoFocusReports, None))
+        .unwrap();
+    drop(send);
+    let mut client = Client {
+        stream,
+        news,
+        initial: None,
+        handoff: None,
+        focus_refused: false,
+    };
+    assert!(matches!(
+        client.news().unwrap(),
+        Some((LedgerView::Refused(Refusal::NoFocusReports), None))
+    ));
+    assert!(client.news().unwrap().is_none());
+    assert!(!client.needs_focus_probe());
 }
 
 impl Drop for Client {

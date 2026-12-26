@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn oshioki_ledger_console(fd: i32, pid: i32) -> bool;
     fn oshioki_ledger_frontmost() -> i32;
     fn oshioki_ledger_rex_server(pid: i32) -> bool;
+    fn oshioki_ledger_apple_terminal(pid: i32) -> bool;
     fn oshioki_ledger_rex_frontmost() -> bool;
     fn oshioki_ledger_sleep_ticks() -> u64;
     fn oshioki_ledger_tmux_socket(pid: i32, path: *mut std::ffi::c_char, len: usize) -> bool;
@@ -132,6 +133,11 @@ pub fn rex_server(pid: i32, observed: &Process) -> bool {
 pub fn rex_frontmost() -> bool {
     // SAFETY: the native check gets the frontmost application and verifies its code signature.
     unsafe { oshioki_ledger_rex_frontmost() }
+}
+
+pub fn apple_terminal(pid: i32) -> bool {
+    // SAFETY: the native check binds signature verification to the running process's audit token.
+    unsafe { oshioki_ledger_apple_terminal(pid) }
 }
 
 pub fn sleep_ticks() -> u64 {

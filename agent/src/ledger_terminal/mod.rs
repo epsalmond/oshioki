@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::{Frame, layout::Rect};
+use serde::{Deserialize, Serialize};
 
 pub use render::{SMALLEST, Theme, WIDE};
 pub use screen::{
@@ -29,6 +30,14 @@ use crate::ledger_view::LedgerView;
 
 /// How often the host is asked for news while nothing happens.
 const TICK: Duration = Duration::from_millis(100);
+
+/// What the terminal said about DEC focus reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FocusProbe {
+    Enabled,
+    Disabled,
+    Unanswered,
+}
 
 /// Whoever owns the gate and the history. Every call must return promptly:
 /// the screen cannot redraw or lock while one runs.
@@ -47,7 +56,7 @@ pub trait Host {
         false
     }
 
-    fn focus_reporting(&mut self) -> Result<()> {
+    fn focus_reporting(&mut self, _result: FocusProbe, _focused: bool) -> Result<()> {
         Ok(())
     }
 
@@ -84,7 +93,7 @@ pub trait Host {
 pub fn run(host: &mut impl Host) -> Result<()> {
     let mut session = TerminalSession::open()?;
     let mut screen = LedgerScreen::new(Instant::now());
-    probe_focus(host, &mut screen)?;
+    probe_focus(host, &mut session, &mut screen)?;
     let theme = Theme::from_env();
     let mut stale = true;
     let mut opening = true;
@@ -182,14 +191,15 @@ pub fn run(host: &mut impl Host) -> Result<()> {
     }
 }
 
-fn probe_focus(host: &mut impl Host, screen: &mut LedgerScreen) -> Result<()> {
+fn probe_focus(
+    host: &mut impl Host,
+    session: &mut TerminalSession,
+    screen: &mut LedgerScreen,
+) -> Result<()> {
     if host.needs_focus_probe() {
-        let focused = TerminalSession::verify_focus_reporting()?;
+        let (result, focused) = session.verify_focus_reporting()?;
         screen.focus(focused, Instant::now());
-        host.focus_reporting()?;
-        if !focused {
-            host.focus_changed(false)?;
-        }
+        host.focus_reporting(result, focused)?;
     }
     Ok(())
 }

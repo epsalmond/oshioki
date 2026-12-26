@@ -100,15 +100,24 @@ impl PeerChecks for Peer {
         &self,
         socket: &UnixStream,
         tmux_allowed: bool,
+        verify_fallback: bool,
     ) -> impl Future<Output = Check<Terminal>> + Send + 'static {
         let peer = self.clone();
         let socket = socket.as_fd().try_clone_to_owned();
-        async move { inspect_terminal(peer, socket.map_err(|_| UNVERIFIED)?, tmux_allowed).await }
+        async move {
+            inspect_terminal(
+                peer,
+                socket.map_err(|_| UNVERIFIED)?,
+                tmux_allowed,
+                verify_fallback,
+            )
+            .await
+        }
     }
 }
 
 enum Inspection {
-    Direct(bool),
+    Direct(Terminal),
     Tmux {
         bin: &'static str,
         socket: PathBuf,
@@ -116,7 +125,12 @@ enum Inspection {
     },
 }
 
-async fn inspect_terminal(peer: Peer, connection: OwnedFd, tmux_allowed: bool) -> Check<Terminal> {
+async fn inspect_terminal(
+    peer: Peer,
+    connection: OwnedFd,
+    tmux_allowed: bool,
+    verify_fallback: bool,
+) -> Check<Terminal> {
     let endpoint = INSPECTION_WORKER
         .run(move || {
             let eligible = peer.same_process(&connection) && peer.console_available(&connection);
@@ -133,15 +147,20 @@ async fn inspect_terminal(peer: Peer, connection: OwnedFd, tmux_allowed: bool) -
                     let (bin, socket) = tmux_connection(pid, &executable)?;
                     Ok(Inspection::Tmux { bin, socket, tty })
                 }
-                app => Ok(Inspection::Direct(focused(app)?)),
+                app => {
+                    let verified_fallback = verify_fallback
+                        && matches!(&app, Endpoint::Gui(pid) if mac::apple_terminal(*pid));
+                    Ok(Inspection::Direct(Terminal {
+                        tmux: false,
+                        focused: focused(app)?,
+                        verified_fallback,
+                    }))
+                }
             }
         })
         .await??;
     match endpoint {
-        Inspection::Direct(focused) => Ok(Terminal {
-            tmux: false,
-            focused,
-        }),
+        Inspection::Direct(terminal) => Ok(terminal),
         Inspection::Tmux { bin, socket, tty } => {
             let client = inspect_within_limit(tmux(bin, &socket, &tty)).await?;
             let focused = INSPECTION_WORKER
@@ -150,6 +169,7 @@ async fn inspect_terminal(peer: Peer, connection: OwnedFd, tmux_allowed: bool) -
             Ok(Terminal {
                 tmux: true,
                 focused,
+                verified_fallback: true,
             })
         }
     }

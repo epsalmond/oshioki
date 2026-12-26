@@ -70,6 +70,7 @@ finish() {
     sudo -n /bin/rm -f "$marker"
   fi
   if [[ -f "$work/touch.tsv" ]]; then cp "$work/touch.tsv" "$results/touch.tsv"; fi
+  if [[ -f "$work/ledger-locks.tsv" ]]; then cp "$work/ledger-locks.tsv" "$results/ledger-locks.tsv"; fi
   rm -f "$0"
   exit "$status"
 }

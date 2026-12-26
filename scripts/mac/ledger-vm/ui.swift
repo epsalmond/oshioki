@@ -137,6 +137,27 @@ case "recognize":
     let handler = VNImageRequestHandler(url: URL(fileURLWithPath: args[1]))
     try handler.perform([recognition])
     for line in recognition.results ?? [] { print(line.topCandidates(1).first?.string ?? "") }
+case "clear-tart-capture-notice":
+    let recognition = VNRecognizeTextRequest()
+    try VNImageRequestHandler(url: URL(fileURLWithPath: args[1])).perform([recognition])
+    let lines = (recognition.results ?? []).compactMap { line in
+        line.topCandidates(1).first.map { ($0.string, line.boundingBox) }
+    }
+    guard let notice = lines.first(where: { $0.0.contains("tart-guest-agent") && $0.0.contains("requesting") }),
+          lines.contains(where: { $0.0.contains("bypass the system private") }) else {
+        print("absent")
+        break
+    }
+    guard let allow = lines.first(where: { $0.0 == "Allow" && abs($0.1.midX - notice.1.midX) < 0.1 &&
+        $0.1.midY < notice.1.midY && $0.1.midY > notice.1.midY - 0.4 }) else {
+        fail("Tart capture notice did not expose its Allow button")
+    }
+    let display = CGDisplayBounds(CGMainDisplayID())
+    click(CGPoint(x: display.minX + allow.1.midX * display.width,
+                  y: display.minY + (1 - allow.1.midY) * display.height))
+    print("allowed")
+case "frontmost-app":
+    print(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
 case "window-info":
     let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
         as? [[String: Any]] ?? []
@@ -148,19 +169,21 @@ case "window-info":
     print("[\(id), \(sharing)]")
 case "trusted":
     if !AXIsProcessTrusted() { fail("VM driver has no Accessibility permission") }
-case "key":
+case "key", "terminal-key":
     let key = CGKeyCode(args[1])!
+    let source = CGEventSource(stateID: .hidSystemState)
     for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)
+        let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
         if args.count > 2 { event?.flags = CGEventFlags(rawValue: UInt64(args[2])!) }
-        event?.post(tap: .cghidEventTap)
-    }
-case "type":
-    let characters = Array(args[1].utf16)
-    for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
-        event?.keyboardSetUnicodeString(stringLength: characters.count, unicodeString: characters)
-        event?.post(tap: .cghidEventTap)
+        if args[0] == "terminal-key" {
+            guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first?.processIdentifier else {
+                fail("Terminal is not running")
+            }
+            event?.postToPid(pid)
+        } else {
+            event?.post(tap: .cghidEventTap)
+        }
+        Thread.sleep(forTimeInterval: 0.03)
     }
 case "raise":
     let pid = pid_t(args[1])!

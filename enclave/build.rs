@@ -43,11 +43,11 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=LocalAuthentication");
         swift_search_paths();
-        compile_swift("OshiokiLedger", Path::new("src/ledger"));
+        compile_swift("OshiokiLedger", Path::new("src/ledger"), simulated);
         // The prototype controls are a second library, so no build without
         // this feature contains them.
         if std::env::var_os("CARGO_FEATURE_PROTOTYPE").is_some() {
-            compile_swift("OshiokiPrototype", Path::new("prototype"));
+            compile_swift("OshiokiPrototype", Path::new("prototype"), false);
         }
     }
 }
@@ -67,7 +67,7 @@ fn clang_runtime() {
 
 /// Compiles every Swift file in `dir` into one static library. The only names
 /// Rust calls are the `@_cdecl` functions declared in the header beside them.
-fn compile_swift(module: &str, dir: &Path) {
+fn compile_swift(module: &str, dir: &Path, simulated: bool) {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let mut sources: Vec<_> = std::fs::read_dir(dir)
         .expect("the Swift source directory is readable")
@@ -86,8 +86,14 @@ fn compile_swift(module: &str, dir: &Path) {
     } else {
         "-O"
     };
-    let status = Command::new("xcrun")
-        .args(["--sdk", "macosx", "swiftc", "-emit-object"])
+    let mut compiler = Command::new("xcrun");
+    if simulated {
+        compiler.args(["--sdk", "macosx", "swiftc", "-D", "OSHIOKI_SIMULATED_TOUCH"]);
+    } else {
+        compiler.args(["--sdk", "macosx", "swiftc"]);
+    }
+    let status = compiler
+        .arg("-emit-object")
         .args(["-parse-as-library", "-whole-module-optimization", optimize])
         .args(["-swift-version", "5", "-module-name", module])
         .args(["-target", &format!("{arch}-apple-macosx{MINIMUM_MACOS}")])

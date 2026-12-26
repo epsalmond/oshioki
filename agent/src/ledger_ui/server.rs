@@ -19,7 +19,7 @@ use tracing::warn;
 use crate::ledger::Ledger;
 use crate::{
     ledger_gate::{Gate, ViewerKind},
-    ledger_terminal::{Attempt, Request},
+    ledger_terminal::{Attempt, FocusProbe, Request},
     ledger_view::Refusal,
 };
 
@@ -109,6 +109,7 @@ pub(super) trait PeerChecks: Send + Sync {
         &self,
         socket: &UnixStream,
         allow_tmux: bool,
+        verify_fallback: bool,
     ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static;
 }
 
@@ -131,8 +132,10 @@ impl<P: PeerChecks> Frontend for Socket<P> {
     fn inspect(
         &self,
         allow_tmux: bool,
+        verify_fallback: bool,
     ) -> impl Future<Output = Result<Terminal, Refusal>> + Send + 'static {
-        self.peer.inspect(self.writer.as_ref(), allow_tmux)
+        self.peer
+            .inspect(self.writer.as_ref(), allow_tmux, verify_fallback)
     }
     fn reported_focus(&self) -> bool {
         *self.focused.borrow()
@@ -293,13 +296,20 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
         let mut reporting = admission.reporting;
         while let Ok(command) = wire::read_command(&mut reader).await {
             match command {
-                Command::FocusReporting(wire::VERSION) => {
-                    reporting = true;
-                    focus_reports.send_if_modified(|current| !std::mem::replace(current, true));
+                Command::FocusProbe {
+                    version: wire::VERSION,
+                    focused: value,
+                    result,
+                } => {
+                    if reporting.is_some() {
+                        continue;
+                    }
+                    reporting = Some(result);
+                    focus_reports.send_replace(value);
                 }
                 Command::Focus(value) => {
                     // Focus is current state, even while the session is busy.
-                    if reporting {
+                    if reporting.is_some() {
                         focus_reports
                             .send_if_modified(|current| std::mem::replace(current, value) != value);
                     }
@@ -323,7 +333,7 @@ async fn run_session<P: PeerChecks, H: History, C: Clock>(
 struct Admission {
     attempt: Option<u64>,
     focused: bool,
-    reporting: bool,
+    reporting: Option<FocusProbe>,
 }
 
 async fn admit_terminal(
@@ -334,12 +344,12 @@ async fn admit_terminal(
     let mut admission = Admission {
         attempt: None,
         focused: true,
-        reporting: false,
+        reporting: None,
     };
     loop {
         // An active approval can have application focus. An eligible terminal
         // can still show its cover. Focus is required when asking for a touch.
-        let Err(reason) = peer.inspect(socket, allow_tmux).await else {
+        let Err(reason) = peer.inspect(socket, allow_tmux, false).await else {
             return Ok(Some(admission));
         };
         send(socket, &Screen::Refused(reason, admission.attempt)).await?;
@@ -349,15 +359,34 @@ async fn admit_terminal(
         // Offer retry without taking the viewer slot before verification.
         loop {
             match wire::read_command(socket).await? {
-                Command::FocusReporting(wire::VERSION) => {
-                    admission.reporting = true;
-                    admission.focused = true;
+                Command::FocusProbe {
+                    version: wire::VERSION,
+                    focused,
+                    result,
+                } => {
+                    if admission.reporting.is_none() {
+                        admission.reporting = Some(result);
+                        admission.focused = focused;
+                    }
                 }
-                Command::FocusReporting(_) => {
+                Command::FocusProbe { .. } => {
                     return Err(io::Error::other("Ledger versions differ"));
                 }
-                Command::Focus(focused) if admission.reporting => admission.focused = focused,
-                Command::Request(Request::Unlock(Attempt(attempt))) if admission.reporting => {
+                Command::Focus(focused) if admission.reporting.is_some() => {
+                    admission.focused = focused;
+                }
+                Command::Request(Request::Unlock(Attempt(attempt))) => {
+                    if !matches!(
+                        admission.reporting,
+                        Some(FocusProbe::Enabled | FocusProbe::Unanswered)
+                    ) {
+                        send(
+                            socket,
+                            &Screen::Refused(Refusal::NoFocusReports, Some(attempt)),
+                        )
+                        .await?;
+                        return Ok(None);
+                    }
                     admission.attempt = Some(attempt);
                     break;
                 }

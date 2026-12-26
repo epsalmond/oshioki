@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::io::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -22,6 +23,17 @@ use security_framework_sys::key::SecKeyCreateWithData;
 const BLOB: &[u8] = b"OSHIOKI_VM_SOFTWARE_KEY_V1\0";
 const MARKER: &str = "/private/var/run/oshioki-ledger-vm";
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn record_lock(reason: crate::LedgerLock) {
+    if let Some(root) = ROOT.get()
+        && let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("ledger-locks.tsv"))
+    {
+        let _ = writeln!(log, "{}\t{reason:?}", std::process::id());
+    }
+}
 
 unsafe extern "C" {
     fn oshioki_in_vm() -> bool;

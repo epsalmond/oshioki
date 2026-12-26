@@ -1,11 +1,44 @@
 //! Checks that are independent of Darwin and can be scripted on Linux.
 use std::path::{Path, PathBuf};
 
+use crate::ledger_terminal::FocusProbe;
 use crate::ledger_view::Refusal;
 
 pub(super) type Check<T> = Result<T, Refusal>;
 pub(super) const UNVERIFIED: Refusal = Refusal::NotLocalTerminal;
 pub(super) const REX_SERVER_NAME: &str = "Rex Server";
+
+pub(super) fn require_focus_reports(
+    probe: Option<FocusProbe>,
+    verified_fallback: bool,
+) -> Check<()> {
+    if probe == Some(FocusProbe::Enabled)
+        || (probe == Some(FocusProbe::Unanswered) && verified_fallback)
+    {
+        Ok(())
+    } else {
+        Err(Refusal::NoFocusReports)
+    }
+}
+
+#[test]
+fn only_verified_endpoints_can_use_an_unanswered_focus_probe() {
+    use FocusProbe::{Disabled, Enabled, Unanswered};
+    assert_eq!(require_focus_reports(Some(Enabled), false), Ok(()));
+    assert_eq!(require_focus_reports(Some(Unanswered), true), Ok(()));
+    assert_eq!(
+        require_focus_reports(Some(Unanswered), false),
+        Err(Refusal::NoFocusReports)
+    );
+    assert_eq!(
+        require_focus_reports(Some(Disabled), true),
+        Err(Refusal::NoFocusReports)
+    );
+    assert_eq!(
+        require_focus_reports(None, true),
+        Err(Refusal::NoFocusReports)
+    );
+}
 
 fn remote_or_shared(name: &str) -> bool {
     matches!(
