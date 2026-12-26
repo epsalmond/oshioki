@@ -27,6 +27,11 @@ their software agent needs an open terminal and the normal sudo password.
 
 Run your usual sudo command. On the default approval-plugin setup, review the
 summary on the Touch ID sheet and approve. The command runs after approval.
+If the approval service is unavailable or the hook fails locally, the Mac
+can ask for your password in the foreground terminal. If you enabled Touch ID
+for sudo, macOS may offer that first. An explicit denial or interrupt ends
+the request. The plugin skips this fallback with `sudo -n` or without a
+foreground terminal.
 For an explicit check:
 
 ```sh
@@ -55,7 +60,7 @@ Oshioki has two sudo modes:
 
 | Mode | What you approve | Password and timestamp behavior |
 | --- | --- | --- |
-| Approval plugin (default, installed by `--prelaunch`) | The exact command and effective environment | Checks each command; hardware-backed devices use the installer's `NOPASSWD` rule, which is written only when `sudo -V` proves the plugin is loaded. Linux also offers a password fallback. |
+| Approval plugin (default, installed by `--prelaunch`) | The exact command and effective environment | Checks each command. Hardware-backed devices use the installer's `NOPASSWD` rule after `sudo -V` proves the plugin is loaded. Linux offers a password in parallel. macOS offers local authentication if approval is unavailable. |
 | Contextual PAM (opt-in) | A sudo authentication, with advisory command context | Uses sudo's normal password fallback and timestamp policy; a warm timestamp can skip a new approval. |
 
 PAM command context is not a signed promise of the final executable,

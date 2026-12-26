@@ -73,7 +73,18 @@ arrives after the request expired, a revocation found at final authorization,
 or a hook killed by a signal or panic defeats that fallback. Invalid decisions,
 transport outages, host faults (configuration, registry, no active device),
 and a hook that cannot be executed leave it open. `sudo -n` never opens this
-plugin password prompt. Darwin has no plugin password branch.
+plugin password prompt. On macOS the plugin waits for the hook first.
+If the hook is unavailable or fails locally, a foreground terminal can
+authenticate the invoking user through sudo PAM, including Touch ID when
+configured. Denial and interruption end the request.
+
+Both platforms check the helper and its parent directories before execution.
+A missing or unsafe helper leaves local authentication available. The plugin
+follows PAM auth includes before using the sudo service. If that stack contains
+Oshioki or cannot be verified, the plugin checks the separate login service.
+This recovery path requires a password response, successful authentication
+and a successful account check for the same user. If neither stack is safe,
+only command approval remains available.
 
 ## Contextual PAM
 

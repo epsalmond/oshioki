@@ -126,6 +126,14 @@ sudo true
 The final command must produce and complete an approval. A successful
 `oshioki test` checks delivery and signing, but does not prove sudo integration.
 
+Installation and refresh require root ownership and no group or other write
+permission on the helper, the plugin and every directory leading to them.
+Symlinks are refused. Check the named path before retrying, especially on
+Debian systems with group-writable `/usr/local` or Macs with Homebrew-managed
+directories. Keep a recovery shell open and review who uses the directory
+before changing ownership or permissions. Restore trusted binaries from the
+release if someone else could have replaced them.
+
 The installer preserves the device registry and leaves approval disabled
 while it is empty. Hardware-backed devices qualify for its passwordless
 sudoers rule; software native devices retain the normal sudo password.

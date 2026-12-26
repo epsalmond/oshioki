@@ -322,6 +322,23 @@ run_installer() {
     "${INSTALLER_CMD:-$TEST_ROOT/service/scripts/install-oshioki-hook}" "$@"
 }
 
+# A refusal must precede staging or changing an existing sudo policy.
+for part in sbin plugin ancestor sbin/oshioki; do
+  root="$TEST_ROOT/unsafe-plugin-${part//\//-}"
+  mkdir -p "$root/sbin" "$root/plugin"
+  printf 'old helper\n' > "$root/sbin/oshioki"
+  printf 'old plugin\n' > "$root/plugin/$PLUGIN_NAME"
+  unsafe="$root/$part"
+  [ "$part" != ancestor ] || unsafe="$root"
+  if FAKE_STAT_SPECIAL_PATH="$unsafe" FAKE_STAT_SPECIAL_MODE=2775 run_installer "$root" --prelaunch >"$root/log" 2>&1; then
+    fail "accepted writable $part"
+  fi
+  grep -Fq "$unsafe" "$root/log" && grep -Fq 'root-owned' "$root/log" || fail "missing repair instructions for $part"
+  [ ! -e "$root/state" ] && [ ! -e "$root/sudo.conf" ] &&
+    grep -Fxq 'old helper' "$root/sbin/oshioki" && grep -Fxq 'old plugin' "$root/plugin/$PLUGIN_NAME" ||
+    fail "changed installation before refusing $part"
+done
+
 if run_installer "$TEST_ROOT/no-mode" >"$TEST_ROOT/no-mode.log" 2>&1; then fail "accepted omitted mode"; fi
 grep -Fq 'choose exactly one mode' "$TEST_ROOT/no-mode.log" || fail "missing mode error"
 
@@ -658,6 +675,13 @@ pending="$REFRESH/state/prelaunch-refresh.pending"
 # Reject it before modifying the hook, grant, config or recovery record.
 cp "$REFRESH/sudo.conf" "$REFRESH/original"
 cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/rule"
+if FAKE_STAT_SPECIAL_PATH="$REFRESH/plugin" FAKE_STAT_SPECIAL_OWNER=501 \
+   run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "refreshed an active installation under a user-owned plugin directory"
+fi
+cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "unsafe refresh removed plugin"
+cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "unsafe refresh changed permission"
+[ ! -e "$pending" ] || fail "unsafe refresh started a transition"
 for edit in alternate commented marker extra unmarked duplicate; do
   case "$edit" in
     alternate) sed 's|approval_exec .*|approval_exec /old/oshioki.so|' "$REFRESH/original" ;;
@@ -1159,8 +1183,14 @@ if FAKE_FILE_MISMATCH=1 run_installer "$TEST_ROOT/bad-arch" --prelaunch >"$TEST_
 
 LINKED_ROOT="$TEST_ROOT/linked-real"; mkdir -p "$LINKED_ROOT/state"
 ln -s "$LINKED_ROOT" "$TEST_ROOT/linked-root"
-run_installer "$TEST_ROOT/linked-root" --prelaunch --dry-run >"$TEST_ROOT/linked-root.log" 2>&1 || fail "rejected resolvable symlinked state parent"
-grep -Fq 'DRY:' "$TEST_ROOT/linked-root.log" || fail "symlinked dry run printed no plan"
+if run_installer "$TEST_ROOT/linked-root" --prelaunch --dry-run >"$TEST_ROOT/linked-root.log" 2>&1; then
+  fail "accepted symlinked helper and plugin ancestor"
+fi
+grep -Fq "$TEST_ROOT/linked-root" "$TEST_ROOT/linked-root.log" || fail "missing symlink path"
+if FAKE_STAT_SPECIAL_PATH="$LINKED_ROOT" FAKE_STAT_SPECIAL_OWNER=501 run_installer "$LINKED_ROOT" --prelaunch --refresh-only >"$LINKED_ROOT/log" 2>&1; then
+  fail "refresh accepted a user-owned ancestor"
+fi
+grep -Fq "$LINKED_ROOT" "$LINKED_ROOT/log" || fail "missing user-owned ancestor path"
 
 LOOP="$TEST_ROOT/loop"; mkdir -p "$LOOP"; ln -s "$LOOP/loop-b" "$LOOP/loop-a"; ln -s "$LOOP/loop-a" "$LOOP/loop-b"
 LOOP_STATE="$TEST_ROOT/loop-state"; mkdir -p "$LOOP_STATE"; ln -s "$LOOP/loop-a" "$LOOP_STATE/state"
