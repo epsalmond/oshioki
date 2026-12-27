@@ -667,7 +667,7 @@ struct ClientData {
     type_: String,
     challenge: String,
     origin: String,
-    #[serde(default)]
+    #[serde(rename = "crossOrigin", alias = "cross_origin", default)]
     cross_origin: bool,
 }
 
@@ -815,11 +815,21 @@ mod tests {
         device: &DevicePublicRecordV1,
         signing: &SigningKey,
     ) -> ToolApprovalDecisionV1 {
+        signed_with_origin(raw, action, device, signing, false)
+    }
+
+    fn signed_with_origin(
+        raw: &[u8],
+        action: ToolDecisionActionV1,
+        device: &DevicePublicRecordV1,
+        signing: &SigningKey,
+        cross_origin: bool,
+    ) -> ToolApprovalDecisionV1 {
         let client_data_json = serde_json::to_vec(&serde_json::json!({
             "type": "webauthn.get",
             "challenge": URL_SAFE_NO_PAD.encode(tool_approval_challenge(action, raw)),
             "origin": "https://sudo.test",
-            "crossOrigin": false,
+            "crossOrigin": cross_origin,
         }))
         .unwrap();
         let mut authenticator_data = Sha256::digest(b"sudo.test").to_vec();
@@ -862,6 +872,19 @@ mod tests {
         let mut software = device;
         software.kind = DeviceKindV1::Software;
         assert!(seal_tool_request_v1(&request, &[software]).is_err());
+    }
+
+    #[test]
+    fn tool_decisions_require_same_origin() {
+        let raw = request_json(r#"{"command":"echo hello"}"#);
+        let (device, signing, _) = webauthn_device();
+        for action in [ToolDecisionActionV1::Approve, ToolDecisionActionV1::Deny] {
+            let decision = signed_with_origin(&raw, action, &device, &signing, true);
+            assert!(matches!(
+                verify_tool_decision_v1(&decision, &raw, &device, &config(), 1000),
+                Err(Error::BadOrigin)
+            ));
+        }
     }
 
     #[test]
