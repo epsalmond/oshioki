@@ -8,6 +8,7 @@ import https from "node:https";
 import { join } from "node:path";
 import { URL } from "node:url";
 import { startTlsProxy } from "../../../scripts/e2e-tls-proxy.mjs";
+import { navigate } from "./navigate.mjs";
 
 const direct = process.env.OSHIOKI_TAILSCALE_FIXTURE === "1";
 const hookBinary = direct ? process.env.OSHIOKI_REQUESTER_HOOK :
@@ -151,16 +152,6 @@ async function enrollmentUrl(processHandle) {
   const match = await waitForMatch(processHandle, /https:\/\/(?:sudo\.test|node\.example\.ts\.net)(?::[0-9]+)?\/enroll\/[0-9a-f-]+#[A-Za-z0-9_-]+/);
   expect(new URL(match[0]).origin).toBe(origin);
   return match[0];
-}
-
-async function navigate(page, url) {
-  try {
-    await page.goto(url);
-  } catch (error) {
-    if (!error.message.includes("ERR_NETWORK_CHANGED")) throw error;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    await page.goto(url);
-  }
 }
 
 async function deviceFingerprint(page) {

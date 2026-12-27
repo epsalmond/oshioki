@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { startTlsProxy } from "../../../scripts/e2e-tls-proxy.mjs";
+import { navigate } from "./navigate.mjs";
 
 const origin = process.env.OSHIOKI_ORIGIN ?? "https://sudo.test";
 let proxy;
@@ -8,16 +9,6 @@ test.beforeAll(async () => { proxy = await startTlsProxy(); });
 test.afterAll(async () => {
   if (proxy) await new Promise(resolve => proxy.close(resolve));
 });
-
-async function navigate(page, url) {
-  try {
-    await page.goto(url);
-  } catch (error) {
-    if (!error.message.includes("ERR_NETWORK_CHANGED")) throw error;
-    await new Promise(resolve => setTimeout(resolve, 50));
-    await page.goto(url);
-  }
-}
 
 test("setup accepts only same-origin enrollment URLs and clears the fragment", async ({ page }) => {
   await navigate(page, `${origin}/setup`);
