@@ -267,6 +267,43 @@ async fn standard_user() -> Result<()> {
     timeout(Duration::from_secs(45), fixture.respond(Some(true))).await?
 }
 
+async fn revoke_once(fixture: &Fixture, revokes: &mut Subscriber) -> Result<Output> {
+    let dir = win::state_directory()?;
+    let fingerprint = &fixture.record.fingerprint;
+    let command = Command::new(fixture.bin.join("oshioki-elevation-service.exe"))
+        .args(["revoke", fingerprint])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let message = revokes.next().await.context("no revocation")?;
+    let sent: RevocationV1 = serde_json::from_slice(&message.payload)?;
+    let owner: OwnerSecret = serde_json::from_slice(&fs::read(dir.join("owner.json"))?)?;
+    ensure!(
+        sent.owner_secret == owner,
+        "missing or incorrect revocation owner"
+    );
+    ensure!(
+        Registry::load(&dir)?.approvers().is_empty(),
+        "revoke must disable locally first"
+    );
+    fixture
+        .bus
+        .publish(
+            format!("oshioki.device.revoked.{fingerprint}"),
+            Vec::new().into(),
+        )
+        .await?;
+    fixture.bus.flush().await?;
+    let output = command.wait_with_output().await?;
+    ensure!(
+        !output.status.success(),
+        "a broker receipt is not proof of server revocation"
+    );
+    ensure!(String::from_utf8_lossy(&output.stderr).contains("could not verify server status"));
+    Ok(output)
+}
+
 #[tokio::test]
 #[ignore = "requires the disposable debug MSI and loopback broker"]
 async fn unconfirmed_revocation() -> Result<()> {
@@ -279,43 +316,27 @@ async fn unconfirmed_revocation() -> Result<()> {
             .subscribe(format!("oshioki.device.revoke.{fingerprint}"))
             .await?;
         fixture.bus.flush().await?;
-        let command = Command::new(fixture.bin.join("oshioki-elevation-service.exe"))
-            .args(["revoke", fingerprint])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let message = revokes.next().await.context("no revocation")?;
-        let sent: RevocationV1 = serde_json::from_slice(&message.payload)?;
-        let owner: OwnerSecret = serde_json::from_slice(&fs::read(dir.join("owner.json"))?)?;
-        ensure!(
-            sent.owner_secret == owner,
-            "missing or incorrect revocation owner"
-        );
-        ensure!(
-            Registry::load(&dir)?.approvers().is_empty(),
-            "revoke must disable locally first"
-        );
-        fixture
-            .bus
-            .publish(
-                format!("oshioki.device.revoked.{fingerprint}"),
-                Vec::new().into(),
-            )
-            .await?;
-        fixture.bus.flush().await?;
-        let output = command.wait_with_output().await?;
-        ensure!(
-            !output.status.success(),
-            "a broker receipt is not proof of server revocation"
-        );
-        let stored = Registry::load(&dir)?;
+        revoke_once(&fixture, &mut revokes).await?;
+        let mut stored = Registry::load(&dir)?;
         ensure!(
             stored.approvers().is_empty() && stored.devices.devices.len() == 1,
             "keep the inactive record for retry"
         );
         let reply = fixture.command().args(ARGS).output().await?;
         ensure!(!reply.status.success() && reply.stdout.is_empty());
+
+        // Model a definitive "still active" answer followed by recovery of
+        // the original owner secret. The installed command must resend it
+        // without creating a pin or advancing the epoch again.
+        stored.devices.devices.clear();
+        fs::write(dir.join("devices.json"), serde_json::to_vec(&stored)?)?;
+        fs::write(
+            dir.join("owner.json"),
+            serde_json::to_vec(&OwnerSecret(rand::random()))?,
+        )?;
+        let retry = revoke_once(&fixture, &mut revokes).await?;
+        ensure!(String::from_utf8_lossy(&retry.stdout).contains("No local pin"));
+        ensure!(Registry::load(&dir)? == stored);
         Ok::<_, anyhow::Error>(())
     })
     .await?

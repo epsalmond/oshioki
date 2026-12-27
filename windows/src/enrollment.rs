@@ -364,26 +364,33 @@ fn disable(directory: &Path, fingerprint: &str) -> Result<Registry> {
         decode_base64url(fingerprint).is_ok_and(|bytes| bytes.len() == 16),
         "expected a full fingerprint"
     );
-    let mut registry = Registry::load(directory)?;
-    let pin = registry
+    let mut registry = read_registry(directory)?;
+    let Some(pin) = registry
         .devices
         .devices
         .iter_mut()
         .find(|device| device.fingerprint == fingerprint)
-        .context("unknown device")?;
-    pin.active = false;
-    registry.revocation_epoch = registry
-        .revocation_epoch
-        .checked_add(1)
-        .context("revocation epoch exhausted")?;
-    save(directory, &registry)?;
+    else {
+        // The first attempt may have removed a shared pin before the
+        // enrolling host recovered its owner secret.
+        println!("No local pin for {fingerprint}. Retrying server revocation.");
+        return Ok(registry);
+    };
+    if pin.active {
+        pin.active = false;
+        registry.revocation_epoch = registry
+            .revocation_epoch
+            .checked_add(1)
+            .context("revocation epoch exhausted")?;
+        save(directory, &registry)?;
+    }
+    println!("Disabled {fingerprint} locally.");
     Ok(registry)
 }
 
 pub async fn revoke(directory: &Path, fingerprint: &str) -> Result<()> {
     let _lock = lifecycle_lock(directory)?;
     let registry = disable(directory, fingerprint)?;
-    println!("Disabled {fingerprint} locally.");
     let owner = if directory.join("owner.json").try_exists()? {
         Some(owner(directory)?)
     } else {
@@ -410,18 +417,19 @@ fn finish_revocation(
     fingerprint: &str,
     active: Option<bool>,
 ) -> Result<()> {
-    let active = active
-        .context("could not verify server status; the device is disabled locally, retry revoke")?;
+    let active =
+        active.context("could not verify server status; no active local pin, retry revoke")?;
     // A shared identity can remain active on its original host. Keep the
     // epoch, but free the local slot so a trusted Mac can pair again.
-    registry
-        .devices
-        .devices
-        .retain(|device| device.fingerprint != fingerprint);
-    save(directory, &registry)?;
+    let pins = &mut registry.devices.devices;
+    let count = pins.len();
+    pins.retain(|device| device.fingerprint != fingerprint);
+    if pins.len() != count {
+        save(directory, &registry)?;
+    }
     ensure!(
         !active,
-        "still active on the server; revoke on the enrolling host with its original owner.json"
+        "still active on the server; restore the original owner.json on the enrolling host and retry revoke"
     );
     println!("No active server record. Revoke on every other paired host too.");
     Ok(())
@@ -566,11 +574,19 @@ mod tests {
         // Uncertain remote status retains the inactive entry for retry.
         assert!(finish_revocation(&root, disabled.clone(), &device.fingerprint, None).is_err());
         assert_eq!(Registry::load(&root).unwrap(), disabled);
+        assert_eq!(disable(&root, &device.fingerprint).unwrap(), disabled);
         // The owner must still revoke the shared record on the server, but
         // a local operator can explicitly pair the same trusted key again.
         assert!(finish_revocation(&root, disabled, &device.fingerprint, Some(true)).is_err());
         let mut cleared = Registry::load(&root).unwrap();
         assert!(cleared.devices.devices.is_empty());
+        // Restoring owner.json must let the enrolling host retry the server
+        // operation without re-pairing or changing the local epoch.
+        let retry = disable(&root, &device.fingerprint).unwrap();
+        assert_eq!(retry, cleared);
+        finish_revocation(&root, retry, &device.fingerprint, Some(false)).unwrap();
+        assert_eq!(Registry::load(&root).unwrap(), cleared);
+        assert!(disable(&root, "bad").is_err());
         add(&mut cleared, &device).unwrap();
         assert!(crate::approval::authorize(&before, &cleared, &device, 100, 99).is_err());
         save(&root, &cleared).unwrap();

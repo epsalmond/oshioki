@@ -168,10 +168,12 @@ In administrator PowerShell, get the full fingerprint with `check`, then run
 the local pin before contacting the broker and invalidates pending approvals.
 If Windows cannot determine server status, the inactive pin stays available
 for retry. Once the server answers definitively, Windows removes the local
-pin. If the record is still active, the command reports an error. Use the
-original enrolling host with its `owner.json` to revoke the server record.
-You can explicitly pair a trusted shared Mac again without reviving any
-pending approvals. Revoke on every host that pinned a lost Mac. See [device ownership](configuration.md#device-revocation).
+pin. If the record is still active, the command reports an error. On the
+original enrolling host, restore its original `owner.json` if necessary and
+rerun `revoke` with the full fingerprint. This works even after Windows
+has removed the pin. You can explicitly pair a trusted shared Mac again
+without reviving any pending approvals. Revoke on every host that pinned
+a lost Mac. See [device ownership](configuration.md#device-revocation).
 
 For updates, rollback and removal, follow [update and restore](update.md#windows).
 
