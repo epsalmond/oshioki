@@ -10,6 +10,21 @@ Use this for noninteractive system administration. Keep an independent
 administrator account for installation and recovery. If the Mac, network or
 service is unavailable, `osudo` refuses the request with no password fallback.
 
+## Before you start
+
+Use [PowerShell 7](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows)
+(`pwsh.exe`) for both verification and administrator setup. Open it once as
+your regular user and check `$PSVersionTable.PSVersion` and
+`Get-ExecutionPolicy -List`. Repeat in the administrator session. These
+steps were tested with PowerShell 7 and `RemoteSigned` using a local Git
+checkout. Windows PowerShell 5.1 (`powershell.exe`) can default to
+`Restricted`, which prevents both scripts from running.
+
+Use a trusted checkout made with Git. Downloaded scripts or a ZIP can
+retain an Internet security mark. If the machine or organization blocks
+local scripts, stop and ask the administrator for an approved setup.
+Keep verification in place and leave machine-wide policy unchanged.
+
 ## Get and verify the installer
 
 Use a release that lists **oshioki-windows-x64-X.Y.Z.msi**. Releases through
@@ -151,10 +166,12 @@ events and exit codes. It omits arguments and credentials.
 In administrator PowerShell, get the full fingerprint with `check`, then run
 `& "$bin\oshioki-elevation-service.exe" revoke FULL_FINGERPRINT`. This disables
 the local pin before contacting the broker and invalidates pending approvals.
-If the server cannot confirm removal, the inactive pin stays available for
-retry. A shared Mac's original enrolling host may need to revoke the server
-record using its original `owner.json`. Revoke on every host that pinned a
-lost Mac. See [device ownership](configuration.md#device-revocation).
+If Windows cannot determine server status, the inactive pin stays available
+for retry. Once the server answers definitively, Windows removes the local
+pin. If the record is still active, the command reports an error. Use the
+original enrolling host with its `owner.json` to revoke the server record.
+You can explicitly pair a trusted shared Mac again without reviving any
+pending approvals. Revoke on every host that pinned a lost Mac. See [device ownership](configuration.md#device-revocation).
 
 For updates, rollback and removal, follow [update and restore](update.md#windows).
 

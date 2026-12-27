@@ -6,7 +6,11 @@ the same release. An update should preserve enrolled devices and fingerprints.
 
 ## Check for a newer release
 
-Run `osudo --check-update` on Windows or `oshioki check-update` on Linux.
+Run `osudo --check-update` on Windows. On Debian or Ubuntu, run
+`/usr/share/oshioki/oshioki check-update` as a regular user to check the
+package, even before activating sudo. If the activated helper is on PATH,
+`oshioki check-update` checks that copy. The two versions can differ.
+
 The command asks GitHub for the latest published stable release and compares
 version numbers. It changes no settings and installs nothing. A network
 error means the result is unknown. If your version predates this command,

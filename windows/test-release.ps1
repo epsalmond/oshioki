@@ -43,7 +43,7 @@ function Install-Release([string]$Path, [string]$Expected) {
 }
 # Select previous packages by published version, starting with the first tag
 # whose source includes the MSI. A later missing asset is a release failure.
-$tags = python scripts/select-compat-previous-release --window
+$tags = python -X utf8 scripts/select-compat-previous-release --window
 if ($LASTEXITCODE -or !$tags) { throw 'Could not enumerate previous releases' }
 $previous = @()
 foreach ($tag in $tags) {

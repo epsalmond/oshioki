@@ -382,7 +382,7 @@ fn disable(directory: &Path, fingerprint: &str) -> Result<Registry> {
 
 pub async fn revoke(directory: &Path, fingerprint: &str) -> Result<()> {
     let _lock = lifecycle_lock(directory)?;
-    let mut registry = disable(directory, fingerprint)?;
+    let registry = disable(directory, fingerprint)?;
     println!("Disabled {fingerprint} locally.");
     let owner = if directory.join("owner.json").try_exists()? {
         Some(owner(directory)?)
@@ -396,20 +396,33 @@ pub async fn revoke(directory: &Path, fingerprint: &str) -> Result<()> {
     .context("server acknowledgement timed out; retry revoke")?
     .context("could not confirm revocation; retry revoke")?;
     let url = format!("{}/api/v1/devices/{fingerprint}", server(directory)?);
-    match https::device_active(&url, fingerprint).await {
-        Some(false) => {}
-        Some(true) => bail!(
-            "still active on the server; revoke on the enrolling host with its original owner.json"
-        ),
-        None => {
-            bail!("could not verify server status; the device is disabled locally, retry revoke")
-        }
-    }
+    finish_revocation(
+        directory,
+        registry,
+        fingerprint,
+        https::device_active(&url, fingerprint).await,
+    )
+}
+
+fn finish_revocation(
+    directory: &Path,
+    mut registry: Registry,
+    fingerprint: &str,
+    active: Option<bool>,
+) -> Result<()> {
+    let active = active
+        .context("could not verify server status; the device is disabled locally, retry revoke")?;
+    // A shared identity can remain active on its original host. Keep the
+    // epoch, but free the local slot so a trusted Mac can pair again.
     registry
         .devices
         .devices
         .retain(|device| device.fingerprint != fingerprint);
     save(directory, &registry)?;
+    ensure!(
+        !active,
+        "still active on the server; revoke on the enrolling host with its original owner.json"
+    );
     println!("No active server record. Revoke on every other paired host too.");
     Ok(())
 }
@@ -534,6 +547,38 @@ mod tests {
         assert!(invitation.verify(&hardware(record)).is_err());
         invitation.intent.expires_at = now();
         assert!(invitation.check_time().is_err());
+    }
+
+    #[test]
+    fn shared_mac_can_pair_again_after_a_confirmed_local_revocation() {
+        let root = std::env::temp_dir().join(format!("oshioki-revoke-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let invitation = Invitation::new(OwnerSecret([1; 32]));
+        let device = invitation
+            .verify(&EnrollmentSubmissionV1::SecureEnclave(submission(
+                &invitation,
+            )))
+            .unwrap();
+        let mut before = read_registry(&root).unwrap();
+        add(&mut before, &device).unwrap();
+        save(&root, &before).unwrap();
+        let disabled = disable(&root, &device.fingerprint).unwrap();
+        // Uncertain remote status retains the inactive entry for retry.
+        assert!(finish_revocation(&root, disabled.clone(), &device.fingerprint, None).is_err());
+        assert_eq!(Registry::load(&root).unwrap(), disabled);
+        // The owner must still revoke the shared record on the server, but
+        // a local operator can explicitly pair the same trusted key again.
+        assert!(finish_revocation(&root, disabled, &device.fingerprint, Some(true)).is_err());
+        let mut cleared = Registry::load(&root).unwrap();
+        assert!(cleared.devices.devices.is_empty());
+        add(&mut cleared, &device).unwrap();
+        assert!(crate::approval::authorize(&before, &cleared, &device, 100, 99).is_err());
+        save(&root, &cleared).unwrap();
+        let disabled = disable(&root, &device.fingerprint).unwrap();
+        finish_revocation(&root, disabled, &device.fingerprint, Some(false)).unwrap();
+        assert!(Registry::load(&root).unwrap().devices.devices.is_empty());
+        fs::remove_file(root.join("devices.json")).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

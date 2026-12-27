@@ -35,7 +35,8 @@ and run `sudo apt install ./oshioki_X.Y.Z_amd64.deb`.
 
 On Windows 11 x64, use the [MSI and Mac pairing guide](docs/windows.md).
 To check for a newer release, run `osudo --check-update` on Windows or
-`oshioki check-update` on Linux. The check contacts GitHub only on request.
+`/usr/share/oshioki/oshioki check-update` on Debian or Ubuntu. The check
+contacts GitHub only on request.
 
 The Mac setup creates a Touch ID identity and starts the agent; no server is
 needed. On Linux, install the package, then choose an approval device below.

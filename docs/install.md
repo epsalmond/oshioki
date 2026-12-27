@@ -62,10 +62,12 @@ dependency (3.9 or newer) for these commands. It does not include the Linux
 native agent or laptop setup helper; use a source build for those.
 
 The package installs `oshioki` outside `PATH`. To see the available commands
-before activating sudo approval, run this as your regular user.
+and check GitHub for a newer release before activating sudo approval, run
+these commands as your regular user.
 
 ```sh
 /usr/share/oshioki/oshioki --help
+/usr/share/oshioki/oshioki check-update
 ```
 
 You can set up [browser approvals for Codex or Claude Code](harness-approvals.md)
