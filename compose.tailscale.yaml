@@ -1,6 +1,14 @@
 # scripts/test-tailscale-direct sets the disposable paths and project name.
 # Only this project's bridge has an interface called tailscale0. No real
 # tailscaled socket, network capability, tailnet key or host trust is used.
+networks:
+  default:
+    # Each test container joins just one network. The bridge assigns
+    # tailscale0 even on engines that predate Compose's interface_name.
+    driver: bridge
+    driver_opts:
+      com.docker.network.container_iface_prefix: tailscale
+
 x-requester: &requester
   image: python:3.13-trixie
   user: "${OSHIOKI_FIXTURE_USER}"
@@ -44,7 +52,6 @@ services:
     security_opt: [no-new-privileges:true]
     networks:
       default:
-        interface_name: tailscale0
         aliases: [node.example.ts.net]
     ports:
       - "127.0.0.1:${OSHIOKI_HTTPS_PORT}:${OSHIOKI_HTTPS_PORT}"
