@@ -237,6 +237,7 @@ async fn main() -> Result<()> {
             post(submit_enrollment),
         )
         .route("/api/v1/enrollments/:id/status", get(enrollment_status))
+        .route("/api/v1/browser/pending", get(browser_pending))
         .route("/api/v1/push/config", get(push_config))
         .route("/api/v1/push/status", get(push_status))
         .route(
@@ -1163,6 +1164,37 @@ async fn tool_service_worker() -> Response {
         false,
     )
 }
+// Only a matched bearer may receive this actionable 410. Keep all other
+// client errors generic, including missing or unknown bearer tokens.
+#[derive(Clone, Copy)]
+struct ConfirmedRevocation;
+
+async fn browser_pending(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = bearer_token(&headers)?;
+    match state
+        .store
+        .browser_pending(token.as_bytes(), now())
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+    {
+        Some(db::BrowserInbox::Active(requests)) => Ok(Json(json!({
+            "version": 1, "requests": requests,
+        }))
+        .into_response()),
+        Some(db::BrowserInbox::Revoked(fingerprint)) => Ok((
+            StatusCode::GONE,
+            axum::Extension(ConfirmedRevocation),
+            Json(json!({
+                "version": 1, "error": "enrollment_revoked", "fingerprint": fingerprint,
+            })),
+        )
+            .into_response()),
+        None => Err(ApiError(StatusCode::UNAUTHORIZED)),
+    }
+}
+
 async fn push_config(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "version": 1,
@@ -1930,7 +1962,10 @@ fn asset(content_type: &str, body: &[u8], immutable: bool) -> Response {
 async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
     let is_api = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
-    if is_api && response.status().is_client_error() {
+    if is_api
+        && response.status().is_client_error()
+        && response.extensions().get::<ConfirmedRevocation>().is_none()
+    {
         let status = response.status();
         response = (status, Json(json!({"error": "request rejected"}))).into_response();
     }
@@ -2161,6 +2196,56 @@ mod tests {
             .unwrap();
         let worker = String::from_utf8(worker.to_vec()).unwrap();
         assert!(worker.contains("\"tool\""));
+    }
+
+    #[tokio::test]
+    async fn browser_pending_only_confirms_known_revocations_through_http() {
+        let (dir, state, headers, fingerprint) = multi_push_api_state("browser-pending");
+        state.store.revoke_device(&fingerprint, None).unwrap();
+        let router = Router::new()
+            .route("/api/v1/browser/pending", get(browser_pending))
+            .layer(middleware::from_fn(security_headers))
+            .with_state(state);
+        for (header, expected_status, expected) in [
+            (
+                HeaderMap::new(),
+                StatusCode::UNAUTHORIZED,
+                json!({"error":"request rejected"}),
+            ),
+            (
+                bearer("unknown-browser-token-012345678901234567890"),
+                StatusCode::UNAUTHORIZED,
+                json!({"error":"request rejected"}),
+            ),
+            (
+                headers[1].clone(),
+                StatusCode::OK,
+                json!({"version":1,"requests":[]}),
+            ),
+            (
+                headers[0].clone(),
+                StatusCode::GONE,
+                json!({"version":1,"error":"enrollment_revoked","fingerprint":fingerprint}),
+            ),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .uri("/api/v1/browser/pending")
+                .body(Body::empty())
+                .unwrap();
+            *request.headers_mut() = header;
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                expected
+            );
+        }
+        drop(router);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn multi_push_api_state(name: &str) -> (PathBuf, AppState, [HeaderMap; 2], String) {

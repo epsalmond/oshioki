@@ -62,6 +62,18 @@ pub struct OutboxItem {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PendingRequest {
+    lane: String,
+    request_id: String,
+    expires_at: i64,
+}
+
+pub enum BrowserInbox {
+    Active(Vec<PendingRequest>),
+    Revoked(String),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PushStatus {
     pub version: u8,
@@ -393,6 +405,51 @@ impl Store {
         abandon_ineligible_pushes(&transaction, now)?;
         transaction.commit()?;
         Ok(id)
+    }
+
+    // The browser can recover a missed notification without downloading,
+    // decrypting or acknowledging any request. Keep all reads on one snapshot.
+    pub fn browser_pending(&self, token: &[u8], now: i64) -> Result<Option<BrowserInbox>> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let device: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT fingerprint, active FROM devices WHERE api_token_hash=?1
+             AND COALESCE(json_extract(public_record_json, '$.kind'), 'webauthn')='webauthn'",
+                [Sha256::digest(token).to_vec()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((fingerprint, active)) = device else {
+            return Ok(None);
+        };
+        if !active {
+            return Ok(Some(BrowserInbox::Revoked(fingerprint)));
+        }
+        let mut statement = tx.prepare(
+            "SELECT 'request' AS lane, r.id, r.expires_at FROM requests r
+               JOIN sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             UNION ALL
+             SELECT 'auth', r.id, r.expires_at FROM auth_requests r
+               JOIN auth_sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             UNION ALL
+             SELECT 'tool', r.id, r.expires_at FROM tool_requests r
+               JOIN tool_sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             ORDER BY expires_at, lane, id LIMIT 128",
+        )?;
+        let items = statement
+            .query_map(params![fingerprint, now], |row| {
+                Ok(PendingRequest {
+                    lane: row.get(0)?,
+                    request_id: row.get(1)?,
+                    expires_at: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(BrowserInbox::Active(items)))
     }
 
     pub fn push_status(&self, token: &[u8]) -> Result<PushStatus> {
@@ -2448,6 +2505,60 @@ mod tests {
                 ciphertext: encode_base64url(&[6; 32]),
             }],
         }
+    }
+
+    #[test]
+    fn browser_pending_is_private_and_excludes_expired_and_decided_requests() {
+        let store = Store::memory().unwrap();
+        let token = b"first";
+        let first = device(token);
+        let second = alternate_device(b"second");
+        store.put_device(&first).unwrap();
+        store.put_device(&second).unwrap();
+        let command = envelope(&first.fingerprint);
+        let auth = auth_envelope(&first.fingerprint, &command.request_id, 20);
+        let tool = tool_envelope(&first.fingerprint, &command.request_id, 20);
+        store
+            .ingest_request(&serde_json::to_vec(&command).unwrap(), &command, 20)
+            .unwrap();
+        store
+            .ingest_auth_request(&serde_json::to_vec(&auth).unwrap(), &auth, 20)
+            .unwrap();
+        store
+            .ingest_tool_request(&serde_json::to_vec(&tool).unwrap(), &tool, 20)
+            .unwrap();
+        let pending = |token: &[u8], now| {
+            let Some(BrowserInbox::Active(items)) = store.browser_pending(token, now).unwrap()
+            else {
+                panic!("expected an active enrollment");
+            };
+            serde_json::to_value(items).unwrap()
+        };
+        assert_eq!(
+            pending(token, 21),
+            serde_json::json!([
+                {"lane":"auth","request_id":"request-1","expires_at":80},
+                {"lane":"tool","request_id":"request-1","expires_at":109},
+                {"lane":"request","request_id":"request-1","expires_at":110}
+            ])
+        );
+        assert_eq!(pending(b"second", 21), serde_json::json!([]));
+        assert!(store.browser_pending(b"unknown", 21).unwrap().is_none());
+        store
+            .lock()
+            .unwrap()
+            .execute("UPDATE tool_requests SET state='decided'", [])
+            .unwrap();
+        assert_eq!(
+            pending(token, 80),
+            serde_json::json!([
+                {"lane":"request","request_id":"request-1","expires_at":110}
+            ])
+        );
+        assert_eq!(pending(token, 110), serde_json::json!([]));
+        assert!(store.revoke_device(&first.fingerprint, None).unwrap());
+        assert!(matches!(store.browser_pending(token, 21).unwrap(),
+            Some(BrowserInbox::Revoked(fingerprint)) if fingerprint == first.fingerprint));
     }
 
     #[test]
