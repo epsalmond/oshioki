@@ -119,9 +119,11 @@ Earlier packages could leave the entire plugin installation behind when
 `install.env` was missing. Installing the 0.5.1 package alone may leave
 the old helper in place. If the installer cannot identify a supported
 helper, it warns and skips the plugin refresh. It still removes a managed
-grant if sudo-rs is installed or the plugin directive has disappeared.
+grant if sudo-rs is installed, the plugin directive has disappeared or
+sudo ignores `/etc/sudo.conf` because other accounts can write to it.
 
-For a plugin host with a helper older than 0.5.1 and no `install.env`:
+For a plugin host with a helper older than 0.5.1 and no `install.env`
+(if the file is already back in place, continue at step 3):
 
 1. Keep a root shell and verify the enrollment and existing account in
    `/etc/sudoers.d/oshioki`. If the helper version is unknown, confirm it

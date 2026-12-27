@@ -27,6 +27,10 @@ check_refresh() {
       echo "$INSTALLER --restore-refresh" >&2
       echo "oshioki: to disable instead run $INSTALLER --disable-prelaunch" >&2
     fi
+    lock="${OSHIOKI_INSTALL_LOCK:-$STATE_DIR.install.lock}"
+    if [ -d "$lock" ]; then
+      echo "oshioki: a crashed installer may have left $lock. First confirm that no package manager, setup helper or installer is running, then run: rmdir $lock" >&2
+    fi
     echo "oshioki: verify sudo, then retry dpkg --configure oshioki." >&2
     exit 1
   fi
@@ -118,7 +122,13 @@ case "$1" in
           echo "oshioki: warning: unsafe installation paths. The hook and plugin were left unchanged. If already enabled, sudo still works with the previous version." >&2
           echo "oshioki: after reviewing and repairing the paths above, run as root: $INSTALLER --prelaunch --refresh-only --config-file $INSTALL_ENV" >&2
           ;;
-        *) exit "$prelaunch_status" ;;
+        *)
+          echo "oshioki: the hook and plugin were not refreshed. Keep root access and fix the problem above. Unset SUDO_USER and OSHIOKI_SUDO_USER, then run one of these as root:" >&2
+          echo "  $INSTALLER --prelaunch --config-file $INSTALL_ENV (set OSHIOKI_SUDO_USER only to restore a passwordless rule for that account)" >&2
+          echo "  $INSTALLER --disable-prelaunch (ordinary sudo without Oshioki)" >&2
+          echo "oshioki: verify sudo, then retry dpkg --configure oshioki." >&2
+          exit "$prelaunch_status"
+          ;;
       esac
     elif pam_lane_active; then
       # The locked PAM refresh below stages both binaries together.

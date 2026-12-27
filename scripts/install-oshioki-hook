@@ -250,6 +250,19 @@ sudo_lacks_plugin() {
   text="$(sudo_version_text)" || return 1
   ! grep -Fq "$PLUGIN_BANNER" <<<"$text"
 }
+# show_version first shipped in 0.4.3, so sudo -V says nothing about an older
+# plugin. True only when that is the likely reason: the installed plugin file
+# has no banner to print, and nothing would make sudo skip it. sudo ignores a
+# sudo.conf that others can write to and then loads no plugin at all.
+plugin_predates_banner() {
+  local text status=0
+  text="$(sudo_version_text)" || return 1
+  grep -q '^Sudo version 1[.]9[.]' <<<"$text" || return 1
+  [ -f "$PLUGIN_DEST" ] && [ ! -L "$PLUGIN_DEST" ] && path_is_root_owned_and_tight "$PLUGIN_DEST" || return 1
+  [ -f "$SUDO_CONF" ] && path_is_root_owned_and_tight "$SUDO_CONF" || return 1
+  LC_ALL=C grep -aFq "$PLUGIN_BANNER" "$PLUGIN_DEST" || status=$?
+  [ "$status" = 1 ]
+}
 # The proof above is about the `sudo` on PATH. Any other setuid sudo-rs on
 # the host also reads sudoers.d, honours the NOPASSWD rule, and never runs
 # the plugin: Ubuntu 25.10 keeps /usr/lib/cargo/bin/sudo setuid (and
@@ -267,7 +280,8 @@ SUDO_RS_PATHS="${OSHIOKI_SUDO_RS_PATHS:-/usr/bin/sudo-rs /usr/lib/cargo/bin/sudo
 SETUID_SCAN_DIRS="${OSHIOKI_SETUID_SCAN_DIRS:-/usr/bin /usr/sbin /bin /sbin /usr/local/bin /usr/local/sbin /usr/lib/cargo/bin}"
 probe_version_banner() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout 5 "$1" -V </dev/null 2>&1
+    # -k: rollback ignores TERM, and children inherit that.
+    timeout -k 1 5 "$1" -V </dev/null 2>&1
   else
     "$1" -V </dev/null 2>&1
   fi
@@ -951,21 +965,29 @@ installer_range() {
 }
 
 # Old .debs without install.env could advance the package alone. A working
-# pre-banner plugin may be this account's only route to sudo.
+# plugin from before the supported range may be this account's only route to
+# sudo, so leave it alone. A plugin sudo does not run is never kept here.
 check_kept_helper() {
-  local banner installed floor incoming limit
+  local banner installed floor incoming limit loaded=0
+  if sudo_plugin_loaded; then loaded=1; elif ! plugin_predates_banner; then return 0; fi
   installer_range
   banner="$("$SBIN_DIR/oshioki" --version 2>/dev/null)" || banner=""
   installed="${banner#oshioki }"
-  if [ "$installed" != "$banner" ] && [[ "$installed" =~ $version_pattern ]] &&
-     ! version_before "$installed" "$floor"; then
+  if [ "$loaded" = 0 ]; then
+    : # sudo cannot vouch for this plugin, whatever the helper says.
+  elif [ "$installed" = "$banner" ] || ! [[ "$installed" =~ $version_pattern ]]; then
+    return 0 # A loaded plugin with a broken helper. The refresh repairs it.
+  elif ! version_before "$installed" "$floor"; then
     if ! version_before "$incoming" "$installed"; then return 0; fi
     limit="$("$SBIN_DIR/oshioki" upgrade-floor 2>/dev/null)" || limit=""
     if [[ "$limit" =~ $version_pattern ]] && ! version_before "$incoming" "$limit"; then return 0; fi
   fi
   echo "install-oshioki-hook: warning: installed helper version ${installed:-unknown} is outside the verified range. Keeping the existing hook, plugin and rule." >&2
-  echo "Keep a root shell. Check the helper version against your backup. If older than $floor, install the verified $floor package with install.env still absent." >&2
-  echo "Restore the matching /etc/oshioki/install.env from backup (root, 0600). Unset SUDO_USER and OSHIOKI_SUDO_USER. For a managed rule only, export OSHIOKI_SUDO_USER for its existing account." >&2
+  echo "Keep a root shell. Check the helper version against your backup." >&2
+  if [ ! -f "$STATE_DIR/install.env" ]; then
+    echo "If older than $floor, install the verified $floor package with install.env still absent. Then restore the matching /etc/oshioki/install.env from backup (root, 0600)." >&2
+  fi
+  echo "Unset SUDO_USER and OSHIOKI_SUDO_USER. For a managed rule only, export OSHIOKI_SUDO_USER for its existing account." >&2
   echo "Run the matching installer as root: /usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env" >&2
   echo "Verify $SBIN_DIR/oshioki --version and sudo as that user before reinstalling this package. See docs/update.md." >&2
   exit 0
@@ -1724,21 +1746,9 @@ if [ "$MODE" = reconcile-plugin-rule ]; then
       fi
     fi
     if ! grep -Fq "$PLUGIN_BANNER" <<<"$reconcile_text"; then
-      # show_version first shipped in 0.4.3. A missing banner is
-      # inconclusive on legacy installations, even after dpkg upgrades.
-      # All positive evidence above (including sudo-rs) still wins.
-      if grep -q '^Sudo version 1[.]9[.]' <<<"$reconcile_text" && [ -f "$PLUGIN_DEST" ] &&
-         [ ! -L "$PLUGIN_DEST" ] && path_is_root_owned_and_tight "$PLUGIN_DEST"; then
-        helper_banner=""
-        if helper_path_secure; then
-          helper_banner="$("$SBIN_DIR/oshioki" --version 2>/dev/null)" || helper_banner=""
-        fi
-        helper_version="${helper_banner#oshioki }"
-        if [ "$helper_banner" = "$helper_version" ] || ! [[ "$helper_version" =~ $version_pattern ]] ||
-           version_before "$helper_version" 0.4.3; then
-          echo "install-oshioki-hook: cannot verify a legacy plugin by banner. Check the installed helper and sudo before updating." >&2
-          exit 0
-        fi
+      if plugin_predates_banner; then
+        echo "install-oshioki-hook: the installed plugin is too old for sudo -V to list; keeping $SUDOERS_FILE. Check the installed helper and sudo before updating." >&2
+        exit 0
       fi
       reconcile_reason="root's sudo -V does not list the Oshioki approval plugin, so this sudo is not running it"
     fi
@@ -1749,6 +1759,7 @@ if [ "$MODE" = reconcile-plugin-rule ]; then
   fi
   echo "install-oshioki-hook: removing $SUDOERS_FILE: $reconcile_reason; sudo keeps asking for passwords" >&2
   remove_sudoers_dropin
+  echo "install-oshioki-hook: the removed rule was for account $dropin_user. To restore it after fixing the cause, run the installer with --prelaunch and OSHIOKI_SUDO_USER set to that account." >&2
   exit 0
 fi
 
@@ -1792,10 +1803,11 @@ json_staged=""
 refresh_armed=0
 refresh_backups=()
 if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != contextual-pam-status ]; then
-  mkdir "$LOCK_DIR" 2>/dev/null || die "another installer holds $LOCK_DIR"
+  mkdir "$LOCK_DIR" 2>/dev/null || die "another installer holds $LOCK_DIR. After a crash, first confirm that no package manager, setup helper or installer is running. Then run rmdir $LOCK_DIR and try again"
   cleanup_install() {
-    # Do not allow a signal during rollback to re-enter this cleanup.
-    trap - HUP INT TERM
+    # Finish the rollback even if Ctrl-C is pressed again. Children inherit
+    # this, so a terminal signal cannot stop a restoring mv either.
+    trap '' HUP INT TERM
     # PAM entries and the module first, then sudo.conf and the sudoers rule:
     # the module must stop being referenced before the legacy privilege
     # artifacts come back.
@@ -1827,7 +1839,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != contextual-pam-status ]; then
     local status="$1"
     # Exit invokes cleanup_install through EXIT and cannot resume the forward
     # migration at the point where the signal arrived.
-    trap - HUP INT TERM
+    trap '' HUP INT TERM
     exit "$status"
   }
   trap cleanup_install EXIT
@@ -2545,8 +2557,13 @@ save_refresh_files() {
 
 rollback_refresh() {
   local i target previous
-  # A signal after the verified rule was published needs no binary undo.
-  if [ -e "$SUDOERS_FILE" ]; then return 0; fi
+  # The rule is only present before anything was replaced or after the
+  # replacement was verified. Neither needs an undo or a recovery record.
+  if [ -e "$SUDOERS_FILE" ]; then
+    dropin_ok "$prelaunch_user" || return 1
+    finish_refresh
+    return
+  fi
   for i in "${!refresh_targets[@]}"; do
     target="${refresh_targets[i]}"
     previous="${refresh_backups[i]}"
@@ -2737,7 +2754,7 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
         sudo_rs_refusal
         die "resolve $pending before retrying"
       fi
-      if [ "$KEEP_CONFIG" = 1 ]; then check_kept_helper; fi
+      if [ "$RESTORE_REFRESH" = 0 ]; then check_kept_helper; fi
       if ! sudo_plugin_loaded; then
         # A failed probe alone proves nothing. A supported plugin always
         # prints its banner if it is loaded.

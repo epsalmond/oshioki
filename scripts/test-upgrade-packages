@@ -318,15 +318,30 @@ def exercise(tag, lane):
 
         check("old", old, old_pair)
         if tag == "v0.4.2":
-            (CONFIG / "install.env").unlink()
+            settings = CONFIG / "install.env"
+            hidden = CONFIG / "install.env.hidden"
+            settings.rename(hidden)
             for step in ("v0.5.1", "v0.6.1"):
                 package = FIXTURES / f"{step}.deb"
                 output("dpkg", "-i", package)
                 check(f"stale helper at {step}", package, old_pair)
             output("dpkg", "-i", new)
             check("preserved pre-banner plugin", new, old_pair)
+            # Restoring only the settings file must not cost access either.
+            hidden.rename(settings)
+            output("dpkg", "-i", new)
+            check("preserved pre-banner plugin with install.env", new, old_pair)
             if PENDING.exists():
                 raise RuntimeError("stale helper started a refresh")
+            # sudo ignores a sudo.conf others can write to, so nothing guards
+            # the rule any more. It must go, however old the plugin is.
+            settings.unlink()
+            Path("/etc/sudo.conf").chmod(0o664)
+            subprocess.run(["dpkg", "-i", new], check=True)
+            if RULE.exists():
+                raise RuntimeError("kept a passwordless rule without an approval plugin")
+            sudo("-n", success=False)
+            print(f"[{tag}/{lane}] removed the unguarded rule", flush=True)
             return
         if tag == "older":
             refuse(new, old, old_pair)
