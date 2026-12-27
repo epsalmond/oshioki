@@ -15,7 +15,7 @@ use oshioki_protocol::{
 };
 use oshioki_transport::{HookProgress, HookTransport};
 use rand::RngCore as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// How long the Mac has to answer.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(85);
@@ -30,7 +30,7 @@ pub struct Caller {
 }
 
 /// The same file format the Unix hook keeps.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Registry {
     #[serde(flatten)]
     pub devices: DeviceRegistryV1,
@@ -134,15 +134,19 @@ pub fn judge(
     raw_request: &[u8],
     approvers: &[DevicePublicRecordV1],
 ) -> Verdict {
+    let pinned = |fingerprint: &str| {
+        approvers.iter().find(|device| {
+            device.active
+                && device.kind == DeviceKindV1::SecureEnclave
+                && device.fingerprint == fingerprint
+        })
+    };
     match decision {
         DecisionV1::ApproveNative(approval) => {
             if approval.request_id != request.request_id {
                 return Verdict::Ignored("approval is for another request");
             }
-            let Some(device) = approvers
-                .iter()
-                .find(|device| device.fingerprint == approval.device_fingerprint)
-            else {
+            let Some(device) = pinned(&approval.device_fingerprint) else {
                 return Verdict::Ignored("approval is not from a pinned hardware key");
             };
             if verify_native_approval_v1(approval, raw_request, device).is_err() {
@@ -154,10 +158,7 @@ pub fn judge(
             if denial.version != VERSION_V1 || denial.request_id != request.request_id {
                 return Verdict::Ignored("denial is for another request");
             }
-            let Some(device) = approvers
-                .iter()
-                .find(|device| device.fingerprint == denial.device_fingerprint)
-            else {
+            let Some(device) = pinned(&denial.device_fingerprint) else {
                 return Verdict::Ignored("denial is not from a pinned hardware key");
             };
             if denial.signature.is_none() || verify_deny_v1(denial, device).is_err() {
@@ -189,19 +190,49 @@ pub fn authorize(
     Ok(())
 }
 
+/// The approval is only usable while its pin and revocation epoch still
+/// match. Recheck after writing the last status to the caller.
+pub struct Approval {
+    registry: Registry,
+    device: DevicePublicRecordV1,
+    expires_at: i64,
+}
+
+impl Approval {
+    pub fn recheck(&self, directory: &Path) -> Result<std::fs::File> {
+        // Keep revocations and configuration changes out of the interval
+        // between the final pin check and starting the child.
+        let guard = crate::enrollment::execution_guard(directory)?;
+        authorize(
+            &self.registry,
+            &Registry::load(directory)?,
+            &self.device,
+            self.expires_at,
+            now(),
+        )?;
+        Ok(guard)
+    }
+}
+
 /// Asks the pinned Mac and returns only when it approved this exact request.
 pub async fn obtain(
     directory: &Path,
     transport: &dyn HookTransport,
     request: &RequestV1,
     status: Arc<dyn Fn(String) + Send + Sync>,
-) -> Result<()> {
+) -> Result<Approval> {
     let registry = Registry::load(directory)?;
     let approvers = registry.approvers();
     if approvers.is_empty() {
         bail!("no active Touch ID device is pinned on this host");
     }
+    request.validate_at(now())?;
     let raw = request.raw_json()?;
+    status(format!(
+        "asking to run {} as SYSTEM [#{}]",
+        request.command,
+        oshioki_protocol::v1::request_digest(&raw)
+    ));
     let envelope = RequestEnvelopeV1 {
         version: VERSION_V1,
         request_id: request.request_id.clone(),
@@ -217,11 +248,11 @@ pub async fn obtain(
     envelope.validate()?;
     let progress = Arc::new(move |event: HookProgress| {
         status(match event {
-            HookProgress::TransportFailed(error) => format!("transport failed: {error}"),
-            HookProgress::DaemonNotResponding(error) => format!("Mac not responding: {error}"),
+            HookProgress::TransportFailed(_) => "could not reach the approval bus".into(),
+            HookProgress::DaemonNotResponding(_) => "Mac not responding".into(),
             HookProgress::RequestDelivered => "request delivered".into(),
             HookProgress::WaitingForApproval => "waiting for Touch ID on the Mac...".into(),
-            HookProgress::ProtocolFailed(error) => format!("protocol failed: {error}"),
+            HookProgress::ProtocolFailed(_) => "approval protocol error".into(),
         });
     });
     let mut decisions = transport
@@ -233,12 +264,18 @@ pub async fn obtain(
             false,
             progress,
         )
-        .await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("could not reach the Mac for approval"))?;
     while let Some(decision) = decisions.next().await {
-        match judge(&decision?, request, &raw, &approvers) {
+        let decision =
+            decision.map_err(|_| anyhow::anyhow!("approval timed out or the Mac disconnected"))?;
+        match judge(&decision, request, &raw, &approvers) {
             Verdict::Approved(device) => {
-                let current = Registry::load(directory)?;
-                return authorize(&registry, &current, &device, request.expires_at, now());
+                return Ok(Approval {
+                    registry,
+                    device,
+                    expires_at: request.expires_at,
+                });
             }
             Verdict::Denied => bail!("denied on the Mac"),
             Verdict::Ignored(_) => {}
@@ -410,6 +447,21 @@ mod tests {
         inactive.active = false;
         let software = device(&key(2), DeviceKindV1::Software);
         assert!(registry(vec![inactive, software]).approvers().is_empty());
+    }
+
+    #[test]
+    fn a_signature_cannot_override_a_software_or_inactive_pin() {
+        let request = request();
+        let raw = request.raw_json().unwrap();
+        let mut inactive = device(&key(1), DeviceKindV1::SecureEnclave);
+        inactive.active = false;
+        for pin in [inactive, device(&key(1), DeviceKindV1::Software)] {
+            let decision = approve(&key(1), &raw, &request, &pin.fingerprint);
+            assert!(matches!(
+                judge(&decision, &request, &raw, &[pin]),
+                Verdict::Ignored(_)
+            ));
+        }
     }
 
     #[test]

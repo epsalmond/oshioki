@@ -1,5 +1,4 @@
 //! Explicit, read-only update discovery. Never run on the approval path.
-use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, ensure};
 use semver::Version;
@@ -7,37 +6,6 @@ use serde_json::Value;
 
 const LATEST: &str = "https://api.github.com/repos/epsalmond/oshioki/releases/latest";
 const RELEASES: &str = "https://github.com/epsalmond/oshioki/releases";
-
-/// Use the system curl with its normal TLS trust store. No user curlrc,
-/// credentials, redirects, shell or auto-install. Bound time and response size.
-pub async fn get_https(url: &str) -> Result<Vec<u8>> {
-    #[cfg(windows)]
-    let curl = PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot is unset")?)
-        .join(r"System32\curl.exe");
-    #[cfg(not(windows))]
-    let curl = PathBuf::from("/usr/bin/curl");
-    let output = tokio::process::Command::new(curl)
-        .args([
-            "-q",
-            "--proto",
-            "=https",
-            "--globoff",
-            "--fail",
-            "--silent",
-            "--max-time",
-            "10",
-            "--max-filesize",
-            "1048576",
-            "--url",
-            url,
-        ])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("could not start system curl")?;
-    ensure!(output.status.success(), "HTTPS request failed");
-    Ok(output.stdout)
-}
 
 fn notice(current: &str, response: &[u8]) -> Result<String> {
     let latest: Value = serde_json::from_slice(response)?;
@@ -67,7 +35,7 @@ fn notice(current: &str, response: &[u8]) -> Result<String> {
 }
 
 pub async fn check() -> Result<()> {
-    let response = get_https(LATEST)
+    let response = crate::https::get(LATEST)
         .await
         .with_context(|| format!("cannot check for updates; see {RELEASES}"))?;
     println!("{}", notice(env!("CARGO_PKG_VERSION"), &response)?);

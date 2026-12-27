@@ -1,0 +1,585 @@
+//! Admin-only setup. Reuse the hook's enrollment exchange, ownership secret,
+//! registry format, and independent fingerprint confirmation.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, IsTerminal as _, Write as _},
+    path::Path,
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use oshioki_protocol::{
+    ActivationV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1, EnrollmentIntentV1,
+    EnrollmentSubmissionV1, OwnerSecret, VERSION_V1, check_nats_url, decode_base64url,
+    encode_base64url, verify_native_enrollment_v1,
+};
+use oshioki_transport::{HookTransport, NatsTransport, https};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use tokio::time::{Instant, sleep, timeout};
+use url::Url;
+use uuid::Uuid;
+
+use crate::approval::{Registry, now};
+
+const CONNECT: Duration = Duration::from_secs(10);
+const ACTIVATION: Duration = Duration::from_secs(15);
+
+fn lifecycle_file(directory: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".lifecycle.lock"))
+        .context("open lifecycle lock")
+}
+
+pub(crate) fn execution_guard(directory: &Path) -> Result<File> {
+    let file = lifecycle_file(directory)?;
+    file.try_lock_shared()
+        .context("setup or device change in progress; retry shortly")?;
+    Ok(file)
+}
+
+fn lifecycle_lock(directory: &Path) -> Result<File> {
+    let file = lifecycle_file(directory)?;
+    file.try_lock()
+        .context("another setup or device change is in progress")?;
+    Ok(file)
+}
+
+/// Never replace live settings with an incomplete file. The parent is
+/// private before the first byte is written.
+fn replace(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let stage = directory.join(format!("{}.tmp", Uuid::new_v4()));
+    let mut file = File::create_new(&stage)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&stage, directory.join(name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&stage);
+    }
+    result.context("replace Oshioki state")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    sid: String,
+    server: String,
+    broker: String,
+    user: String,
+    password: String,
+}
+
+fn origin(text: &str) -> Result<String> {
+    let url = Url::parse(text).context("invalid server URL")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "use an HTTPS origin without credentials or a path"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+pub fn is_account_sid(text: &str) -> bool {
+    text.strip_prefix("S-1-5-21-").is_some_and(|rest| {
+        rest.split('-').count() == 4
+            && rest.split('-').all(|part| {
+                part.parse::<u32>()
+                    .is_ok_and(|number| number.to_string() == part)
+            })
+    })
+}
+
+impl Settings {
+    fn render(&self) -> Result<String> {
+        ensure!(
+            is_account_sid(&self.sid),
+            "expected a Windows user account SID"
+        );
+        for value in [&self.server, &self.broker, &self.user, &self.password] {
+            ensure!(
+                value.trim() == value && !value.chars().any(char::is_control),
+                "settings cannot contain control characters or surrounding whitespace"
+            );
+        }
+        let server = origin(&self.server)?;
+        let broker = Url::parse(&self.broker).context("invalid broker URL")?;
+        ensure!(
+            broker.host().is_some()
+                && broker.username().is_empty()
+                && broker.password().is_none()
+                && broker.query().is_none()
+                && broker.fragment().is_none()
+                && matches!(broker.path(), "" | "/"),
+            "give a broker URL without credentials or a path"
+        );
+        check_nats_url(&self.broker, false)?;
+        ensure!(
+            !self.user.is_empty() && !self.password.is_empty(),
+            "enter the host's NATS credentials"
+        );
+        Ok(format!(
+            "SERVER_URL={server}\nNATS_URL={}\nNATS_USER={}\nNATS_PASS={}\nOSHIOKI_ALLOWED_SIDS={}\n",
+            self.broker, self.user, self.password, self.sid
+        ))
+    }
+}
+
+pub fn configure(directory: &Path, settings: &Settings, reconfigure: bool) -> Result<()> {
+    let _lock = lifecycle_lock(directory)?;
+    ensure!(
+        reconfigure || !directory.join("config.env").try_exists()?,
+        "already configured; use -Reconfigure to change the broker or caller"
+    );
+    replace(directory, "config.env", settings.render()?.as_bytes())
+}
+
+fn server(directory: &Path) -> Result<String> {
+    let text = fs::read_to_string(directory.join("config.env"))?;
+    origin(
+        text.lines()
+            .find_map(|line| line.strip_prefix("SERVER_URL="))
+            .context("configure the server before enrolling")?,
+    )
+}
+
+pub async fn connect(directory: &Path) -> Result<NatsTransport> {
+    timeout(CONNECT, NatsTransport::from_config_dir(directory))
+        .await
+        .context("the approval bus did not answer")?
+        .map_err(|_| anyhow::anyhow!("cannot connect to the approval bus; check config.env"))
+}
+
+fn read_registry(directory: &Path) -> Result<Registry> {
+    if directory.join("devices.json").try_exists()? {
+        return Registry::load(directory);
+    }
+    Ok(Registry {
+        devices: DeviceRegistryV1 {
+            version: VERSION_V1,
+            devices: Vec::new(),
+        },
+        revocation_epoch: 0,
+    })
+}
+
+fn save(directory: &Path, registry: &Registry) -> Result<()> {
+    registry.devices.validate()?;
+    replace(
+        directory,
+        "devices.json",
+        &serde_json::to_vec_pretty(registry)?,
+    )
+}
+
+fn confirm(device: &DevicePublicRecordV1, typed: &str) -> Result<()> {
+    device.validate()?;
+    ensure!(
+        device.kind == DeviceKindV1::SecureEnclave && device.active,
+        "only an active Secure Enclave device may be pinned"
+    );
+    let text: String = typed.split_whitespace().collect();
+    ensure!(
+        text == device.fingerprint || text == device.fingerprint[..12],
+        "fingerprint did not match; start a new enrollment"
+    );
+    Ok(())
+}
+
+fn prompt(device: &DevicePublicRecordV1) -> Result<()> {
+    eprintln!("The Mac reports a Secure Enclave key. Check that on the Mac.");
+    eprint!(
+        "Type the first 12 fingerprint characters from the Mac, keeping case (Enter cancels): "
+    );
+    io::stderr().flush()?;
+    let mut typed = String::new();
+    io::stdin().read_line(&mut typed)?;
+    confirm(device, &typed)
+}
+
+fn add(registry: &mut Registry, device: &DevicePublicRecordV1) -> Result<()> {
+    if let Some(old) = registry
+        .devices
+        .devices
+        .iter()
+        .find(|d| d.fingerprint == device.fingerprint)
+    {
+        ensure!(
+            old == device,
+            "this fingerprint already has a different or revoked record"
+        );
+    } else {
+        registry.devices.devices.push(device.clone());
+    }
+    registry.devices.validate()?;
+    Ok(())
+}
+
+pub fn pin_record(directory: &Path, path: &Path) -> Result<()> {
+    let device: DevicePublicRecordV1 = serde_json::from_slice(&fs::read(path)?)?;
+    device.validate()?;
+    ensure!(
+        device.kind == DeviceKindV1::SecureEnclave && device.active,
+        "expected an active Secure Enclave key"
+    );
+    prompt(&device)?;
+    let _lock = lifecycle_lock(directory)?;
+    let mut registry = read_registry(directory)?;
+    add(&mut registry, &device)?;
+    save(directory, &registry)?;
+    println!("Pinned {}", device.fingerprint);
+    Ok(())
+}
+
+fn owner(directory: &Path) -> Result<OwnerSecret> {
+    let path = directory.join("owner.json");
+    if path.try_exists()? {
+        return serde_json::from_slice(&fs::read(path)?).context("invalid owner.json");
+    }
+    let secret = OwnerSecret(rand::random());
+    replace(directory, "owner.json", &serde_json::to_vec(&secret)?)?;
+    Ok(secret)
+}
+
+struct Invitation {
+    secret: [u8; 32],
+    intent: EnrollmentIntentV1,
+}
+
+impl Invitation {
+    fn new(owner: OwnerSecret) -> Self {
+        let secret: [u8; 32] = rand::random();
+        let id = Uuid::new_v4().to_string();
+        Self {
+            secret,
+            intent: EnrollmentIntentV1 {
+                owner_secret: Some(owner),
+                version: VERSION_V1,
+                reply_subject: format!("oshioki.enrollment.submission.{id}"),
+                enrollment_id: id,
+                secret_hash: encode_base64url(&Sha256::digest(secret)),
+                expires_at: now().saturating_add(300),
+            },
+        }
+    }
+
+    fn verify(&self, submission: &EnrollmentSubmissionV1) -> Result<DevicePublicRecordV1> {
+        ensure!(
+            submission.enrollment_id() == self.intent.enrollment_id,
+            "wrong enrollment"
+        );
+        let EnrollmentSubmissionV1::SecureEnclave(submission) = submission else {
+            bail!("only a Mac with a Secure Enclave can enroll");
+        };
+        verify_native_enrollment_v1(submission, &self.secret).context("verify enrollment")
+    }
+
+    fn check_time(&self) -> Result<()> {
+        ensure!(
+            self.intent.expires_at.saturating_sub(now()) > ACTIVATION.as_secs().cast_signed(),
+            "invitation expired or too little time to activate; start again"
+        );
+        Ok(())
+    }
+}
+
+pub async fn enroll(directory: &Path) -> Result<()> {
+    ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "enroll in a private terminal"
+    );
+    let base = server(directory)?;
+    let transport = connect(directory).await?;
+    let (invitation, epoch) = {
+        let _lock = lifecycle_lock(directory)?;
+        (
+            Invitation::new(owner(directory)?),
+            read_registry(directory)?.revocation_epoch,
+        )
+    };
+    let id = &invitation.intent.enrollment_id;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let stream = timeout(
+        CONNECT,
+        transport.publish_enrollment_intent(&invitation.intent),
+    )
+    .await??;
+    println!(
+        "On your Mac run 'oshioki-agent pair - --label my-mac'. Paste this private link at its prompt within five minutes:\n{base}/enroll/{id}#{}",
+        encode_base64url(&invitation.secret)
+    );
+    io::stdout().flush()?;
+    let submission = transport.await_submission(id, stream, deadline).await?;
+    let device = invitation.verify(&submission)?;
+    invitation.check_time()?;
+    prompt(&device)?;
+    let _lock = lifecycle_lock(directory)?;
+    invitation.check_time()?;
+    let mut registry = read_registry(directory)?;
+    ensure!(
+        registry.revocation_epoch == epoch && server(directory)? == base,
+        "configuration changed; enroll again"
+    );
+    add(&mut registry, &device)?;
+    let activation = ActivationV1 {
+        version: VERSION_V1,
+        enrollment_id: id.clone(),
+        device: device.clone(),
+    };
+    let url = format!("{base}/api/v1/devices/{}", device.fingerprint);
+    // Only HTTPS read-back can confirm the complete server record. A NATS
+    // participant can publish an acknowledgement for its own submission.
+    timeout(ACTIVATION, async {
+        loop {
+            transport.publish_activation(&activation).await?;
+            if let Ok(bytes) = https::get(&url).await
+                && serde_json::from_slice::<DevicePublicRecordV1>(&bytes)
+                    .is_ok_and(|served| served == device)
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .context("server did not confirm the device; no local pin was added")??;
+    save(directory, &registry)?;
+    println!("Enrolled {}", device.fingerprint);
+    Ok(())
+}
+
+fn disable(directory: &Path, fingerprint: &str) -> Result<Registry> {
+    ensure!(
+        decode_base64url(fingerprint).is_ok_and(|bytes| bytes.len() == 16),
+        "expected a full fingerprint"
+    );
+    let mut registry = Registry::load(directory)?;
+    let pin = registry
+        .devices
+        .devices
+        .iter_mut()
+        .find(|device| device.fingerprint == fingerprint)
+        .context("unknown device")?;
+    pin.active = false;
+    registry.revocation_epoch = registry
+        .revocation_epoch
+        .checked_add(1)
+        .context("revocation epoch exhausted")?;
+    save(directory, &registry)?;
+    Ok(registry)
+}
+
+pub async fn revoke(directory: &Path, fingerprint: &str) -> Result<()> {
+    let _lock = lifecycle_lock(directory)?;
+    let mut registry = disable(directory, fingerprint)?;
+    println!("Disabled {fingerprint} locally.");
+    let owner = if directory.join("owner.json").try_exists()? {
+        Some(owner(directory)?)
+    } else {
+        None
+    };
+    timeout(Duration::from_secs(30), async {
+        connect(directory).await?.revoke(fingerprint, owner).await
+    })
+    .await
+    .context("server acknowledgement timed out; retry revoke")?
+    .context("could not confirm revocation; retry revoke")?;
+    let url = format!("{}/api/v1/devices/{fingerprint}", server(directory)?);
+    match https::device_active(&url, fingerprint).await {
+        Some(false) => {}
+        Some(true) => bail!(
+            "still active on the server; revoke on the enrolling host with its original owner.json"
+        ),
+        None => {
+            bail!("could not verify server status; the device is disabled locally, retry revoke")
+        }
+    }
+    registry
+        .devices
+        .devices
+        .retain(|device| device.fingerprint != fingerprint);
+    save(directory, &registry)?;
+    println!("No active server record. Revoke on every other paired host too.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oshioki_protocol::{
+        NativeEnrollmentSubmissionV1, native_enrollment_proof, native_transcript_hmac_for_kind,
+    };
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
+    use p256::elliptic_curve::Generate as _;
+
+    fn settings() -> Settings {
+        Settings {
+            sid: "S-1-5-21-123-456-789-1001".into(),
+            server: "https://example.org:8443/".into(),
+            broker: "tls://example.org:4222".into(),
+            user: "test".into(),
+            password: "test".into(),
+        }
+    }
+
+    #[test]
+    fn setup_does_not_accept_extra_rules_or_remote_plaintext() {
+        assert!(
+            settings()
+                .render()
+                .unwrap()
+                .contains("SERVER_URL=https://example.org:8443\n")
+        );
+        for sid in [
+            "S-1-1-0",
+            "S-1-5-32-544",
+            "S-1-5-21-1-2-3-4)",
+            "S-1-5-21-1-2-3-4,other",
+        ] {
+            assert!(!is_account_sid(sid));
+        }
+        for broker in [
+            "nats://example.org",
+            "tls://user:pass@host",
+            "tls://host\nNATS_USER=other",
+        ] {
+            assert!(
+                Settings {
+                    broker: broker.into(),
+                    ..settings()
+                }
+                .render()
+                .is_err()
+            );
+        }
+        for server in [
+            "https://name@host",
+            "http://example.org",
+            "https://host/path",
+            "https://host/#secret",
+        ] {
+            assert!(origin(server).is_err());
+        }
+        assert!(
+            Settings {
+                password: "test\nOSHIOKI_ALLOWED_SIDS=bad".into(),
+                ..settings()
+            }
+            .render()
+            .is_err()
+        );
+    }
+
+    fn submission(invitation: &Invitation) -> NativeEnrollmentSubmissionV1 {
+        let key = SigningKey::generate();
+        let public = key.verifying_key().to_sec1_point(false);
+        let proof = native_enrollment_proof(
+            &invitation.secret,
+            public.as_bytes(),
+            &[6; 32],
+            &[7; 32],
+            "test",
+        );
+        let signature: Signature = key.sign(&proof);
+        let mut record = NativeEnrollmentSubmissionV1 {
+            version: VERSION_V1,
+            enrollment_id: invitation.intent.enrollment_id.clone(),
+            credential_public_key: encode_base64url(public.as_bytes()),
+            box_public_key: encode_base64url(&[6; 32]),
+            api_token_hash: encode_base64url(&[7; 32]),
+            label: "test".into(),
+            proof_signature: encode_base64url(signature.to_der().as_bytes()),
+            transcript_hmac: String::new(),
+        };
+        record.transcript_hmac = encode_base64url(
+            &native_transcript_hmac_for_kind(
+                &invitation.secret,
+                &record,
+                DeviceKindV1::SecureEnclave,
+            )
+            .unwrap(),
+        );
+        record
+    }
+
+    #[test]
+    fn enrollment_requires_the_right_kind_transcript_time_and_fingerprint() {
+        let mut invitation = Invitation::new(OwnerSecret([1; 32]));
+        invitation.intent.validate().unwrap();
+        let mut record = submission(&invitation);
+        let hardware = |record| EnrollmentSubmissionV1::SecureEnclave(record);
+        let device = invitation.verify(&hardware(record.clone())).unwrap();
+        confirm(&device, &device.fingerprint[..12]).unwrap();
+        confirm(&device, &device.fingerprint).unwrap();
+        for code in ["", "wrong", &device.fingerprint[..11]] {
+            assert!(confirm(&device, code).is_err());
+        }
+        assert!(
+            invitation
+                .verify(&EnrollmentSubmissionV1::Software(record.clone()))
+                .is_err()
+        );
+        record.label = "other".into();
+        assert!(invitation.verify(&hardware(record)).is_err());
+        invitation.intent.expires_at = now();
+        assert!(invitation.check_time().is_err());
+    }
+
+    #[test]
+    fn private_state_survives_reconfiguration_and_revocation_invalidates_pending_requests() {
+        let root = std::env::temp_dir().join(format!("oshioki-windows-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let directory = root.as_path();
+        let invitation = Invitation::new(owner(directory).unwrap());
+        let device = invitation
+            .verify(&EnrollmentSubmissionV1::SecureEnclave(submission(
+                &invitation,
+            )))
+            .unwrap();
+        let mut registry = read_registry(directory).unwrap();
+        add(&mut registry, &device).unwrap();
+        add(&mut registry, &device).unwrap();
+        save(directory, &registry).unwrap();
+        configure(directory, &settings(), false).unwrap();
+        assert!(configure(directory, &settings(), false).is_err());
+        configure(directory, &settings(), true).unwrap();
+        assert_eq!(Registry::load(directory).unwrap(), registry);
+        assert_eq!(
+            Some(owner(directory).unwrap()),
+            invitation.intent.owner_secret
+        );
+        let guard = lifecycle_lock(directory).unwrap();
+        assert!(lifecycle_lock(directory).is_err());
+        assert!(execution_guard(directory).is_err());
+        drop(guard);
+        let starting = execution_guard(directory).unwrap();
+        assert!(execution_guard(directory).is_ok());
+        assert!(lifecycle_lock(directory).is_err());
+        drop(starting);
+        let mut disabled = disable(directory, &device.fingerprint).unwrap();
+        assert!(disabled.approvers().is_empty());
+        assert_eq!(disabled.revocation_epoch, 1);
+        assert!(add(&mut disabled, &device).is_err());
+        assert!(crate::approval::authorize(&registry, &disabled, &device, 100, 99).is_err());
+        for name in [
+            "owner.json",
+            "config.env",
+            "devices.json",
+            ".lifecycle.lock",
+        ] {
+            fs::remove_file(directory.join(name)).unwrap();
+        }
+        fs::remove_dir(directory).unwrap();
+    }
+}

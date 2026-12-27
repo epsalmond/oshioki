@@ -29,6 +29,8 @@ futures = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+url = "2.5"
 tokio = { workspace = true }
 uuid = { workspace = true }
 
@@ -42,9 +44,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemServices",
 ] }
 
 [dev-dependencies]
+async-nats = { workspace = true }
 p256 = { workspace = true }
 x25519-dalek = { workspace = true }
 

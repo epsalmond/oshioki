@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 /// Largest frame either side accepts. The caller is untrusted, so the length
 /// is checked before anything is allocated.
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
-/// Largest chunk of command input or output carried in one frame.
+/// Largest chunk of command output carried in one frame.
 pub const CHUNK_BYTES: usize = 32 * 1024;
 
 /// What the caller wants run. Its identity is deliberately absent: the
@@ -16,17 +16,11 @@ pub const CHUNK_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElevationRequest {
     pub argv: Vec<String>,
-    pub cwd: String,
-    /// Display label only (`OSHIOKI_SESSION`).
-    #[serde(default)]
-    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Request(Vec<u8>),
-    Stdin(Vec<u8>),
-    StdinEnd,
     Status(String),
     Started,
     Stdout(Vec<u8>),
@@ -43,8 +37,6 @@ impl Frame {
     fn into_parts(self) -> (u8, Vec<u8>) {
         match self {
             Self::Request(bytes) => (1, bytes),
-            Self::Stdin(bytes) => (2, bytes),
-            Self::StdinEnd => (3, Vec::new()),
             Self::Status(text) => (16, text.into_bytes()),
             Self::Started => (17, Vec::new()),
             Self::Stdout(bytes) => (18, bytes),
@@ -58,10 +50,8 @@ impl Frame {
         let text = |bytes| String::from_utf8(bytes).map_err(|_| invalid("frame text is not UTF-8"));
         Ok(match kind {
             1 => Self::Request(bytes),
-            2 => Self::Stdin(bytes),
-            3 => Self::StdinEnd,
             16 => Self::Status(text(bytes)?),
-            17 => Self::Started,
+            17 if bytes.is_empty() => Self::Started,
             18 => Self::Stdout(bytes),
             19 => Self::Stderr(bytes),
             20 => Self::Exit(i32::from_be_bytes(
@@ -107,8 +97,6 @@ mod tests {
     async fn frames_round_trip_in_order() {
         let frames = [
             Frame::Request(b"{}".to_vec()),
-            Frame::Stdin(vec![0, 255]),
-            Frame::StdinEnd,
             Frame::Status("waiting".into()),
             Frame::Started,
             Frame::Stdout(vec![1; CHUNK_BYTES]),
@@ -135,6 +123,8 @@ mod tests {
             read_frame(&mut huge).await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        let mut junk: &[u8] = &[17, 0, 0, 0, 1, 42];
+        assert!(read_frame(&mut junk).await.is_err());
         let mut unknown: &[u8] = &[99, 0, 0, 0, 0];
         assert!(read_frame(&mut unknown).await.is_err());
         let mut short_exit: &[u8] = &[20, 0, 0, 0, 1, 7];

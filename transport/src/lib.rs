@@ -5,6 +5,7 @@
 //! `OSHIOKI_TRANSPORT` selects the backend at startup; `nats` is the default
 //! and the only one this crate ships today, and `mock` serves unit tests.
 
+pub mod https;
 pub mod mock;
 pub mod nats;
 pub mod releases;

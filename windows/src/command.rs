@@ -6,48 +6,13 @@
 
 use anyhow::{Result, bail};
 
-const EXTENSIONS: [&str; 4] = [".exe", ".com", ".cmd", ".bat"];
-
-/// `C:\...` only. Drive-relative, rooted, UNC, and device paths all depend on
-/// state the approver cannot see, or name something off this machine.
-pub fn is_local_absolute(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-        && !path.contains('\0')
-}
-
-/// Keeps the search path entries that only an administrator can change.
-///
-/// Installers add per-user folders to the machine path. A caller could plant a
-/// program there, or a DLL that the approved command then loads.
-pub fn protected_path(search_path: &str, roots: &[String]) -> String {
-    let normal = |path: &str| {
-        path.replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    };
-    let inside = |entry: &str| {
-        let entry = normal(entry);
-        is_local_absolute(&format!("{entry}\\"))
-            && !entry.split('\\').any(|part| part == "..")
-            && roots
-                .iter()
-                .filter(|root| is_local_absolute(root))
-                .any(|root| {
-                    entry
-                        .strip_prefix(&normal(root))
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
-                })
-    };
-    search_path
-        .split(';')
-        .map(|entry| entry.trim_matches('"'))
-        .filter(|entry| inside(entry))
-        .collect::<Vec<_>>()
-        .join(";")
+/// No inherited machine PATH, per-user entries, or caller-selected working
+/// directory. Even a child of the Windows directory (e.g. Temp) can be
+/// writable by an ordinary user.
+pub fn system_path(system_root: &str, program_files: &str) -> String {
+    format!(
+        r"{system_root}\System32;{system_root}\System32\WindowsPowerShell\v1.0;{program_files}\PowerShell\7"
+    )
 }
 
 /// Refuses PowerShell's base64 command form, which nobody can read on the
@@ -82,7 +47,7 @@ pub fn refuse_encoded(argv: &[String]) -> Result<()> {
                 || (flag.len() > 7 && "encodedarguments".starts_with(flag)))
         {
             bail!(
-                "encoded PowerShell cannot be read on the approval prompt; use -Command with plain text, or -File"
+                "encoded PowerShell cannot be read on the approval prompt; use -Command with plain text, and review every argument"
             );
         }
     }
@@ -95,44 +60,34 @@ pub fn resolve_program(
     search_path: &str,
     is_file: impl Fn(&str) -> bool,
 ) -> Result<String> {
-    if program.is_empty() || program.contains('\0') {
-        bail!("no program given");
+    let normalized = program.replace('/', "\\");
+    let (parent, leaf) = normalized
+        .rsplit_once('\\')
+        .map_or((None, normalized.as_str()), |(directory, name)| {
+            (Some(directory), name)
+        });
+    if leaf.is_empty()
+        || leaf.contains([':', '"', ';'])
+        || leaf.ends_with([' ', '.'])
+        || leaf.chars().any(char::is_control)
+        || (leaf.contains('.') && !leaf.to_ascii_lowercase().ends_with(".exe"))
+    {
+        bail!("give an executable name, without a script or shell extension");
     }
-    let lower = program.to_ascii_lowercase();
-    let has_extension = EXTENSIONS
-        .iter()
-        .any(|extension| lower.ends_with(extension));
-    let try_base = |base: &str| -> Option<String> {
-        if has_extension {
-            return is_file(base).then(|| base.to_owned());
+    let suffix = if leaf.contains('.') { "" } else { ".exe" };
+    for dir in search_path.split(';') {
+        let dir = dir.trim_end_matches('\\');
+        if !matches!(dir.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..])
+            || parent.is_some_and(|path| !dir.eq_ignore_ascii_case(path))
+        {
+            continue;
         }
-        EXTENSIONS
-            .iter()
-            .map(|extension| format!("{base}{extension}"))
-            .find(|candidate| is_file(candidate))
-    };
-    if program.contains(['\\', '/', ':']) {
-        if !is_local_absolute(program) {
-            bail!("give a bare program name or a full path such as C:\\tools\\x.exe");
-        }
-        if let Some(found) = try_base(program) {
-            return Ok(found);
-        }
-    } else {
-        for directory in search_path.split(';').map(|entry| entry.trim_matches('"')) {
-            if !is_local_absolute(directory) {
-                continue;
-            }
-            if let Some(found) =
-                try_base(&format!("{}\\{program}", directory.trim_end_matches('\\')))
-            {
-                return Ok(found);
-            }
+        let candidate = format!(r"{dir}\{leaf}{suffix}");
+        if is_file(&candidate) {
+            return Ok(candidate);
         }
     }
-    bail!(
-        "program not found on the system PATH (shell built-ins need `cmd /c` or `powershell -Command`)"
-    )
+    bail!("use an executable in System32, Windows PowerShell or PowerShell 7")
 }
 
 #[cfg(test)]
@@ -164,16 +119,11 @@ mod tests {
     }
 
     #[test]
-    fn only_protected_folders_stay_on_the_path() {
-        let roots = [r"C:\WINDOWS".to_owned(), r"C:\Program Files".to_owned()];
+    fn search_does_not_use_the_machine_path_or_caller_directory() {
         assert_eq!(
-            protected_path(
-                r#"C:\Program Files\Git\cmd;C:\Users\a\PowerShell\7\;c:\windows\System32\;"C:\Windows";C:\WindowsEvil;C:\Windows\..\Users\a;D:\x;relative;\\h\s;"#,
-                &roots
-            ),
-            r"C:\Program Files\Git\cmd;c:\windows\System32\;C:\Windows"
+            system_path(r"C:\Windows", r"C:\Program Files"),
+            r"C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Program Files\PowerShell\7"
         );
-        assert_eq!(protected_path(r"C:\Windows", &[String::new()]), "");
     }
 
     #[test]
@@ -200,19 +150,32 @@ mod tests {
     }
 
     #[test]
-    fn paths_must_be_full_and_local() {
-        assert_eq!(
-            resolve_program(r"C:\tools\run", PATH, exists).unwrap(),
-            r"C:\tools\run.cmd"
-        );
-        for path in [
+    fn only_executables_directly_in_a_trusted_directory_are_eligible() {
+        for name in [
+            r"C:\Users\agent\tool.exe",
+            r"C:\Windows\Temp\tool.exe",
+            r"C:\Windows\system32\..\Temp\tool.exe",
+            r"C:\Windows\system32\tool.exe:other",
+            r"C:\Windows\system32\run.cmd",
+            r"C:\Windows\system32\run.bat",
+            r"C:\Windows\system32\script.ps1",
+            r"C:\Windows\system32\tool.exe.",
+            r"C:\Windows\system32\tool.exe ",
+            r"C:\Windows\system32\tool.exe\other.exe",
+            r"run.bat",
+            r"run.cmd",
+            r"tool.com",
             r".\sc.exe",
             r"\\host\share\x.exe",
             r"C:sc.exe",
             r"\\?\C:\x.exe",
             "",
         ] {
-            assert!(resolve_program(path, PATH, |_| true).is_err(), "{path}");
+            assert!(resolve_program(name, PATH, |_| true).is_err(), "{name}");
         }
+        assert_eq!(
+            resolve_program(r"c:/Windows/SYSTEM32/sc", PATH, exists).unwrap(),
+            r"C:\Windows\system32\sc.exe"
+        );
     }
 }

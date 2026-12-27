@@ -1,4 +1,5 @@
-//! The `LocalSystem` half: identify the caller, get approval, run the command.
+//! The `LocalSystem` half of `osudo`. Never execute a command from the service
+//! command line. Only the local authenticated pipe reaches the launcher.
 
 #[cfg(not(windows))]
 fn main() {
@@ -11,12 +12,28 @@ fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("service") => service::dispatch(),
         Some("check") => service::check(),
-        _ => anyhow::bail!("usage: oshioki-elevation-service service|check"),
+        Some("enroll" | "pin-record" | "revoke" | "configure" | "reconfigure") => service::manage(),
+        Some("--version") => {
+            println!("oshioki-elevation-service {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "usage: oshioki-elevation-service service|check|configure|enroll|pin-record FILE|revoke FINGERPRINT|--version"
+        ),
     }
 }
 
 #[cfg(windows)]
 mod service {
+    use anyhow::{Context as _, Result, bail};
+    use oshioki_windows::enrollment::{self, connect};
+    use oshioki_windows::{
+        SERVICE_NAME,
+        approval::{self, Registry},
+        command::{refuse_encoded, resolve_program, system_path},
+        frame::{CHUNK_BYTES, ElevationRequest, Frame, read_frame, write_frame},
+        win,
+    };
     use std::{
         ffi::OsString,
         io::Write as _,
@@ -25,19 +42,11 @@ mod service {
         sync::Arc,
         time::Duration,
     };
-
-    use anyhow::{Context as _, Result, bail};
-    use oshioki_transport::NatsTransport;
-    use oshioki_windows::{
-        approval::{self, Registry},
-        command::{is_local_absolute, protected_path, refuse_encoded, resolve_program},
-        frame::{CHUNK_BYTES, ElevationRequest, Frame, read_frame, write_frame},
-        win,
-    };
     use tokio::{
-        io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
+        io::{AsyncRead, AsyncReadExt as _, AsyncWrite},
         net::windows::named_pipe::NamedPipeServer,
         sync::{Semaphore, mpsc, oneshot},
+        time::timeout,
     };
     use windows_service::{
         define_windows_service,
@@ -49,16 +58,9 @@ mod service {
         service_dispatcher,
     };
 
-    const SERVICE_NAME: &str = "OshiokiElevation";
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
-    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-    const RECONNECT_WINDOW: Duration = Duration::from_secs(15);
-    const RECONNECT_PAUSE: Duration = Duration::from_secs(2);
-    /// Once the command has exited, how long its output may stay silent before
-    /// a background process holding the handle is no longer waited for.
-    const DRAIN_IDLE: Duration = Duration::from_secs(1);
+    const PIPE_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_CLIENTS: usize = 16;
+    const MAX_QUESTIONS: usize = 4;
 
     define_windows_service!(ffi_service_main, service_main);
 
@@ -66,68 +68,93 @@ mod service {
         service_dispatcher::start(SERVICE_NAME, ffi_service_main).context("start as a service")
     }
 
-    fn directory() -> Result<PathBuf> {
-        Ok(
-            PathBuf::from(std::env::var_os("ProgramData").context("ProgramData is unset")?)
-                .join("Oshioki"),
-        )
-    }
-
-    fn log(line: &str) {
-        let Ok(path) = directory().map(|directory| directory.join("service.log")) else {
-            return;
-        };
+    // Never log free-form errors, program names, arguments or credentials.
+    fn log(directory: &Path, event: &str) {
+        let path = directory.join("service.log");
+        // Bound disk use even if an allowed account continually submits junk.
+        if path
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() >= 1_048_576)
+        {
+            let _ = std::fs::File::create(&path);
+        }
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
         {
-            let line: String = line.chars().filter(|c| !c.is_control()).collect();
-            let _ = writeln!(file, "{} {line}", approval::now());
+            let _ = writeln!(file, "{} {event}", approval::now());
         }
     }
 
-    /// SIDs of the accounts that may ask, from `config.env`.
     fn allowed_accounts(directory: &Path) -> Result<Vec<String>> {
-        let text =
-            std::fs::read_to_string(directory.join("config.env")).context("read config.env")?;
-        let accounts: Vec<String> = text
+        let path = directory.join("config.env");
+        if !path.try_exists()? {
+            // A first install starts without any authorized callers.
+            return Ok(Vec::new());
+        }
+        let text = std::fs::read_to_string(path).context("read config.env")?;
+        let mut rules = text
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("OSHIOKI_ALLOWED_SIDS="))
-            .flat_map(|value| value.split(','))
+            .filter_map(|line| line.trim().strip_prefix("OSHIOKI_ALLOWED_SIDS="));
+        let accounts: Vec<_> = rules
+            .next()
+            .context("missing OSHIOKI_ALLOWED_SIDS")?
+            .split(',')
             .map(|sid| sid.trim().to_owned())
-            .filter(|sid| !sid.is_empty())
             .collect();
-        if let Some(bad) = accounts.iter().find(|sid| !win::is_sid(sid)) {
-            bail!("OSHIOKI_ALLOWED_SIDS contains {bad}, which is not an account SID");
+        if rules.next().is_some() || accounts.iter().any(|sid| !enrollment::is_account_sid(sid)) {
+            bail!("expected one OSHIOKI_ALLOWED_SIDS setting containing Windows account SIDs");
         }
         Ok(accounts)
     }
 
-    /// Validates the installed configuration and connects to the bus.
+    pub fn manage() -> Result<()> {
+        let directory = win::state_directory()?;
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        let runtime = tokio::runtime::Runtime::new()?;
+        match args.as_slice() {
+            [verb] if verb == "enroll" => runtime.block_on(enrollment::enroll(&directory)),
+            [verb, file] if verb == "pin-record" => {
+                enrollment::pin_record(&directory, Path::new(file))
+            }
+            [verb, fingerprint] if verb == "revoke" => {
+                runtime.block_on(enrollment::revoke(&directory, fingerprint))
+            }
+            [verb] if verb == "configure" || verb == "reconfigure" => {
+                let settings = serde_json::from_reader(std::io::stdin().lock())
+                    .map_err(|_| anyhow::anyhow!("use setup.ps1 to configure this host"))?;
+                enrollment::configure(&directory, &settings, verb == "reconfigure")
+            }
+            _ => bail!("expected enroll, pin-record FILE or revoke FINGERPRINT"),
+        }
+    }
+
     pub fn check() -> Result<()> {
-        let directory = directory()?;
-        println!("callers: {}", allowed_accounts(&directory)?.join(", "));
+        let directory = win::state_directory()?;
+        let accounts = allowed_accounts(&directory)?;
+        if accounts.is_empty() {
+            bail!("configure an allowed account first");
+        }
+        println!("callers: {}", accounts.join(", "));
         let approvers = Registry::load(&directory)?.approvers();
         if approvers.is_empty() {
             bail!("no active Touch ID device is pinned");
         }
         for device in approvers {
-            println!("approver: {} {}", device.fingerprint, device.label);
+            println!(
+                "approver: {} {}",
+                device.fingerprint,
+                oshioki_protocol::escape_for_terminal(&device.label)
+            );
         }
-        tokio::runtime::Runtime::new()?.block_on(async {
-            tokio::time::timeout(CONNECT_TIMEOUT, NatsTransport::from_config_dir(&directory))
-                .await
-                .context("the approval bus did not answer")?
-        })?;
+        tokio::runtime::Runtime::new()?.block_on(connect(&directory))?;
         println!("approval bus: connected");
         Ok(())
     }
 
     fn service_main(_arguments: Vec<OsString>) {
-        if let Err(error) = run_service() {
-            log(&format!("service failed: {error:#}"));
-        }
+        let _ = run_service();
     }
 
     fn run_service() -> Result<()> {
@@ -136,7 +163,9 @@ mod service {
         let handle =
             service_control_handler::register(SERVICE_NAME, move |control| match control {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
-                    if let Some(stop) = stop.lock().ok().and_then(|mut stop| stop.take()) {
+                    if let Ok(mut stop) = stop.lock()
+                        && let Some(stop) = stop.take()
+                    {
                         let _ = stop.send(());
                     }
                     ServiceControlHandlerResult::NoError
@@ -153,20 +182,26 @@ mod service {
             wait_hint: Duration::default(),
             process_id: None,
         };
-        handle.set_service_status(status(
-            ServiceState::Running,
-            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            0,
-        ))?;
-        log("service started");
+        // MSI must see startup failures before committing the upgrade. A
+        // disconnected Mac is not a startup failure. Each request reconnects.
         let result = tokio::runtime::Runtime::new()?.block_on(async {
+            let directory = win::state_directory()?;
+            let accounts = allowed_accounts(&directory)?;
+            if directory.join("devices.json").try_exists()? {
+                Registry::load(&directory)?;
+            }
+            let pipe = win::create_pipe(&accounts, true)?;
+            handle.set_service_status(status(
+                ServiceState::Running,
+                ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                0,
+            ))?;
+            log(&directory, "service started");
             tokio::select! {
-                result = serve() => result,
+                result = serve(pipe, directory, accounts) => result,
                 _ = stopped => Ok(()),
             }
         });
-        log("service stopping");
-        // A nonzero code lets the service manager's restart policy act.
         handle.set_service_status(status(
             ServiceState::Stopped,
             ServiceControlAccept::empty(),
@@ -175,173 +210,199 @@ mod service {
         result
     }
 
-    async fn serve() -> Result<()> {
-        let directory = directory()?;
-        let accounts = allowed_accounts(&directory)?;
-        // One question on the Mac at a time, and a bounded number of callers.
-        let asking = Arc::new(Semaphore::new(1));
+    async fn serve(
+        mut pipe: NamedPipeServer,
+        directory: PathBuf,
+        accounts: Vec<String>,
+    ) -> Result<()> {
+        let questions = Arc::new(Semaphore::new(MAX_QUESTIONS));
         let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
-        let mut pipe = win::create_pipe(&accounts, true)?;
         loop {
             let slot = Arc::clone(&clients).acquire_owned().await?;
             pipe.connect().await.context("accept a caller")?;
             let connected = std::mem::replace(&mut pipe, win::create_pipe(&accounts, false)?);
             let directory = directory.clone();
-            let asking = Arc::clone(&asking);
+            let accounts = accounts.clone();
+            let questions = Arc::clone(&questions);
             tokio::spawn(async move {
                 let _slot = slot;
-                if let Err(error) = handle(connected, &directory, &asking).await {
-                    log(&format!("caller failed: {error:#}"));
+                if handle(connected, &directory, &accounts, &questions)
+                    .await
+                    .is_err()
+                {
+                    log(&directory, "caller disconnected or invalid request");
                 }
             });
         }
     }
 
-    struct Prepared {
-        request: oshioki_protocol::RequestV1,
-        env: Vec<(String, String)>,
-    }
-
-    fn prepare(bytes: &[u8], caller: &approval::Caller) -> Result<Prepared> {
-        let asked: ElevationRequest = serde_json::from_slice(bytes).context("malformed request")?;
-        let mut argv = asked.argv;
-        refuse_encoded(&argv)?;
-        // The service's own environment, never the caller's.
-        let roots: Vec<String> = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"]
-            .iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .collect();
-        let search = protected_path(&std::env::var("PATH").unwrap_or_default(), &roots);
-        let env: Vec<(String, String)> = std::env::vars_os()
-            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-            .map(|(name, value)| {
-                if name.eq_ignore_ascii_case("PATH") {
-                    (name, search.clone())
-                } else {
-                    (name, value)
-                }
-            })
-            .collect();
-        let program = resolve_program(argv.first().map_or("", String::as_str), &search, |path| {
-            Path::new(path).is_file()
-        })?;
-        argv[0] = program;
-        if !is_local_absolute(&asked.cwd) || !Path::new(&asked.cwd).is_dir() {
-            bail!("the current directory must be on a local drive");
+    fn prepare(bytes: &[u8], caller: &approval::Caller) -> Result<oshioki_protocol::RequestV1> {
+        let mut argv = serde_json::from_slice::<ElevationRequest>(bytes)
+            .context("malformed request")?
+            .argv;
+        if argv.iter().any(|arg| arg.contains('\0')) {
+            bail!("invalid command argument");
         }
-        let host: String = std::env::var("COMPUTERNAME")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        let request = approval::build_request(
+        refuse_encoded(&argv)?;
+        let root = std::env::var("SystemRoot")?;
+        let search = system_path(&root, &std::env::var("ProgramFiles")?);
+        let cwd = format!(r"{root}\System32");
+        let program =
+            resolve_program(argv.first().context("no program given")?, &search, |path| {
+                std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            })?;
+        argv[0] = program;
+        // Do not seal every machine secret into the request. Only pass the
+        // variables shown on the Mac, with a fixed search path and working folder.
+        let mut env: Vec<_> = [
+            "SystemRoot",
+            "SystemDrive",
+            "WINDIR",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "COMPUTERNAME",
+            "OS",
+            "PROCESSOR_ARCHITECTURE",
+        ]
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
+        .collect();
+        env.push(("PATH".into(), search));
+        env.push(("ComSpec".into(), format!(r"{cwd}\cmd.exe")));
+        let host = std::env::var("COMPUTERNAME")?.to_ascii_lowercase();
+        if !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            bail!("computer name cannot be used as an approval subject");
+        }
+        approval::build_request(
             &host,
             caller,
             argv,
-            asked.cwd,
-            asked.session,
+            cwd,
+            Some("Windows SYSTEM".into()),
             &env,
             approval::now(),
-        )?;
-        Ok(Prepared { request, env })
+        )
     }
 
-    /// One failed name lookup must not cost the caller its only way to elevate.
-    async fn connect(
+    async fn send(writer: &mut (impl AsyncWrite + Unpin), frame: Frame) -> Result<()> {
+        timeout(PIPE_TIMEOUT, write_frame(writer, frame))
+            .await
+            .context("the caller stopped reading")??;
+        Ok(())
+    }
+
+    async fn handle(
+        mut pipe: NamedPipeServer,
         directory: &Path,
-        status: &mpsc::UnboundedSender<String>,
-    ) -> Result<NatsTransport> {
-        let deadline = tokio::time::Instant::now() + RECONNECT_WINDOW;
-        loop {
-            let attempt = NatsTransport::from_config_dir(directory);
-            let error = match tokio::time::timeout_at(deadline, attempt).await {
-                Ok(Ok(transport)) => return Ok(transport),
-                Ok(Err(error)) => error,
-                Err(_) => bail!("the approval bus did not answer"),
-            };
-            log(&format!("approval bus: {error:#}"));
-            if tokio::time::Instant::now() + RECONNECT_PAUSE >= deadline {
-                return Err(error);
-            }
-            let _ = status.send(format!("{error:#}; retrying"));
-            tokio::time::sleep(RECONNECT_PAUSE).await;
-        }
-    }
-
-    async fn handle(mut pipe: NamedPipeServer, directory: &Path, asking: &Semaphore) -> Result<()> {
-        let first = tokio::time::timeout(REQUEST_READ_TIMEOUT, read_frame(&mut pipe))
+        accounts: &[String],
+        questions: &Semaphore,
+    ) -> Result<()> {
+        let first = timeout(PIPE_TIMEOUT, read_frame(&mut pipe))
             .await
             .context("the caller sent nothing")??;
         let Frame::Request(bytes) = first else {
-            bail!("the caller did not start with a request");
+            bail!("expected a request");
         };
-        let caller = win::caller(&pipe)?;
+        let Ok(caller) = win::caller(&pipe, accounts) else {
+            return send(
+                &mut pipe,
+                Frame::Refused("account not authorized; check Windows setup".into()),
+            )
+            .await;
+        };
         let (mut reader, mut writer) = tokio::io::split(pipe);
+        // osudo sends exactly one frame. Any more data or EOF cancels the
+        // whole operation, even during approval, output or a blocked write.
+        tokio::select! {
+            biased;
+            _ = reader.read_u8() => bail!("the caller left"),
+            result = answer(&mut writer, directory, &bytes, &caller, questions) => result,
+        }
+    }
 
+    async fn answer(
+        writer: &mut (impl AsyncWrite + Unpin),
+        directory: &Path,
+        bytes: &[u8],
+        caller: &approval::Caller,
+        questions: &Semaphore,
+    ) -> Result<()> {
         let approved = {
             let (status, mut statuses) = mpsc::unbounded_channel();
             let ask = async {
-                let _turn = asking.acquire().await?;
-                // Built only when it is this caller's turn, so waiting in line
-                // does not use up the request's lifetime.
-                let prepared = prepare(&bytes, &caller)?;
-                let _ = status.send(format!("asking to run {}", prepared.request.command));
-                let transport = connect(directory, &status).await?;
-                // Again, so time spent reconnecting does not count against it.
-                let prepared = prepare(&bytes, &caller)?;
+                // A dismissed Mac sheet sends no signature. Never put unrelated
+                // callers behind that request for its entire lifetime.
+                let _slot = questions
+                    .try_acquire()
+                    .context("too many pending approvals; retry shortly")?;
+                let mut request = prepare(bytes, caller)?;
+                let transport = connect(directory).await?;
+                // Do not spend the approval window on connecting to the broker.
+                let issued = approval::now();
+                request.expires_at = issued.saturating_add(request.expires_at - request.issued_at);
+                request.issued_at = issued;
                 let report = status.clone();
-                approval::obtain(
+                let approval = approval::obtain(
                     directory,
                     &transport,
-                    &prepared.request,
+                    &request,
                     Arc::new(move |text| {
                         let _ = report.send(text);
                     }),
                 )
-                .await
-                .inspect_err(|error| {
-                    log(&format!(
-                        "refused request={} user={} program={} reason={error:#}",
-                        prepared.request.request_id, caller.user, prepared.request.command
-                    ));
-                })?;
-                Ok::<_, anyhow::Error>(prepared)
+                .await?;
+                Ok::<_, anyhow::Error>((request, approval))
             };
             tokio::pin!(ask);
             loop {
                 tokio::select! {
                     biased;
-                    Some(text) = statuses.recv() => write_frame(&mut writer, Frame::Status(text)).await?,
-                    result = &mut ask => break result,
-                    // Nothing may arrive before `Started`: this is a caller
-                    // that left or one that is not following the protocol.
-                    _ = read_frame(&mut reader) => bail!("the caller left before approval"),
+                    Some(text) = statuses.recv() => send(writer, Frame::Status(text)).await?,
+                    result = &mut ask => {
+                        // A terminal error can queue its last diagnostic in
+                        // this very poll (for example, no Mac receipt).
+                        while let Ok(text) = statuses.try_recv() {
+                            send(writer, Frame::Status(text)).await?;
+                        }
+                        break result;
+                    },
                 }
             }
         };
-        let prepared = match approved {
-            Ok(prepared) => prepared,
+        let (request, approval) = match approved {
+            Ok(value) => value,
             Err(error) => {
-                return Ok(write_frame(&mut writer, Frame::Refused(format!("{error:#}"))).await?);
+                log(directory, "request refused");
+                return send(writer, Frame::Refused(error.to_string())).await;
             }
         };
-        let request = &prepared.request;
-        log(&format!(
-            "approved request={} user={} program={}",
-            request.request_id, caller.user, request.command
-        ));
-        match execute(&prepared, reader, &mut writer).await {
+        send(writer, Frame::Started).await?;
+        let guard = match approval.recheck(directory) {
+            Ok(guard) => guard,
+            Err(error) => return send(writer, Frame::Refused(error.to_string())).await,
+        };
+        let result = execute(&request, writer, guard).await;
+        match result {
             Ok(code) => {
-                log(&format!(
-                    "finished request={} exit={code}",
-                    request.request_id
-                ));
-                Ok(write_frame(&mut writer, Frame::Exit(code)).await?)
+                log(
+                    directory,
+                    &format!("finished request={} exit={code}", request.request_id),
+                );
+                send(writer, Frame::Exit(code)).await
             }
-            Err(error) => {
-                let _ = write_frame(&mut writer, Frame::Refused(format!("{error:#}"))).await;
-                Err(error)
+            Err(_) => {
+                send(
+                    writer,
+                    Frame::Refused("command could not run to completion".into()),
+                )
+                .await
             }
         }
     }
@@ -360,83 +421,38 @@ mod service {
     }
 
     async fn execute(
-        prepared: &Prepared,
-        mut reader: impl AsyncRead + Unpin + Send + 'static,
-        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        request: &oshioki_protocol::RequestV1,
+        writer: &mut (impl AsyncWrite + Unpin),
+        guard: std::fs::File,
     ) -> Result<i32> {
-        let request = &prepared.request;
-        let mut child = tokio::process::Command::new(&request.command)
-            .args(&request.argv[1..])
-            .current_dir(&request.cwd)
-            .env_clear()
-            .envs(prepared.env.iter().map(|(name, value)| (name, value)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .context("start the command")?;
-        // A command that already finished has nothing left to track.
-        let job = win::Job::containing(&child).ok();
-        let mut stdin = child.stdin.take();
+        let (mut child, job) = win::start_in_job(
+            tokio::process::Command::new(&request.command)
+                .args(&request.argv[1..])
+                .current_dir(&request.cwd)
+                .env_clear()
+                .envs(request.env.iter().map(|entry| (&entry.name, &entry.value)))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+        drop(guard);
         let (frames, mut output) = mpsc::channel(16);
-        if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(pump(stdout, frames.clone(), Frame::Stdout));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(pump(stderr, frames.clone(), Frame::Stderr));
-        }
-        drop(frames);
-        write_frame(writer, Frame::Started).await?;
-
-        // Separate from the output loop, so a command that is not reading its
-        // input cannot stop its output from draining.
-        let (gone, mut left) = oneshot::channel::<()>();
-        let input = tokio::spawn(async move {
-            let _gone = gone;
-            loop {
-                match read_frame(&mut reader).await {
-                    Ok(Frame::Stdin(bytes)) => {
-                        if let Some(pipe) = &mut stdin
-                            && pipe.write_all(&bytes).await.is_err()
-                        {
-                            stdin = None;
-                        }
-                    }
-                    Ok(Frame::StdinEnd) => stdin = None,
-                    _ => return,
-                }
+        let stdout = child.stdout.take().context("missing stdout")?;
+        let stderr = child.stderr.take().context("missing stderr")?;
+        tokio::spawn(pump(stdout, frames.clone(), Frame::Stdout));
+        tokio::spawn(pump(stderr, frames, Frame::Stderr));
+        let drain = async {
+            while let Some(frame) = output.recv().await {
+                send(writer, frame).await?;
             }
-        });
-
-        let mut exit = None;
-        let mut open = true;
-        let result = loop {
-            if let (Some(code), false) = (exit, open) {
-                break Ok(code);
-            }
-            tokio::select! {
-                biased;
-                frame = output.recv(), if open => match frame {
-                    Some(frame) => {
-                        if let Err(error) = write_frame(writer, frame).await {
-                            break Err(anyhow::Error::new(error).context("the caller left"));
-                        }
-                    }
-                    None => open = false,
-                },
-                status = child.wait(), if exit.is_none() => exit = Some(status?.code().unwrap_or(1)),
-                _ = &mut left, if exit.is_none() => break Err(anyhow::anyhow!("the caller left")),
-                () = tokio::time::sleep(DRAIN_IDLE), if exit.is_some() => open = false,
-            }
+            Ok::<(), anyhow::Error>(())
         };
-        input.abort();
-        if result.is_err() {
-            if let Some(job) = &job {
-                job.terminate();
-            }
-            let _ = child.kill().await;
-        }
-        result
+        let wait = async {
+            let status = child.wait().await?;
+            drop(job);
+            Ok::<_, anyhow::Error>(status.code().unwrap_or(1))
+        };
+        let (code, ()) = tokio::try_join!(wait, drain)?;
+        Ok(code)
     }
 }

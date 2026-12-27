@@ -1839,6 +1839,7 @@ name = "oshioki-windows"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "async-nats",
  "base64 0.22.1",
  "futures",
  "oshioki-protocol",
@@ -1847,7 +1848,9 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "url",
  "uuid",
  "windows-service",
  "windows-sys 0.61.2",

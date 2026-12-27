@@ -43,6 +43,7 @@ use oshioki_protocol::{
     escape_for_terminal, verify_approval_v1, verify_deny_v1, verify_enrollment_v1,
     verify_native_approval_v1, verify_native_enrollment_v1, verify_software_native_enrollment_v1,
 };
+use oshioki_transport::https::device_lookup_status;
 use oshioki_transport::{HookProgress, HookTransport, HookTransportFailure, NatsTransport};
 
 const DEFAULT_CONFIG_DIR: &str = "/etc/oshioki";
@@ -3556,24 +3557,6 @@ async fn server_device_active(directory: &Path, fingerprint: &str) -> Option<boo
         .await
         .ok()?;
     device_lookup_status(&output.stdout, fingerprint)
-}
-
-fn device_lookup_status(output: &[u8], fingerprint: &str) -> Option<bool> {
-    let mut parts = output.rsplitn(2, |byte| *byte == b'\n');
-    let status = parts.next()?;
-    let body = parts.next()?;
-    match status {
-        b"200" => {
-            let device: DevicePublicRecordV1 = serde_json::from_slice(body).ok()?;
-            device.validate().ok()?;
-            (device.active && device.fingerprint == fingerprint).then_some(true)
-        }
-        b"404" => {
-            let error: serde_json::Value = serde_json::from_slice(body).ok()?;
-            (error == serde_json::json!({"error": "request rejected"})).then_some(false)
-        }
-        _ => None,
-    }
 }
 
 async fn cmd_pin(expected: &str) -> Result<()> {

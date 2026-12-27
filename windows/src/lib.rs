@@ -1,17 +1,24 @@
-//! Touch ID approved elevation for Windows.
-//!
-//! An unprivileged caller runs `osudo <command>`. A `LocalSystem` service
-//! learns who is asking from the pipe itself, sends the exact command to the
-//! pinned Mac, and runs it only after verifying the Mac's signature. The
-//! caller is the adversary: nothing it says is trusted beyond being shown to
-//! the approver.
+//! A Windows requester and `LocalSystem` service. No caller-provided identity,
+//! environment or working directory participates in privileged execution.
 
 pub mod approval;
 pub mod command;
+pub mod enrollment;
 pub mod frame;
 #[cfg(windows)]
 pub mod win;
 
-/// The service's pipe. Only `SYSTEM`, administrators, and the configured
-/// accounts can open it, and never from another machine.
+// Keep debug installs, test traffic and disposable enrollments separate from
+// an installed release. Neither build accepts path or service-name overrides.
+#[cfg(debug_assertions)]
+pub const SERVICE_NAME: &str = "OshiokiElevationDev";
+#[cfg(not(debug_assertions))]
+pub const SERVICE_NAME: &str = "OshiokiElevation";
+#[cfg(debug_assertions)]
+pub const STATE_NAME: &str = "OshiokiDev";
+#[cfg(not(debug_assertions))]
+pub const STATE_NAME: &str = "Oshioki";
+#[cfg(debug_assertions)]
+pub const PIPE_NAME: &str = r"\\.\pipe\oshioki-elevation-dev";
+#[cfg(not(debug_assertions))]
 pub const PIPE_NAME: &str = r"\\.\pipe\oshioki-elevation";
