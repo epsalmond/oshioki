@@ -36,6 +36,30 @@ test("setup accepts only same-origin enrollment URLs and clears the fragment", a
 });
 
 async function mockedPushBrowser(page, { fresh = false } = {}) {
+  // Seed this browser origin before loading the real app. A transaction
+  // started in an init script can still be pending when the inbox opens.
+  await page.route(`${origin}/seed`, route => route.fulfill({
+    contentType: "text/html", body: "<!doctype html><title>Seed browser storage</title>",
+  }), { times: 1 });
+  await navigate(page, `${origin}/seed`);
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open("oshioki", 2);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("devices")) request.result.createObjectStore("devices", { keyPath: "fingerprint" });
+      if (!request.result.objectStoreNames.contains("settings")) request.result.createObjectStore("settings", { keyPath: "key" });
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction(["devices", "settings"], "readwrite");
+      tx.objectStore("devices").put({ fingerprint: "first", apiToken: "first-token" });
+      tx.objectStore("devices").put({ fingerprint: "second", apiToken: "second-token" });
+      tx.objectStore("settings").put({ key: "pushOwnerFingerprint", value: "second" });
+      tx.objectStore("settings").put({ key: "pushSubscriptionId", value: "second-id" });
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => reject(tx.error);
+    };
+  }));
   await page.addInitScript(({ fresh }) => {
     const makeSubscription = endpoint => ({
       endpoint, expirationTime: null,
@@ -59,24 +83,6 @@ async function mockedPushBrowser(page, { fresh = false } = {}) {
     window.__pushSubscribed = 0;
     window.__pushPermissionRequests = 0;
     Object.defineProperty(window, "__pushSubscriptionEndpoint", { get: () => subscription?.endpoint });
-    window.__pushDatabaseReady = new Promise((resolve, reject) => {
-      const request = indexedDB.open("oshioki", 2);
-      request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains("devices")) request.result.createObjectStore("devices", { keyPath: "fingerprint" });
-        if (!request.result.objectStoreNames.contains("settings")) request.result.createObjectStore("settings", { keyPath: "key" });
-      };
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        const db = request.result;
-        const tx = db.transaction(["devices", "settings"], "readwrite");
-        tx.objectStore("devices").put({ fingerprint: "first", apiToken: "first-token" });
-        tx.objectStore("devices").put({ fingerprint: "second", apiToken: "second-token" });
-        tx.objectStore("settings").put({ key: "pushOwnerFingerprint", value: "second" });
-        tx.objectStore("settings").put({ key: "pushSubscriptionId", value: "second-id" });
-        tx.oncomplete = () => { db.close(); resolve(); };
-        tx.onerror = () => reject(tx.error);
-      };
-    });
     const originalFetch = window.fetch.bind(window);
     window.fetch = async (input, init = {}) => {
       const url = String(input);
@@ -110,7 +116,7 @@ async function mockedPushBrowser(page, { fresh = false } = {}) {
   // Otherwise its automatic reconciliation races the explicit operation
   // under test and can claim a subscription before the test injects a fault.
   await expect(page.locator("#enable-notifications")).toHaveAttribute("data-push-bound", "true");
-  await page.evaluate(async () => { await window.__pushDatabaseReady; Notification.permission = "granted"; });
+  await page.evaluate(() => { Notification.permission = "granted"; });
 }
 
 for (const replace of [false, true]) {

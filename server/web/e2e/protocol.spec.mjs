@@ -652,19 +652,16 @@ if (process.env.OSHIOKI_COMPAT_CONTINUITY === "1") {
   }
 }
 
-test("a push opens a sealed request and a verified passkey completes it", async ({ browser }) => {
-  const profile = await virtualProfile(browser, []);
-  const { context, page } = profile;
-  await context.grantPermissions(["notifications"], { origin });
-  const device = await enroll(profile);
+async function tapPush(page, lane, id, path, body) {
   await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  // A first enrollment page can predate the service worker. Start from
+  // the installed app so WindowClient.navigate is permitted in Chromium.
   await navigate(page, `${origin}/setup`);
-  const worker = context.serviceWorkers().find(item => item.url().endsWith("/service-worker-tool-v1.js"));
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  const payload = { version: 1, lane, request_id: id };
+  const worker = page.context().serviceWorkers().find(item => item.url().endsWith("/service-worker-tool-v1.js"));
   expect(worker).toBeTruthy();
-  const { envelope, processHandle } = await pendingRequest();
-  await waitForMatch(processHandle, /Request delivered; waiting for approver/, 5_000);
-  await waitForRouted(page, envelope.request_id, device.apiToken);
-  const notification = await worker.evaluate(async id => {
+  const notification = await worker.evaluate(async payload => {
     // Chromium won't synthesize a trusted OS tap. Capture the notification
     // and replace only the focus step. The installed worker navigates the
     // real client and the normal page still has to unlock a WebAuthn key.
@@ -677,7 +674,7 @@ test("a push opens a sealed request and a verified passkey completes it", async 
       await Promise.all(work);
     };
     await dispatch(new PushEvent("push", {
-      data: JSON.stringify({ version: 1, lane: "request", request_id: id }),
+      data: JSON.stringify(payload),
     }));
     const click = new ExtendableEvent("notificationclick");
     click.notification = { ...shown, close() {} };
@@ -688,11 +685,22 @@ test("a push opens a sealed request and a verified passkey completes it", async 
     }));
     await dispatch(click);
     return shown;
-  }, envelope.request_id);
+  }, payload);
   expect(notification.title).toBe("Oshioki");
-  expect(notification.body).toBe("A sudo approval needs your attention.");
-  expect(notification.data).toEqual({ version: 1, lane: "request", request_id: envelope.request_id });
-  await expect(page).toHaveURL(`${origin}/r/${envelope.request_id}`);
+  expect(notification.body).toBe(body);
+  expect(notification.data).toEqual(payload);
+  await expect(page).toHaveURL(`${origin}/${path}/${id}`);
+}
+
+test("a push opens a sealed request and a verified passkey completes it", async ({ browser }) => {
+  const profile = await virtualProfile(browser, []);
+  const { context, page } = profile;
+  await context.grantPermissions(["notifications"], { origin });
+  const device = await enroll(profile);
+  const { envelope, processHandle } = await pendingRequest();
+  await waitForMatch(processHandle, /Request delivered; waiting for approver/, 5_000);
+  await waitForRouted(page, envelope.request_id, device.apiToken);
+  await tapPush(page, "request", envelope.request_id, "r", "A sudo approval needs your attention.");
   await expect(page.locator("#argv")).toHaveText("/usr/bin/true");
   await page.locator("#approve").click();
   await expect(page.locator("#status")).toContainText("Approval sent");
@@ -788,6 +796,7 @@ if (direct) {
       const invoke = binary => hook([], binary);
       const sudo = () => invoke(process.env.OSHIOKI_PAM_SUDO);
       const pamHook = process.env.OSHIOKI_PAM_HOOK;
+      await profile.context.grantPermissions(["notifications"], { origin });
       const device = await enroll(profile, pamHook);
       enrolledFingerprints.delete(device.fingerprint); // This guest has its own registry.
       const requiresPassword = async () => {
@@ -801,7 +810,7 @@ if (direct) {
       expect(install.code, install.stderr).toBe(0);
       const pending = sudo();
       const id = await pendingId(page, device, "auth");
-      await navigate(page, `${origin}/a/${id}`);
+      await tapPush(page, "auth", id, "a", "Sudo authentication needs your attention.");
       await expect(page.locator("#principal")).toContainText("fixture");
       await expect(page.locator("#service")).toHaveText("sudo");
       await expect(page.locator("#invocation")).toContainText("/usr/bin/id");
@@ -820,6 +829,7 @@ if (direct) {
   test("direct Tailscale tool profile signs a single Codex and Claude Code decision", async ({ browser }) => {
     const profile = await virtualProfile(browser, []);
     const { page } = profile;
+    await profile.context.grantPermissions(["notifications"], { origin });
     const setup = hook([], process.env.OSHIOKI_TOOL_SETUP, true);
     await navigate(page, await enrollmentUrl(setup));
     await page.getByRole("button", { name: "Continue" }).click();
@@ -838,7 +848,11 @@ if (direct) {
       const request = hook(["approvals", "request", "--harness", harness], hookBinary, true);
       request.child.stdin.end(input);
       const requestId = await pendingId(page, device, "tool");
-      await navigate(page, `${origin}/t/${requestId}`);
+      if (behavior === "allow") {
+        await tapPush(page, "tool", requestId, "t", "A tool permission request needs your attention.");
+      } else {
+        await navigate(page, `${origin}/t/${requestId}`);
+      }
       await expect(page.locator("#tool-input")).toHaveText(input);
       await page.getByRole("button", { name: behavior === "allow" ? "Approve once" : "Deny" }).click();
       await expect(page.locator("#status")).toContainText(behavior === "allow" ? "Approved once" : "Denied");
