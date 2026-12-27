@@ -46,6 +46,12 @@ Use the printed HTTPS origin **without** `/setup` and the printed
   --nats-config ~/.local/share/oshioki/phone-server/requester.env
 ```
 
+On Linux, `ss` can hide the process that owns the Serve port. When the
+saved settings and the entire route still match, repeating `--server-only`
+can check the running loopback and HTTPS endpoints without modifying the
+server. That check does not test the tool login. The profile setup above
+tests the credentials. Setup still refuses to take over an occupied port.
+
 ### Directly to a separate Tailscale server
 
 Ask the operator for the [direct server origin and `tools` grant](tailscale.md).
