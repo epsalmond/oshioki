@@ -1825,6 +1825,7 @@ dependencies = [
  "async-nats",
  "futures",
  "oshioki-protocol",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

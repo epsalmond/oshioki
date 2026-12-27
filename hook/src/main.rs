@@ -127,6 +127,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Verb {
+    /// Check GitHub for a newer stable package. Does not download or install it.
+    CheckUpdate,
     /// An older installer needs the installed version's lower bound on rollback.
     #[command(hide = true)]
     UpgradeFloor,
@@ -273,6 +275,7 @@ async fn run(cli: Cli, checking: bool, lane: Result<()>) -> Result<()> {
             Ok(())
         }
         Ok(Verb::Status) => cmd_status(),
+        Ok(Verb::CheckUpdate) => oshioki_transport::releases::check().await,
         Ok(Verb::Watch) => cmd_watch().await,
         Ok(Verb::Approvals { command }) => approvals::run(command).await,
         Ok(Verb::Test) => cmd_test().await,

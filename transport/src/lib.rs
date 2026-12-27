@@ -7,6 +7,7 @@
 
 pub mod mock;
 pub mod nats;
+pub mod releases;
 
 use std::pin::Pin;
 use std::{error::Error as StdError, fmt};
