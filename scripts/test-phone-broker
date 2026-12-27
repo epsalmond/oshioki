@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Check the managed broker's actual role permissions on an isolated loopback port."""
+
+import importlib.machinery
+import importlib.util
+import socket
+import subprocess
+import tempfile
+from pathlib import Path
+
+source = Path(__file__).with_name("oshioki-phone-setup")
+loader = importlib.machinery.SourceFileLoader("phone", str(source))
+spec = importlib.util.spec_from_loader("phone", loader)
+phone = importlib.util.module_from_spec(spec)
+loader.exec_module(phone)
+
+
+def check(url, user, password, operation, allowed):
+    sock, buffer, deadline = phone._nats_connect(url, user, password)
+    with sock:
+        sock.sendall(operation + b"\r\nPING\r\n")
+        while True:
+            frame = phone._nats_frame(sock, buffer, deadline)
+            if frame == b"PING":
+                sock.sendall(b"PONG\r\n")
+            elif frame == b"PONG":
+                assert allowed, f"unexpected permission for {user} {operation!r}"
+                return
+            elif frame.startswith(b"-ERR"):
+                assert not allowed and b"permissions violation" in frame.lower(), (user, operation, frame)
+                return
+
+
+def exercise(state):
+    with socket.socket() as temporary:
+        temporary.bind(("127.0.0.1", 0))
+        port = temporary.getsockname()[1]
+    creds = phone._credentials(state)
+    conf = phone._nats_config(state, creds, port)
+    tools = phone._parse_nats_env(state / "requester.env")
+    url = tools["NATS_URL"]
+    server = (creds["server_user"], creds["server_pass"])
+    hook = (creds["hook_user"], creds["hook_pass"])
+    requester = (tools["NATS_USER"], tools["NATS_PASS"])
+    broker = subprocess.Popen(["nats-server", "-c", str(conf)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        phone._wait_nats(url, *server, ensure_stream=True)
+        phone._wait_nats(url, *requester, ensure_stream=False)
+        for op in (b"PUB oshioki.tool.request 2\r\n{}", b"SUB oshioki.tool.delivery.demo 1",
+                   b"SUB oshioki.tool.verdict.demo 1", b"SUB oshioki.tool.ack.demo 1"):
+            check(url, *requester, op, True)
+            check(url, *hook, op, False)
+        for op in (b"PUB oshioki.request.demo 2\r\n{}", b"PUB oshioki.auth.demo 2\r\n{}",
+                   b"SUB oshioki.verdict.demo 1", b"SUB oshioki.request.> 1"):
+            check(url, *hook, op, True)
+            check(url, *requester, op, False)
+        for op in (b"SUB oshioki.tool.request 1", b"PUB oshioki.tool.verdict.demo 2\r\n{}",
+                   b"PUB oshioki.tool.ack.demo 2\r\n{}", b"PUB oshioki.tool.delivery.demo 2\r\n{}"):
+            check(url, *server, op, True)
+            check(url, *requester, op, False)
+        check(url, *requester, b"SUB $JS.API.> 1", False)
+        check(url, *requester, b"PUB oshioki.device.revoke.demo 2\r\n{}", False)
+    finally:
+        broker.terminate()
+        broker.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="oshioki-broker-") as directory:
+        exercise(Path(directory))
+    print("Managed broker isolated sudo, tool and server permissions.")

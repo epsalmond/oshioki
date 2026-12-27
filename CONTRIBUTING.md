@@ -29,6 +29,7 @@ Choose additional checks for the behavior changed:
 | `scripts/test-pam-acceptance` | PAM integration in a disposable container |
 | `scripts/test-setup-through-sudo` | Laptop and phone setup through real sudo, in a disposable container |
 | `scripts/test-oshioki-phone-setup` | Phone setup with service and privilege boundaries replaced |
+| `scripts/test-phone-broker` | Check sudo, tool and server permissions with an isolated loopback `nats-server` |
 | `scripts/test-prototype` | The terminal prototype in a pseudo-terminal (needs `cargo build -p oshioki-agent --examples`) |
 
 The automated sudo tests run in containers; they do not install a plugin on

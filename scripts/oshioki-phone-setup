@@ -530,7 +530,7 @@ def _nats_probe(url: str, user: str, password: str, *, ensure_stream: bool = Fal
                     fail("authenticated NATS connection cannot inspect the OSHIOKI stream")
                 stream = json.dumps({
                     "name": "OSHIOKI",
-                    "subjects": ["oshioki.request.>", "oshioki.auth.>"],
+                    "subjects": ["oshioki.request.>", "oshioki.auth.>", "oshioki.tool.request"],
                     "storage": "file",
                     "retention": "limits",
                     "discard": "old",
@@ -638,6 +638,19 @@ def _check_serve_route(binary: Path, expected: dict[str, Any]) -> bool:
     if _canonical(current) == _canonical(expected):
         return True
     fail("Tailscale Serve already has another route; refusing to replace it (remove it or choose an external server)")
+
+
+def _remove_added_route(binary: Path, expected: dict[str, Any], port: int) -> None:
+    """Undo only the Serve mapping created by this run, and verify the result."""
+    current = _serve_config(binary)
+    if _serve_empty(current):
+        return
+    if _canonical(current) != _canonical(expected):
+        fail(f"Tailscale Serve changed during setup. Inspect port {port} with tailscale serve status")
+    result = _run([str(binary), "serve", "--bg", f"--https={port}", "off"], timeout=30)
+    after = _serve_config(binary)
+    if result.returncode != 0 or not _serve_empty(after):
+        fail(f"could not confirm removal of Tailscale Serve on port {port}. Check tailscale serve status")
 
 
 def _socket_endpoint(value: str) -> tuple[str, int]:
@@ -969,6 +982,21 @@ def _quote_nats(value: str) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
+def _requester_credentials(state: Path, port: int) -> dict[str, str]:
+    """The user profile never needs the sudo hook's or server's credentials."""
+    path = state / "requester.env"
+    _private_file(path, "tool requester credentials")
+    url = f"nats://127.0.0.1:{port}"
+    if path.exists():
+        values = _parse_nats_env(path)
+        if values["NATS_URL"] != url or values["NATS_USER"] != "oshioki-tools":
+            fail("unexpected tool requester configuration. Keep the original broker and account")
+        return values
+    values = {"NATS_URL": url, "NATS_USER": "oshioki-tools", "NATS_PASS": secrets.token_urlsafe(32)}
+    _atomic_write(path, "".join(f"{key}={value}\n" for key, value in values.items()).encode())
+    return values
+
+
 def _nats_config(state: Path, credentials: dict[str, str], port: int) -> Path:
     path = state / "nats.conf"
     store = state / "nats" / "store"
@@ -997,6 +1025,15 @@ def _nats_config(state: Path, credentials: dict[str, str], port: int) -> Path:
     server_publish = ["oshioki.ack.>", "oshioki.verdict.>", "oshioki.delivery.>", "oshioki.enrollment.submission.>", "oshioki.device.revoked.>", "$JS.API.>", "$JS.ACK.>"]
     server_subscribe = ["oshioki.request.>", "oshioki.auth.>", "oshioki.enrollment.intent", "oshioki.enrollment.submission.>", "oshioki.enrollment.activation.>", "oshioki.device.revoke.>", "_INBOX.>"]
 
+    # The user-level harness can enroll its own browser but cannot submit,
+    # inspect or answer sudo requests. Tool replies travel in the other direction.
+    requester = _requester_credentials(state, port)
+    tool_publish = ["oshioki.enrollment.intent", "oshioki.enrollment.activation.>", "oshioki.tool.request"]
+    tool_replies = ["oshioki.tool.delivery.>", "oshioki.tool.ack.>", "oshioki.tool.verdict.>"]
+    tool_subscribe = ["oshioki.enrollment.submission.>", *tool_replies]
+    server_publish.extend(tool_replies)
+    server_subscribe.append("oshioki.tool.request")
+
     def items(values: list[str]) -> str:
         return "[" + ", ".join(_quote_nats(item) for item in values) + "]"
 
@@ -1021,6 +1058,14 @@ def _nats_config(state: Path, credentials: dict[str, str], port: int) -> Path:
         "      permissions: {",
         f"        publish: {items(server_publish)}",
         f"        subscribe: {items(server_subscribe)}",
+        "      }",
+        "    },",
+        "    {",
+        f"      user: {_quote_nats(requester['NATS_USER'])}",
+        f"      password: {_quote_nats(requester['NATS_PASS'])}",
+        "      permissions: {",
+        f"        publish: {items(tool_publish)}",
+        f"        subscribe: {items(tool_subscribe)}",
         "      }",
         "    }",
         "  ]",
@@ -1267,6 +1312,17 @@ def _ensure_services(state: Path, runtime: dict[str, Any], roles: tuple[str, ...
             result = _run([systemctl, "--user", "enable", "--now", unit])
             if result.returncode != 0:
                 fail(f"could not start owned systemd user service {unit}")
+            if role == "nats" and not changed[role] and (state / "requester.env").exists():
+                # A package upgrade can add an account without changing the
+                # service definition. Probe first so a normal rerun does not
+                # interrupt the broker. A failed reload is retried next run.
+                requester = _requester_credentials(state, runtime["nats_port"])
+                try:
+                    _nats_probe(requester["NATS_URL"], requester["NATS_USER"], requester["NATS_PASS"])
+                except SetupError:
+                    reloaded = _run([systemctl, "--user", "kill", "--signal=HUP", unit])
+                    if reloaded.returncode != 0:
+                        fail(f"could not reload permissions for the owned service {unit}")
             if changed[role]:
                 restarted = _run([systemctl, "--user", "restart", unit])
                 if restarted.returncode != 0:
@@ -1370,6 +1426,30 @@ def _update_env_bytes(original: bytes | None, updates: dict[str, str]) -> bytes:
     return ("\n".join(output).rstrip("\n") + "\n").encode()
 
 
+def _preserve_paired_broker(original: bytes | None, updates: dict[str, str]) -> None:
+    # Both the live hook and the next package refresh must keep reaching
+    # existing approvers. A socket-only installation can add a broker.
+    if not original:
+        return
+    try:
+        lines = original.decode("utf-8").splitlines()
+    except UnicodeError:
+        fail("cannot verify the existing approval broker configuration")
+    keys = {"NATS_URL", "NATS_USER", "NATS_PASS"}
+    existing = {}
+    for line in lines:
+        key, sep, value = line.strip().partition("=")
+        if sep and key.strip() in keys:
+            if key != key.strip() or key in existing:
+                fail("cannot verify duplicate or malformed settings for a paired broker")
+            existing[key] = value
+    if any(existing.values()) and any(existing.get(key, "") != updates[key] for key in keys):
+        fail(
+            "refusing to replace the broker of a paired approver. Use --server-only for tool approvals "
+            "or configure the phone server on the existing broker"
+        )
+
+
 def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
     """Root-only narrow config mutation with byte rollback on failure."""
     try:
@@ -1442,6 +1522,9 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
         "NATS_USER": value["nats_user"],
         "NATS_PASS": value["nats_pass"],
     }
+    if registry and any(device.get("active") is not False for device in registry["devices"]):
+        for path in paths[1:]:
+            _preserve_paired_broker(originals[path], env_updates)
     new_bytes = {
         hook_path: _json_bytes(hook_value),
         config_dir / "config.env": _update_env_bytes(originals[config_dir / "config.env"], env_updates),
@@ -1585,8 +1668,7 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
     state = _owned_directory(state, "phone setup state", 0o700)
     credentials = _credentials(state)
 
-    nats_conf = _nats_config(state, credentials, args.nats_port)
-    _ = nats_conf
+    _nats_config(state, credentials, args.nats_port)
     runtime = _runtime(state, nats_bin=nats_bin, server_bin=server_bin, nats_port=args.nats_port, server_port=args.server_port, origin=origin, rp_id=rp_id, credentials=credentials)
     _owned_directory(state / "server", "server state", 0o700)
     # The server expects the OSHIOKI stream and its durable consumer to exist
@@ -1595,6 +1677,8 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
     _ensure_services(state, runtime, roles=("nats",))
     nats_url = f"nats://127.0.0.1:{args.nats_port}"
     _wait_nats(nats_url, credentials["server_user"], credentials["server_pass"], ensure_stream=True)
+    requester = _requester_credentials(state, args.nats_port)
+    _wait_nats(nats_url, requester["NATS_USER"], requester["NATS_PASS"], ensure_stream=False)
     _ensure_services(state, runtime, roles=("server",))
     local_url = f"http://127.0.0.1:{args.server_port}"
     _wait_health(local_url, origin, rp_id, tls=False)
@@ -1616,6 +1700,11 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
                 if not _check_serve_route(tailscale, expected):
                     fail("Tailscale Serve did not report the owned route after configuration; no hook configuration was changed")
         health = _wait_health(origin, origin, rp_id, tls=True)
+        if args.server_only:
+            print(f"Oshioki is ready at {origin}/setup on your tailnet. No sudo settings changed.")
+            _report_web_push(health)
+            print(f"Tool requester config: {state / 'requester.env'}")
+            return
         staging, digest = _staging_file(state, {"origin": origin, "rp_id": rp_id, "nats_url": nats_url, "nats_user": credentials["hook_user"], "nats_pass": credentials["hook_pass"]})
         try:
             _sudo_install(staging, config_dir, args, digest)
@@ -1624,14 +1713,12 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
                 staging.unlink()
             except OSError:
                 pass
-    except SetupError:
+    except SetupError as exc:
         if route_added:
             try:
-                current = _serve_config(tailscale)
-                if _canonical(current) == _canonical(expected):
-                    _run([str(tailscale), "serve", "--bg", f"--https={https_port}", "off"], timeout=30)
-            except SetupError:
-                pass
+                _remove_added_route(tailscale, expected, https_port)
+            except SetupError as cleanup:
+                raise SetupError(f"{exc}. Check Tailscale Serve port {https_port}: {cleanup}") from exc
         raise
     print(f"Phone setup complete for {origin} (RP ID {rp_id}).")
     _report_web_push(health)
@@ -1644,6 +1731,7 @@ def _parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tailscale", action="store_true", help="use a local loopback server exposed through Tailscale Serve")
     mode.add_argument("--server-url", help="existing HTTPS Oshioki origin")
+    parser.add_argument("--server-only", action="store_true", help="run a private Tailscale server without changing sudo settings")
     parser.add_argument("--nats-config", help="0600 KEY=VALUE file with NATS_URL, NATS_USER, and NATS_PASS")
     parser.add_argument("--check", action="store_true", help="verify prerequisites and print the plan without changing files or services")
     parser.add_argument("--state-dir", help="owned state directory (default: ~/.local/share/oshioki/phone-server)")
@@ -1681,7 +1769,16 @@ def main(argv: list[str] | None = None) -> int:
             if not args.role:
                 fail("service mode requires --role")
             return _run_service(args.role, Path(args.state_dir))
-        _prepare_install(args)
+        if args.server_only and args.server_url:
+            fail("--server-only is for a local Tailscale server")
+        if args.check and args.server_url and not args.nats_config:
+            origin, host, _ = _origin_parts(args.server_url)
+            health = _health_request(origin, expected_origin=origin, expected_rp_id=host, tls=True)
+            print(f"HTTPS and the Oshioki relying party match {origin}. Broker access was not checked.")
+            _report_web_push(health)
+            return 0
+        if not args.server_only and not args.check:
+            _prepare_install(args)
         for value, name in ((args.nats_port, "NATS port"), (args.server_port, "server port")):
             _port(value, name)
         if args.https_port is not None:

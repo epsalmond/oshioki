@@ -73,6 +73,46 @@ class PhoneSetupTests(unittest.TestCase):
         self.assertIn("worker=ready", output.getvalue())
         self.assertIn("delivery is not proven", output.getvalue())
 
+    def test_peer_can_check_https_without_broker_or_sudo(self) -> None:
+        output = io.StringIO()
+        with mock.patch.object(phone.os, "geteuid", return_value=501), redirect_stdout(output), \
+             mock.patch.object(phone, "_prepare_install", side_effect=AssertionError("no sudo")), \
+             mock.patch.object(phone, "_nats_probe", side_effect=AssertionError("no broker")), \
+             mock.patch.object(phone, "_health_request", return_value={}) as health:
+            self.assertEqual(phone.main(["--check", "--server-url", "https://phone.example:8443"]), 0)
+        health.assert_called_once_with("https://phone.example:8443", expected_origin="https://phone.example:8443",
+                                      expected_rp_id="phone.example", tls=True)
+        self.assertIn("HTTPS", output.getvalue())
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_paired_anonymous_broker_cannot_gain_new_credentials_silently(self) -> None:
+        new = {"NATS_URL": "nats://127.0.0.1:14222", "NATS_USER": "new", "NATS_PASS": "new"}
+        for old in (b"NATS_URL=nats://127.0.0.1:14222\n", b"NATS_URL=nats://127.0.0.1:14222\nNATS_PASS=\n"):
+            with self.assertRaisesRegex(phone.SetupError, "paired"):
+                phone._preserve_paired_broker(old, new)
+        phone._preserve_paired_broker(b"OSHIOKI_AGENT_SOCKET=/run/test.sock\n", new)
+        phone._preserve_paired_broker(b"NATS_URL=\nNATS_USER=\nNATS_PASS=\n", new)
+
+    def test_managed_broker_reloads_old_permissions_only_when_needed(self) -> None:
+        self.state.mkdir(mode=0o700)
+        phone._nats_config(self.state, phone._credentials(self.state), 14222)
+        calls: list[list[str]] = []
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        runtime = {"nats_port": 14222}
+        with mock.patch.dict(os.environ, {phone.PLATFORM_ENV: "Linux"}), \
+             mock.patch.object(phone, "_run", side_effect=lambda argv, **kwargs: calls.append(argv) or completed), \
+             mock.patch.object(phone, "_nats_probe", side_effect=[phone.SetupError("old permissions"), None]):
+            phone._ensure_services(self.state, runtime, roles=("nats",))
+            calls.clear()
+            phone._ensure_services(self.state, runtime, roles=("nats",))
+            phone._ensure_services(self.state, runtime, roles=("nats",))
+        signals = [command for command in calls if "kill" in command]
+        self.assertEqual(len(signals), 1)
+        self.assertIn("--signal=HUP", signals[0])
+        self.assertEqual(signals[0][-1], "oshioki-phone-server-nats.service")
+        self.assertFalse(any("restart" in command for command in calls))
+
     def test_external_mode_never_queries_tailscale_and_stages_real_values(self) -> None:
         sudo_calls: list[tuple[Path, Path]] = []
 
@@ -256,6 +296,89 @@ class PhoneSetupTests(unittest.TestCase):
         self.assertEqual(json.loads(hook.read_text())["future"], "keep")
         self.assertEqual(json.loads(hook.read_text())["origin"], "https://phone.example")
 
+    def test_phone_setup_never_repoints_a_paired_approver(self) -> None:
+        self.config.mkdir(mode=0o700, parents=True)
+        devices = self.config / "devices.json"
+        for kind in ("secure-enclave", "software", "webauthn"):
+            devices.write_text(json.dumps({"version": 1, "devices": [{"kind": kind, "active": True}]}))
+            old = b"NATS_URL=tls://broker.example:4222\nNATS_USER=old\nNATS_PASS=keep-private\n"
+            (self.config / "config.env").write_bytes(old)
+            (self.config / "install.env").write_bytes(old)
+            hook = {"version": 1, "origin": "https://phone.example", "rp_id": "phone.example",
+                    "server_base_url": "https://phone.example"}
+            (self.config / "hook.json").write_text(json.dumps(hook))
+            for values in ({"nats_url": "nats://127.0.0.1:14222"}, {"nats_user": "new"}, {"nats_pass": "new"}):
+                with self.subTest(kind=kind, changed=list(values)):
+                    proposed = dict(origin=hook["origin"], rp_id=hook["rp_id"],
+                                    nats_url="tls://broker.example:4222", nats_user="old", nats_pass="keep-private")
+                    staging, digest = phone._staging_file(self.state, {**proposed, **values})
+                    before = {p.name: p.read_bytes() for p in self.config.iterdir()}
+                    with self.assertRaisesRegex(phone.SetupError, "paired") as error:
+                        phone._install_config(staging, self.config, digest)
+                    self.assertNotIn("keep-private", str(error.exception))
+                    self.assertEqual(before, {p.name: p.read_bytes() for p in self.config.iterdir()})
+            staging, digest = phone._staging_file(self.state, proposed)
+            phone._install_config(staging, self.config, digest)
+            self.assertIn(old, (self.config / "config.env").read_bytes())
+
+    def test_managed_broker_isolates_tool_requests_from_sudo(self) -> None:
+        self.state.mkdir(mode=0o700)
+        creds = phone._credentials(self.state)
+        conf = phone._nats_config(self.state, creds, 14222)
+        config = conf.read_text()
+        requester = self.state / "requester.env"
+        self.assertEqual(requester.stat().st_mode & 0o777, 0o600)
+        fields = phone._parse_nats_env(requester)
+        self.assertEqual(fields["NATS_URL"], "nats://127.0.0.1:14222")
+        self.assertNotIn(fields["NATS_PASS"], creds.values())
+        tools = self._user_block(config, fields["NATS_USER"])
+        self.assertIn(fields["NATS_PASS"], tools)
+        server = self._user_block(config, creds["server_user"])
+        hook = self._user_block(config, creds["hook_user"])
+        self.assertNotIn("oshioki.tool.", hook)
+        for forbidden in ("oshioki.request.", "oshioki.auth.", "$JS.", "oshioki.device.", '"oshioki.>"'):
+            self.assertNotIn(forbidden, tools)
+        tool_pub, tool_sub = tools.split("subscribe:")
+        server_pub, server_sub = server.split("subscribe:")
+        self.assertIn('"oshioki.tool.request"', tool_pub)
+        self.assertIn('"oshioki.tool.request"', server_sub)
+        self.assertNotIn('"oshioki.tool.request"', tool_sub)
+        for subject in ("oshioki.tool.delivery.>", "oshioki.tool.ack.>", "oshioki.tool.verdict.>"):
+            self.assertIn(f'"{subject}"', tool_sub)
+            self.assertNotIn(f'"{subject}"', tool_pub)
+            self.assertIn(f'"{subject}"', server_pub)
+        phone._nats_config(self.state, creds, 14222)
+        self.assertEqual(config, conf.read_text())
+        self.assertEqual(phone._parse_nats_env(requester), fields)
+
+    def test_server_only_never_calls_sudo_or_writes_hook_config(self) -> None:
+        args = phone._parser().parse_args(["--tailscale", "--server-only", "--state-dir", str(self.state)])
+        fake = self.root / "fake"
+        route = phone._expected_serve("phone.example", 18444, 18443)
+        with mock.patch.object(phone, "_binary", return_value=fake), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", return_value=route), \
+             mock.patch.object(phone, "_check_https_listener"), mock.patch.object(phone, "_ensure_services"), \
+             mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health", return_value={}), \
+             mock.patch.object(phone, "_sudo_install", side_effect=AssertionError("must not change sudo")):
+            phone._local_mode(args, self.config)
+        self.assertTrue((self.state / "requester.env").exists())
+        self.assertFalse(self.config.exists())
+        self.assertFalse((self.state / ".config-staging.json").exists())
+
+    def test_cleanup_checks_status_and_verifies_route_disappeared(self) -> None:
+        route = phone._expected_serve("phone.example", 18444, 18443)
+        for returncode, after in ((0, route), (1, route), (1, {})):
+            with self.subTest(exit=returncode, still_present=bool(after)), \
+                 mock.patch.object(phone, "_serve_config", side_effect=[route, after]), \
+                 mock.patch.object(phone, "_run", return_value=subprocess.CompletedProcess([], returncode)), \
+                 self.assertRaisesRegex(phone.SetupError, "18444"):
+                phone._remove_added_route(Path("tailscale"), route, 18444)
+        with mock.patch.object(phone, "_serve_config", return_value={"TCP": {"18444": {"HTTP": True}}}), \
+             mock.patch.object(phone, "_run") as run:
+            self.assert_setup_error(phone._remove_added_route, Path("tailscale"), route, 18444)
+            run.assert_not_called()
+
     def test_install_config_refuses_active_browser_origin_migration(self) -> None:
         self.config.mkdir(mode=0o750, parents=True)
         hook = self.config / "hook.json"
@@ -368,7 +491,7 @@ class PhoneSetupTests(unittest.TestCase):
         for wildcard in (">", "oshioki.>", "oshioki.enrollment.>", "oshioki.device.>"):
             self.assertNotIn(f'"{wildcard}"', hook_subscribe)
         self.assertNotIn("$JS.", hook_block)
-        self.assertNotIn('"oshioki.tool.request"', rendered)
+        self.assertNotIn('"oshioki.tool.request"', hook_block)
 
         # A packaged setup rerun must render the identical durable ACL.
         before = config.read_bytes()
@@ -815,7 +938,7 @@ tcp4       0      0  *.443                  *.*                    LISTEN      1
         expected = phone._expected_serve("phone.example", 18444, 18443)
         completed = subprocess.CompletedProcess([], 0, b"", b"")
         run = mock.Mock(return_value=completed)
-        with mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_serve_config", side_effect=[{}, {}, expected, expected]), mock.patch.object(phone, "_check_https_listener"), mock.patch.object(phone, "_run", side_effect=run), mock.patch.object(phone, "_nats_config", return_value=self.state / "nats.conf"), mock.patch.object(phone, "_runtime", return_value={"version": 1}), mock.patch.object(phone, "_ensure_services"), mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health", side_effect=[{"origin": "https://phone.example:18444", "rp_id": "phone.example"}, phone.SetupError("TLS readiness failure")]), mock.patch.object(phone, "_sudo_install") as sudo_install:
+        with mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_serve_config", side_effect=[{}, {}, expected, expected, {}]), mock.patch.object(phone, "_check_https_listener"), mock.patch.object(phone, "_run", side_effect=run), mock.patch.object(phone, "_nats_config", return_value=self.state / "nats.conf"), mock.patch.object(phone, "_runtime", return_value={"version": 1}), mock.patch.object(phone, "_ensure_services"), mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health", side_effect=[{"origin": "https://phone.example:18444", "rp_id": "phone.example"}, phone.SetupError("TLS readiness failure")]), mock.patch.object(phone, "_sudo_install") as sudo_install:
             self.assert_setup_error(phone._local_mode, args, self.config)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(commands, [
