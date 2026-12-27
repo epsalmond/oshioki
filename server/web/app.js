@@ -813,7 +813,7 @@ function reviewTitle(action, host) {
   for (const id of ["host", "host-label"]) document.getElementById(id).hidden = compact;
 }
 
-function showReview(request, warning = "") {
+function showReview(request, acknowledgement, warning = "") {
   const hidden = value => typeof value === "string" ? escapeHidden(value) !== value :
     value && typeof value === "object" && Object.values(value).some(hidden);
   const message = [warning, hidden(request) ? "Hidden characters are shown as escapes." : ""].filter(Boolean).join(" ");
@@ -827,13 +827,19 @@ function showReview(request, warning = "") {
   const ring = document.getElementById("ring");
   if (!ring?.setAttribute) return;
   const timer = document.getElementById("timer");
-  const duration = Math.max(1, request.expires_at - (request.issued_at ?? Math.floor(Date.now() / 1000)));
+  // Count from the server's acknowledgement using elapsed time. Only the
+  // offline preview creates its own requests without an HTTP response.
+  const confirmedAt = acknowledgement ? Date.parse(acknowledgement.headers?.get?.("Date")) : Date.now();
+  if (!Number.isFinite(confirmedAt)) return; // No reliable countdown. The server enforces expiry.
+  const started = performance.now();
+  const duration = Math.max(1, request.expires_at - (request.issued_at ?? Math.floor(confirmedAt / 1000)));
   function tick() {
     if (!timer.isConnected || document.getElementById("actions").hidden) {
       timer.hidden = true;
       return;
     }
-    const left = Math.max(0, request.expires_at - Math.floor(Date.now() / 1000));
+    const elapsed = performance.now() - started;
+    const left = Math.max(0, request.expires_at - Math.floor((confirmedAt + elapsed) / 1000));
     text("remaining", left + "s left");
     ring.setAttribute("stroke-dashoffset", String(100 * (1 - Math.min(1, left / duration))));
     timer.hidden = false;
@@ -846,7 +852,7 @@ function showReview(request, warning = "") {
   tick();
 }
 
-function presentCommand(request) {
+function presentCommand(request, acknowledgement) {
   const effective = request.execution?.runas_euid;
   const title = effective == null && request.runas_uid === 0 ? "Run as administrator" :
     "Run as UID " + (effective ?? request.runas_uid);
@@ -867,10 +873,10 @@ function presentCommand(request) {
   const environment = request.env ?? [];
   text("env-label", "Environment (" + environment.length + ")");
   reviewLines("env", formatEnvironment(environment));
-  showReview(request);
+  showReview(request, acknowledgement);
 }
 
-function presentAuthentication(request) {
+function presentAuthentication(request, acknowledgement) {
   const { trusted, submitted } = request;
   reviewTitle("Authenticate sudo", trusted.host);
   reviewAccount("principal", trusted.pam_user, trusted.pam_uid);
@@ -882,11 +888,11 @@ function presentAuthentication(request) {
   reviewLines("invocation", formatInvocation(submitted.invocation), " ");
   for (const id of ["invocation-note", "cancel-note"]) document.getElementById(id).hidden = false;
   const status = submitted.invocation.status;
-  showReview(request, status === "truncated" ? "Host supplied a partial command."
+  showReview(request, acknowledgement, status === "truncated" ? "Host supplied a partial command."
     : status === "unavailable" ? "Host command is unavailable." : "");
 }
 
-function presentTool(request) {
+function presentTool(request, acknowledgement) {
   const context = request.context || {};
   review("harness", request.harness);
   review("tool", request.tool_name);
@@ -901,8 +907,8 @@ function presentTool(request) {
     document.getElementById("description").hidden = false;
     document.getElementById("agent-context").hidden = false;
   }
-  showReview(request);
-  for (const element of ["request", "input-heading", "tool-input", "actions", "cancel-note"]) {
+  showReview(request, acknowledgement);
+  for (const element of ["input-heading", "tool-input", "cancel-note"]) {
     document.getElementById(element).hidden = false;
   }
 }
@@ -922,7 +928,7 @@ async function approval() {
   if (request.version !== commandVersion(request.execution) || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  presentCommand(request);
+  presentCommand(request, acknowledgement);
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
   const approve = document.getElementById("approve");
   const deny = document.getElementById("deny");
@@ -1009,7 +1015,7 @@ async function toolApproval() {
   });
   if (!acknowledgement.ok) throw new Error(`tool acknowledgement failed ${acknowledgement.status}`);
 
-  presentTool(request);
+  presentTool(request, acknowledgement);
 
   let sending = false;
   const submit = async action => {
@@ -1104,7 +1110,7 @@ async function authentication() {
   if (request.version !== 2 || request.type !== "sudo_authentication_request" || request.request_id !== id) throw new Error("authentication request mismatch");
   const acknowledgement = await fetch(`/api/v1/auth/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  presentAuthentication(request);
+  presentAuthentication(request, acknowledgement);
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
   // One action, and it is affirmative. There is no refusal to send: closing
   // the page sends nothing, and the host falls back to a password prompt.
