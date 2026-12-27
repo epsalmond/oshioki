@@ -81,6 +81,10 @@ def container(directory, tag, lane):
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq sudo python3 "/fixture/$1.deb" >/dev/null
+            # The split dpkg steps below need the dependencies that apt
+            # would bring in for the candidate, including newly added curl.
+            depends="$(dpkg-deb -f /fixture/candidate.deb Depends)"
+            apt-get satisfy -y -qq --no-remove "$depends" >/dev/null
             exec python3 -u /fixture/test --inside "$@"
         """, "test", tag, lane], check=True, timeout=360)
     finally:
