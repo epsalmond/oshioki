@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-27
+
 ### Added
 
 - Refuse an upgrade or rollback that skips too many releases, before anything
@@ -14,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to and from 0.5.1 or later.
 - Test every supported upgrade and rollback with real packages and real sudo,
   including interrupted upgrades.
+- Say how to get updates when Oshioki was installed from a downloaded `.deb`.
+
+### Changed
+
+- Update the PAM module when `oshioki-laptop-setup` runs again on a computer
+  that already uses Oshioki through PAM. It used to need `--contextual-pam`,
+  and otherwise left the module on the old version.
+- Make package updates quieter on computers that use PAM. They no longer say
+  the approval plugin is disabled or repeat advice about `sudo -n`.
+- Update only Oshioki in the Debian guide, and restart a phone server on a Mac
+  after an update.
 
 ### Fixed
 

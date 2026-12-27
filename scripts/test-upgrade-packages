@@ -232,8 +232,12 @@ def check_sudo(lane):
                 sudo(success=mode == "approve")
                 if mode == "approve":
                     sudo("-i")
-                if "socket decision answered" not in log.read_text():
-                    raise RuntimeError(f"missing {mode} decision: {log.read_text()[-800:]}")
+                # The agent answers sudo first and logs it a moment later.
+                deadline = time.monotonic() + 5
+                while "socket decision answered" not in log.read_text():
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"missing {mode} decision: {log.read_text()[-800:]}")
+                    time.sleep(0.05)
 
 
 def install(lane, record):

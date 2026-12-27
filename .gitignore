@@ -19,3 +19,6 @@ __pycache__/
 
 # Session working notes, not part of the project
 continue.md
+
+# Private notes and tools for one machine
+/.local/

@@ -215,6 +215,7 @@ case "$mode --dry-run=$dry" in
     if [ -f "$AGENT_STATE/pinned" ] || [ "${DEVICES_ACTIVE:-0}" = 1 ]; then : > "$PLUGIN_ENABLED_FILE"; fi
     ;;
   "--prelaunch-status --dry-run=0")
+    [ "${PAM_MODULE_MISSING:-0}" = 0 ] || { echo "contextual PAM lane active but its module is missing" >&2; exit 1; }
     # Mirrors the real installer: a host on the contextual PAM lane has no
     # plugin block by design and says so instead of reporting disabled.
     if [ -n "${PAM_LANE_FILE:-}" ] && [ -f "$PAM_LANE_FILE" ]; then
@@ -223,7 +224,9 @@ case "$mode --dry-run=$dry" in
     fi
     [ -f "$PLUGIN_ENABLED_FILE" ]
     ;;
-  "--contextual-pam --dry-run=1") echo "DRY: PAM migration plan" ;;
+  "--contextual-pam --dry-run=1")
+    [ "${PAM_REFUSED:-0}" = 0 ] || { echo "install-oshioki-hook: refusing a customised PAM stack" >&2; exit 1; }
+    echo "DRY: PAM migration plan" ;;
   "--contextual-pam --dry-run=0")
     [ -n "${PAM_MODULE_BIN:-}" ] || { echo "fake installer got no PAM_MODULE_BIN" >&2; exit 1; }
     : > "$PAM_LANE_FILE"
@@ -632,7 +635,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     SOCKET_TO_MAKE="$TEST_ROOT/home/.config/oshioki/agent.sock" \
     APPLIED_CONFIG="$TEST_ROOT/applied-config.env" \
     PLUGIN_ENABLED_FILE="$TEST_ROOT/plugin-enabled" \
-    PAM_LANE_FILE="$TEST_ROOT/pam-lane" \
+    PAM_LANE_FILE="$TEST_ROOT/pam-lane" PAM_D="${SETUP_PAM_D:-$TEST_ROOT/no-pam.d}" \
     PAM_MODULE_BIN="${PAM_MODULE_BIN:-$TEST_ROOT/stage/liboshioki_pam.so}" \
     CALL_LOG="$TEST_ROOT/calls.log" \
     HOLDER_PIDS="$TEST_ROOT/holder-pids" \
@@ -655,7 +658,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     OSHIOKI_AGENT_NATS_URL="${OSHIOKI_AGENT_NATS_URL-$SETUP_NATS_URL}" \
     OSHIOKI_AGENT_NATS_USER="${OSHIOKI_AGENT_NATS_USER-oshioki-agent}" \
     OSHIOKI_AGENT_NATS_PASS="${OSHIOKI_AGENT_NATS_PASS-agent-secret}" \
-    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" \
+    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" PAM_MODULE_MISSING="${PAM_MODULE_MISSING:-0}" \
     REFUSE_UPGRADE="${REFUSE_UPGRADE:-0}" SEEN_CHECKSUMS="${SEEN_CHECKSUMS:-}" \
     ENROLL_MODE="${ENROLL_MODE:-url}" \
     OSHIOKI_ENROLL_URL_TIMEOUT="${OSHIOKI_ENROLL_URL_TIMEOUT:-60}" \
@@ -690,7 +693,7 @@ run_setup_local() {
     INSTALLED_HOOK="$TEST_ROOT/fake-bin/oshioki" \
     OSHIOKI_INSTALL_ENV="$TEST_ROOT/etc/install.env" \
     OSHIOKI_ORIGIN="${OSHIOKI_ORIGIN:-https://laptop.test}" OSHIOKI_RP_ID="laptop.test" \
-    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" \
+    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" PAM_MODULE_MISSING="${PAM_MODULE_MISSING:-0}" \
     "$TEST_ROOT/stage/oshioki-laptop-setup" "$@" </dev/null
 }
 
@@ -793,6 +796,39 @@ grep -Fq 'contextual PAM migration requested' "$TEST_ROOT/ctxpam.log" ||
   fail "--contextual-pam never reached the migration"
 grep -Fq 'OK    pam entries' "$TEST_ROOT/ctxpam.log" ||
   fail "--contextual-pam never ran its own status"
+
+# An upgrade reruns setup without the flag. A host already using PAM must
+# still get its module updated, without calling that a migration.
+mkdir -p "$TEST_ROOT/pam.d"
+for service in sudo sudo_local; do
+  printf '%s\n' '# BEGIN oshioki pam' 'auth sufficient liboshioki_pam' '# END oshioki pam' > "$TEST_ROOT/pam.d/$service"
+done
+SETUP_PAM_D="$TEST_ROOT/pam.d" DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam-update.log" 2>&1 ||
+  { sed -n '1,40p' "$TEST_ROOT/pam-update.log" >&2; fail "plain setup on a PAM host did not finish"; }
+grep -Fq 'sudo already uses Oshioki through PAM' "$TEST_ROOT/pam-update.log" || fail "setup did not notice the PAM host"
+grep -Fxq 'contextual PAM enabled' "$TEST_ROOT/pam-update.log" || fail "setup left the PAM module on the old version"
+if grep -Fq 'migration requested' "$TEST_ROOT/pam-update.log"; then fail "setup called a PAM update a migration"; fi
+# Someone may have customised that PAM file since. The rest of the upgrade
+# still counts, and sudo keeps its working module. An explicit request fails.
+SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam-custom.log" 2>&1 ||
+  { sed -n '1,60p' "$TEST_ROOT/pam-custom.log" >&2; fail "a customised PAM file stopped an ordinary upgrade"; }
+grep -Fq 'warning: the PAM module was not updated' "$TEST_ROOT/pam-custom.log" || fail "setup hid the refused PAM update"
+# If the module is already missing, a refused repair isn't a working setup.
+if SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_MODULE_MISSING=1 PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam-gone.log" 2>&1; then
+  fail "setup reported success while the PAM module was missing"
+fi
+grep -Fq 'could not be repaired' "$TEST_ROOT/pam-gone.log" || { tail -20 "$TEST_ROOT/pam-gone.log" >&2; fail "setup did not explain the missing PAM module"; }
+if grep -Fq 'keeps working' "$TEST_ROOT/pam-gone.log"; then fail "setup claimed a missing module works"; fi
+if run_setup --yes --update-pam >"$TEST_ROOT/pam-internal.log" 2>&1; then fail "setup accepted its internal flag"; fi
+if SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes --contextual-pam >"$TEST_ROOT/pam-custom.log" 2>&1; then
+  fail "setup reported success for a refused --contextual-pam"
+fi
+grep -Fq 'PAM update refused' "$TEST_ROOT/pam-custom.log" || fail "a refused request was not explained"
+# Without a module to install there is nothing to update. Say so and carry on.
+SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_MODULE_BIN="$TEST_ROOT/missing-module" DEVICES_ACTIVE=1 \
+  run_setup --yes >"$TEST_ROOT/pam-no-module.log" 2>&1 || fail "a missing PAM module stopped setup"
+grep -Fq 'the PAM module was not updated' "$TEST_ROOT/pam-no-module.log" || fail "setup hid the skipped PAM update"
+if grep -Fxq 'contextual PAM enabled' "$TEST_ROOT/pam-no-module.log"; then fail "setup updated PAM without a module"; fi
 
 # On a host where the installer refuses the plugin lane (exit 3, sudo-rs),
 # setup warns and still reaches the --contextual-pam migration that the

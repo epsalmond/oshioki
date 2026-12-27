@@ -2010,7 +2010,12 @@ OSHIOKI_CHECKSUMS="$REFRESH/v2/SHA256SUMS" PAM_MODULE_BIN="$REFRESH/v2/$PAM_MODU
   run_installer --sudo-user testuser "$REFRESH" --contextual-pam >"$REFRESH/refresh.log" 2>&1 ||
   { sed -n '1,40p' "$REFRESH/refresh.log" >&2; fail "the module refresh failed"; }
 grep -Fq 'contextual PAM module refreshed' "$REFRESH/refresh.log" || fail "the refresh did not report itself"
-assert_contextual_pam_noninteractive_note "$REFRESH/refresh.log"
+if grep -Fq 'noninteractive_auth' "$REFRESH/refresh.log"; then fail "an update repeated first-time setup advice"; fi
+run_installer --sudo-user testuser "$REFRESH" --prelaunch --refresh-only --dry-run >"$REFRESH/hook.log" 2>&1 || fail "hook dry run failed on a PAM host"
+if grep -Fq 'hook refreshed' "$REFRESH/hook.log"; then fail "a dry run claimed it refreshed the hook"; fi
+run_installer --sudo-user testuser "$REFRESH" --prelaunch --refresh-only >"$REFRESH/hook.log" 2>&1 || fail "hook refresh failed on a PAM host"
+grep -Fq 'sudo keeps using Oshioki through PAM' "$REFRESH/hook.log" || fail "the hook refresh did not name the PAM setup"
+if grep -Fq 'approval plugin disabled' "$REFRESH/hook.log"; then fail "a PAM host was told its plugin is disabled"; fi
 cmp -s "$REFRESH/v2/$PAM_MODULE_ARTIFACT" "$refresh_module" || fail "the refresh did not replace the module"
 for service in sudo sudo-i; do
   cmp -s "$REFRESH/migrated/$service" "$REFRESH/pam.d/$service" || fail "the refresh changed $service"
