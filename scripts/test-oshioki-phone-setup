@@ -94,6 +94,66 @@ class PhoneSetupTests(unittest.TestCase):
         phone._preserve_paired_broker(b"OSHIOKI_AGENT_SOCKET=/run/test.sock\n", new)
         phone._preserve_paired_broker(b"NATS_URL=\nNATS_USER=\nNATS_PASS=\n", new)
 
+    def test_direct_preflight_requires_real_grant_without_mutation(self) -> None:
+        origin = "https://phone.example.ts.net:18444"
+        with mock.patch.object(phone.os, "geteuid", return_value=501), \
+             mock.patch.object(phone, "_prepare_install", side_effect=AssertionError("no sudo")), \
+             mock.patch.object(phone, "_nats_probe", side_effect=AssertionError("no broker")), \
+             mock.patch.object(phone, "_health_request", return_value={"transport": "tailscale"}), \
+             mock.patch.object(phone, "_get_json", return_value={"version": 1, "scope": "sudo", "authorized": True}) as check, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(phone.main(["--direct", "--server-url", origin, "--check"]), 0)
+            check.assert_called_once_with(origin, "/api/v1/tailscale/sudo/check", tls=True)
+            check.return_value = {"version": 1, "scope": "tools", "authorized": True}
+            self.assertEqual(phone.main(["--direct", "--server-url", origin, "--check"]), 1)
+            check.return_value = {"version": 1, "scope": "sudo", "authorized": False}
+            self.assertEqual(phone.main(["--direct", "--server-url", origin, "--check"]), 1)
+            for bad in ("https://phone.example", "https://example.ts.net", "https://phone.example.ts.net:443"):
+                self.assertEqual(phone.main(["--direct", "--server-url", bad, "--check"]), 1)
+            self.assertEqual(phone.main(["--direct", "--server-url", origin, "--nats-config", str(self.nats_env), "--check"]), 1)
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_direct_installs_without_a_broker_or_repointing_other_approvers(self) -> None:
+        self.config.mkdir(mode=0o700, parents=True)
+        origin = "https://node.example.ts.net:18444"
+        values = dict(origin=origin, rp_id="node.example.ts.net")
+        broker = dict(**values, nats_url="tls://broker.example:4222", nats_user="alice", nats_pass="private")
+        direct = dict(**values, transport="tailscale")
+        for name in ("config.env", "install.env"):
+            (self.config / name).write_text("OSHIOKI_AGENT_SOCKET=/run/agent.sock\n")
+        registry = self.config / "devices.json"
+        def install(proposed):
+            staging, digest = phone._staging_file(self.state, proposed)
+            phone._install_config(staging, self.config, digest)
+        def snapshot():
+            return {p.name: p.read_bytes() for p in self.config.iterdir()}
+        install(broker)
+        for kind in ("webauthn", "secure-enclave", "software"):
+            registry.write_text(json.dumps({"version": 1, "devices": [{"kind": kind, "active": True}]}))
+            before = snapshot()
+            self.assert_setup_error(install, direct)
+            self.assertEqual(snapshot(), before)
+        registry.write_text('{"version":1,"devices":[]}')
+        install(direct)
+        for name in ("config.env", "install.env"):
+            fields = (self.config / name).read_text()
+            self.assertIn("OSHIOKI_TRANSPORT=tailscale\n", fields)
+            self.assertIn("OSHIOKI_AGENT_SOCKET=/run/agent.sock\n", fields)
+            self.assertNotIn("NATS_", fields)
+            self.assertNotIn("private", fields)
+        registry.write_text('{"version":1,"devices":[{"kind":"webauthn","active":true}]}')
+        before = snapshot()
+        install(direct)
+        self.assertEqual(snapshot(), before)
+        self.assert_setup_error(install, broker)
+        self.assert_setup_error(install, dict(**broker, transport="tailscale"))
+        self.assert_setup_error(install, dict(direct, origin="https://other.example.ts.net", rp_id="other.example.ts.net"))
+        self.assertEqual(snapshot(), before)
+        registry.write_text('{"version":1,"devices":[]}')
+        install(broker)
+        self.assertNotIn("OSHIOKI_TRANSPORT", (self.config / "install.env").read_text())
+
     def test_managed_broker_reloads_old_permissions_only_when_needed(self) -> None:
         self.state.mkdir(mode=0o700)
         phone._nats_config(self.state, phone._credentials(self.state), 14222)

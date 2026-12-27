@@ -330,14 +330,13 @@ def _parse_nats_env(path: Path) -> dict[str, str]:
     return values
 
 
-def _health_request(base_url: str, *, expected_origin: str, expected_rp_id: str, tls: bool) -> dict[str, Any]:
-    """GET /healthz once, with certificate verification and no redirects."""
+def _get_json(base_url: str, path: str, *, tls: bool) -> dict[str, Any]:
+    """One bounded request, with certificate verification and no redirects."""
     parsed = urlsplit(base_url)
     host = parsed.hostname
     if not host:
         fail("health URL has no host")
     port = parsed.port or (443 if tls else 80)
-    path = "/healthz"
     connection: http.client.HTTPConnection | http.client.HTTPSConnection
     try:
         if tls:
@@ -365,11 +364,50 @@ def _health_request(base_url: str, *, expected_origin: str, expected_rp_id: str,
         health = json.loads(body.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         fail(f"Oshioki health response is not JSON: {exc}")
-    if not isinstance(health, dict) or health.get("status") != "ok":
+    if not isinstance(health, dict):
+        fail("Oshioki server response is not an object")
+    return health
+
+
+def _health_request(base_url: str, *, expected_origin: str, expected_rp_id: str, tls: bool) -> dict[str, Any]:
+    health = _get_json(base_url, "/healthz", tls=tls)
+    if health.get("status") != "ok":
         fail("Oshioki server is not ready (health status is not ok)")
     if health.get("origin") != expected_origin or health.get("rp_id") != expected_rp_id:
         fail("Oshioki health response origin or RP ID does not match the setup")
     return health
+
+
+def _direct_origin(value: str) -> tuple[str, str]:
+    origin, host, port = _origin_parts(value)
+    if (value != origin or port == 443 or
+            not re.fullmatch(r"[a-z0-9-]+[.][a-z0-9-]+[.]ts[.]net", host)):
+        fail("use the canonical HTTPS origin of a Tailscale node, for example https://node.example.ts.net:18444")
+    return origin, host
+
+
+def _direct_mode(args: argparse.Namespace, config_dir: Path) -> None:
+    if not args.server_url or args.nats_config or args.server_only:
+        fail("--direct requires --server-url and no broker settings or --server-only")
+    origin, host = _direct_origin(args.server_url)
+    if not args.check:
+        _prepare_install(args)
+    health = _health_request(origin, expected_origin=origin, expected_rp_id=host, tls=True)
+    if health.get("transport") != "tailscale":
+        fail("this server does not offer direct Tailscale approvals")
+    try:
+        grant = _get_json(origin, "/api/v1/tailscale/sudo/check", tls=True)
+    except SetupError as exc:
+        fail(f"could not confirm this node's Tailscale sudo app grant: {exc}")
+    if grant.get("version") != 1 or grant.get("scope") != "sudo" or grant.get("authorized") is not True:
+        fail("this node needs a Tailscale sudo app grant")
+    print(f"Direct Tailscale HTTPS and the sudo app grant are ready at {origin}.")
+    _report_web_push(health)
+    if args.check:
+        print("No files or services were changed. Browser enrollment and delivery were not tested.")
+        return
+    _stage_and_install(args, config_dir, {"origin": origin, "rp_id": host, "transport": "tailscale"})
+    print("Next: sudo oshioki enroll")
 
 
 def _report_web_push(health: dict[str, Any]) -> None:
@@ -1403,7 +1441,7 @@ def _read_registry(path: Path) -> dict[str, Any] | None:
     return value
 
 
-def _update_env_bytes(original: bytes | None, updates: dict[str, str]) -> bytes:
+def _update_env_bytes(original: bytes | None, updates: dict[str, str | None]) -> bytes:
     try:
         lines = original.decode("utf-8").splitlines() if original is not None else []
     except UnicodeError as exc:
@@ -1416,17 +1454,18 @@ def _update_env_bytes(original: bytes | None, updates: dict[str, str]) -> bytes:
             if key in updates:
                 if key in seen:
                     continue
-                output.append(f"{key}={updates[key]}")
+                if updates[key] is not None:
+                    output.append(f"{key}={updates[key]}")
                 seen.add(key)
                 continue
         output.append(line)
     for key, value in updates.items():
-        if key not in seen:
+        if key not in seen and value is not None:
             output.append(f"{key}={value}")
     return ("\n".join(output).rstrip("\n") + "\n").encode()
 
 
-def _preserve_paired_broker(original: bytes | None, updates: dict[str, str]) -> None:
+def _preserve_paired_broker(original: bytes | None, updates: dict[str, str | None]) -> None:
     # Both the live hook and the next package refresh must keep reaching
     # existing approvers. A socket-only installation can add a broker.
     if not original:
@@ -1439,10 +1478,14 @@ def _preserve_paired_broker(original: bytes | None, updates: dict[str, str]) -> 
     existing = {}
     for line in lines:
         key, sep, value = line.strip().partition("=")
-        if sep and key.strip() in keys:
+        if sep and key.strip() in keys | {"OSHIOKI_TRANSPORT", "OSHIOKI_TAILSCALE_SCOPE"}:
             if key != key.strip() or key in existing:
                 fail("cannot verify duplicate or malformed settings for a paired broker")
             existing[key] = value
+    previous = existing.pop("OSHIOKI_TRANSPORT", "") or "nats"
+    if (previous != (updates.get("OSHIOKI_TRANSPORT") or "nats") or
+            existing.pop("OSHIOKI_TAILSCALE_SCOPE", "sudo") != "sudo"):
+        fail("refusing to change the transport of a paired approver")
     if any(existing.values()) and any(existing.get(key, "") != updates[key] for key in keys):
         fail(
             "refusing to replace the broker of a paired approver. Use --server-only for tool approvals "
@@ -1468,18 +1511,23 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
         value = json.loads(data.decode("utf-8"))
     except (OSError, ValueError) as exc:
         fail(f"invalid configuration staging file {staging}: {exc}")
-    required = {"version", "nonce", "origin", "rp_id", "nats_url", "nats_user", "nats_pass"}
+    direct = isinstance(value, dict) and value.get("transport") == "tailscale"
+    required = {"version", "nonce", "origin", "rp_id"}
+    required.update({"transport"} if direct else {"nats_url", "nats_user", "nats_pass"})
     if not isinstance(value, dict) or set(value) != required or value.get("version") != VERSION:
         fail("configuration staging file has unknown or missing fields")
     if not isinstance(value["nonce"], str) or not re.fullmatch("[0-9a-f]{32}", value["nonce"]):
         fail("invalid configuration staging nonce")
-    for key in ("origin", "rp_id", "nats_url", "nats_user", "nats_pass"):
+    for key in required - {"version", "nonce"}:
         if not isinstance(value[key], str) or not value[key] or "\n" in value[key] or "\r" in value[key]:
             fail(f"configuration staging value is invalid: {key}")
     origin, host, _ = _origin_parts(value["origin"])
     if origin != value["origin"] or value["rp_id"] != host:
         fail("configuration staging origin and RP ID do not match")
-    _nats_parts(value["nats_url"])
+    if direct:
+        _direct_origin(origin)
+    else:
+        _nats_parts(value["nats_url"])
     _prepare_config_directory(config_dir)
 
     registry_path = config_dir / "devices.json"
@@ -1498,6 +1546,12 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
     old_origin = old_hook.get("origin") if old_hook else None
     if old_hook is not None and (not isinstance(old_origin, str) or not old_origin):
         fail(f"invalid hook configuration origin: {hook_path}")
+    active = [device for device in (registry or {}).get("devices", []) if device.get("active") is not False]
+    if direct and active and (
+        old_origin != origin or not (config_dir / "config.env").is_file() or
+        any(device.get("kind", "webauthn") != "webauthn" for device in active)
+    ):
+        fail("a direct Tailscale profile requires fresh browser enrollment. Keep the current paired approvers intact")
     if registry and isinstance(registry.get("devices"), list) and old_origin and old_origin != origin:
         for device in registry["devices"]:
             if not isinstance(device, dict) or device.get("active") is not True:
@@ -1515,14 +1569,18 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
             fail(f"Oshioki configuration file must be root-owned: {path}")
     hook_value = dict(old_hook or {})
     hook_value.update({"version": VERSION, "origin": origin, "rp_id": host, "server_base_url": origin})
-    env_updates = {
+    env_updates: dict[str, str | None] = {
         "OSHIOKI_ORIGIN": origin,
         "OSHIOKI_RP_ID": host,
-        "NATS_URL": value["nats_url"],
-        "NATS_USER": value["nats_user"],
-        "NATS_PASS": value["nats_pass"],
+        "OSHIOKI_TRANSPORT": "tailscale" if direct else None,
+        "OSHIOKI_TAILSCALE_SCOPE": None,
+        "NATS_URL": value.get("nats_url"),
+        "NATS_USER": value.get("nats_user"),
+        "NATS_PASS": value.get("nats_pass"),
     }
-    if registry and any(device.get("active") is not False for device in registry["devices"]):
+    if active:
+        if direct and not originals[config_dir / "config.env"]:
+            fail("cannot verify the transport of a paired approver")
         for path in paths[1:]:
             _preserve_paired_broker(originals[path], env_updates)
     new_bytes = {
@@ -1610,20 +1668,9 @@ def _staging_file(state: Path, payload: dict[str, str]) -> tuple[Path, str]:
     return path, hashlib.sha256(data).hexdigest()
 
 
-def _external_mode(args: argparse.Namespace, config_dir: Path) -> None:
-    if not args.server_url or not args.nats_config:
-        fail("external setup requires both --server-url and --nats-config")
-    origin, host, _ = _origin_parts(args.server_url)
-    nats = _parse_nats_env(Path(args.nats_config))
-    health = _health_request(origin, expected_origin=origin, expected_rp_id=host, tls=True)
-    _nats_probe(nats["NATS_URL"], nats["NATS_USER"], nats["NATS_PASS"])
-    if args.check:
-        print(f"External Oshioki server is ready at {origin} (RP ID {host})")
-        print("NATS credentials authenticated; no files were changed")
-        _report_web_push(health)
-        return
+def _stage_and_install(args: argparse.Namespace, config_dir: Path, payload: dict[str, str]) -> None:
     state = _owned_directory(Path(args.state_dir or os.environ.get(STATE_ENV, Path.home() / ".local" / "share" / "oshioki" / "phone-server")), "phone setup state", 0o700)
-    staging, digest = _staging_file(state, {"origin": origin, "rp_id": host, "nats_url": nats["NATS_URL"], "nats_user": nats["NATS_USER"], "nats_pass": nats["NATS_PASS"]})
+    staging, digest = _staging_file(state, payload)
     try:
         _sudo_install(staging, config_dir, args, digest)
     finally:
@@ -1631,6 +1678,23 @@ def _external_mode(args: argparse.Namespace, config_dir: Path) -> None:
             staging.unlink()
         except OSError:
             pass
+
+
+def _external_mode(args: argparse.Namespace, config_dir: Path) -> None:
+    if not args.server_url or not args.nats_config:
+        fail("external setup requires both --server-url and --nats-config")
+    origin, host, _ = _origin_parts(args.server_url)
+    nats = _parse_nats_env(Path(args.nats_config))
+    health = _health_request(origin, expected_origin=origin, expected_rp_id=host, tls=True)
+    if health.get("transport") == "tailscale":
+        fail("this server requires --direct without a NATS configuration")
+    _nats_probe(nats["NATS_URL"], nats["NATS_USER"], nats["NATS_PASS"])
+    if args.check:
+        print(f"External Oshioki server is ready at {origin} (RP ID {host})")
+        print("NATS credentials authenticated; no files were changed")
+        _report_web_push(health)
+        return
+    _stage_and_install(args, config_dir, {"origin": origin, "rp_id": host, "nats_url": nats["NATS_URL"], "nats_user": nats["NATS_USER"], "nats_pass": nats["NATS_PASS"]})
     print(f"Phone setup complete for {origin} (RP ID {host}).")
     _report_web_push(health)
     print("Next: sudo oshioki enroll")
@@ -1731,6 +1795,7 @@ def _parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tailscale", action="store_true", help="use a local loopback server exposed through Tailscale Serve")
     mode.add_argument("--server-url", help="existing HTTPS Oshioki origin")
+    parser.add_argument("--direct", action="store_true", help="connect to a brokerless Tailscale server with --server-url")
     parser.add_argument("--server-only", action="store_true", help="run a private Tailscale server without changing sudo settings")
     parser.add_argument("--nats-config", help="0600 KEY=VALUE file with NATS_URL, NATS_USER, and NATS_PASS")
     parser.add_argument("--check", action="store_true", help="verify prerequisites and print the plan without changing files or services")
@@ -1769,6 +1834,9 @@ def main(argv: list[str] | None = None) -> int:
             if not args.role:
                 fail("service mode requires --role")
             return _run_service(args.role, Path(args.state_dir))
+        if args.direct:
+            _direct_mode(args, Path(args.config_dir))
+            return 0
         if args.server_only and args.server_url:
             fail("--server-only is for a local Tailscale server")
         if args.check and args.server_url and not args.nats_config:
