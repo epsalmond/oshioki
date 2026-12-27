@@ -183,7 +183,7 @@ loss, it has no ownership history to check. Another publisher with the public
 record could register it first and block re-enrollment. Existing local pins
 still require genuine device signatures. Restore a trusted backup to recover
 ownership or pair a fresh identity on each host.
-See [broker permissions](requirements.md#network-and-roles).
+See [broker permissions](requirements.md#nats-network-and-roles).
 
 Native pairing publishes its signed proof through NATS. Native agents do not
 use the HTTP submission endpoint. After pinning, the host confirms server
