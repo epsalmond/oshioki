@@ -6,6 +6,10 @@ TEST_ROOT="$(mktemp -d -t oshioki-debian-package-test.XXXXXX)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 fail() { echo "test-debian-package-scripts: $*" >&2; exit 1; }
 
+unit="$SCRIPT_DIR/../packaging/debian/usr/lib/systemd/system/oshioki-server.service"
+grep -Eq '^After=(.* )?tailscaled\.service( |$)' "$unit" || fail "server may race tailscaled at boot"
+grep -Fxq 'RestartSec=5s' "$unit" || fail "server may exhaust early boot retries"
+
 mkdir -p "$TEST_ROOT/fake-bin"
 cat > "$TEST_ROOT/fake-bin/id" <<'SH'
 #!/usr/bin/env bash

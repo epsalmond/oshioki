@@ -94,8 +94,14 @@ the Tailscale daemon, especially over a remote session.
 
 Start `oshioki-server.service` with `sudo systemctl enable --now oshioki-server`.
 The server checks the node's name, address and port, binds to `tailscale0`,
-and obtains and refreshes the certificate in memory. Back up the server
-state and VAPID key together. See [server requirements](requirements.md)
+and obtains and refreshes the certificate in memory. It waits up to a minute
+for the daemon and interface at startup. If Tailscale replaces the interface,
+Oshioki checks the node again before reopening the listener. The packaged
+service retries a failed start after five seconds. A changed node address
+or name needs attention. Keep the original browser origin and check the
+server log before making changes.
+
+Back up the server state and VAPID key together. See [server requirements](requirements.md)
 for notification delivery and monitoring.
 
 ### 3. Connect a requester

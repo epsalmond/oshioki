@@ -1,5 +1,7 @@
 //! A direct peer address is trustworthy only on a socket restricted to the
 //! kernel Tailscale interface. Never accept addresses or identities in headers.
+mod limits;
+
 use super::{Dispatch, Endpoint, Peer, Scope};
 use anyhow::{Context as _, Result, ensure};
 use axum::{Extension, Router};
@@ -10,6 +12,7 @@ use hyper_util::{
 };
 use reqwest::{Client, Url};
 use serde::Deserialize;
+use socket2::SockRef;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
@@ -19,8 +22,8 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpSocket},
-    sync::{Semaphore, watch},
-    time::timeout,
+    sync::watch,
+    time::{Instant, interval, sleep, timeout},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -33,6 +36,7 @@ use tokio_rustls::{
 const CAPABILITY: &str = "github.com/epsalmond/oshioki";
 const LOCAL_API: &str = "http://local-tailscaled.sock/localapi/v0";
 const MAX_LOCAL_RESPONSE: usize = 1024 * 1024;
+const INTERFACE: &[u8] = b"tailscale0";
 
 #[derive(Deserialize)]
 struct Status {
@@ -149,6 +153,46 @@ impl LocalApi {
         identity.authorize(peer.ip(), scope)
     }
 
+    async fn status(&self) -> Result<Status> {
+        let bytes = self
+            .get("status", &[("peers", "false")], Duration::from_secs(3))
+            .await?;
+        let status: Status = serde_json::from_slice(&bytes)?;
+        ensure!(status.state == "Running", "tailscaled is still starting");
+        Ok(status)
+    }
+
+    // The daemon socket, the node's IPs and the kernel interface can become
+    // ready at different times. Never fall back to a wildcard or another IP.
+    async fn bind(&self, origin: &str, address: SocketAddr) -> Result<(TcpListener, String)> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut first = true;
+        loop {
+            let error = match self.status().await {
+                Ok(status) => {
+                    // A running but different node is a configuration error.
+                    let host = status.check(origin, address)?;
+                    match bind_interface(address) {
+                        Ok(socket) => return Ok((socket, host)),
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            return Err(error).context("Tailscale HTTPS address in use");
+                        }
+                        Err(error) => error.into(),
+                    }
+                }
+                Err(error) => error,
+            };
+            if Instant::now() >= deadline {
+                return Err(error).context("waiting for tailscaled and its kernel interface");
+            }
+            if first {
+                tracing::info!("waiting for tailscaled and its kernel interface");
+                first = false;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     async fn certificate(&self, host: &str) -> Result<TlsAcceptor> {
         let pem = self
             .get(
@@ -191,8 +235,27 @@ impl Status {
     }
 }
 
+fn bind_interface(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.bind_device(Some(INTERFACE))?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(128)
+}
+
+fn still_bound(socket: &TcpListener) -> bool {
+    // Linux binds by interface *index*. Looking up the name on the socket
+    // also detects deletion followed by a new interface with the same name.
+    matches!(SockRef::from(socket).device(), Ok(Some(name)) if name == INTERFACE)
+}
+
 pub(super) struct Listener {
     pub(super) api: LocalApi,
+    origin: String,
     host: String,
     socket: TcpListener,
     tls: TlsAcceptor,
@@ -204,27 +267,14 @@ impl Endpoint {
             .parse()
             .context("set OSHIOKI_LISTEN to the Tailscale IP and port")?;
         let api = LocalApi::new(Path::new("/var/run/tailscale/tailscaled.sock"))?;
-        let status: Status = serde_json::from_slice(
-            &api.get("status", &[("peers", "false")], Duration::from_secs(3))
-                .await?,
-        )?;
-        let host = status.check(origin, address)?;
-        let socket = if address.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        socket
-            .bind_device(Some(b"tailscale0"))
-            .context("bind to the kernel Tailscale interface")?;
-        socket.set_reuseaddr(true)?;
-        socket.bind(address)?;
+        let (socket, host) = api.bind(origin, address).await?;
         let tls = api.certificate(&host).await?;
         Ok(Self {
             listener: Listener {
                 api,
                 host,
-                socket: socket.listen(128)?,
+                origin: origin.to_owned(),
+                socket,
                 tls,
             },
             transport: Arc::new(Dispatch::default()),
@@ -235,14 +285,17 @@ impl Endpoint {
         let Listener {
             api,
             host,
-            socket,
+            origin,
+            mut socket,
             tls,
         } = self.listener;
+        let local = socket.local_addr()?;
+        let refresh = api.clone();
         let (updates, certificates) = watch::channel(tls);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
-                if let Ok(next) = api.certificate(&host).await {
+                if let Ok(next) = refresh.certificate(&host).await {
                     if updates.send(next).is_err() {
                         break;
                     }
@@ -252,16 +305,33 @@ impl Endpoint {
             }
         });
         tracing::info!("direct Tailscale HTTPS listener ready");
-        let permits = Arc::new(Semaphore::new(256));
+        let app = limits::request_deadline(app, Duration::from_secs(15));
+        let mut permits = limits::Connections::new();
+        let mut monitor = interval(Duration::from_secs(2));
         loop {
-            let permit = permits.clone().acquire_owned().await?;
-            let (connection, address) = match socket.accept().await {
+            let accepted = tokio::select! {
+                _ = monitor.tick() => None,
+                result = socket.accept() => Some(result),
+            };
+            if !still_bound(&socket) {
+                tracing::warn!("Tailscale interface changed, reopening the direct HTTPS listener");
+                drop(accepted);
+                drop(socket);
+                (socket, _) = api.bind(&origin, local).await?;
+                tracing::info!("direct Tailscale HTTPS listener restored");
+                continue;
+            }
+            let Some(accepted) = accepted else { continue };
+            let (connection, address) = match accepted {
                 Ok(pair) => pair,
                 Err(error) => {
                     tracing::warn!(%error, "Tailscale listener could not accept a connection");
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
+            };
+            let Some(permit) = permits.acquire(address.ip()) else {
+                continue;
             };
             let tls = certificates.borrow().clone();
             let routes = app.clone().layer(Extension(Peer(address)));

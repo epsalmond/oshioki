@@ -1,6 +1,6 @@
 [Unit]
 Description=Oshioki sudo approval server
-After=network-online.target
+After=network-online.target tailscaled.service
 Wants=network-online.target
 ConditionPathExists=/etc/oshioki/server.env
 
@@ -13,6 +13,7 @@ ExecStart=/usr/sbin/oshioki-server
 StateDirectory=oshioki
 StateDirectoryMode=0750
 Restart=on-failure
+RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target

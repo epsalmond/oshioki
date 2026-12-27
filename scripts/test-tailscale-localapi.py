@@ -16,6 +16,12 @@ ip = socket.gethostbyname(socket.gethostname())
 port = urlsplit(os.environ["OSHIOKI_ORIGIN"]).port
 
 
+# Start once with the shape returned before the node joins the tailnet.
+# The server must keep waiting without ever opening an unbound listener.
+starting = threading.Event()
+starting.set()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -24,10 +30,17 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         query = parse_qs(url.query)
         if url.path == "/localapi/v0/status" and query == {"peers": ["false"]}:
-            body = json.dumps({
-                "BackendState": "Running",
-                "Self": {"DNSName": host + ".", "TailscaleIPs": [ip]},
-            }).encode()
+            if starting.is_set():
+                starting.clear()
+                body = json.dumps({
+                    "BackendState": "Starting",
+                    "Self": {"DNSName": "", "TailscaleIPs": None},
+                }).encode()
+            else:
+                body = json.dumps({
+                    "BackendState": "Running",
+                    "Self": {"DNSName": host + ".", "TailscaleIPs": [ip]},
+                }).encode()
         elif url.path == f"/localapi/v0/cert/{host}" and query.get("type") == ["pair"]:
             body = Path("/pair.pem").read_bytes()
         elif url.path == "/localapi/v0/whois":
