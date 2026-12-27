@@ -219,6 +219,43 @@ fn enroll(
     Ok((intent.enrollment_id, intent.expires_at))
 }
 
+fn activate(
+    store: &Store,
+    caller: &Caller,
+    payload: &[u8],
+    current: i64,
+) -> Result<Response, ApiError> {
+    let activation: ActivationV1 = serde_json::from_slice(payload).map_err(invalid)?;
+    if activation.version != 1
+        || activation.device.kind != DeviceKindV1::Webauthn
+        || !store
+            .owns_enrollment(&activation.enrollment_id, &caller.owner)
+            .map_err(internal)?
+    {
+        return Err(denied());
+    }
+    if let Err(error) =
+        store.activate_enrollment(&activation.enrollment_id, &activation.device, current)
+        && !store
+            .direct_activation_matches(
+                &activation.enrollment_id,
+                &activation.device,
+                &caller.owner,
+                current,
+            )
+            .map_err(internal)?
+    {
+        return Err(invalid(error));
+    }
+    if !store
+        .owns_browser(&activation.device.fingerprint, &caller.owner, true)
+        .map_err(internal)?
+    {
+        return Err(denied());
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 fn route(
     state: &AppState,
     dispatch: &Dispatch,
@@ -233,27 +270,7 @@ fn route(
             let (id, expiry) = enroll(store, caller, payload, current)?;
             ("enrollment_submission", id, expiry)
         }
-        (_, "activate") => {
-            let activation: ActivationV1 = serde_json::from_slice(payload).map_err(invalid)?;
-            if activation.version != 1
-                || activation.device.kind != DeviceKindV1::Webauthn
-                || !store
-                    .owns_enrollment(&activation.enrollment_id, &caller.owner)
-                    .map_err(internal)?
-            {
-                return Err(denied());
-            }
-            store
-                .activate_enrollment(&activation.enrollment_id, &activation.device, current)
-                .map_err(invalid)?;
-            if !store
-                .owns_browser(&activation.device.fingerprint, &caller.owner, true)
-                .map_err(internal)?
-            {
-                return Err(denied());
-            }
-            return Ok(StatusCode::NO_CONTENT.into_response());
-        }
+        (_, "activate") => return activate(store, caller, payload, current),
         (_, "revoke") => {
             let revoke: Revoke = serde_json::from_slice(payload).map_err(invalid)?;
             if !store

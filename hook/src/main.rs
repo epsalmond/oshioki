@@ -3164,7 +3164,7 @@ async fn cmd_enroll(
     let submission = transport
         .await_submission(&state.enrollment_id, reply_stream, submission_deadline)
         .await?;
-    if browser_only && !matches!(&submission, EnrollmentSubmissionV1::Webauthn(_)) {
+    if (browser_only || direct) && !matches!(&submission, EnrollmentSubmissionV1::Webauthn(_)) {
         remove_enrollment_state(&state_path);
         bail!("this profile accepts browser authenticators only");
     }
@@ -3176,13 +3176,14 @@ async fn cmd_enroll(
         expected,
         &mut io::stdin().lock(),
     )?;
-    enroll_device_with(directory, &device, || {
+    enroll_device_with(directory, &device, direct, || {
         activate_device(
             transport.as_ref(),
             &state.enrollment_id,
             &device,
             &config,
             CurlConfig::for_directory(directory),
+            direct,
         )
     })
     .await?;
@@ -3210,6 +3211,7 @@ async fn activate_device(
     device: &DevicePublicRecordV1,
     config: &HookConfigV1,
     curl: CurlConfig,
+    direct: bool,
 ) -> Result<()> {
     let activation = ActivationV1 {
         version: VERSION_V1,
@@ -3249,6 +3251,13 @@ async fn activate_device(
             (tokio::time::Instant::now() + Duration::from_millis(500)).min(deadline),
         )
         .await;
+    }
+    if direct {
+        bail!(
+            "server confirmation for {} timed out ({}). The local approval list is unchanged. Check the server connection and enroll a fresh browser credential",
+            device.fingerprint,
+            escape_for_terminal(&last_error)
+        );
     }
     let recovery = if device.kind == DeviceKindV1::Webauthn {
         "If the record was revoked or belongs to another host, enroll a fresh browser credential."
@@ -3327,6 +3336,7 @@ async fn served_device(url: &str, curl: CurlConfig) -> Result<DevicePublicRecord
 async fn enroll_device_with<F, Fut>(
     directory: &Path,
     device: &DevicePublicRecordV1,
+    direct: bool,
     activate: F,
 ) -> Result<()>
 where
@@ -3334,6 +3344,17 @@ where
     Fut: std::future::Future<Output = Result<()>>,
 {
     let _lifecycle = registry::LifecycleGuard::acquire(directory)?;
+    if direct {
+        // Direct routing validates every recipient. Never publish an unconfirmed
+        // device to concurrent requests or let it strand the other browsers.
+        registry::check_pin(directory, device)?;
+        tokio::time::timeout(ENROLLMENT_TRANSPORT_TIMEOUT, activate())
+            .await
+            .context("direct activation timed out. The local approval list is unchanged")??;
+        return registry::pin(directory, device).with_context(|| {
+            format!("server activated {} but this host could not save the pin. Check the registry before retrying", device.fingerprint)
+        });
+    }
     registry::pin(directory, device)?;
     tokio::time::timeout(ENROLLMENT_TRANSPORT_TIMEOUT, activate())
         .await

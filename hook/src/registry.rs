@@ -237,14 +237,25 @@ pub(super) fn requires_hardware(directory: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
-// Caller owns lifecycle across the subsequent bounded remote activation.
+// Validate a proposed direct enrollment without changing the live list of
+// recipients. Do not hold a registry transaction across network I/O.
+pub(super) fn check_pin(directory: &Path, device: &DevicePublicRecordV1) -> Result<()> {
+    prepare_pin(&mut snapshot(directory)?, device)
+}
+
+// Re-read under the transaction so a concurrent approval's counter is preserved.
 pub(super) fn pin(directory: &Path, device: &DevicePublicRecordV1) -> Result<()> {
+    let transaction = Transaction::acquire(directory)?;
+    let mut state = transaction.load()?;
+    prepare_pin(&mut state, device)?;
+    transaction.write(&state)
+}
+
+fn prepare_pin(state: &mut LocalRegistry, device: &DevicePublicRecordV1) -> Result<()> {
     device.validate()?;
     if !device.active {
         bail!("cannot pin an inactive device");
     }
-    let transaction = Transaction::acquire(directory)?;
-    let mut state = transaction.load()?;
     if state.registry.devices.iter().any(|stored| {
         stored.credential_id == device.credential_id && stored.fingerprint != device.fingerprint
     }) {
@@ -269,7 +280,7 @@ pub(super) fn pin(directory: &Path, device: &DevicePublicRecordV1) -> Result<()>
         .devices
         .retain(|stored| stored.fingerprint != device.fingerprint);
     state.registry.devices.push(device);
-    transaction.write(&state)
+    Ok(())
 }
 
 #[derive(Debug)]
