@@ -47,9 +47,13 @@ def process(mode, key, fingerprint, identity_path, *paths):
             require(len(paths) == 1, "sign requires an artifacts directory")
             assets = pathlib.Path(paths[0])
             version = identity["version"]
-            names = (*package_names(version), "SHA256SUMS")
-            manifest = {**identity, "repository": "epsalmond/oshioki",
-                        "sha256": {name: digest(assets / name) for name in names}}
+            hashes = {name: digest(assets / name) for name in package_names(version)}
+            checksums = assets / "SHA256SUMS"
+            expected = [f"{value}  {name}" for name, value in hashes.items()]
+            require(sorted(checksums.read_text().splitlines()) == sorted(expected),
+                    "SHA256SUMS must list each release package and its hash exactly once")
+            hashes["SHA256SUMS"] = digest(checksums)
+            manifest = {**identity, "repository": "epsalmond/oshioki", "sha256": hashes}
             unsigned = home / "provenance.json"
             unsigned.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
             output = assets / "RELEASE-PROVENANCE.json.asc"
