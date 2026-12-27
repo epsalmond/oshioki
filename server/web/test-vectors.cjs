@@ -13,7 +13,17 @@ sodium.ready.then(() => {
   const browserContext = { console, TextEncoder, TextDecoder, crypto: {}, globalThis: {} };
   vm.createContext(browserContext);
   vm.runInContext(browserSource, browserContext, { filename: "app.js" });
-  const { formatEnvironment, quoteReviewString } = browserContext.globalThis.OshiokiApprovalReview;
+  const { formatEnvironment, quoteReviewString, formatInvocation, escapeReview } = browserContext.globalThis.OshiokiApprovalReview;
+  for (const [input, expected] of require("./review-vectors.json")) {
+    assert.equal(escapeReview(input), expected);
+  }
+  assert.equal(escapeReview("C:\\tmp\\n\\u{202e}"), "C:\\tmp\\n\\u\\u{007b}202e}");
+  assert.notEqual(escapeReview("\\u{202e}"), escapeReview("\u202e"));
+  assert.equal(formatInvocation({ status: "available", argv: ["id", "a\u202eb", "\\u{202e}"] }),
+    "id\n'a\\u{202e}b'\n'\\u\\u{007b}202e}'");
+  assert.equal(formatInvocation({ status: "truncated", argv: [], command: "a\u2028b", omitted_args: 2 }),
+    "truncated: a\\u{2028}b (+2 more arguments omitted)");
+  assert.equal(formatInvocation({ status: "unavailable" }), "unavailable (not captured)");
   assert.equal(
     formatEnvironment([
       { name: "BASH_ENV", value: "/tmp/attacker-init" },

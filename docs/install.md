@@ -19,6 +19,22 @@ Run setup helpers as your logged-in user. They request sudo when needed.
 Mac identity creation and Touch ID require a graphical login session with an
 unlocked login keychain.
 
+## What setup verifies
+
+Start from a trusted package or checkout. Homebrew files and source builds
+belong to your account. Local checksums cannot establish their origin if
+someone has already replaced the files and their checksums. If you suspect
+that happened, verify the [release](releases.md) independently and reinstall
+before running setup.
+
+The administrator prompt can show `/bin/bash` for laptop setup or
+`/usr/bin/python3` for phone setup. Look for the setup name and action
+near the start of the command. The full command includes verification code
+and SHA-256 digests. Setup checks the inputs against those digests before applying them.
+If a check fails, investigate the change and restart from a trusted copy.
+Running `sudo install-oshioki-hook` directly skips this setup check. Use a
+trusted, administrator-controlled copy for manual maintenance.
+
 ## Debian or Ubuntu
 
 On amd64, follow the [signed apt repository guide](apt-repository.md) to
@@ -126,9 +142,29 @@ sudo true
 The final command must produce and complete an approval. A successful
 `oshioki test` checks delivery and signing, but does not prove sudo integration.
 
+Installation and refresh require root ownership and no group or other write
+permission on the helper, the plugin and every directory leading to them.
+Symlinks are refused. Check the named path before retrying, especially on
+Debian systems with group-writable `/usr/local` or Macs with Homebrew-managed
+directories. Keep a recovery shell open and review who uses the directory
+before changing ownership or permissions. Restore trusted binaries from the
+release if someone else could have replaced them.
+
+On Debian, if the installer refuses an unsafe path before making changes,
+the package upgrade still configures the server. The existing hook and
+plugin stay at their previous versions. Review each reported directory
+before using the suggested repair commands, then run the printed
+`--prelaunch --refresh-only` command as root to update the installed files
+without activating a previously inactive plugin.
+
 The installer preserves the device registry and leaves approval disabled
-while it is empty. Hardware-backed devices qualify for its passwordless
-sudoers rule; software native devices retain the normal sudo password.
+while it is empty. Devices enrolled as `secure-enclave` or `webauthn` qualify
+for the managed passwordless rule. The operator checks this reported kind
+at enrollment. While the rule is present, software devices cannot approve
+commands, even alongside an eligible device. Software-only installs without
+the rule retain the normal sudo password. Use the default
+`/etc/sudoers.d/oshioki` path. The hook cannot detect a custom sudoers
+directory or passwordless grants in other files.
 The opt-in [PAM mode](local-sudo.md#sudo-authentication-through-pam) uses
 sudo's authentication and timestamp behavior instead.
 

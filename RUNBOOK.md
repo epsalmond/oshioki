@@ -79,11 +79,14 @@ its identity. For a server-paired Mac, start a fresh `sudo oshioki enroll` on th
 host, then on the Mac:
 
 ```sh
-oshioki-agent pair '<enrollment-url>' --label my-mac --force
+oshioki-agent pair - --label my-mac --force
 ```
 
-Use ordinary `pair` (without `--force`) for each remaining host. Restart the
-agent, verify the new device, and revoke the old fingerprint on each host.
+Paste the invitation at the prompt. Check the kind and type the first 12
+characters of the Mac fingerprint on the host. Cancelling spends the
+invitation. Use ordinary `pair` (without `--force`) for each remaining host.
+Restart the agent, verify the new device, and revoke the old fingerprint on
+each host.
 
 For a socket-only Mac, use `oshioki-agent init --force`, then re-run
 `oshioki-laptop-setup --local` to pin the replacement.
@@ -94,11 +97,32 @@ Do not delete `agent.json` as an upgrade step.
 | Host command | Purpose |
 | --- | --- |
 | `sudo oshioki enroll` | Start enrollment. |
-| `sudo oshioki enroll --resume <id>` | Resume pending enrollment. |
+| `sudo oshioki enroll --resume <id>` | Resume before fingerprint confirmation starts. |
 | `sudo oshioki pin <fingerprint>` | Fetch a public device record from the server and pin it. |
 | `sudo oshioki pin-record <path>` | Pin an offline public record. |
 | `sudo oshioki revoke <fingerprint>` | Disable locally, then request server revocation. |
 | `sudo oshioki watch` | Open browser pages for incoming requests. |
+
+On macOS, before revoking the last hardware device with the managed
+passwordless rule, disable the approval plugin and its rule together.
+The same order applies when removing the last device from a plugin
+installation that already asks for passwords.
+
+```sh
+sudo install-oshioki-hook --disable-prelaunch
+sudo oshioki revoke <fingerprint>
+```
+
+The first command restores ordinary sudo and keeps the hook and registry
+available. The second can leave the registry empty without affecting sudo.
+If the device was lost or stolen, let the approval request expire, then
+enter your password. Someone holding the device can still deny the request,
+which also ends the password fallback, so disconnect the Mac from the network
+first. Macs that enforce smart cards or have a customized `login` service
+have no password fallback. There, use a retained or recovery root shell and
+omit `sudo` on both commands.
+On Linux you can revoke directly. Interactive sudo falls back to a
+password when no eligible device remains.
 
 To complete [revocation](docs/configuration.md#device-revocation), configure
 hook-role NATS credentials and a reachable server. On a socket-only host

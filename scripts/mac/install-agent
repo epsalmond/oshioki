@@ -41,7 +41,7 @@ usage: scripts/mac/install-agent [options]
 
 The device must be paired first:
 
-  oshioki-agent pair '<enrollment-url>' --label <label>
+  oshioki-agent pair - --label <label>
 USAGE
 }
 

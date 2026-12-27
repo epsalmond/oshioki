@@ -20,6 +20,18 @@ the identity. If you already have a software identity, Mac setup stops
 before asking for sudo. The LaunchAgent has no terminal for software
 approvals. You can still run `oshioki-agent run` in a terminal.
 
+One administrator approval covers the local install. Setup verifies a private
+copy of the scripts, manifest, hook, plugin, device record, configuration and
+any requested PAM module before writing system files. It removes the copy
+on exit. If you selected PAM, you review that migration before the agent
+restarts. See [what setup verifies](install.md#what-setup-verifies).
+
+If you decline the PAM migration or its preview fails, setup still starts
+the Mac agent and exits with an error. The preceding sudo configuration
+remains in effect. If applying or verifying the migration fails, keep the
+second root shell open. Check both `install-oshioki-hook --prelaunch-status`
+and `install-oshioki-hook --contextual-pam-status` there before closing it.
+
 Linux source users run `scripts/oshioki-laptop-setup --local`;
 their software agent needs an open terminal and the normal sudo password.
 
@@ -27,6 +39,25 @@ their software agent needs an open terminal and the normal sudo password.
 
 Run your usual sudo command. On the default approval-plugin setup, review the
 summary on the Touch ID sheet and approve. The command runs after approval.
+If the approval service is unavailable or the hook fails locally, the Mac
+can ask for your password in the foreground terminal through Apple's
+`login` service. This fallback never offers Touch ID or Apple Watch.
+Macs that enforce smart cards still have no password fallback, as in v0.6.0.
+Keep a recovery shell available if your Mac requires a smart card or has
+a customized `login` service. An explicit denial or interrupt ends the
+request. The plugin skips fallback with `sudo -n` or without a foreground
+terminal.
+
+On Linux, the plugin displays the PAM module's prompt, which may ask for a
+PIN. Press Enter to skip it and keep waiting for approval, without using up
+a password attempt. A module that needs no prompt, such as a fingerprint
+reader or an SSH agent, can also finish first. If your sudo policy lets it
+authenticate without any action from you, commands can run before you review
+them, just as they would without Oshioki.
+If the sudo stack includes Oshioki or cannot be resolved, the plugin warns
+before using the `login` service. Check both policies if you require a second
+factor for sudo. The `login` policy may require only a password.
+
 For an explicit check:
 
 ```sh
@@ -55,7 +86,7 @@ Oshioki has two sudo modes:
 
 | Mode | What you approve | Password and timestamp behavior |
 | --- | --- | --- |
-| Approval plugin (default, installed by `--prelaunch`) | The exact command and effective environment | Checks each command; hardware-backed devices use the installer's `NOPASSWD` rule, which is written only when `sudo -V` proves the plugin is loaded. Linux also offers a password fallback. |
+| Approval plugin (default, installed by `--prelaunch`) | The exact command and effective environment | Checks each command. Hardware-backed devices use the installer's `NOPASSWD` rule after `sudo -V` proves the plugin is loaded. Linux runs PAM in parallel. macOS offers a password if approval is unavailable. |
 | Contextual PAM (opt-in) | A sudo authentication, with advisory command context | Uses sudo's normal password fallback and timestamp policy; a warm timestamp can skip a new approval. |
 
 PAM command context is not a signed promise of the final executable,

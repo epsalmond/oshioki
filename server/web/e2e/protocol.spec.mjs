@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { connect } from "@nats-io/transport-node";
 import sodium from "libsodium-wrappers";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { join } from "node:path";
@@ -53,11 +54,12 @@ test.afterEach(async () => {
 });
 
 function hook(args, binary = hookBinary) {
-  const child = spawn(binary, args, {
+  const confirm = binary === hookBinary && args[0] === "enroll";
+  const child = spawn(binary, confirm ? [...args, "--expect-fingerprint", "-"] : args, {
     env: hookConfigDir
       ? { ...process.env, OSHIOKI_CONFIG_DIR: hookConfigDir }
       : process.env,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [confirm ? "pipe" : "ignore", "pipe", "pipe"],
   });
   let stdout = "";
   let stderr = "";
@@ -152,10 +154,30 @@ async function navigate(page, url) {
   }
 }
 
+async function deviceFingerprint(page) {
+  const full = page.locator("#full-value");
+  await expect(full).toHaveText(/^[a-zA-Z0-9_-]{22}$/);
+  const fingerprint = await full.textContent();
+  await expect(page.locator("#fingerprint")).toHaveText(fingerprint.slice(0, 12).match(/.{4}/g).join(" "));
+  return fingerprint;
+}
+
+async function confirmFingerprint(page, processHandle) {
+  // Compatibility tests also exercise an older host and page.
+  if (!processHandle.child.stdin) return;
+  const fingerprint = await deviceFingerprint(page);
+  await waitForMatch(processHandle, /Device kind: webauthn .*not independently verified/);
+  expect(processHandle.output()).not.toContain(fingerprint.slice(0, 12));
+  processHandle.child.stdin.end(fingerprint + "\n");
+  const host = await waitForMatch(processHandle, /Fingerprint: ([A-Za-z0-9_-]{22})/);
+  expect(host[1]).toBe(fingerprint);
+}
+
 async function completeEnrollment(profile, processHandle, url) {
   await navigate(profile.page, url);
   await expect(profile.page).not.toHaveURL(/#/);
   await profile.page.getByRole("button", { name: "Continue" }).click();
+  await confirmFingerprint(profile.page, processHandle);
   await expect(profile.page.locator("#status")).toContainText("Enrolled as");
   const result = await processHandle.exited;
   const fingerprint = (await profile.page.locator("#status").textContent()).match(/^Enrolled as (\S+)\. Passkey/)[1];
@@ -344,14 +366,15 @@ async function toolRequestEnvelope(requestId, device, publicDevice) {
   const issuedAt = Math.floor(Date.now() / 1000);
   const input = {
     command: "printf '<img src=x onerror=alert(1)>'",
-    description: "Print exact text",
+    description: "mv אב גד \u202eexact\u202c text\\u202e",
+    output: "one\ntwo\\u{202e}",
     large_value: Number("9007199254740993"),
   };
   const nativeEvent = {
     hook_event_name: "PermissionRequest",
     tool_name: "Bash",
     tool_input: input,
-    cwd: "/tmp/oshioki-project",
+    cwd: "/tmp/שלום\u200b-project",
     session_id: "session-tool-1",
     agent_id: "agent-subtask-1",
     agent_type: "worker",
@@ -379,7 +402,7 @@ async function toolRequestEnvelope(requestId, device, publicDevice) {
       agent_type: nativeEvent.agent_type,
       permission_mode: nativeEvent.permission_mode,
     },
-    description: null,
+    description: input.description,
     issued_at: issuedAt,
     expires_at: issuedAt + 90,
   };
@@ -437,7 +460,27 @@ async function exerciseToolDecision(profile, device, action) {
   await expect(profile.page.locator("#tool-input")).toContainText("<img src=x onerror=alert(1)>");
   await expect(profile.page.locator("#tool-input")).toContainText("agent-subtask-1");
   await expect(profile.page.locator("#tool-input")).toContainText("PermissionRequest");
-  expect(await profile.page.locator("#tool-input").textContent()).toBe(request.native_event_json);
+  await expect(profile.page.locator("#description")).toHaveText("mv אב גד \\u{202e}exact\\u{202c} text\\u202e");
+  await expect(profile.page.locator("#cwd")).toHaveText("/tmp/שלום\\u{200b}-project");
+  const displayed = request.native_event_json
+    .replaceAll("\u202e", "\\u{202e}").replaceAll("\u202c", "\\u{202c}").replaceAll("\u200b", "\\u{200b}");
+  expect(await profile.page.locator("#tool-input").textContent()).toBe(displayed);
+  for (const field of ["description", "cwd", "tool-input"]) {
+    const value = profile.page.locator("#" + field + " > bdi");
+    await expect(value).toHaveAttribute("dir", "ltr");
+    await expect(value).toHaveCSS("direction", "ltr");
+    await expect(value).toHaveCSS("unicode-bidi", "isolate");
+  }
+  for (const field of ["description", "tool-input"]) {
+    const words = profile.page.locator("#" + field + " bdi > bdi");
+    const positions = await words.evaluateAll(nodes => nodes
+      .filter(node => ["אב", "גד"].includes(node.textContent))
+      .map(node => node.getBoundingClientRect().toJSON()));
+    expect(positions).toHaveLength(2);
+    const [first, second] = positions;
+    if (first.top === second.top) expect(first.left).toBeLessThan(second.left);
+    else expect(first.top).toBeLessThan(second.top);
+  }
   expect(request.native_event_json).toContain('"large_value":9007199254740993');
   expect(requestJson).toContain('"large_value":9007199254740993');
   expect(await profile.page.locator("img").count()).toBe(0);
@@ -448,6 +491,9 @@ async function exerciseToolDecision(profile, device, action) {
   await expect(profile.page.locator("#status")).toContainText(action === "approve" ? "Approved once" : "Denied");
   const decision = JSON.parse(Buffer.from(await verdict.message).toString("utf8"));
   expect(decision.type).toBe(action === "approve" ? "tool_approval_approve_webauthn" : "tool_approval_deny_webauthn");
+  const challenge = createHash("sha256").update("oshioki/tool-approval/" + action + "/v1\0")
+    .update(requestJson).digest("base64url");
+  expect(JSON.parse(unb64url(decision.client_data_json).toString()).challenge).toBe(challenge);
   expect(decision.version).toBe(3);
   expect(decision.request_id).toBe(requestId);
   expect(decision.device_fingerprint).toBe(device.fingerprint);
@@ -879,6 +925,7 @@ test("enrollment retries cancelled passkey prompts without a duplicate credentia
     element.click();
     element.dispatchEvent(new MouseEvent("click"));
   });
+  await confirmFingerprint(page, operator);
   await expect(page.locator("#status")).toContainText("Enrolled as");
   await expect(button).toBeHidden();
   expect((await operator.exited).code).toBe(0);
@@ -906,6 +953,25 @@ test("an aborted enrollment submission does not offer to enroll twice", async ({
   await expect(page.locator("#status")).toContainText("could not be verified");
   await expect(page.locator("#enroll")).toBeHidden();
   expect(await page.evaluate(() => window.submissions)).toBe(1);
+  await context.close();
+});
+
+test("a mismatched device is neither pinned nor activated and the invitation is spent", async ({ browser }) => {
+  const { page, context } = await virtualProfile(browser, []);
+  const operator = hook(["enroll"]);
+  const url = await enrollmentUrl(operator);
+  const id = new URL(url).pathname.split("/").at(-1);
+  await navigate(page, url);
+  await page.locator("#enroll").click();
+  const fingerprint = await deviceFingerprint(page);
+  operator.child.stdin.end((fingerprint.startsWith("A") ? "B" : "A") + fingerprint.slice(1) + "\n");
+  const result = await operator.exited;
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("fingerprint confirmation failed");
+  expect(existsSync(join(hookConfigDir, "enrollments", id + ".json"))).toBe(false);
+  expect((await hook(["status"]).exited).stdout).not.toContain(fingerprint);
+  const status = await page.evaluate(id => fetch(`/api/v1/enrollments/${id}/status`).then(r => r.json()), id);
+  expect(status.status).not.toBe("active");
   await context.close();
 });
 

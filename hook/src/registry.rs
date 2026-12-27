@@ -93,6 +93,37 @@ impl LifecycleGuard {
     }
 }
 
+// Read only under the lifecycle lock. A missing key must never delay local revoke.
+pub(super) fn owner_secret(directory: &Path) -> Result<Option<oshioki_protocol::OwnerSecret>> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("owner.json"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    protected(&metadata, false)?;
+    if metadata.nlink() != 1 || metadata.mode() & 0o777 != 0o600 {
+        bail!("owner.json must be a private 0600 file with one link");
+    }
+    serde_json::from_reader(file)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("invalid owner.json"))
+}
+
+pub(super) fn enrollment_owner(directory: &Path) -> Result<oshioki_protocol::OwnerSecret> {
+    let _guard = LifecycleGuard::acquire(directory)?;
+    if let Some(secret) = owner_secret(directory)? {
+        return Ok(secret);
+    }
+    let secret = oshioki_protocol::OwnerSecret(rand::random());
+    super::atomic_write_json(&directory.join("owner.json"), &secret, 0o600)?;
+    Ok(secret)
+}
+
 pub(super) struct Transaction<'a> {
     directory: &'a Path,
     _lock: Flock<fs::File>,
@@ -189,6 +220,21 @@ fn same_credential(a: &DevicePublicRecordV1, b: &DevicePublicRecordV1) -> bool {
 
 pub(super) fn same_identity(a: &DevicePublicRecordV1, b: &DevicePublicRecordV1) -> bool {
     same_credential(a, b) && a.api_token_hash == b.api_token_hash
+}
+
+pub(super) const SOFTWARE_EXCLUDED: &str = "Software devices cannot approve commands because the managed passwordless rule at /etc/sudoers.d/oshioki exists or cannot be checked.";
+
+/// Only a definitely absent managed grant permits a software approval.
+/// Never follow an unexpected link or take a sudoers path from the caller.
+pub(super) fn requires_hardware(directory: &Path) -> bool {
+    #[cfg(not(test))]
+    let path = {
+        let _ = directory;
+        Path::new("/etc/sudoers.d/oshioki")
+    };
+    #[cfg(test)]
+    let path = directory.join("sudoers.d/oshioki");
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
 // Caller owns lifecycle across the subsequent bounded remote activation.
@@ -307,6 +353,12 @@ fn authorize_in(
         .ok_or(GateError::Denied(
             "request credential is revoked, missing, or replaced",
         ))?;
+    // The installer may have enabled passwordless sudo while the user answered.
+    if !oshioki_protocol::auth_v1::is_hardware_auth_device(stored)
+        && requires_hardware(transaction.directory)
+    {
+        return Err(GateError::Host(anyhow::anyhow!(SOFTWARE_EXCLUDED)));
+    }
     if expires_at <= clock() {
         return Err(GateError::Denied("request expired at final authorization"));
     }

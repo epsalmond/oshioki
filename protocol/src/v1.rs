@@ -96,6 +96,97 @@ pub fn is_approval_env(name: &str) -> bool {
     )
 }
 
+/// Only the sealed command body changes version. Earlier approvers must
+/// decline a purpose they cannot display, even though they ignore new keys.
+pub const EXECUTION_VERSION: u8 = 4;
+
+/// Differences from the target account's usual execution context. An empty
+/// supplementary vector explicitly clears groups, unlike an absent vector.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cwd_optional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_euid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_egid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runas_groups: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_groups: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selinux_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selinux_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparmor_profile: Option<String>,
+}
+
+impl ExecutionContext {
+    /// Short, trusted labels shared by the submitting terminal and the sheet.
+    /// Group lists, paths and profile names appear in the full review.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        for (label, id) in [
+            ("euid", self.runas_euid),
+            ("gid", self.runas_gid),
+            ("egid", self.runas_egid),
+        ] {
+            if let Some(id) = id {
+                parts.push(format!("{label} {id}"));
+            }
+        }
+        if self.chroot.is_some() {
+            parts.push("chroot".into());
+        }
+        if self.preserve_groups {
+            parts.push("groups preserved".into());
+        } else if self.runas_groups.is_some() {
+            parts.push("groups changed".into());
+        }
+        if self.selinux_role.is_some() || self.selinux_type.is_some() {
+            parts.push("SELinux".into());
+        }
+        if self.apparmor_profile.is_some() {
+            parts.push("AppArmor".into());
+        }
+        parts.join(", ")
+    }
+
+    /// Previous readers already show the intended working folder. Credentials
+    /// and isolation settings require a reader that displays those fields.
+    pub fn request_version(context: Option<&Self>) -> u8 {
+        let Some(context) = context else {
+            return VERSION_V1;
+        };
+        if context.runas_euid.is_some()
+            || context.runas_gid.is_some()
+            || context.runas_egid.is_some()
+            || context.runas_groups.is_some()
+            || context.preserve_groups
+            || context.chroot.is_some()
+            || context.selinux_role.is_some()
+            || context.selinux_type.is_some()
+            || context.apparmor_profile.is_some()
+        {
+            EXECUTION_VERSION
+        } else {
+            VERSION_V1
+        }
+    }
+}
+
+/// Short comparison code for the exact bytes retained by the signer and hook.
+pub fn request_digest(raw: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(raw))[..12].to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestV1 {
     pub version: u8,
@@ -105,6 +196,8 @@ pub struct RequestV1 {
     pub user: String,
     pub uid: u32,
     pub runas_uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionContext>,
     pub cwd: String,
     pub tty: Option<String>,
     pub command: String,
@@ -136,13 +229,29 @@ pub struct RequestV1 {
 
 impl RequestV1 {
     pub fn validate(&self) -> Result<(), Error> {
-        if self.version != VERSION_V1 || !valid_id(&self.request_id) {
+        let version = ExecutionContext::request_version(self.execution.as_ref());
+        if self.version != version || !valid_id(&self.request_id) {
             return Err(Error::InvalidRequest(
                 "unsupported version or request id".into(),
             ));
         }
         if decode_base64url(&self.nonce)?.len() != 16 || self.expires_at <= self.issued_at {
             return Err(Error::InvalidRequest("invalid nonce or expiry".into()));
+        }
+        if let Some(context) = &self.execution
+            && ((context.preserve_groups && context.runas_groups.is_some())
+                || [
+                    &context.caller_cwd,
+                    &context.chroot,
+                    &context.selinux_role,
+                    &context.selinux_type,
+                    &context.apparmor_profile,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|s| s.is_empty() || s.len() > 64 * 1024 || s.contains('\0')))
+        {
+            return Err(Error::InvalidRequest("invalid execution context".into()));
         }
         if self.host.is_empty()
             || self.host.len() > 255
@@ -408,6 +517,21 @@ impl HookConfigV1 {
     }
 }
 
+/// Private to the host and server. Never include this in device or activation records.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerSecret(pub [u8; 32]);
+
+impl std::fmt::Debug for OwnerSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RevocationV1 {
+    pub owner_secret: OwnerSecret,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentIntentV1 {
     pub version: u8,
@@ -415,6 +539,8 @@ pub struct EnrollmentIntentV1 {
     pub secret_hash: String,
     pub expires_at: i64,
     pub reply_subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_secret: Option<OwnerSecret>,
 }
 
 impl EnrollmentIntentV1 {
@@ -916,6 +1042,7 @@ mod tests {
             user: "eric".into(),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: "/home/eric".into(),
             tty: None,
             command: "/usr/bin/apt".into(),

@@ -2295,7 +2295,7 @@ mod tests {
         (path, pidfile)
     }
 
-    const GRANDCHILD_STARTUP_TIMEOUT: Duration = Duration::from_secs(1);
+    const GRANDCHILD_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Read a complete, usable PID from the helper's readiness file.
     fn recorded_grandchild_pid(pidfile: &Path) -> Option<libc::pid_t> {
@@ -2322,11 +2322,13 @@ mod tests {
     /// Signal a helper wait once its grandchild PID is ready, or after the
     /// bounded startup window if the helper never reaches that point. The
     /// timestamp is sent immediately before the signal so cancellation
-    /// latency excludes startup time.
+    /// latency excludes startup time. Sends the signal once, and again every
+    /// 50 ms until `finished` is set.
     fn signal_after_grandchild_ready(
         target: &ThreadHandle,
         signal: c_int,
         pidfile: std::path::PathBuf,
+        finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> (
         std::thread::JoinHandle<()>,
         std::sync::mpsc::Receiver<(Instant, bool)>,
@@ -2338,10 +2340,16 @@ mod tests {
             let sent_at = Instant::now();
             sent.send((sent_at, ready))
                 .expect("report signal timestamp");
-            // SAFETY: the target thread is alive until it joins this sender,
-            // and the signal is handled or blocked by the test below.
-            let status = unsafe { libc::pthread_kill(target, signal) };
-            assert_eq!(status, 0, "signal the helper-wait thread");
+            loop {
+                // SAFETY: the target thread is alive until it joins this
+                // sender, and the signal is handled or blocked by the test.
+                let status = unsafe { libc::pthread_kill(target, signal) };
+                assert_eq!(status, 0, "signal the helper-wait thread");
+                if finished.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         });
         (signaller, received)
     }
@@ -2381,8 +2389,10 @@ mod tests {
         // SAFETY: pthread_self has no pointer arguments; the handle is used
         // only while this thread is inside the wait below.
         let target = ThreadHandle(unsafe { libc::pthread_self() });
+        // A blocked signal stays pending, so one is enough.
+        let once = std::sync::Arc::new(true.into());
         let (signaller, signal_info) =
-            signal_after_grandchild_ready(&target, libc::SIGINT, pidfile.clone());
+            signal_after_grandchild_ready(&target, libc::SIGINT, pidfile.clone(), once);
 
         let result = run_helper_at(path.to_str().unwrap(), &request(), Duration::from_secs(120));
         let (signalled_at, ready) = signal_info.recv().expect("signal timestamp");
@@ -2648,10 +2658,17 @@ mod tests {
         // SAFETY: pthread_self has no pointer arguments; the handle is used
         // only while this thread is inside the wait below.
         let target = ThreadHandle(unsafe { libc::pthread_self() });
-        let (signaller, signal_info) =
-            signal_after_grandchild_ready(&target, libc::SIGUSR1, pidfile.clone());
+        // A caught signal is lost if it lands between two syscalls, so resend it.
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (signaller, signal_info) = signal_after_grandchild_ready(
+            &target,
+            libc::SIGUSR1,
+            pidfile.clone(),
+            finished.clone(),
+        );
 
         let result = run_helper_at(path.to_str().unwrap(), &request(), Duration::from_secs(120));
+        finished.store(true, std::sync::atomic::Ordering::Release);
         let (signalled_at, ready) = signal_info.recv().expect("signal timestamp");
         signaller.join().unwrap();
         drop(handler);

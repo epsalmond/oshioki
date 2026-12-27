@@ -23,6 +23,14 @@ PHONE_SETUP=/usr/sbin/oshioki-phone-setup
 For Homebrew, use `PHONE_SETUP=oshioki-phone-setup`. From the root of a
 source checkout, use `PHONE_SETUP="$PWD/scripts/oshioki-phone-setup"`.
 
+Both modes check `/usr/bin/python3` before changing files or services.
+On macOS, the Python interpreter that runs as root is only as trustworthy
+as the selected developer tools. Use `xcode-select -p` to check the selected
+directory and install or select trusted Command Line Tools if needed.
+The [setup check](install.md#what-setup-verifies) covers the script and the
+exact configuration prepared for this run. The broker password stays out
+of the command line.
+
 For Tailscale, install NATS if needed (on macOS, `brew install nats-server`).
 Check the prerequisites and review the proposed configuration.
 
@@ -81,7 +89,13 @@ On iPhone or iPad:
 3. On **Enroll this browser**, tap **Continue** again. Follow the prompts to
    create and use a passkey. If you cancel, tap **Continue** to retry while
    the URL is still valid.
-4. After activation, tap Enable notifications.
+4. Check that the host shows `webauthn` and that you trust the phone and
+   browser. Type the three groups of four characters from the phone on the
+   host. Keep the case. Spaces are optional. You have three attempts until
+   the last 15 seconds of the invitation. If the kind is wrong or the phone
+   shows no fingerprint, press Enter to cancel. Update an older server
+   before getting a new invitation.
+5. After activation, tap Enable notifications.
 
 Other supported browsers can open the enrollment URL directly. Enroll each
 browser profile separately. An enrollment completed in a Safari tab may not
@@ -130,7 +144,8 @@ With Tailscale Serve, that means an active tailnet connection. Keep the hostname
 stable: passkeys are scoped to the RP ID. Do not substitute `localhost`;
 on the phone it refers to the phone itself.
 
-Revoking one enrollment on its host disables only that identity's notification
+[Revoking an enrollment](configuration.md#device-revocation) on its owning
+host with the original owner file disables only that identity's notification
 membership and request access. Other saved enrollments keep the shared browser
 subscription and continue to receive and approve their own requests. A generic
 notification already in flight may still arrive after revocation; it does not

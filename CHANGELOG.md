@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-26
+
+### Security
+
+- Confirm a new device before trusting it. Enrollment asks for the first 12
+  characters of the fingerprint shown on that device.
+- Require a hardware-backed device to approve commands while Oshioki's
+  passwordless sudo rule is present. Software devices still work where sudo
+  asks for a password.
+- Let only the host that enrolled a device rename, reactivate or revoke it on
+  the server. `revoke` now reports when the server still lists the device as
+  active or can't be checked, and exits with status 1.
+- Show and sign the folder, account, groups, chroot and security context that
+  a command will really use, when they differ from the usual ones.
+- Show control, invisible and text-direction characters as visible escapes in
+  every review.
+- Make laptop and phone setup check and run exactly the files that were
+  approved. The approval request now starts with what the step does.
+- Refuse to install into, or run the hook from, a directory that someone other
+  than root can change. The installer lists each directory and its repair.
+- Limit how many requests one host can keep open on an agent, and how many
+  push subscriptions the server keeps for a device.
+- Explain in the security policy that approving in a browser trusts the
+  server that provides the page.
+
+### Changed
+
+- On macOS, sudo asks for your password when Oshioki is unavailable, instead
+  of refusing. This fallback never uses Touch ID. Macs that require a smart
+  card still have no fallback.
+- On Linux, local authentication starts as soon as sudo runs and shows the PAM
+  module's own prompt. Enter still skips it without using up an attempt. If
+  your sudo policy accepts an SSH agent or another module that needs no action
+  from you, commands can run before you review them. To always review, remove
+  that module from the sudo service.
+- The password fallback no longer accepts accounts with an empty password.
+- On macOS, `revoke` won't remove the last device that can approve sudo. It
+  prints the commands that turn off sudo approval first.
+- Commands with unusual groups, a chroot or a security context need an updated
+  device to approve them. Older devices show a notice.
+
+### Fixed
+
+- Start the Mac agent even when setup stops early or a PAM migration is
+  declined, so sudo is never left waiting for an agent that isn't running.
+- Keep Debian upgrades working when an installation directory is unsafe. The
+  installed hook and plugin stay in place and the server is still updated.
+- Report a deleted working folder instead of failing.
+
 ## [0.6.0] - 2026-12-26
 
 ### Added

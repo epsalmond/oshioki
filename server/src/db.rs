@@ -10,6 +10,7 @@ use oshioki_protocol::{
     EnrollmentStatusV1, EnrollmentSubmissionV1, RequestEnvelopeV1, ToolApprovalDecisionV1,
     ToolApprovalEnvelopeV1, ToolDeliveryV1, native_credential_id,
 };
+use p256::elliptic_curve::subtle::ConstantTimeEq as _;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -22,6 +23,8 @@ pub const SERVER_REQUEST_RETENTION_SECS: i64 = 5 * 60;
 pub const PUSH_MAX_ENDPOINT_BYTES: usize = 2048;
 pub const PUSH_AUTH_BYTES: usize = 16;
 pub const PUSH_P256DH_BYTES: usize = 65;
+// A browser normally has one endpoint. Leave room for overlapping rotations.
+const PUSH_MEMBERSHIPS_PER_DEVICE: i64 = 4;
 pub const PUSH_MAX_ATTEMPTS: i64 = 5;
 pub const PUSH_LEASE_SECS: i64 = 30;
 pub const PUSH_DISABLED_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
@@ -109,13 +112,27 @@ pub enum RequestLifecycle {
     Gone,
 }
 
+// Additive on schema 5. Old servers can still read every original table.
+const OWNERS: &str = "
+CREATE TABLE IF NOT EXISTS enrollment_owners (
+  id TEXT PRIMARY KEY REFERENCES enrollments(id), owner_hash BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_owners (
+  fingerprint TEXT PRIMARY KEY REFERENCES devices(fingerprint), owner_hash BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_enrollment_expiry ON enrollments(expires_at) WHERE status='pending';";
+
+fn same_owner(stored: Option<&[u8]>, presented: Option<&[u8]>) -> bool {
+    matches!((stored, presented), (Some(a), Some(b)) if bool::from(a.ct_eq(b)))
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create state directory {}", parent.display()))?;
         }
-        let connection = Connection::open(path)
+        let mut connection = Connection::open(path)
             .with_context(|| format!("open SQLite state {}", path.display()))?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -141,6 +158,25 @@ impl Store {
             SCHEMA_VERSION => {}
             newer => bail!("unsupported database schema version {newer}"),
         }
+        connection.execute_batch(OWNERS)?;
+        // Older servers can leave extra memberships, including after a rollback.
+        // Keep the v5 schema, endpoint capabilities and stable membership IDs.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let oversized = tx
+            .prepare(
+                "SELECT device_fingerprint FROM push_subscriptions WHERE disabled_at IS NULL
+                 GROUP BY device_fingerprint HAVING COUNT(*) > ?1",
+            )?
+            .query_map([PUSH_MEMBERSHIPS_PER_DEVICE], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !oversized.is_empty() {
+            let now = unix_now();
+            for fingerprint in oversized {
+                trim_push_memberships(&tx, &fingerprint, None, now)?;
+            }
+            abandon_ineligible_pushes(&tx, now)?;
+        }
+        tx.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -155,6 +191,7 @@ impl Store {
         connection.execute_batch(MIGRATION_V3)?;
         connection.execute_batch(MIGRATION_V4)?;
         migrate_v5(&connection)?;
+        connection.execute_batch(OWNERS)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -198,14 +235,30 @@ impl Store {
             .transpose()
     }
 
+    #[cfg(test)]
     pub fn set_device_active(&self, fingerprint: &str, active: bool) -> Result<bool> {
+        assert!(!active);
+        self.revoke_device(fingerprint, None)
+    }
+
+    pub fn revoke_device(&self, fingerprint: &str, owner: Option<&[u8]>) -> Result<bool> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT owner_hash FROM device_owners WHERE fingerprint=?1",
+                [fingerprint],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.is_some() && !same_owner(stored.as_deref(), owner) {
+            return Ok(false);
+        }
         let changed = transaction.execute(
-            "UPDATE devices SET active=?2, updated_at=unixepoch() WHERE fingerprint=?1",
-            params![fingerprint, active],
+            "UPDATE devices SET active=0, updated_at=unixepoch() WHERE fingerprint=?1",
+            [fingerprint],
         )?;
-        if !active && changed != 0 {
+        if changed != 0 {
             transaction.execute(
                 "UPDATE push_subscriptions SET disabled_at=unixepoch(), updated_at=unixepoch()
                  WHERE device_fingerprint=?1 AND disabled_at IS NULL",
@@ -328,18 +381,15 @@ impl Store {
             id
         };
         let candidate = format!("ps_{}", uuid::Uuid::new_v4().simple());
-        transaction.execute(
+        let id: String = transaction.query_row(
             "INSERT INTO push_subscriptions(id, endpoint_id, device_fingerprint, created_at, updated_at)
              VALUES (?1,?2,?3,?4,?4) ON CONFLICT(endpoint_id,device_fingerprint)
-             DO UPDATE SET updated_at=excluded.updated_at, disabled_at=NULL",
+             DO UPDATE SET updated_at=excluded.updated_at, disabled_at=NULL RETURNING id",
             params![candidate, endpoint_id, fingerprint, now],
-        )?;
-        let id = transaction.query_row(
-            "SELECT id FROM push_subscriptions WHERE endpoint_id=?1 AND device_fingerprint=?2",
-            params![endpoint_id, fingerprint],
             |row| row.get(0),
         )?;
-        // A legacy reclaim must not revive or preserve work for a previous owner.
+        trim_push_memberships(&transaction, &fingerprint, Some(&id), now)?;
+        // Reclaims and rotations can leave queued work without a recipient.
         abandon_ineligible_pushes(&transaction, now)?;
         transaction.commit()?;
         Ok(id)
@@ -409,18 +459,24 @@ impl Store {
         secret_hash: &[u8],
         expires_at: i64,
         reply_subject: &str,
+        owner: Option<&[u8]>,
     ) -> Result<InsertResult> {
-        let connection = self.lock()?;
+        let mut db = self.lock()?;
+        let connection = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = connection
             .query_row(
-                "SELECT secret_hash, expires_at FROM enrollments WHERE id=?1",
+                "SELECT secret_hash, expires_at, owner_hash FROM enrollments LEFT JOIN enrollment_owners USING(id) WHERE id=?1",
                 [id],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
             )
             .optional()?;
-        if let Some((stored_hash, stored_expiry)) = existing {
+        // A resumed legacy intent can carry a new field, but stays unowned.
+        if let Some((stored_hash, stored_expiry, stored_owner)) = existing {
             return Ok(
-                if stored_hash == secret_hash && stored_expiry == expires_at {
+                if stored_hash == secret_hash
+                    && stored_expiry == expires_at
+                    && (stored_owner.is_none() || same_owner(stored_owner.as_deref(), owner))
+                {
                     connection.execute(
                         "UPDATE enrollments SET reply_subject=?2, updated_at=unixepoch() WHERE id=?1",
                         params![id, reply_subject],
@@ -429,6 +485,7 @@ impl Store {
                         "UPDATE outbox SET subject=?2, sent_at=NULL WHERE kind='enrollment_submission' AND dedupe_key=?1",
                         params![id, reply_subject],
                     )?;
+                    connection.commit()?;
                     InsertResult::Identical
                 } else {
                     InsertResult::Conflict
@@ -439,6 +496,13 @@ impl Store {
             "INSERT INTO enrollments(id, secret_hash, status, expires_at, reply_subject, updated_at) VALUES (?1, ?2, 'pending', ?3, ?4, unixepoch())",
             params![id, secret_hash, expires_at, reply_subject],
         )?;
+        if let Some(hash) = owner {
+            connection.execute(
+                "INSERT INTO enrollment_owners VALUES (?1,?2)",
+                params![id, hash],
+            )?;
+        }
+        connection.commit()?;
         Ok(InsertResult::Inserted)
     }
 
@@ -531,31 +595,47 @@ impl Store {
         }
         let api_token_hash = oshioki_protocol::decode_base64url(&device.api_token_hash)?;
         let public_json = serde_json::to_string(device)?;
-        // The upsert refreshes the public record but never the pinned
-        // credential: a re-enrollment with a new label converges the served
-        // record, while a replay naming an existing fingerprint keeps the
-        // stored credential_id and api_token_hash and fails the check below
-        // instead of replacing the API token. Reactivation rides along, so
-        // re-enrollment after revocation needs no second write.
-        transaction.execute(
-            "INSERT INTO devices(fingerprint, credential_id, api_token_hash, public_record_json, active, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 1, unixepoch())
-             ON CONFLICT(fingerprint) DO UPDATE SET public_record_json=excluded.public_record_json,
-                active=1, updated_at=unixepoch()",
-            params![device.fingerprint, device.credential_id, api_token_hash, public_json],
-        )?;
-        let stored: Option<(String, Vec<u8>)> = transaction
+        let owner: Option<Vec<u8>> = transaction
             .query_row(
-                "SELECT credential_id, api_token_hash FROM devices WHERE fingerprint=?1",
-                [&device.fingerprint],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                "SELECT owner_hash FROM enrollment_owners WHERE id=?1",
+                [id],
+                |row| row.get(0),
             )
             .optional()?;
-        let Some((stored_credential, stored_token)) = stored else {
-            bail!("device insert failed");
-        };
-        if stored_credential != device.credential_id || stored_token != api_token_hash {
-            bail!("activation names a different record for an enrolled device");
+        let existing = transaction.query_row(
+            "SELECT public_record_json, active, owner_hash FROM devices LEFT JOIN device_owners USING(fingerprint)
+             WHERE fingerprint=?1", [&device.fingerprint],
+            |row| Ok((row.get::<_,String>(0)?, row.get::<_,bool>(1)?, row.get::<_,Option<Vec<u8>>>(2)?))
+        ).optional()?;
+        if !device.active {
+            bail!("activation requires an active record");
+        }
+        if let Some((json, active, stored_owner)) = existing {
+            let mut stored: DevicePublicRecordV1 = serde_json::from_str(&json)?;
+            // Sharing an unchanged active record never transfers ownership.
+            if !active || stored != *device {
+                stored.label.clone_from(&device.label);
+                if stored != *device || !same_owner(stored_owner.as_deref(), owner.as_deref()) {
+                    bail!("activation names a different record or owner for an enrolled device");
+                }
+                transaction.execute(
+                    "UPDATE devices SET public_record_json=?2, active=1, updated_at=unixepoch() WHERE fingerprint=?1",
+                    params![device.fingerprint, public_json],
+                )?;
+            }
+        } else {
+            check_submission_order(&transaction, id, device, owner.as_deref(), now)?;
+            transaction.execute(
+                "INSERT INTO devices(fingerprint, credential_id, api_token_hash, public_record_json, active, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, unixepoch())",
+                params![device.fingerprint, device.credential_id, api_token_hash, public_json],
+            )?;
+            if let Some(hash) = owner {
+                transaction.execute(
+                    "INSERT INTO device_owners VALUES (?1,?2)",
+                    params![device.fingerprint, hash],
+                )?;
+            }
         }
         let changed = transaction.execute(
             "UPDATE enrollments SET status='active', fingerprint=?2, updated_at=unixepoch()
@@ -570,8 +650,78 @@ impl Store {
     }
 }
 
+// Disable memberships, never a physical endpoint shared by other devices.
+// Prefer the current registration even when timestamps tie or the clock moved
+// backwards. Count dormant memberships too, since a shared endpoint can revive.
+fn trim_push_memberships(
+    tx: &Transaction<'_>,
+    fingerprint: &str,
+    current: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE push_subscriptions SET disabled_at=?1, updated_at=?1 WHERE id IN (
+             SELECT s.id FROM push_subscriptions s JOIN push_endpoints e ON e.id=s.endpoint_id
+             WHERE s.device_fingerprint=?2 AND s.disabled_at IS NULL
+             ORDER BY (s.id=?3) DESC,
+                      (e.disabled_at IS NULL AND (e.expiration_at IS NULL OR e.expiration_at>?1)) DESC,
+                      s.updated_at DESC, s.rowid DESC
+             LIMIT -1 OFFSET ?4
+         )",
+        params![now, fingerprint, current, PUSH_MEMBERSHIPS_PER_DEVICE],
+    )?;
+    Ok(())
+}
+
+// Outbox IDs order submissions even within one second. Sent rows survive a day,
+// longer than the five-minute intent lifetime. A retry never extends that lifetime.
+fn check_submission_order(
+    tx: &Transaction<'_>,
+    id: &str,
+    device: &DevicePublicRecordV1,
+    owner: Option<&[u8]>,
+    now: i64,
+) -> Result<()> {
+    let mut earlier = tx.prepare(
+        "SELECT e.submission_json, prior.owner_hash FROM enrollments e
+         LEFT JOIN enrollment_owners prior ON prior.id=e.id
+         JOIN outbox o ON o.kind='enrollment_submission' AND o.dedupe_key=e.id
+         WHERE e.status='pending' AND e.expires_at>?1
+           AND o.id < (SELECT id FROM outbox WHERE kind='enrollment_submission' AND dedupe_key=?2)",
+    )?;
+    let mut rows = earlier.query(params![now, id])?;
+    while let Some(row) = rows.next()? {
+        // Only a known owner can resume immediately. Two legacy intents
+        // with no owner may belong to different hosts.
+        if same_owner(row.get::<_, Option<Vec<u8>>>(1)?.as_deref(), owner) {
+            continue;
+        }
+        let submission: EnrollmentSubmissionV1 =
+            serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+        let (credential, token) = match submission {
+            EnrollmentSubmissionV1::Webauthn(web) => (web.credential_id, web.api_token_hash),
+            EnrollmentSubmissionV1::Software(native)
+            | EnrollmentSubmissionV1::SecureEnclave(native) => {
+                let Ok(key) = oshioki_protocol::decode_base64url(&native.credential_public_key)
+                else {
+                    continue;
+                };
+                (
+                    oshioki_protocol::encode_base64url(&native_credential_id(&key)),
+                    native.api_token_hash,
+                )
+            }
+        };
+        // Both columns have independent uniqueness constraints in devices.
+        if credential == device.credential_id || token == device.api_token_hash {
+            bail!("an earlier enrollment is pending for up to five minutes");
+        }
+    }
+    Ok(())
+}
+
 // The candidate row alias p always carries the exact lane, request and physical endpoint.
-// This single predicate is used at enqueue, claim, delete and device revoke.
+// Recheck remaining recipients at claim, delete, rotation and device revoke.
 const PUSH_ELIGIBLE: &str = "EXISTS (
     SELECT 1 FROM push_endpoints e
     JOIN push_subscriptions s ON s.endpoint_id=e.id
@@ -587,18 +737,39 @@ const PUSH_ELIGIBLE: &str = "EXISTS (
              (SELECT 1 FROM tool_sealed_bodies b WHERE b.request_id=p.request_id AND b.fingerprint=d.fingerprint)))
 )";
 
-fn enqueue_push(
+// Limit each sealed recipient before deduplicating shared endpoints, even
+// when reading an oversized membership set written by an older server.
+fn enqueue_push<'a>(
     transaction: &Transaction<'_>,
     lane: &str,
     id: &str,
-    payload: &[u8],
     now: i64,
+    recipients: impl Iterator<Item = &'a str>,
 ) -> Result<()> {
-    transaction.execute(&format!(
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "lane": lane,
+        "request_id": id,
+    }))?;
+    let mut enqueue = transaction.prepare(
         "INSERT OR IGNORE INTO push_outbox(request_kind,request_id,endpoint_id,payload,created_at,available_at)
-         SELECT ?2,?3,p.endpoint_id,?4,?1,?1
-         FROM (SELECT id AS endpoint_id, ?2 AS request_kind, ?3 AS request_id FROM push_endpoints) p
-         WHERE {PUSH_ELIGIBLE}"), params![now, lane, id, payload])?;
+         SELECT ?2,?3,s.endpoint_id,?4,?1,?1
+         FROM push_subscriptions s JOIN push_endpoints e ON e.id=s.endpoint_id
+         JOIN devices d ON d.fingerprint=s.device_fingerprint
+         WHERE s.device_fingerprint=?5 AND s.disabled_at IS NULL AND d.active=1
+           AND e.disabled_at IS NULL AND (e.expiration_at IS NULL OR e.expiration_at>?1)
+         ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?6",
+    )?;
+    for fingerprint in recipients {
+        enqueue.execute(params![
+            now,
+            lane,
+            id,
+            payload,
+            fingerprint,
+            PUSH_MEMBERSHIPS_PER_DEVICE
+        ])?;
+    }
     Ok(())
 }
 
@@ -793,17 +964,15 @@ impl Store {
                 ],
             )?;
         }
-        let push_payload = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "lane": "request",
-            "request_id": envelope.request_id,
-        }))?;
         enqueue_push(
             &transaction,
             "request",
             &envelope.request_id,
-            &push_payload,
             now,
+            envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.as_str()),
         )?;
         // Routing is part of the same durable transaction as the request:
         // only an active device record already bound to one of the sealed
@@ -895,17 +1064,15 @@ impl Store {
         if usize::try_from(browser_count).ok() != Some(envelope.sealed.len()) {
             bail!("tool approval recipients must all be active WebAuthn devices");
         }
-        let push_payload = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "lane": "tool",
-            "request_id": envelope.request_id,
-        }))?;
         enqueue_push(
             &transaction,
             "tool",
             &envelope.request_id,
-            &push_payload,
             now,
+            envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.as_str()),
         )?;
         let delivery = serde_json::to_vec(&ToolDeliveryV1::for_request(&envelope.request_id))?;
         transaction.execute(
@@ -1116,17 +1283,15 @@ impl Store {
                 ],
             )?;
         }
-        let push_payload = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "lane": "auth",
-            "request_id": envelope.request_id,
-        }))?;
         enqueue_push(
             &transaction,
             "auth",
             &envelope.request_id,
-            &push_payload,
             now,
+            envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.as_str()),
         )?;
         // Same rule as the command lane: a delivery receipt is a relay
         // commitment for an enrolled browser recipient, never evidence that
@@ -1654,7 +1819,7 @@ impl Store {
 
     pub fn cleanup(&self, now: i64) -> Result<()> {
         self.expire_stale_deliveries(now)?;
-        let connection = self.lock()?;
+        let mut connection = self.lock()?;
         connection.execute(
             "UPDATE enrollments SET status='expired' WHERE status='pending' AND expires_at<=?1",
             [now],
@@ -1681,11 +1846,33 @@ impl Store {
              COALESCE(sent_at, abandoned_at) < ?1",
             [now - SERVER_REQUEST_RETENTION_SECS],
         )?;
-        connection.execute(
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM push_subscriptions WHERE disabled_at IS NOT NULL AND disabled_at < ?1
              AND endpoint_id IN (SELECT id FROM push_endpoints WHERE installation_token_hash IS NULL)",
             [now - PUSH_DISABLED_RETENTION_SECS],
         )?;
+        // Keep one rotation's worth of disabled IDs for browser retries, even
+        // for protected endpoints. A browser can register again after eviction.
+        tx.execute(
+            "DELETE FROM push_subscriptions WHERE rowid IN (
+                 SELECT membership FROM (
+                     SELECT rowid AS membership, ROW_NUMBER() OVER (
+                         PARTITION BY device_fingerprint ORDER BY disabled_at DESC, rowid DESC
+                     ) AS position
+                     FROM push_subscriptions WHERE disabled_at IS NOT NULL
+                 ) WHERE position > ?1
+             )",
+            [PUSH_MEMBERSHIPS_PER_DEVICE],
+        )?;
+        // A shared endpoint still protects its remaining members. Deleting
+        // an endpoint would also cascade to any retained delivery receipts.
+        tx.execute(
+            "DELETE FROM push_endpoints WHERE id NOT IN (SELECT endpoint_id FROM push_subscriptions)
+             AND id NOT IN (SELECT endpoint_id FROM push_outbox)",
+            [],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2111,18 +2298,11 @@ mod tests {
         v1::{VERSION_V1, encode_base64url},
     };
     use p256::ecdsa::SigningKey;
-    use std::{
-        path::{Path, PathBuf},
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::path::{Path, PathBuf};
 
     fn temporary_database() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("oshioki-db-test-{}-{nonce}", std::process::id()));
+        // Not a clock reading: macOS counts microseconds, so two tests can collide.
+        let dir = std::env::temp_dir().join(format!("oshioki-db-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("state.sqlite3")
     }
@@ -2453,6 +2633,163 @@ mod tests {
     }
 
     #[test]
+    fn push_rotation_keeps_the_current_membership_and_other_devices() {
+        let f = MultiPush::new();
+        let (shared, _) = f.both();
+        f.queue("request", "first-only", true, false, 20);
+        f.queue("auth", "both", true, true, 20);
+        let register = |index| {
+            f.store
+                .register_push_subscription(
+                    b"multi-a",
+                    &format!("https://push.example/rotate/{index}"),
+                    &f.key,
+                    &f.auth,
+                    None,
+                    21,
+                )
+                .unwrap()
+        };
+        for index in 0..4 {
+            register(index);
+        }
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
+        assert_eq!(f.store.push_status(b"multi-b").unwrap().count, 1);
+        assert!(!f.pending("request", "first-only"));
+        assert!(f.pending("auth", "both"));
+        assert!(f.register(b"multi-a", None).is_err());
+        // The current registration wins even if the clock moves backwards.
+        assert_eq!(f.register(b"multi-a", Some(&f.capability)).unwrap(), shared);
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
+        assert_eq!(f.register(b"multi-a", None).unwrap(), shared);
+    }
+
+    #[test]
+    fn cleanup_bounds_disabled_memberships_and_removes_unused_endpoints() {
+        let f = MultiPush::new();
+        let (_, second) = f.both();
+        let register = |index: i64| {
+            f.store
+                .register_push_membership(
+                    b"multi-a",
+                    &format!("https://push.example/rotation/{index}"),
+                    &f.key,
+                    &f.auth,
+                    None,
+                    Some(&f.capability),
+                    21 + index,
+                )
+                .unwrap()
+        };
+        for index in 0..16 {
+            register(index);
+        }
+        let recent = register(16);
+        f.store
+            .delete_push_subscription(b"multi-a", &recent, 38)
+            .unwrap();
+        let legacy = f
+            .store
+            .register_push_subscription(
+                b"multi-a",
+                "https://push.example/legacy",
+                &f.key,
+                &f.auth,
+                None,
+                39,
+            )
+            .unwrap();
+        f.store
+            .delete_push_subscription(b"multi-a", &legacy, 40)
+            .unwrap();
+        f.store.cleanup(41).unwrap();
+        let count = |sql| {
+            f.store
+                .lock()
+                .unwrap()
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM push_subscriptions WHERE disabled_at IS NOT NULL"),
+            4
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM push_endpoints"), 8);
+        f.store.cleanup(41 + PUSH_DISABLED_RETENTION_SECS).unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM push_endpoints WHERE installation_token_hash IS NULL"),
+            0
+        );
+        assert_eq!(f.store.push_status(b"multi-b").unwrap().count, 1);
+        assert_eq!(f.register(b"multi-b", Some(&f.capability)).unwrap(), second);
+        assert_eq!(register(16), recent);
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
+        // A retired browser can still register its endpoint again.
+        register(0);
+        assert_eq!(f.store.push_status(b"multi-a").unwrap().count, 4);
+    }
+
+    #[test]
+    fn oversized_push_sets_are_bounded_at_ingest_and_on_reopen() {
+        let path = temporary_database();
+        let mut f = MultiPush::new();
+        f.store = Store::open(&path).unwrap();
+        f.store.put_device(&f.first).unwrap();
+        let now = unix_now();
+        for index in 0..6 {
+            f.store
+                .register_push_subscription(
+                    b"multi-a",
+                    &format!("https://push.example/old/{index}"),
+                    &f.key,
+                    &f.auth,
+                    None,
+                    now + index,
+                )
+                .unwrap();
+        }
+        // Reproduce a v5 database last written by a server without a limit.
+        f.store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE push_subscriptions SET disabled_at=NULL, updated_at=created_at",
+                [],
+            )
+            .unwrap();
+        for lane in ["request", "auth", "tool"] {
+            f.queue(lane, "old", true, false, now);
+            let count: i64 = f
+                .store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM push_outbox WHERE request_kind=?1",
+                    [lane],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 4, "{lane}");
+        }
+        drop(f);
+        let store = Store::open(&path).unwrap();
+        store.ready().unwrap();
+        assert_eq!(store.push_status(b"multi-a").unwrap().count, 4);
+        let oldest: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT min(created_at) FROM push_subscriptions WHERE disabled_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(oldest, now + 2);
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
     fn tool_requests_queue_separate_web_push_items() {
         let store = Store::memory().unwrap();
         let token = b"tool-push-token";
@@ -2679,7 +3016,26 @@ mod tests {
         store
             .ingest_request(&serde_json::to_vec(&envelope).unwrap(), &envelope, 20)
             .unwrap();
-        assert!(store.set_device_active(&second.fingerprint, false).unwrap());
+        let owner = [9_u8; 32];
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO device_owners VALUES (?1,?2)",
+                params![second.fingerprint, owner.as_slice()],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .revoke_device(&second.fingerprint, Some(&[8; 32]))
+                .unwrap()
+        );
+        assert!(store.push_status(second_token).unwrap().registered);
+        assert!(
+            store
+                .revoke_device(&second.fingerprint, Some(&owner))
+                .unwrap()
+        );
         assert!(store.push_status(second_token).is_err());
         assert!(store.claim_push(20, PUSH_LEASE_SECS).unwrap().is_none());
         let disabled: bool = store
@@ -3463,6 +3819,10 @@ mod tests {
     }
 
     fn pending_enrollment(store: &Store, id: &str, expires_at: i64) {
+        pending_with_owner(store, id, expires_at, None);
+    }
+
+    fn pending_with_owner(store: &Store, id: &str, expires_at: i64, owner: Option<&[u8]>) {
         let secret_hash = Sha256::digest(b"enrollment-secret").to_vec();
         assert_eq!(
             store
@@ -3470,7 +3830,8 @@ mod tests {
                     id,
                     &secret_hash,
                     expires_at,
-                    &format!("oshioki.enrollment.submission.{id}")
+                    &format!("oshioki.enrollment.submission.{id}"),
+                    owner,
                 )
                 .unwrap(),
             InsertResult::Inserted
@@ -3482,6 +3843,164 @@ mod tests {
             store.submit_enrollment(id, submission, now).unwrap(),
             InsertResult::Inserted
         );
+    }
+
+    #[test]
+    fn only_original_owner_can_withdraw_or_restore_a_shared_record() {
+        let path = temporary_database();
+        // Begin with a database opened by the previous release.
+        let db = Connection::open(&path).unwrap();
+        for migration in [MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4] {
+            db.execute_batch(migration).unwrap();
+        }
+        migrate_v5(&db).unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        let owner = [1; 32];
+        let other = [2; 32];
+        let (_, device) = native_pair("first", 9, b"token", "laptop");
+        let activate = |id, label, hash: Option<&[u8]>| {
+            pending_with_owner(&store, id, 300, hash);
+            let (submission, candidate) = native_pair(id, 9, b"token", label);
+            submit(&store, id, &submission, 100);
+            store.activate_enrollment(id, &candidate, 100)
+        };
+        activate("first", "laptop", Some(&owner)).unwrap();
+        assert_eq!(
+            store
+                .create_enrollment(
+                    "first",
+                    &Sha256::digest(b"enrollment-secret"),
+                    300,
+                    "oshioki.enrollment.submission.first",
+                    Some(&other)
+                )
+                .unwrap(),
+            InsertResult::Conflict
+        );
+        activate("share", "laptop", Some(&other)).unwrap();
+        assert!(activate("rename", "other", Some(&other)).is_err());
+        let fp = &device.fingerprint;
+        assert!(!store.revoke_device(fp, Some(&other)).unwrap());
+        assert!(!store.revoke_device(fp, None).unwrap());
+        assert_eq!(store.active_device(fp).unwrap().as_ref(), Some(&device));
+        assert!(store.revoke_device(fp, Some(&owner)).unwrap());
+        assert!(activate("copy", "laptop", Some(&other)).is_err());
+        assert!(activate("legacy", "laptop", None).is_err());
+        assert!(store.active_device(fp).unwrap().is_none());
+        activate("restore", "laptop", Some(&owner)).unwrap();
+        drop(store);
+
+        // The v0.6.0 startup gate and public lookup still work after rollback.
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(
+            old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        let json: String = old
+            .query_row(
+                "SELECT public_record_json FROM devices WHERE fingerprint=?1 AND active=1",
+                [fp],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<DevicePublicRecordV1>(&json).unwrap(),
+            device
+        );
+        drop(old);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn legacy_device_can_only_be_acknowledged_unchanged_while_active() {
+        let store = Store::memory().unwrap();
+        let (_, device) = native_pair("first", 9, b"token", "laptop");
+        store.put_device(&device).unwrap();
+        for (id, label, active, allowed) in [
+            ("same", "laptop", true, true),
+            ("rename", "other", true, false),
+            ("restore", "laptop", false, false),
+        ] {
+            if !active {
+                store.set_device_active(&device.fingerprint, false).unwrap();
+            }
+            let (submission, candidate) = native_pair(id, 9, b"token", label);
+            pending_with_owner(&store, id, 300, Some(&[3; 32]));
+            submit(&store, id, &submission, 100);
+            assert_eq!(
+                store.activate_enrollment(id, &candidate, 100).is_ok(),
+                allowed,
+                "{id}"
+            );
+            assert_eq!(
+                store.active_device(&device.fingerprint).unwrap(),
+                active.then(|| device.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn first_live_submission_reserves_credential_until_expiry() {
+        let store = Store::memory().unwrap();
+        pending_with_owner(&store, "later", 300, Some(&[1; 32]));
+        pending_with_owner(&store, "first", 150, Some(&[2; 32]));
+        for id in ["first", "later"] {
+            let (submission, _) = native_pair(id, 9, id.as_bytes(), "laptop");
+            submit(&store, id, &submission, 100);
+        }
+        let (_, device) = native_pair("later", 9, b"later", "laptop");
+        assert!(store.activate_enrollment("later", &device, 100).is_err());
+        assert!(store.active_device(&device.fingerprint).unwrap().is_none());
+        store.activate_enrollment("later", &device, 150).unwrap();
+    }
+
+    fn browser_submission(id: &str, device: &DevicePublicRecordV1) -> EnrollmentSubmissionV1 {
+        EnrollmentSubmissionV1::Webauthn(WebauthnEnrollmentSubmissionV1 {
+            version: VERSION_V1,
+            enrollment_id: id.into(),
+            registration_client_data_json: encode_base64url(b"{}"),
+            attestation_object: encode_base64url(&[0]),
+            proof_authenticator_data: encode_base64url(&[0]),
+            proof_client_data_json: encode_base64url(b"{}"),
+            proof_signature: encode_base64url(&[0; 32]),
+            credential_id: device.credential_id.clone(),
+            box_public_key: device.box_public_key.clone(),
+            api_token_hash: device.api_token_hash.clone(),
+            label: device.label.clone(),
+            transcript_hmac: encode_base64url(&[0; 32]),
+        })
+    }
+
+    #[test]
+    fn pending_token_is_reserved_across_different_credentials() {
+        let store = Store::memory().unwrap();
+        let (first, original) = native_pair("first", 9, b"token", "laptop");
+        let browser = device(b"token");
+        assert_ne!(original.credential_id, browser.credential_id);
+        pending_with_owner(&store, "first", 150, Some(&[1; 32]));
+        submit(&store, "first", &first, 100);
+        pending_with_owner(&store, "other", 300, Some(&[2; 32]));
+        submit(&store, "other", &browser_submission("other", &browser), 100);
+        assert!(store.activate_enrollment("other", &browser, 100).is_err());
+        store.activate_enrollment("first", &original, 100).unwrap();
+    }
+
+    #[test]
+    fn only_a_matching_owner_can_retry_immediately() {
+        for owner in [None, Some([7_u8; 32])] {
+            let store = Store::memory().unwrap();
+            let browser = device(b"token");
+            for id in ["interrupted", "retry"] {
+                pending_with_owner(&store, id, 150, owner.as_ref().map(<[u8; 32]>::as_slice));
+                submit(&store, id, &browser_submission(id, &browser), 100);
+            }
+            assert_eq!(
+                store.activate_enrollment("retry", &browser, 101).is_ok(),
+                owner.is_some()
+            );
+        }
     }
 
     /// The bound device activates: the row is inserted and the enrollment
@@ -3615,7 +4134,7 @@ mod tests {
     fn a_relabel_reenrollment_converges_the_served_record() {
         let store = Store::memory().unwrap();
         let (submission, device) = native_pair("enroll-1", 9, b"token-one", "laptop");
-        pending_enrollment(&store, "enroll-1", 300);
+        pending_with_owner(&store, "enroll-1", 300, Some(&[1; 32]));
         submit(&store, "enroll-1", &submission, 100);
         store.activate_enrollment("enroll-1", &device, 100).unwrap();
         assert_eq!(
@@ -3629,7 +4148,7 @@ mod tests {
 
         let (resubmission, relabeled) = native_pair("enroll-2", 9, b"token-one", "work laptop");
         assert_eq!(relabeled.fingerprint, device.fingerprint);
-        pending_enrollment(&store, "enroll-2", 300);
+        pending_with_owner(&store, "enroll-2", 300, Some(&[1; 32]));
         submit(&store, "enroll-2", &resubmission, 100);
         store
             .activate_enrollment("enroll-2", &relabeled, 100)
@@ -3650,12 +4169,12 @@ mod tests {
     fn a_relabel_with_a_new_token_still_fails() {
         let store = Store::memory().unwrap();
         let (submission, device) = native_pair("enroll-1", 9, b"token-one", "laptop");
-        pending_enrollment(&store, "enroll-1", 300);
+        pending_with_owner(&store, "enroll-1", 300, Some(&[1; 32]));
         submit(&store, "enroll-1", &submission, 100);
         store.activate_enrollment("enroll-1", &device, 100).unwrap();
 
         let (resubmission, relabeled) = native_pair("enroll-2", 9, b"token-two", "work laptop");
-        pending_enrollment(&store, "enroll-2", 300);
+        pending_with_owner(&store, "enroll-2", 300, Some(&[1; 32]));
         submit(&store, "enroll-2", &resubmission, 100);
         let error = store
             .activate_enrollment("enroll-2", &relabeled, 100)
@@ -3675,20 +4194,7 @@ mod tests {
     fn activation_rejects_a_kind_mismatch() {
         let store = Store::memory().unwrap();
         let (_, device) = native_pair("enroll-1", 9, b"token-one", "laptop");
-        let submission = EnrollmentSubmissionV1::Webauthn(WebauthnEnrollmentSubmissionV1 {
-            version: VERSION_V1,
-            enrollment_id: "enroll-1".into(),
-            registration_client_data_json: encode_base64url(b"{}"),
-            attestation_object: encode_base64url(&[0]),
-            proof_authenticator_data: encode_base64url(&[0]),
-            proof_client_data_json: encode_base64url(b"{}"),
-            proof_signature: encode_base64url(&[0; 32]),
-            credential_id: device.credential_id.clone(),
-            box_public_key: device.box_public_key.clone(),
-            api_token_hash: device.api_token_hash.clone(),
-            label: device.label.clone(),
-            transcript_hmac: encode_base64url(&[0; 32]),
-        });
+        let submission = browser_submission("enroll-1", &device);
         pending_enrollment(&store, "enroll-1", 300);
         submit(&store, "enroll-1", &submission, 100);
         let error = store

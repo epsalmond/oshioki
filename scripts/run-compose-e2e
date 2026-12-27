@@ -125,13 +125,14 @@ stop_agent() {
 }
 
 : >"$ENROLL_LOG"
-"$HOOK_BIN" enroll >"$ENROLL_LOG" 2>&1 &
+local_identity="$("$AGENT_BIN" init --state "$AGENT_STATE")"
+expected="${local_identity%%$'\n'*}"
+"$HOOK_BIN" enroll --expect-fingerprint "$expected" >"$ENROLL_LOG" 2>&1 &
 enroll_pid=$!
 BACKGROUND_PIDS+=("$enroll_pid")
 wait_for_line "$ENROLL_LOG" 'https://sudo\.test(:[0-9]+)?/enroll/'
-enrollment_url="$(grep -Eom1 'https://sudo\.test(:[0-9]+)?/enroll/[0-9a-f-]+#[A-Za-z0-9_-]+' "$ENROLL_LOG")"
-
-"$AGENT_BIN" pair "$enrollment_url" --label native-e2e --state "$AGENT_STATE"
+grep -Eom1 'https://sudo\.test(:[0-9]+)?/enroll/[0-9a-f-]+#[A-Za-z0-9_-]+' "$ENROLL_LOG" |
+  "$AGENT_BIN" pair - --label native-e2e --state "$AGENT_STATE"
 wait_for_line "$ENROLL_LOG" '^Device enrolled: '
 if ! wait "$enroll_pid"; then
   echo "oshioki enroll failed" >&2
@@ -172,7 +173,7 @@ if [ "$deny_status" -eq 124 ]; then
   exit 1
 fi
 
-if ! "$HOOK_BIN" status | grep -Fq "$fingerprint  native-e2e  kind=software  active=true"; then
+if ! "$HOOK_BIN" status | grep -Fq "$fingerprint  native-e2e  reported-kind=software  active=true"; then
   echo "status does not show the Linux native device as a software record" >&2
   "$HOOK_BIN" status >&2
   exit 1
@@ -196,7 +197,7 @@ if ! printf '%s\n' "$fingerprint" \
   exit 1
 fi
 if ! OSHIOKI_CONFIG_DIR="$PIN_CONFIG_DIR" "$HOOK_BIN" status \
-  | grep -Fq "$fingerprint  native-e2e  kind=software  active=true"; then
+  | grep -Fq "$fingerprint  native-e2e  reported-kind=software  active=true"; then
   echo "pinned software native record missing from status" >&2
   exit 1
 fi

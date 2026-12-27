@@ -72,6 +72,10 @@ cat > "$TEST_ROOT/fake-bin/install" <<'SH'
 #!/usr/bin/env bash
 args=(); while [ "$#" -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
 last_arg="${args[${#args[@]}-1]}"
+if [ "${last_arg}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; then
+  echo "replacing hook before managed grant removal" >&2
+  exit 1
+fi
 if [ "${FAIL_STAGE_PLUGIN:-0}" = 1 ] && [[ "$last_arg" == */plugin/oshioki.*.* ]]; then exit 1; fi
 [ -n "${FAIL_INSTALL_TARGET:-}" ] && [ "$(basename "$last_arg")" = "$FAIL_INSTALL_TARGET" ] && exit 1
 exec /usr/bin/install "${args[@]}"
@@ -172,6 +176,10 @@ cat > "$TEST_ROOT/fake-bin/mv" <<'SH'
 #!/usr/bin/env bash
 args=("$@")
 destination="${args[${#args[@]}-1]}"
+if [ "${destination}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; then
+  echo "replacing hook before managed grant removal" >&2
+  exit 1
+fi
 if [ -n "${FAIL_REFRESH_RENAME:-}" ] && [ "${destination##*/}" = "$FAIL_REFRESH_RENAME" ]; then exit 1; fi
 if [ "${FAIL_SUDO_CONF_MOVE:-0}" = 1 ] &&
    [ "$destination" = "${FAIL_SUDO_CONF_MOVE_DEST:-}" ] &&
@@ -322,6 +330,23 @@ run_installer() {
     "${INSTALLER_CMD:-$TEST_ROOT/service/scripts/install-oshioki-hook}" "$@"
 }
 
+# A refusal must precede staging or changing an existing sudo policy.
+for part in sbin plugin ancestor sbin/oshioki; do
+  root="$TEST_ROOT/unsafe-plugin-${part//\//-}"
+  mkdir -p "$root/sbin" "$root/plugin"
+  printf 'old helper\n' > "$root/sbin/oshioki"
+  printf 'old plugin\n' > "$root/plugin/$PLUGIN_NAME"
+  unsafe="$root/$part"
+  [ "$part" != ancestor ] || unsafe="$root"
+  if FAKE_STAT_SPECIAL_PATH="$unsafe" FAKE_STAT_SPECIAL_MODE=2775 run_installer "$root" --prelaunch >"$root/log" 2>&1; then
+    fail "accepted writable $part"
+  fi
+  grep -Fq "$unsafe" "$root/log" && grep -Fq 'root-owned' "$root/log" || fail "missing repair instructions for $part"
+  [ ! -e "$root/state" ] && [ ! -e "$root/sudo.conf" ] &&
+    grep -Fxq 'old helper' "$root/sbin/oshioki" && grep -Fxq 'old plugin' "$root/plugin/$PLUGIN_NAME" ||
+    fail "changed installation before refusing $part"
+done
+
 if run_installer "$TEST_ROOT/no-mode" >"$TEST_ROOT/no-mode.log" 2>&1; then fail "accepted omitted mode"; fi
 grep -Fq 'choose exactly one mode' "$TEST_ROOT/no-mode.log" || fail "missing mode error"
 
@@ -415,7 +440,8 @@ run_installer "$PRELAUNCH" --prelaunch
 [ "$(lock_identity "$PRELAUNCH/state")" = "$locks_before" ] || fail "reconfigure replaced registry locks"
 [ "$(sha256_file "$PRELAUNCH/state/devices.json")" = "$devices_hash" ] || fail "reconfigure changed devices/counters/epoch"
 [ "$(grep -c '^# BEGIN oshioki$' "$PRELAUNCH/sudo.conf")" -eq 1 ] || fail "rerun duplicated block"
-run_installer "$PRELAUNCH" --prelaunch-status | grep -Fq enabled || fail "status did not report enabled"
+# Drain both status lines so pipefail cannot mistake SIGPIPE for a status failure.
+run_installer "$PRELAUNCH" --prelaunch-status | grep -F enabled >/dev/null || fail "status did not report enabled"
 
 for unsafe in foreign-owner writable symlink; do
   UNSAFE_DIR="$TEST_ROOT/state-$unsafe"; mkdir -p "$UNSAFE_DIR/state"
@@ -658,6 +684,13 @@ pending="$REFRESH/state/prelaunch-refresh.pending"
 # Reject it before modifying the hook, grant, config or recovery record.
 cp "$REFRESH/sudo.conf" "$REFRESH/original"
 cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/rule"
+if FAKE_STAT_SPECIAL_PATH="$REFRESH/plugin" FAKE_STAT_SPECIAL_OWNER=501 \
+   run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "refreshed an active installation under a user-owned plugin directory"
+fi
+cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "unsafe refresh removed plugin"
+cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "unsafe refresh changed permission"
+[ ! -e "$pending" ] || fail "unsafe refresh started a transition"
 for edit in alternate commented marker extra unmarked duplicate; do
   case "$edit" in
     alternate) sed 's|approval_exec .*|approval_exec /old/oshioki.so|' "$REFRESH/original" ;;
@@ -781,12 +814,29 @@ grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "software-only
 [ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "software-only registry left a passwordless drop-in"
 grep -Fq 'hardware-backed approval' "$SOFTWARE_REGISTRY/log" || fail "software-only warning missing"
 run_installer --sudo-user testuser "$SOFTWARE_REGISTRY" --prelaunch-status \
-  | grep -Fq 'sudo password required for software-only approvals' \
+  | grep -F 'sudo password required for software-only approvals' >/dev/null \
   || fail "software-only status did not require the sudo password"
 
 run_installer --sudo-user admin "$SOFTWARE_REGISTRY" --prelaunch --refresh-only >"$SOFTWARE_REGISTRY/log" 2>&1
 grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "lost software approval plugin on refresh"
 [ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "added a software-only rule on refresh"
+
+# An installed v0.6.0 plugin can still have its grant after losing the
+# last hardware key. Check both replacement paths and the recovery command.
+for upgrade in explicit refresh; do
+  args=(--prelaunch)
+  if [ "$upgrade" = refresh ]; then args+=(--refresh-only); fi
+  printf 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL\n' > "$SOFTWARE_REGISTRY/sudoers.d/oshioki"
+  run_installer --sudo-user testuser "$SOFTWARE_REGISTRY" "${args[@]}" >"$SOFTWARE_REGISTRY/log" 2>&1 ||
+    { cat "$SOFTWARE_REGISTRY/log" >&2; fail "software-only $upgrade failed"; }
+  grep -Fq 'before replacing the hook' "$SOFTWARE_REGISTRY/log" || fail "no software-only $upgrade preflight"
+  [ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "software-only $upgrade restored the grant"
+  grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "software-only $upgrade lost the plugin"
+done
+run_installer "$SOFTWARE_REGISTRY" --disable-prelaunch
+if grep -q 'Plugin approval_exec' "$SOFTWARE_REGISTRY/sudo.conf"; then fail "disable left plugin active"; fi
+[ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "disable left the grant"
+[ -x "$SOFTWARE_REGISTRY/sbin/oshioki" ] || fail "disable removed the revoke command"
 
 # The passwordless drop-in installs next to the plugin block, visudo-gated,
 # and status couples the two.
@@ -1159,8 +1209,14 @@ if FAKE_FILE_MISMATCH=1 run_installer "$TEST_ROOT/bad-arch" --prelaunch >"$TEST_
 
 LINKED_ROOT="$TEST_ROOT/linked-real"; mkdir -p "$LINKED_ROOT/state"
 ln -s "$LINKED_ROOT" "$TEST_ROOT/linked-root"
-run_installer "$TEST_ROOT/linked-root" --prelaunch --dry-run >"$TEST_ROOT/linked-root.log" 2>&1 || fail "rejected resolvable symlinked state parent"
-grep -Fq 'DRY:' "$TEST_ROOT/linked-root.log" || fail "symlinked dry run printed no plan"
+if run_installer "$TEST_ROOT/linked-root" --prelaunch --dry-run >"$TEST_ROOT/linked-root.log" 2>&1; then
+  fail "accepted symlinked helper and plugin ancestor"
+fi
+grep -Fq "$TEST_ROOT/linked-root" "$TEST_ROOT/linked-root.log" || fail "missing symlink path"
+if FAKE_STAT_SPECIAL_PATH="$LINKED_ROOT" FAKE_STAT_SPECIAL_OWNER=501 run_installer "$LINKED_ROOT" --prelaunch --refresh-only >"$LINKED_ROOT/log" 2>&1; then
+  fail "refresh accepted a user-owned ancestor"
+fi
+grep -Fq "$LINKED_ROOT" "$LINKED_ROOT/log" || fail "missing user-owned ancestor path"
 
 LOOP="$TEST_ROOT/loop"; mkdir -p "$LOOP"; ln -s "$LOOP/loop-b" "$LOOP/loop-a"; ln -s "$LOOP/loop-a" "$LOOP/loop-b"
 LOOP_STATE="$TEST_ROOT/loop-state"; mkdir -p "$LOOP_STATE"; ln -s "$LOOP/loop-a" "$LOOP_STATE/state"

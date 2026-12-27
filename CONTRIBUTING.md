@@ -27,6 +27,7 @@ Choose additional checks for the behavior changed:
 | `scripts/test-mac-approval-window` | Offscreen Mac layout, Escape, environment disclosure, and when Touch ID can start. Uses no keys or live prompts. |
 | `scripts/test-mac-ledger-window` | Offscreen Mac layout, locking, search, and confirmations of the Oshioki window. Checks that its interface code cannot reach authentication or key APIs. |
 | `scripts/test-pam-acceptance` | PAM integration in a disposable container |
+| `scripts/test-setup-through-sudo` | Laptop and phone setup through real sudo, in a disposable container |
 | `scripts/test-oshioki-phone-setup` | Phone setup with service and privilege boundaries replaced |
 | `scripts/test-prototype` | The terminal prototype in a pseudo-terminal (needs `cargo build -p oshioki-agent --examples`) |
 

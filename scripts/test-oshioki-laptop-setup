@@ -104,6 +104,10 @@ cat > "$TEST_ROOT/fake-bin/sudo" <<'SH'
 #!/usr/bin/env bash
 sudo_ppid="$PPID"
 [ -z "${SUDO_CALL_LOG:-}" ] || printf 'ppid=%s argv=%s\n' "$sudo_ppid" "$*" >> "$SUDO_CALL_LOG"
+# The approval plugin refuses line breaks in any argument.
+for arg in "$@"; do
+  case "$arg" in *$'\n'*|*$'\r'*) echo "sudo: refused a line break" >&2; exit 1 ;; esac
+done
 mode=run
 noninteractive=0
 while [ "$#" -gt 0 ]; do
@@ -239,6 +243,11 @@ case "${1:-}" in
     if [ -f "$AGENT_STATE/pinned" ] || [ "${DEVICES_ACTIVE:-0}" = 1 ]; then echo "  fp  label  kind=SecureEnclave  active=true"; else echo "Enrolled devices (0):"; fi
     ;;
   enroll)
+    signer=secure-enclave
+    [ "$(uname -s)" != Linux ] || signer=software
+    [ "$2" = --expect-fingerprint ] && [ "$3" = "$signer:LOCALFP01" ] || {
+      echo "missing local agent fingerprint" >&2; exit 1
+    }
     # ENROLL_MODE stands in for the three shapes the real verb has: it
     # prints a URL, it gives up with its own explanation, or it is stuck on
     # something that never answers and prints nothing at all.
@@ -252,9 +261,9 @@ case "${1:-}" in
         ;;
       *)
         echo "Enrollment URL (expires in five minutes):"
-        echo "  https://enroll.test/e/id?value=secret"
+        echo "  https://enroll.test/enroll/id#secret"
         echo "Native agent:"
-        echo "  oshioki-agent pair 'https://enroll.test/e/id?value=secret'"
+        echo "  oshioki-agent pair - --label my-device"
         ;;
     esac
     ;;
@@ -278,7 +287,7 @@ cat > "$TEST_ROOT/fake-bin/oshioki-agent" <<'SH'
 #!/usr/bin/env bash
 # AGENT_KEYCHAIN_LOCKED reproduces what every verb does in a session with no
 # unlocked login keychain: the Security framework's own wording, on stderr.
-if [ -n "${AGENT_KEYCHAIN_LOCKED:-}" ]; then
+if [ "${AGENT_KEYCHAIN_LOCKED:-}" = 1 ] || [ "${AGENT_KEYCHAIN_LOCKED:-}" = "$1" ]; then
   cat >&2 <<'ERR'
 Error: read the box secret for /home/test/.config/oshioki/agent.json
 
@@ -297,7 +306,11 @@ case "${1:-}" in
     ;;
   pair)
     [ -n "$NATS_PASS" ] || { echo "pair got no NATS_PASS" >&2; exit 1; }
-    echo "$2" > "$AGENT_STATE/paired-url"
+    [ "$2" = - ] || exit 1
+    case "$*" in *enroll.test*) exit 1 ;; esac
+    if env | grep -Fq 'https://enroll.test/'; then exit 1; fi
+    IFS= read -r link || exit 1
+    printf '%s\n' "$link" > "$AGENT_STATE/paired-url"
     : > "$AGENT_STATE/agent.json"
     : > "$AGENT_STATE/pinned"
     ;;
@@ -416,6 +429,18 @@ with open(path, "w") as f:
 SH
 chmod 0755 "$TEST_ROOT/fake-bin"/*
 
+sha256_line() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+# A flat release has the same manifest checks as the keg and source builds.
+cp "$TEST_ROOT/fake-bin/oshioki" "$TEST_ROOT/stage/oshioki"
+(
+  cd "$TEST_ROOT/stage"
+  : > oshioki.dylib
+  : > oshioki.so
+  : > liboshioki_pam.so
+  sha256_line oshioki oshioki.dylib oshioki.so liboshioki_pam.so > SHA256SUMS
+)
 export APPLIED_CONFIG="$TEST_ROOT/applied-config.env"
 export PLUGIN_ENABLED_FILE="$TEST_ROOT/plugin-enabled"
 export CALL_LOG="$TEST_ROOT/calls.log"
@@ -703,7 +728,7 @@ fi
 [ "$(file_mode "$TEST_ROOT/etc/install.env")" = 600 ] || fail "install.env is not 0600"
 grep -Fq 'OSHIOKI_AGENT_SOCKET=' "$APPLIED_CONFIG" || fail "installer never saw the socket key"
 [ -f "$AGENT_STATE/agent.json" ] || fail "pair never created the identity"
-grep -Fq 'https://enroll.test/e/id' "$AGENT_STATE/paired-url" || fail "pair got the wrong URL"
+grep -Fq 'https://enroll.test/enroll/id#secret' "$AGENT_STATE/paired-url" || fail "pair got the wrong URL"
 if [ "$(uname -s)" = Darwin ]; then
   plist="$TEST_ROOT/home/Library/LaunchAgents/com.oshioki.agent.plist"
   [ -f "$plist" ] || fail "LaunchAgent plist missing"
@@ -903,7 +928,7 @@ rm -f "$TEST_ROOT/etc/install.env"
 rm -rf "$TEST_ROOT/tmp"/oshioki-*
 tmp_before="$(find "$TEST_ROOT/tmp" -name 'oshioki-*' 2>/dev/null | wc -l | tr -d '[:space:]')"
 [ "$tmp_before" = 0 ] || fail "the scenario started with oshioki-* temp files"
-if SUDO_DENY_MATCH='install -m 0600' DEVICES_ACTIVE=1 \
+if SUDO_DENY_MATCH='oshioki-laptop-setup: write configuration' DEVICES_ACTIVE=1 \
   run_setup --yes --reconfigure >"$TEST_ROOT/denied-sudo.log" 2>&1; then
   fail "a denied sudo did not fail the run"
 fi
@@ -934,9 +959,21 @@ if grep -Fq 'enrolling a new device' "$TEST_ROOT/keychain.log"; then
 fi
 [ ! -e "$AGENT_STATE/paired-url" ] || fail "a locked login keychain still paired"
 
+# On a retry the identity may already exist even though init now needs a
+# keychain that was locked after show succeeded.
+for identity in absent present; do
+  if [ "$identity" = present ]; then : > "$AGENT_STATE/agent.json"; fi
+  if AGENT_KEYCHAIN_LOCKED=init DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/init-$identity.log" 2>&1; then
+    fail "setup continued when init failed with identity $identity"
+  fi
+  grep -Fq 'security unlock-keychain' "$TEST_ROOT/init-$identity.log" ||
+    fail "missing keychain advice for init failure with identity $identity"
+  [ ! -e "$AGENT_STATE/paired-url" ] || fail "paired after init failed"
+done
+
 # An enrollment that produces no URL says which of the two failures it was,
 # so the operator knows whether to read the hook's reason or go looking for
-# an unreachable server. Both cases run against a fresh identity.
+# an unreachable server. The second attempt must reuse the new identity.
 rm -f "$AGENT_STATE/agent.json"
 if ENROLL_MODE=fail DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/enroll-fail.log" 2>&1; then
   fail "setup continued after enrollment failed"
@@ -945,14 +982,15 @@ grep -Fq 'could not connect to nats://nats.test' "$TEST_ROOT/enroll-fail.log" ||
   fail "the hook's own enrollment error was swallowed"
 grep -Fq 'exited without printing one' "$TEST_ROOT/enroll-fail.log" ||
   fail "a hook that exited was not reported as having exited"
-rm -f "$AGENT_STATE/agent.json"
+[ -f "$AGENT_STATE/agent.json" ] || fail "setup did not initialize the agent before enrollment"
 if ENROLL_MODE=hang OSHIOKI_ENROLL_URL_TIMEOUT=2 DEVICES_ACTIVE=0 \
    run_setup --yes >"$TEST_ROOT/enroll-hang.log" 2>&1; then
   fail "setup continued after enrollment hung"
 fi
 grep -Fq 'was still running after 2s' "$TEST_ROOT/enroll-hang.log" ||
   fail "a stuck enrollment was not reported as stuck: $(tail -1 "$TEST_ROOT/enroll-hang.log")"
-rm -f "$AGENT_STATE/agent.json"
+DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/enroll-retry.log" 2>&1 || fail "retry did not complete"
+[ -s "$AGENT_STATE/paired-url" ] || fail "retry skipped pairing the initialized identity"
 
 # Scenario B: re-run is idempotent. Identity exists, devices active, enroll
 # must not run again.
@@ -968,6 +1006,11 @@ if [ "$(uname -s)" = Darwin ]; then
   grep -Fq 'bootstrap' "$CALL_LOG" || fail "re-run never restarted the agent"
 fi
 
+# Preserve the Mac identity but drop the pin left by the fresh-install fixture.
+rm -f "$AGENT_STATE/pinned"
+FAKE_UNAME=Darwin DEVICES_ACTIVE=0 run_setup --yes >"$TEST_ROOT/no-active.log" 2>&1 || fail "setup with inactive devices failed"
+grep -Fq 'oshioki-agent pair --force' "$TEST_ROOT/no-active.log" || fail "missing revoked identity recovery steps"
+
 # Scenario B2: reached through a PATH symlink into a Homebrew-style keg, the
 # script must still resolve its own keg rather than the directory the
 # symlink sits in. `pwd -P` on the dirname resolves symlinked directories
@@ -979,19 +1022,25 @@ mkdir -p "$KEG/bin" "$KEG/libexec" "$TEST_ROOT/keg/brew-bin"
 cp "$SCRIPT_DIR/oshioki-laptop-setup" "$KEG/bin/"
 cp "$TEST_ROOT/fake-bin/oshioki" "$KEG/bin/oshioki"
 chmod 0755 "$KEG/bin/oshioki-laptop-setup" "$KEG/bin/oshioki"
-: > "$KEG/libexec/SHA256SUMS"
 : > "$KEG/libexec/oshioki.dylib"
+( cd "$KEG/bin" && sha256_line oshioki > ../libexec/SHA256SUMS )
+( cd "$KEG/libexec" && sha256_line oshioki.dylib >> SHA256SUMS )
 # Relative, like Homebrew's own bin links, so the walk has to join it to the
 # link's own directory instead of treating it as absolute.
 ln -s "../0.1.8/bin/oshioki-laptop-setup" "$TEST_ROOT/keg/brew-bin/oshioki-laptop-setup"
 : > "$CALL_LOG"
 SETUP_CMD="$TEST_ROOT/keg/brew-bin/oshioki-laptop-setup" \
-  SEEN_CHECKSUMS="$TEST_ROOT/seen-checksums" \
+  SEEN_CHECKSUMS="$TEST_ROOT/seen-checksums" SUDO_CALL_LOG="$TEST_ROOT/keg-args" \
   run_setup --yes >"$TEST_ROOT/keg.log" 2>&1 || { cat "$TEST_ROOT/keg.log" >&2; fail "keg symlink run failed"; }
-grep -Fq "installed $KEG/bin/oshioki" "$TEST_ROOT/keg.log" ||
+# Verify both inputs to the private copy and the installer's private path.
+grep -Fq " $KEG/bin/oshioki " "$TEST_ROOT/keg-args" ||
   fail "keg symlink run did not point HOOK_BIN at the keg"
-[ "$(cat "$TEST_ROOT/seen-checksums")" = "$KEG/libexec/SHA256SUMS" ] ||
-  fail "keg symlink run did not pass the keg manifest: $(cat "$TEST_ROOT/seen-checksums")"
+grep -Fq " $KEG/libexec/SHA256SUMS " "$TEST_ROOT/keg-args" ||
+  fail "keg symlink run did not pass the keg manifest"
+private_manifest="$(cat "$TEST_ROOT/seen-checksums")"
+if [ "${private_manifest##*/}" != SHA256SUMS ] || [ -e "$private_manifest" ]; then
+  fail "installer did not use a temporary manifest"
+fi
 
 # ... and a readlink that cannot answer is a hard stop, not a silent
 # fallback to the link's own directory: that would put the script back on
@@ -1639,9 +1688,6 @@ grep -F "could not update $plist_s" "$TEST_ROOT/plutil-fail.log" | grep -Fq -- '
 # hashed in libexec/SHA256SUMS under its bundle-relative name. These
 # scenarios drop AGENT_BIN entirely (SETUP_AGENT_BIN=) so the script picks
 # the agent binary the way a brew install does.
-sha256_line() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
-}
 BREW="$TEST_ROOT/brew"
 CELLAR_KEG="$BREW/Cellar/oshioki/0.1.12"
 BUNDLE_REL="Oshioki.app/Contents/MacOS/oshioki-agent"
@@ -1658,7 +1704,8 @@ chmod 0755 "$CELLAR_KEG/bin/oshioki-laptop-setup" "$CELLAR_KEG/bin/oshioki" \
 # SHA256SUMS is the release manifest, so the flat binary is listed under the
 # staging-root name the artifact gives it, not under bin/.
 ( cd "$CELLAR_KEG" && sha256_line "$BUNDLE_REL" > libexec/SHA256SUMS )
-( cd "$CELLAR_KEG/bin" && sha256_line oshioki-agent >> ../libexec/SHA256SUMS )
+( cd "$CELLAR_KEG/bin" && sha256_line oshioki-agent oshioki >> ../libexec/SHA256SUMS )
+( cd "$CELLAR_KEG/libexec" && sha256_line oshioki.dylib >> SHA256SUMS )
 ln -sfn "../Cellar/oshioki/0.1.12" "$BREW/opt/oshioki"
 # Homebrew's own bin link, relative and through opt.
 ln -sfn "../opt/oshioki/bin/oshioki-laptop-setup" "$BREW/bin/oshioki-laptop-setup"
@@ -1776,8 +1823,8 @@ chmod 0755 "$CELLAR_KEG/bin/oshioki-agent"
 keg_reset
 # Neither oshioki-agent nor the bundle is named here, which is what a
 # manifest from before either entry existed looks like.
-printf '%s  oshioki\n' "0000000000000000000000000000000000000000000000000000000000000000" \
-  > "$CELLAR_KEG/libexec/SHA256SUMS"
+( cd "$CELLAR_KEG/bin" && sha256_line oshioki > ../libexec/SHA256SUMS )
+( cd "$CELLAR_KEG/libexec" && sha256_line oshioki.dylib >> SHA256SUMS )
 FAKE_UNAME=Darwin DEVICES_ACTIVE=1 SETUP_AGENT_BIN='' \
   SETUP_CMD="$BREW/bin/oshioki-laptop-setup" \
   run_setup --yes >"$TEST_ROOT/keg-nomanifest.log" 2>&1 ||
@@ -1788,7 +1835,7 @@ prog_y="$(plist_program "$plist_t")"
 mv "$TEST_ROOT/Oshioki.app.stash" "$CELLAR_KEG/Oshioki.app"
 
 # Source installs must preserve the workspace build's entire manifest.
-# The installer, not setup, decides whether each artifact still matches.
+# Setup must reject changed artifacts before invoking the installer.
 source_root="$TEST_ROOT/source"
 release="$source_root/target/release"
 mkdir -p "$source_root/scripts" "$release"
@@ -1829,7 +1876,8 @@ source_setup
 cmp "$TEST_ROOT/build.sums" "$release/SHA256SUMS" || fail "setup discarded the PAM checksum"
 printf 'changed' > "$release/liboshioki_pam.so"
 printf 'changed' > "$release/liboshioki_plugin.so"
-source_setup
+if run_source_setup; then fail "setup accepted a changed source plugin"; fi
+grep -Fq 'checksum mismatch' "$TEST_ROOT/source.log" || fail "missing source checksum error"
 cmp "$TEST_ROOT/build.sums" "$release/SHA256SUMS" || fail "setup blessed changed artifacts"
 
 # Self-policing teardown: check every tracked helper, including delayed

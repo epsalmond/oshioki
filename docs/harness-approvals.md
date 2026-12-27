@@ -37,7 +37,9 @@ Setup creates a fresh profile below
 `${XDG_CONFIG_HOME:-~/.config}/oshioki/approvals/work`, stores its enrollment
 and device records in owner-only files, and prints a browser enrollment URL.
 Open the Oshioki browser app, go to `/setup`, paste the complete URL, and finish
-the passkey prompt. See [phone enrollment](phone-enrollment.md) for browser and
+the passkey prompt. Check the reported kind and type the first 12 characters
+of the fingerprint shown in the browser at the setup terminal.
+See [phone enrollment](phone-enrollment.md) for browser and
 passkey requirements.
 The profile remains separate from `/etc/oshioki`; setup does not copy the host's
 sudo credentials or pinned devices. Running setup again with the same server
@@ -89,6 +91,9 @@ request. The browser signs an approve or deny response for that one request.
 Oshioki verifies the signature against the user's pinned browser registry before
 returning the native decision. It does not edit the input, remember the result,
 or add persistent permission rules.
+Browser approval requires [trust in the server operator and any TLS
+terminator](../SECURITY.md#who-you-trust-for-browser-approvals) that can change
+the review page.
 
 Only Codex and Claude Code `PermissionRequest` events are handled. Malformed,
 duplicate-key, unsupported, oversized, expired, cancelled, or unverifiable

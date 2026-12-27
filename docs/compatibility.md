@@ -41,6 +41,18 @@ signature, expiry, and revocation checks continue to apply. This contract
 does not promise availability while a phone or server is offline, extend a
 request's lifetime, or grant access to an invalid or revoked enrollment.
 
+## Server record ownership
+
+| Hook | Server | Enrollment and revocation |
+| --- | --- | --- |
+| Previous | Updated | New records are unowned. Empty revokes still disable unowned devices. For owned devices the old hook disables locally and receives an acknowledgement even if the server record stays active. |
+| Updated | Previous | The server ignores the optional intent field and revoke body. Server records have no ownership protection until both ends are updated and a fresh identity is enrolled. |
+| Updated | Updated | New records belong to the enrolling host. Only a matching owner can change or disable them. See [device revocation](configuration.md#device-revocation). |
+
+Agent and browser pairing messages are unchanged. Schema 5 gains additive
+ownership tables. Rolling back the server leaves the database readable and
+removes enforcement for as long as the old server runs.
+
 ## Mixed-version matrix
 
 Must keep working:
@@ -71,9 +83,49 @@ not silent drop of an authentication lane):
   to read.
 - NATS stream missing and uncreatable (misconfiguration, not an upgrade).
 
-On Linux, a decode/unavailable fault on the plugin lane leaves PAM password
-fallback eligible. That is not a substitute for a restore path on Darwin
-passwordless installs.
+When the hook reports unavailable, the plugin can still authenticate locally
+on a foreground terminal. Linux starts PAM alongside the hook. macOS waits
+for the hook to finish before offering a password. Keep a restore path during
+upgrades, especially with an older Mac plugin that lacks this fallback.
+
+### Command execution details
+
+| Writer and reader | Result |
+| --- | --- |
+| Previous plugin → updated hook | With two working folders, the first comes from policy and the last from the caller. A chroot without a policy folder starts in `/`. |
+| Updated plugin → previous hook | The hook receives one execution folder and the caller’s identity. It still cannot sign extra credentials or isolation settings. Upgrade the hook first. |
+| Previous hook → updated agent or browser | Ordinary v1 requests, including pending requests, still work. |
+| Updated hook → previous agent or browser | Ordinary commands and folder changes, including `sudo -i`, still work. Older readers reject commands with extra credentials or isolation settings before approval. |
+
+The v1 body already shows the intended working folder. If the caller’s
+folder differs or the change is optional, the signed `execution` object
+adds those details for updated readers. Older approvers do not show the
+fallback folder or warn that sudo may use it.
+
+The previous plugin used one key for both folders. With a chroot and
+only one folder, the hook treats it as the caller’s unless a later policy
+field identifies it as the policy folder. If the caller’s folder is missing
+and the policy folder is the last policy field, the two cases look alike.
+Upgrade the plugin with the hook to remove that ambiguity.
+
+Extra effective IDs, group changes, preserved groups, chroot, SELinux
+and AppArmor settings require version 4 of the sealed command body.
+The hook compares group membership without regard to order or duplicates.
+When membership differs or lookup fails, it keeps the supplied list.
+The envelope, decision, signature domain, device keys and server database
+stay at their existing versions.
+
+When the hook sends a version 4 request on Linux or macOS, the terminal
+lists the unusual settings and says that the approver needs Oshioki
+0.6.1 or later.
+
+Update the approver first, then the hook and plugin. For phones, upgrade
+the server first, then reload the approval page on the phone to get the
+current bundle. If no updated approver answers, use the
+interactive password path where available. For restore, keep a root shell
+open and restore the plugin and hook together. An older hook lacks the
+additional execution checks. Retry any pending version 4 request with
+an updated approver. No device needs re-enrollment.
 
 ## Wire rule
 
@@ -117,8 +169,10 @@ from version 4 first verifies `state.pre-v4.sqlite3`; that snapshot retains
 original devices, subscription IDs, keys, and queued/sent delivery state in
 the old schema. Restore it using the procedure above before running the
 previous binary. Versions 0–3 likewise snapshot their original version and
-advance through version 5. Protected endpoint capability hashes and stable
-membership IDs survive disabled-registration retention cleanup. V5 also
+advance through version 5. Cleanup retains up to four disabled memberships
+per device, preserving their IDs and endpoint capability hashes. The browser
+can register again after eviction and save the new membership ID. Endpoints
+remain protected while any membership or outbox row refers to them. V5 also
 namespaces retained authentication delivery receipt keys internally; payloads,
 NATS subjects, sent state, and request-ingestion idempotency remain unchanged.
 

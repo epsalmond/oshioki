@@ -23,7 +23,7 @@ use clap::ValueEnum;
 use clap::{CommandFactory as _, Parser, Subcommand};
 use futures::StreamExt as _;
 use oshioki_agent::approval_view::{
-    invocation_label, invoking_user_label, quote_argv, runas_label,
+    execution_details, invocation_label, invoking_user_label, quote_argv, runas_label,
 };
 use oshioki_agent::{
     Identity, OpenedRequest, SignerKind,
@@ -33,6 +33,7 @@ use oshioki_agent::{
     ledger_gate::{ApprovalReady, Gate, PendingApproval},
     parse_enrollment_url, remaining_until,
 };
+use oshioki_protocol::v1::request_digest;
 use oshioki_protocol::{
     ALLOW_PLAINTEXT_NATS_ENV, AUTH_ENVELOPE_TYPE, ActivationV1, AliveV1, AuthDecisionV1,
     AuthEnvelopeV1, AuthRequestV1, DecisionV1, DeviceKindV1, OpenedAuthRequestV1,
@@ -48,9 +49,11 @@ mod terminal_logo;
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum number of request handlers, across both transports, that may be
-/// waiting on a prompt or doing request work at once. Admission is
-/// nonblocking: a flood is discarded instead of queued behind Touch ID.
+/// waiting on a prompt or doing request work at once.
 const MAX_IN_FLIGHT_REQUESTS: usize = 8;
+const MAX_NETWORK_REQUESTS: usize = MAX_IN_FLIGHT_REQUESTS - 2;
+const MAX_PER_HOST: usize = 4;
+const NETWORK_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Keep accepted request IDs for at least the complete protocol validity
 /// window, while bounding memory if a publisher sends many unique IDs.
 const MAX_SEEN_REQUEST_IDS: usize = 1024;
@@ -68,6 +71,8 @@ const SOCKET_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 struct RequestAdmission {
     permits: Arc<Semaphore>,
+    network: Arc<StdMutex<Vec<String>>>,
+    retry_slots: Option<Arc<Semaphore>>,
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
     /// Carried here only to reach both transports. Admission never waits on
     /// it or asks it anything.
@@ -156,6 +161,22 @@ struct RequestPermit {
     gate: Option<Arc<Gate>>,
 }
 
+// Track only live deliveries, including retries attached to an existing prompt.
+struct NetworkSlot {
+    hosts: Arc<StdMutex<Vec<String>>>,
+    host: String,
+}
+
+impl Drop for NetworkSlot {
+    fn drop(&mut self) {
+        if let Ok(mut hosts) = self.hosts.lock()
+            && let Some(index) = hosts.iter().position(|host| host == &self.host)
+        {
+            hosts.swap_remove(index);
+        }
+    }
+}
+
 impl RequestAdmission {
     #[cfg(test)]
     fn new() -> Self {
@@ -165,10 +186,68 @@ impl RequestAdmission {
     fn with_recorder(recorder: Recorder) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            network: Arc::default(),
+            retry_slots: Some(Arc::new(Semaphore::new(MAX_NETWORK_REQUESTS))),
             request_ids: Arc::new(StdMutex::new(HashMap::new())),
             recorder,
             gate: None,
         }
+    }
+
+    fn reserve_network(&self, host: &str) -> Option<(RequestPermit, NetworkSlot)> {
+        // Host names are claims. Even rotating names must leave two socket slots free.
+        let mut hosts = self.network.lock().ok()?;
+        if host.is_empty()
+            || host.len() > 255
+            || hosts.len() >= MAX_NETWORK_REQUESTS
+            || hosts.iter().filter(|name| name.as_str() == host).count() >= MAX_PER_HOST
+        {
+            return None;
+        }
+        let permit = self.reserve()?;
+        hosts.push(host.to_owned());
+        Some((
+            permit,
+            NetworkSlot {
+                hosts: Arc::clone(&self.network),
+                host: host.to_owned(),
+            },
+        ))
+    }
+
+    // Keep receiving other hosts while a burst clears. Retain at most six
+    // bounded envelopes, each for one retry inside the hook's three-second
+    // acknowledgement window. Waiting consumes no socket or network permit.
+    fn defer_network(
+        &self,
+        payload: &[u8],
+        identity: &Arc<Identity>,
+        decider: &Arc<Decider>,
+        nats: Option<async_nats::Client>,
+    ) {
+        let Some(slot) = self
+            .retry_slots
+            .as_ref()
+            .and_then(|slots| Arc::clone(slots).try_acquire_owned().ok())
+        else {
+            warn!("discarding request while agent work is at capacity");
+            return;
+        };
+        let retry = Self {
+            retry_slots: None,
+            ..self.clone()
+        };
+        let payload = payload.to_vec();
+        let identity = Arc::clone(identity);
+        let decider = Arc::clone(decider);
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            let _slot = slot;
+            tokio::time::sleep_until(started + NETWORK_RETRY_DELAY).await;
+            if started.elapsed() < Duration::from_secs(1) {
+                dispatch_nats_request(&payload, &identity, &decider, nats, &retry);
+            }
+        });
     }
 
     fn reserve(&self) -> Option<RequestPermit> {
@@ -345,11 +424,11 @@ struct Cli {
 enum Verb {
     /// Enroll this device with a host using the URL printed by `oshioki enroll`.
     Pair {
-        /// Enrollment URL printed by `oshioki enroll`.
-        #[arg(value_name = "ENROLLMENT_URL", allow_hyphen_values = true)]
-        enrollment_url: String,
+        /// Read the enrollment URL from stdin with -, or omit it for a terminal prompt.
+        #[arg(value_name = "-")]
+        enrollment_url: Option<String>,
         /// Label shown on the host's device list.
-        #[arg(long)]
+        #[arg(long, default_value = "my-device")]
         label: String,
         /// Where the signing key lives. Defaults to the Secure Enclave on
         /// macOS and to a software key everywhere else. Ignored when this
@@ -477,9 +556,14 @@ async fn run_cli(cli: Cli) -> Result<()> {
             signer,
             force,
         } => {
+            let url = pairing_url(
+                enrollment_url,
+                io::stdin().is_terminal(),
+                &mut io::stdin().lock(),
+            )?;
             cmd_pair(
                 &identity_path,
-                &enrollment_url,
+                &url,
                 &label,
                 Pairing {
                     requested: requested_signer_kind(signer),
@@ -651,6 +735,33 @@ fn remove_old_secret(path: &std::path::Path) {
     }
 }
 
+fn pairing_url(
+    argument: Option<String>,
+    terminal: bool,
+    input: &mut impl BufRead,
+) -> Result<String> {
+    if let Some(url) = argument {
+        if url != "-" {
+            eprintln!(
+                "Warning: a positional enrollment URL is visible in process arguments. Use pair - and paste it on stdin."
+            );
+            return Ok(url);
+        }
+    } else if !terminal {
+        bail!("use pair - to read the enrollment URL from stdin");
+    }
+    if terminal {
+        eprint!("Paste the enrollment URL and press Enter: ");
+        io::stderr().flush()?;
+    }
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        bail!("missing enrollment URL on stdin");
+    }
+    Ok(line.trim().to_owned())
+}
+
 async fn cmd_pair(
     identity_path: &std::path::Path,
     url: &str,
@@ -683,6 +794,15 @@ async fn cmd_pair(
     .await
     .context("publish submission")?;
     nats.flush().await?;
+    let fingerprint = identity.fingerprint();
+    println!(
+        "Device kind: {}\nType this fingerprint on the host: {} {} {}",
+        identity.device_kind(),
+        &fingerprint[..4],
+        &fingerprint[4..8],
+        &fingerprint[8..12]
+    );
+    io::stdout().flush()?;
     let message = tokio::time::timeout(PAIR_TIMEOUT, activations.next())
         .await
         .context("no activation before the enrollment expired")?
@@ -860,6 +980,9 @@ fn dispatch_nats_request(
     nats: Option<async_nats::Client>,
     admission: &RequestAdmission,
 ) {
+    if payload.len() > oshioki_protocol::v1::MAX_ENVELOPE_BYTES {
+        return;
+    }
     match serde_json::from_slice::<EnvelopeTypeV1>(payload) {
         Ok(EnvelopeTypeV1 { message_type: None }) => {}
         Ok(EnvelopeTypeV1 {
@@ -887,7 +1010,7 @@ fn dispatch_nats_request(
 }
 
 /// Decodes and admits one NATS delivery. Admission happens before opening the
-/// sealed body, so capacity drops do not spend crypto work or create tasks.
+/// sealed body, so a deferred delivery does no crypto work until admitted.
 fn dispatch_nats_command(
     payload: &[u8],
     identity: &Arc<Identity>,
@@ -905,8 +1028,8 @@ fn dispatch_nats_command(
             return;
         }
     };
-    let Some(permit) = admission.reserve() else {
-        warn!("discarding request while agent work is at capacity");
+    let Some((permit, slot)) = admission.reserve_network(&envelope.host) else {
+        admission.defer_network(payload, identity, decider, nats);
         return;
     };
     let opened = match identity.open_request(&envelope) {
@@ -934,6 +1057,7 @@ fn dispatch_nats_command(
     let decider = Arc::clone(decider);
     let recorder = admission.recorder.clone();
     tokio::spawn(async move {
+        let _slot = slot;
         let mut receipt = recorder.follow(
             ClaimedRequest::Command(&opened),
             payload_hash,
@@ -1076,8 +1200,8 @@ fn dispatch_nats_authentication(
     if !identity_may_authenticate(identity, &envelope.request_id) {
         return;
     }
-    let Some(permit) = admission.reserve() else {
-        warn!("discarding authentication request while agent work is at capacity");
+    let Some((permit, slot)) = admission.reserve_network(&envelope.host) else {
+        admission.defer_network(payload, identity, decider, nats);
         return;
     };
     let opened = match identity.open_auth_request(&envelope) {
@@ -1105,6 +1229,7 @@ fn dispatch_nats_authentication(
     let decider = Arc::clone(decider);
     let recorder = admission.recorder.clone();
     tokio::spawn(async move {
+        let _slot = slot;
         let mut receipt = recorder.follow(
             ClaimedRequest::Authentication(&opened),
             payload_hash,
@@ -1271,15 +1396,20 @@ async fn decide_authentication(
             Ok(LocalOutcome::Failed)
         }
         Decider::Prompt(prompter) => {
-            let summary = authentication_summary(request);
+            let summary = format!(
+                "{}  #{}\n",
+                authentication_summary(request),
+                request_digest(&opened.raw)
+            );
             let unanswered = match prompter
                 .ask_authentication(&request.request_id, &summary, request.expires_at)
                 .await?
             {
                 AuthenticationAnswer::Authenticate => {
-                    return Ok(LocalOutcome::Signed(
-                        identity.authenticate(opened, &authentication_reason(request))?,
-                    ));
+                    return Ok(LocalOutcome::Signed(identity.authenticate(
+                        opened,
+                        &authentication_reason_for_raw(request, &opened.raw),
+                    )?));
                 }
                 AuthenticationAnswer::Skipped => LocalOutcome::Dismissed,
                 AuthenticationAnswer::Expired => LocalOutcome::Expired,
@@ -1302,39 +1432,77 @@ async fn decide_authentication(
 /// finally run — PAM does not know that yet — so its status is shown as it
 /// is, including when it is missing or cut short.
 fn authentication_summary(request: &AuthRequestV1) -> String {
+    use oshioki_protocol::AuthInvocationV1;
     let trusted = &request.trusted;
-    format!(
-        "Authenticate sudo on {} for {} (invoked by {}, {}, tty {})\n  invocation: {}\n",
+    let submitted = &request.submitted;
+    let (command, cwd) = match &submitted.invocation {
+        AuthInvocationV1::Available { command, cwd, .. } => (Some(command), Some(cwd)),
+        AuthInvocationV1::Truncated { command, cwd, .. } => (command.as_ref(), cwd.as_ref()),
+        AuthInvocationV1::Unavailable => (None, None),
+    };
+    let mut summary = format!(
+        "Authenticate sudo on {} for {} (uid {}) (invoked by {}, {}, tty {})\n  invocation: {}\n",
         escape_for_terminal(&trusted.host),
         escape_for_terminal(&trusted.pam_user),
+        trusted.pam_uid,
         escape_for_terminal(&invoking_user_label(request)),
         escape_for_terminal(&trusted.service),
         escape_for_terminal(trusted.tty.as_deref().unwrap_or("unknown")),
-        escape_for_terminal(&invocation_label(&request.submitted.invocation)),
+        escape_for_terminal(&invocation_label(&submitted.invocation)),
+    );
+    for (label, value) in [
+        ("submitted command", command),
+        ("cwd", cwd),
+        ("session", submitted.session.as_ref()),
+        ("agent", submitted.agent_label.as_ref()),
+    ] {
+        if let Some(value) = value {
+            use std::fmt::Write as _;
+            let _ = writeln!(summary, "  {label}: {}", escape_for_terminal(value));
+        }
+    }
+    summary
+}
+
+fn authentication_reason_for_raw(request: &AuthRequestV1, raw: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let trusted = &request.trusted;
+    let short = |value: &str, limit| truncate_chars(&escape_for_terminal(value), limit);
+    let mut head = format!(
+        "authenticate sudo: {}@{} uid {}",
+        short(&trusted.pam_user, 14),
+        short(&trusted.host, 16),
+        trusted.pam_uid
+    );
+    if trusted.invoking_uid != trusted.pam_uid
+        || trusted.invoking_user.as_ref() != Some(&trusted.pam_user)
+    {
+        let caller = trusted
+            .invoking_user
+            .as_deref()
+            .map(|name| format!("{} ", short(name, 12)))
+            .unwrap_or_default();
+        let _ = write!(head, " by {caller}uid {}", trusted.invoking_uid);
+    }
+    let service = short(&trusted.service, 12);
+    let tty = short(trusted.tty.as_deref().unwrap_or("unknown"), 16);
+    sheet_reason(
+        &format!("{head} {service} tty {tty}"),
+        &escape_for_terminal(&invocation_label(&request.submitted.invocation)),
+        None,
+        request.submitted.session.is_some()
+            || request.submitted.agent_label.is_some()
+            || !matches!(
+                request.submitted.invocation,
+                oshioki_protocol::AuthInvocationV1::Unavailable
+            ),
+        raw,
     )
 }
 
-/// What a signer backend that asks the operator puts on screen. The same
-/// character budget as the command lane's reason applies, and the same rule:
-/// nothing shown here can change what is verified, which is the exact bytes.
+#[cfg(test)]
 fn authentication_reason(request: &AuthRequestV1) -> String {
-    let trusted = &request.trusted;
-    let head = format!(
-        "authenticate sudo: {}@{}",
-        escape_for_terminal(&trusted.pam_user),
-        escape_for_terminal(&trusted.host)
-    );
-    let room = MAX_APPROVAL_REASON_CHARS.saturating_sub(head.chars().count() + 1);
-    if room == 0 {
-        return truncate_chars(&head, MAX_APPROVAL_REASON_CHARS);
-    }
-    format!(
-        "{head} {}",
-        truncate_chars(
-            &escape_for_terminal(&invocation_label(&request.submitted.invocation)),
-            room
-        )
-    )
+    authentication_reason_for_raw(request, &request.raw_json().unwrap())
 }
 
 /// Publishes one authentication assertion on the shared verdict subject the
@@ -1452,7 +1620,11 @@ async fn decide(
         }
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
-            let summary = terminal_approval_summary(request);
+            let summary = format!(
+                "{}  #{}\n",
+                terminal_approval_summary(request),
+                request_digest(&opened.raw)
+            );
             // No answer means no signed verdict: the hook fails closed when
             // the deadline passes, and a Deny nobody typed would be a lie
             // about a request nobody read.
@@ -1470,7 +1642,7 @@ async fn decide(
             answer
         }
     };
-    let reason = approval_reason_for_raw(request);
+    let reason = approval_reason_for_raw(request, &opened.raw);
     let decision = if approve {
         identity.approve(opened, &reason)?
     } else {
@@ -1859,68 +2031,125 @@ enum Decider {
     TouchId(oshioki_agent::touchid::TouchIdPrompt),
 }
 
-/// Summary for the fallback Touch ID sheet. The full request bytes are
-/// verified independently of this display string.
-///
-/// Format: `<session>: <user>@<host> sudo <argv...>`, with the `<session>: `
-/// prefix dropped when no session name resolves, and `sudo` omitted when
-/// `argv[0]` already names it. Host and user are never dropped; the argv
-/// tail is truncated with "…" to fit the cap, and the session prefix is the
-/// first thing dropped under pressure.
-fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1) -> String {
-    let target = format!(
-        "{}@{}",
-        escape_for_terminal(&request.user),
-        escape_for_terminal(&request.host)
-    );
-    let argv = quote_argv(&request.argv);
-    let wants_sudo_prefix = !matches!(request.argv.first(), Some(first) if first == "sudo");
-    let command = if argv.is_empty() {
-        escape_for_terminal(&request.command)
-    } else if wants_sudo_prefix {
-        format!("sudo {}", escape_for_terminal(&argv))
-    } else {
-        escape_for_terminal(&argv)
-    };
-    let session = session_name_for(request);
-
-    // The target (`<user>@<host>`) is never truncated or dropped. The
-    // session prefix is the first thing dropped under pressure: the command
-    // is more useful than the session label when space is tight, so the
-    // session is shown only when the full command fits alongside it too —
-    // never as a surviving label next to a chopped-up command.
-    let target_only_room = MAX_APPROVAL_REASON_CHARS.saturating_sub(target.chars().count() + 1);
-    if target_only_room == 0 {
-        // The target alone overflows the cap (an implausibly long
-        // user/host): show as much of it as fits rather than nothing.
-        return truncate_chars(&target, MAX_APPROVAL_REASON_CHARS);
-    }
-    if let Some(name) = &session {
-        let prefix = format!("{name}: ");
-        let fixed_len = prefix.chars().count() + target.chars().count() + 1;
-        if fixed_len + command.chars().count() <= MAX_APPROVAL_REASON_CHARS {
-            return format!("{prefix}{target} {command}");
+/// The system sheet is a summary. Leave room for the comparison code
+/// even when a long command, environment or session cannot be shown.
+fn sheet_reason(
+    head: &str,
+    body: &str,
+    session: Option<&str>,
+    omitted: bool,
+    raw: &[u8],
+) -> String {
+    let suffix = format!(" #{}", request_digest(raw));
+    let room = MAX_APPROVAL_REASON_CHARS - suffix.encode_utf16().count();
+    let summary = format!("{head} {body}");
+    let mark = if omitted { " …" } else { "" };
+    if let Some(name) = session {
+        let with_session = format!("{name}: {summary}{mark}");
+        if with_session.encode_utf16().count() <= room {
+            return format!("{with_session}{suffix}");
         }
-        // The session plus the full command does not fit: drop the session
-        // rather than show a truncated command next to an intact label.
+    } else if summary.encode_utf16().count() + mark.encode_utf16().count() <= room {
+        return format!("{summary}{mark}{suffix}");
     }
-    format!("{target} {}", truncate_chars(&command, target_only_room))
+    let shown = truncate_chars(&summary, room - 2);
+    format!("{} …{suffix}", shown.strip_suffix('…').unwrap_or(&shown))
 }
 
-/// Shrinks `value` to at most `max_chars` characters, replacing a dropped
-/// tail with "…" so the operator can tell the text was cut rather than
-/// reading a command that happens to end early.
-fn truncate_chars(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
+fn sheet_folder(path: &str, limit: usize) -> String {
+    let escaped = escape_for_terminal(path).replace('"', "\\\"");
+    format!("\"{}\"", truncate_chars(&escaped, limit))
+}
+
+fn command_head(request: &oshioki_protocol::RequestV1, compact: bool) -> String {
+    use std::fmt::Write as _;
+    let (user, host, folder) = if compact { (8, 10, 12) } else { (26, 22, 32) };
+    let mut head = format!(
+        "{}@{} sudo",
+        truncate_chars(&escape_for_terminal(&request.user), user),
+        truncate_chars(&escape_for_terminal(&request.host), host)
+    );
+    if request.runas_uid != 0 {
+        let _ = write!(head, " as uid {}", request.runas_uid);
+    }
+    if let Some(context) = &request.execution {
+        let summary = context.summary();
+        if !summary.is_empty() {
+            let _ = write!(
+                head,
+                " {}",
+                if compact {
+                    truncate_chars(&summary, 42)
+                } else {
+                    summary
+                }
+            );
+        }
+    }
+    let _ = write!(head, " in {}", sheet_folder(&request.cwd, folder));
+    if let Some(context) = &request.execution {
+        if let Some(caller) = context.caller_cwd.as_deref().filter(|_| !compact) {
+            let join = if context.cwd_optional { "or" } else { "from" };
+            let _ = write!(head, " {join} {}", sheet_folder(caller, 20));
+        } else if context.cwd_optional {
+            head.push_str(" or caller");
+        }
+    }
+    head
+}
+
+fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1, raw: &[u8]) -> String {
+    // Keep at least 28 UTF-16 units for the executable after the comparison
+    // code and separators, even with long account names and both folders.
+    let mut head = command_head(request, false);
+    let compact = head.encode_utf16().count() > 114;
+    if compact {
+        head = command_head(request, true);
+    }
+    let argv = quote_argv(&request.argv);
+    let command = if argv.is_empty() {
+        request.command.clone()
+    } else if request.argv[0] == request.command {
+        argv
+    } else {
+        format!("{} (argv {argv})", request.command)
+    };
+    let omitted = !request.env.is_empty()
+        || !request.pid_chain.is_empty()
+        || request.tty.is_some()
+        || request.execution.as_ref().is_some_and(|context| {
+            (compact && context.caller_cwd.is_some())
+                || context.runas_groups.is_some()
+                || context.chroot.is_some()
+                || context.selinux_role.is_some()
+                || context.selinux_type.is_some()
+                || context.apparmor_profile.is_some()
+        });
+    sheet_reason(
+        &head,
+        &escape_for_terminal(&command),
+        session_name_for(request).as_deref(),
+        omitted,
+        raw,
+    )
+}
+
+/// Count UTF-16 units as `NSString` does, without splitting a surrogate pair.
+fn truncate_chars(value: &str, limit: usize) -> String {
+    if value.encode_utf16().count() <= limit {
         return value.to_owned();
     }
-    if max_chars == 0 {
-        return String::new();
+    let mut room = limit.saturating_sub(1);
+    let mut text = String::new();
+    for character in value.chars() {
+        let Some(left) = room.checked_sub(character.len_utf16()) else {
+            break;
+        };
+        text.push(character);
+        room = left;
     }
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = value.chars().take(keep).collect();
-    truncated.push('…');
-    truncated
+    text.push('…');
+    text
 }
 
 /// Names the session a request came from, using only fields carried on the
@@ -2006,15 +2235,20 @@ const MAX_APPROVAL_REASON_CHARS: usize = 160;
 /// request. Production paths use the exact retained bytes directly.
 #[cfg(test)]
 fn approval_reason(request: &oshioki_protocol::RequestV1) -> String {
-    approval_reason_for_raw(request)
+    approval_reason_for_raw(request, &request.raw_json().unwrap())
 }
 
 fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
+    use std::fmt::Write as _;
+    let mut details = String::new();
+    for line in execution_details(request) {
+        let _ = writeln!(details, "  {}", escape_for_terminal(&line));
+    }
     let session = session_name_for(request)
         .map(|name| format!("  session: {name}\n"))
         .unwrap_or_default();
     format!(
-        "sudo on {}: {} (uid {}) wants to run as {}: {} {}\n  cwd: {}\n  callers: {}\n{session}{}",
+        "sudo on {}: {} (uid {}) wants to run as {}: {}\n  argv: {}\n  cwd: {}\n{details}  tty: {}\n  callers: {}\n{session}{}",
         escape_for_terminal(&request.host),
         escape_for_terminal(&request.user),
         request.uid,
@@ -2022,6 +2256,7 @@ fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
         escape_for_terminal(&request.command),
         escape_for_terminal(&quote_argv(&request.argv)),
         escape_for_terminal(&request.cwd),
+        escape_for_terminal(request.tty.as_deref().unwrap_or("unknown")),
         escape_for_terminal(&request.pid_chain.join(" <- ")),
         format_env(request),
     )
@@ -2263,7 +2498,7 @@ mod mac {
     use oshioki_protocol::{AuthDecisionV1, DecisionV1, OpenedAuthRequestV1, escape_for_terminal};
     use tracing::{error, info};
 
-    use super::{PendingApproval, approval_reason_for_raw, authentication_reason};
+    use super::{PendingApproval, approval_reason_for_raw, authentication_reason_for_raw};
 
     /// The login session's lock state, read fresh each time it is asked for.
     pub struct Screen;
@@ -2295,7 +2530,7 @@ mod mac {
         approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<DecisionV1>> {
         let request = &opened.request;
-        let reason = approval_reason_for_raw(request);
+        let reason = approval_reason_for_raw(request, &opened.raw);
         let expires_at = request.expires_at;
         let sign = {
             let (identity, opened) = (Arc::clone(identity), opened.clone());
@@ -2345,7 +2580,7 @@ mod mac {
         approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<AuthDecisionV1>> {
         let request = &opened.request;
-        let reason = authentication_reason(request);
+        let reason = authentication_reason_for_raw(request, &opened.raw);
         let expires_at = request.expires_at;
         let sign = {
             let (identity, opened) = (Arc::clone(identity), opened.clone());
@@ -2748,6 +2983,11 @@ mod tests {
         let (answers, lines) = mpsc::channel(8);
         let decider = Decider::Prompt(Prompter::new(lines));
         let admission = RequestAdmission::new();
+        // Even at the network limit the socket can acknowledge and sign.
+        let network: Vec<_> = (0..6)
+            .map(|index| admission.reserve_network(&format!("host-{index}")).unwrap())
+            .collect();
+        assert!(admission.reserve_network("another").is_none());
         let permit = admission.reserve().expect("capacity should be available");
         let (mut hook_side, agent_side) = tokio::net::UnixStream::pair().unwrap();
         let socket_identity = std::sync::Arc::clone(&identity);
@@ -2761,6 +3001,7 @@ mod tests {
             serde_json::from_slice(&read_socket_frame(&mut hook_side).await).unwrap();
         acknowledgement.validate(&request.request_id).unwrap();
 
+        drop(network);
         // The hook's acknowledgement wait had already expired, so the same
         // request is now in flight on NATS as well.
         let Claim::Attach(mut waiter) = admission
@@ -2803,8 +3044,64 @@ mod tests {
         payload
     }
 
+    #[test]
+    fn network_slots_follow_live_deliveries_only() {
+        let admission = RequestAdmission::new();
+        assert!(admission.reserve_network(&"x".repeat(256)).is_none());
+        for _ in 0..20 {
+            let _command = admission.reserve_network("host").unwrap();
+            let _authentication = admission.reserve_network("host").unwrap();
+            let _third = admission.reserve_network("host").unwrap();
+            let _fourth = admission.reserve_network("host").unwrap();
+            assert!(admission.reserve_network("host").is_none());
+        }
+        assert!(admission.network.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
-    async fn encrypted_request_flood_never_admits_more_than_the_fixed_capacity() {
+    async fn network_delivery_survives_a_brief_burst() {
+        let dir = socket_test_dir("burst");
+        let identity = std::sync::Arc::new(
+            oshioki_agent::Identity::generate_to_with(
+                &dir.join("agent.json"),
+                SignerKind::Software,
+                &MemoryStore::new(),
+            )
+            .unwrap(),
+        );
+        let (_sender, receiver) = mpsc::channel(1);
+        let decider = std::sync::Arc::new(Decider::Prompt(Prompter::new(receiver)));
+        let admission = RequestAdmission::new();
+        let mut request = request_for_log_probe();
+        request.issued_at = now();
+        request.expires_at = request.issued_at + 60;
+        let held: Vec<_> = (0..4)
+            .map(|_| admission.reserve_network(&request.host).unwrap())
+            .collect();
+        let payload = sealed_envelope_bytes(&identity, &request);
+        dispatch_nats_request(&payload, &identity, &decider, None, &admission);
+        assert!(admission.request_ids.lock().unwrap().is_empty());
+        drop(held);
+        // Wait for the queued delivery to finish admission, independent of
+        // how long the prompt remains open.
+        let slots = admission.retry_slots.as_ref().unwrap();
+        let _drained =
+            tokio::time::timeout(std::time::Duration::from_secs(2), slots.acquire_many(6))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            admission
+                .request_ids
+                .lock()
+                .unwrap()
+                .contains_key(&request.request_id)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn network_limits_leave_two_socket_slots() {
         let dir = socket_test_dir("flood");
         let store = MemoryStore::new();
         let identity = std::sync::Arc::new(
@@ -2826,10 +3123,31 @@ mod tests {
             let payload = sealed_envelope_bytes(&identity, &request);
             dispatch_nats_request(&payload, &identity, &decider, None, &admission);
         }
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 4);
         assert_eq!(
-            admission.request_ids.lock().unwrap().len(),
-            MAX_IN_FLIGHT_REQUESTS
+            admission.retry_slots.as_ref().unwrap().available_permits(),
+            0
         );
+        for index in 0..12 {
+            let mut request = request_for_log_probe();
+            request.host = format!("host-{index}");
+            request.request_id = format!("other-{index}");
+            request.issued_at = now();
+            request.expires_at = request.issued_at + oshioki_protocol::MAX_REQUEST_LIFETIME_SECS;
+            let payload = sealed_envelope_bytes(&identity, &request);
+            dispatch_nats_request(&payload, &identity, &decider, None, &admission);
+        }
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 6);
+        let _local_one = admission.reserve().unwrap();
+        let _local_two = admission.reserve().unwrap();
+        assert!(admission.reserve().is_none());
+        let slots = admission.retry_slots.as_ref().unwrap();
+        let _drained =
+            tokio::time::timeout(std::time::Duration::from_secs(2), slots.acquire_many(6))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(admission.request_ids.lock().unwrap().len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3200,6 +3518,7 @@ mod tests {
             user: "eric".into(),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: "/home/eric".into(),
             tty: None,
             command: "/usr/bin/apt".into(),
@@ -3263,13 +3582,135 @@ mod tests {
         assert!(summary.contains("  session: maintenance\\u{202e}\n  env[0] LANG=C\n"));
     }
 
-    /// With no session name, the reason is `<user>@<host> sudo <argv>` and
-    /// stays within the cap.
+    #[test]
+    fn sheet_marks_credentials_and_isolation_before_the_folder() {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+        let mut request = request_for_reason();
+        assert!(!approval_reason(&request).contains('…'));
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            runas_gid: Some(0),
+            chroot: Some("/jail".into()),
+            runas_groups: Some(vec![20]),
+            ..ExecutionContext::default()
+        });
+        let reason = approval_reason(&request);
+        let (before, _) = reason.split_once(" in ").unwrap();
+        for marker in ["gid 0", "chroot", "groups changed"] {
+            assert!(before.contains(marker), "{reason}");
+        }
+    }
+
+    #[test]
+    fn sheet_delimits_folders_and_reserves_the_executable() {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+        let mut request = request_for_reason();
+        request.cwd = "/dir \"test\"".into();
+        assert!(approval_reason(&request).contains(r#"in "/dir \"test\"" /usr/bin/apt"#));
+        request.cwd = "/long folder ".repeat(80);
+        request.user = "u".repeat(100);
+        request.host = "h".repeat(100);
+        request.runas_uid = 1_000_000_001;
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            caller_cwd: Some("/caller".repeat(32)),
+            cwd_optional: true,
+            runas_euid: Some(1_000_000_002),
+            runas_gid: Some(1_000_000_003),
+            runas_egid: Some(1_000_000_004),
+            chroot: Some("/jail".into()),
+            ..ExecutionContext::default()
+        });
+        let reason = approval_reason(&request);
+        assert!(reason.contains("/usr/bin/apt"), "{reason}");
+        assert!(reason.contains('…') && reason.encode_utf16().count() <= MAX_APPROVAL_REASON_CHARS);
+    }
+
+    #[test]
+    fn sheet_codes_cover_retained_bytes_even_when_the_display_is_full() {
+        let mut command = request_for_reason();
+        command.cwd = "🌱".repeat(128);
+        command.argv.push("🌱".repeat(128));
+        let raw = command.raw_json().unwrap();
+        let other = [raw.as_slice(), b" "].concat();
+        let reason = super::approval_reason_for_raw(&command, &other);
+        assert_ne!(reason, approval_reason(&command));
+        assert!(reason.ends_with(&super::request_digest(&other)));
+        assert!(reason.encode_utf16().count() <= MAX_APPROVAL_REASON_CHARS);
+
+        let auth = auth_request_for_tests();
+        let mut raw = auth.raw_json().unwrap();
+        raw.push(b' ');
+        let reason = super::authentication_reason_for_raw(&auth, &raw);
+        assert_ne!(reason, authentication_reason(&auth));
+        assert!(reason.ends_with(&super::request_digest(&raw)));
+    }
+
+    #[test]
+    fn command_displays_include_escaped_execution_details() {
+        use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext};
+        let mut request = request_for_reason();
+        request.version = EXECUTION_VERSION;
+        request.execution = Some(ExecutionContext {
+            runas_euid: Some(42),
+            runas_groups: Some(vec![10, 20]),
+            caller_cwd: Some("/home/me".into()),
+            chroot: Some("/jail\u{202e}".into()),
+            ..ExecutionContext::default()
+        });
+        let view = oshioki_agent::approval_view::ApprovalView::command(&request);
+        assert!(approval_reason(&request).contains("in \"/home/eric\" from \"/home/me\""));
+        assert_eq!(view.title, "Run as UID 42 on host.example");
+        for display in [view.command, super::terminal_approval_summary(&request)] {
+            for field in ["Effective UID 42", "[10, 20]", "/home/me", r"/jail\u{202e}"] {
+                assert!(display.contains(field), "{display}");
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_distinguishes_execution_details_and_long_suffixes() {
+        let mut request = request_for_reason();
+        let initial = approval_reason(&request);
+        request.runas_uid = 501;
+        let target = approval_reason(&request);
+        assert_ne!(initial, target);
+        assert!(target.contains("uid 501") && target.contains("/home/eric"));
+        request.env.push(EnvEntryV1 {
+            name: "LANG".into(),
+            value: "C".into(),
+        });
+        let env = approval_reason(&request);
+        assert_ne!(target, env);
+        request.command = "/other/apt".into();
+        assert_ne!(env, approval_reason(&request));
+        request.argv.push("a".repeat(300));
+        let long = approval_reason(&request);
+        request.argv.push("b".into());
+        assert_ne!(long, approval_reason(&request));
+        assert!(long.contains('…') && long.chars().count() <= MAX_APPROVAL_REASON_CHARS);
+    }
+
+    #[test]
+    fn authentication_sheet_distinguishes_principal_invoker_and_terminal() {
+        let mut request = auth_request_for_tests();
+        let reason = authentication_reason(&request);
+        for part in ["root", "uid 0", "eric", "uid 1000", "sudo", "/dev/pts/3"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+        assert!(authentication_summary(&request).contains("uid 0"));
+        request.trusted.tty = Some("/dev/pts/4".into());
+        assert_ne!(reason, authentication_reason(&request));
+    }
+
+    /// The executable and argv are separate when their names differ.
     #[test]
     fn reason_without_session_shows_user_host_and_command() {
         let request = request_for_reason();
         let reason = approval_reason(&request);
-        assert_eq!(reason, "eric@host.example sudo apt update");
+        assert!(reason.starts_with(
+            "eric@host.example sudo in \"/home/eric\" /usr/bin/apt (argv apt update) #"
+        ));
         assert!(reason.chars().count() <= MAX_APPROVAL_REASON_CHARS);
     }
 
@@ -3283,9 +3724,9 @@ mod tests {
             name: "OSHIOKI_SESSION".into(),
             value: "laptop-ghostty".into(),
         }];
-        assert_eq!(
-            approval_reason(&request),
-            "oshioki-1b: eric@host.example sudo apt update"
+        assert!(
+            approval_reason(&request)
+                .starts_with("oshioki-1b: eric@host.example sudo in \"/home/eric\" ")
         );
     }
 
@@ -3298,9 +3739,9 @@ mod tests {
             name: "OSHIOKI_SESSION".into(),
             value: "laptop-ghostty".into(),
         }];
-        assert_eq!(
-            approval_reason(&request),
-            "laptop-ghostty: eric@host.example sudo apt update"
+        assert!(
+            approval_reason(&request)
+                .starts_with("laptop-ghostty: eric@host.example sudo in \"/home/eric\" ")
         );
     }
 
@@ -3357,7 +3798,10 @@ mod tests {
         request.tty = None;
         let reason = approval_reason(&request);
         assert!(!reason.contains(':') || reason.starts_with("eric@"));
-        assert_eq!(reason, "eric@host.example sudo apt update");
+        // The sheet omits the shell from the process chain.
+        assert!(reason.starts_with(
+            "eric@host.example sudo in \"/home/eric\" /usr/bin/apt (argv apt update) … #"
+        ));
     }
 
     /// `sudo` is not repeated when the caller's argv already names it.
@@ -3365,15 +3809,12 @@ mod tests {
     fn reason_does_not_double_sudo() {
         let mut request = request_for_reason();
         request.argv = vec!["sudo".into(), "apt".into(), "update".into()];
-        assert_eq!(
-            approval_reason(&request),
-            "eric@host.example sudo apt update"
-        );
+        let reason = approval_reason(&request);
+        assert!(reason.contains("(argv sudo apt update)"));
+        assert!(!reason.contains("sudo sudo"));
     }
 
-    /// Host and user are never truncated or dropped, even when the argv is
-    /// far too long to fit alongside them; the tail shrinks with "…" rather
-    /// than overflowing the cap or cutting into user/host.
+    /// Long arguments leave room for the caller, host and comparison code.
     #[test]
     fn reason_truncates_long_argv_without_touching_user_host() {
         let mut request = request_for_reason();
@@ -3393,7 +3834,10 @@ mod tests {
         let reason = approval_reason(&request);
         assert!(reason.chars().count() <= MAX_APPROVAL_REASON_CHARS);
         assert!(reason.starts_with("eric@host.example sudo "));
-        assert!(reason.ends_with('…'));
+        assert!(reason.ends_with(&format!(
+            "… #{}",
+            super::request_digest(&request.raw_json().unwrap())
+        )));
     }
 
     /// Under the same pressure, a session-carrying request still shows the
@@ -3420,7 +3864,10 @@ mod tests {
             !reason.contains("a-very-long-session-label"),
             "the session prefix should be dropped, not truncated into noise: {reason}"
         );
-        assert!(reason.ends_with('…'));
+        assert!(reason.ends_with(&format!(
+            "… #{}",
+            super::request_digest(&request.raw_json().unwrap())
+        )));
     }
 
     /// Changing the target account changes the reason: it is not a fixed
@@ -3457,6 +3904,35 @@ mod tests {
         assert!(
             shown.contains("  env[1] PATH=/tmp/bin:/usr/bin\n"),
             "{shown}"
+        );
+    }
+
+    #[test]
+    fn pair_can_prompt_without_a_positional_link() {
+        for args in [
+            vec![],
+            vec!["-"],
+            vec!["--label", "mbp"],
+            vec!["-", "--label", "mbp"],
+        ] {
+            assert!(Cli::try_parse_from(["oshioki-agent", "pair"].into_iter().chain(args)).is_ok());
+        }
+    }
+
+    #[test]
+    fn pair_reads_one_link_and_rejects_missing_input() {
+        let link = "https://sudo.test/enroll/example#secret";
+        for (arg, tty) in [(None, true), (Some("-".to_owned()), false)] {
+            let lines = format!("{link}\r\nnext\n");
+            let mut input = lines.as_bytes();
+            assert_eq!(super::pairing_url(arg, tty, &mut input).unwrap(), link);
+            assert_eq!(input, b"next\n");
+        }
+        assert!(super::pairing_url(None, false, &mut link.as_bytes()).is_err());
+        assert!(super::pairing_url(Some("-".into()), false, &mut std::io::empty()).is_err());
+        assert_eq!(
+            super::pairing_url(Some(link.into()), false, &mut std::io::empty()).unwrap(),
+            link
         );
     }
 
@@ -3917,6 +4393,7 @@ mod tests {
             user: format!("user-{LOG_PROBE}"),
             uid: 1000,
             runas_uid: 0,
+            execution: None,
             cwd: format!("/tmp/{LOG_PROBE}"),
             tty: None,
             command: format!("/tmp/{LOG_PROBE}/do"),

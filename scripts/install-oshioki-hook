@@ -864,6 +864,49 @@ helper_path_secure() {
   return 0
 }
 
+# Check existing components before staging anything or withdrawing a grant.
+# Missing directories will be created under the last trusted parent.
+validate_plugin_paths() {
+  local path seen='' refused=0
+  for path in "$SBIN_DIR" "$PLUGIN_DIR"; do
+    case "$path/" in
+      */../*|*/./*|*//*) die "use an absolute install directory without dot or empty components: $path" ;;
+      /*) ;;
+      *) die "use an absolute install directory: $path" ;;
+    esac
+    while :; do
+      # The two destinations often share an unsafe parent.
+      case "$seen" in "$path"|"$path"/*) break ;; esac
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        printf 'install-oshioki-hook: restore a real root-owned directory (no symlink) at %q\n' "$path" >&2
+        refused=1
+      elif [ -d "$path" ] && ! path_is_root_owned_and_tight "$path"; then
+        printf 'install-oshioki-hook: unsafe directory %q. Review ownership and contents before repairing as root. The directory must be root-owned.\n' "$path" >&2
+        if [ "$(stat_owner "$path")" != 0 ]; then printf '  chown root %q\n' "$path" >&2; fi
+        printf '  chmod go-w %q\n' "$path" >&2
+        refused=1
+      fi
+      [ "$path" != / ] || break
+      path="$(dirname "$path")"
+    done
+    seen="$SBIN_DIR"
+  done
+  if [ "$refused" = 1 ]; then exit "${1:-1}"; fi
+  if [ -e "$SBIN_DIR/oshioki" ] || [ -L "$SBIN_DIR/oshioki" ]; then
+    if ! helper_path_secure; then
+      echo "install-oshioki-hook: unsafe helper $SBIN_DIR/oshioki; restore a root-owned regular executable (mode 0755, no symlinks)" >&2
+      refused=1
+    fi
+  fi
+  if [ -e "$PLUGIN_DEST" ] || [ -L "$PLUGIN_DEST" ]; then
+    if [ ! -f "$PLUGIN_DEST" ] || [ -L "$PLUGIN_DEST" ] || ! path_is_root_owned_and_tight "$PLUGIN_DEST"; then
+      echo "install-oshioki-hook: unsafe plugin $PLUGIN_DEST; restore a root-owned regular file (mode 0755, no symlinks)" >&2
+      refused=1
+    fi
+  fi
+  if [ "$refused" = 1 ]; then exit "${1:-1}"; fi
+}
+
 # A Darwin PAM directory may be absent on a fresh host. It is safe to create
 # only the final leaf when every existing component is a root-owned directory
 # with no group/other write bit. Discovery rejects a symlink at the leaf and
@@ -1621,7 +1664,12 @@ esac
 [ "$(id -u)" -eq 0 ] || [ "$DRY_RUN" -eq 1 ] || die "must run as root"
 safe_directory "$(dirname "$STATE_DIR")"; safe_directory "$STATE_DIR"; regular_or_absent "$SUDO_CONF"
 case "$MODE" in prelaunch|contextual-pam) validate_state_directory ;; esac
-safe_directory "$SBIN_DIR"; safe_directory "$PLUGIN_DIR"; regular_or_absent "$SBIN_DIR/oshioki"; regular_or_absent "$PLUGIN_DEST"
+case "$MODE" in
+  # Exit 4 is reserved for a refusal before making any changes. The
+  # second validation after staging must still fail the upgrade normally.
+  prelaunch|standalone-e2e) validate_plugin_paths 4 ;;
+  contextual-pam) safe_directory "$SBIN_DIR"; regular_or_absent "$SBIN_DIR/oshioki" ;;
+esac
 regular_or_absent "$STATE_DIR/config.env"; regular_or_absent "$STATE_DIR/hook.json"; regular_or_absent "$STATE_DIR/devices.json"
 
 hook_staged=""
@@ -2383,6 +2431,18 @@ for artifact in "$HOOK_BIN" "$PLUGIN_BIN"; do
   [ "$(hash_file "$artifact")" = "$expected" ] || die "checksum mismatch for $name"
 done
 
+# Older installations can retain a grant after the last hardware device
+# is revoked. Both upgrade paths must withdraw it before the new hook runs.
+check_upgrade_rule() {
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  if [ -e "$SUDOERS_FILE" ] || [ -L "$SUDOERS_FILE" ]; then
+    die "remove the managed rule at $SUDOERS_FILE before replacing the hook"
+  fi
+}
+if [ "$MODE" = prelaunch ] && [ -e "$SUDOERS_FILE" ] && [ "$(registry_device_state)" = software-only ]; then
+  echo "install-oshioki-hook: only software devices remain. Removing $SUDOERS_FILE before replacing the hook so sudo requires a password." >&2
+fi
+
 # Package maintenance refreshes an installed pair. Unlike an explicit
 # mode change, it never rewrites sudo.conf. Stage on the destination
 # filesystems, withdraw the blanket grant before either rename and leave
@@ -2425,6 +2485,7 @@ if [ "$refresh_active" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
   begin_refresh
   sudo_plugin_loaded || die "cannot confirm the existing approval plugin; verify sudo policy and resolve $pending"
   registry_has_active_devices || die "no active approval devices; restore enrollment or explicitly run --disable-prelaunch"
+  check_upgrade_rule
   mv -f "$hook_staged" "$SBIN_DIR/oshioki"
   hook_staged=""
   mv -f "$plugin_staged" "$PLUGIN_DEST"
@@ -2436,7 +2497,9 @@ elif [ "$refresh_active" -eq 1 ]; then
   exit 0
 else
   [ "$REFRESH_ONLY" -eq 1 ] || prepare_upgrade
-  run install -d -m 0755 "$SBIN_DIR" "$PLUGIN_DIR"
+  run install -d -m 0755 -o root -g "$ROOT_GROUP" "$SBIN_DIR" "$PLUGIN_DIR"
+  if [ "$DRY_RUN" -eq 0 ]; then validate_plugin_paths; fi
+  if [ "$MODE" = prelaunch ]; then check_upgrade_rule; fi
   run install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$SBIN_DIR/oshioki"
   run install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$PLUGIN_DEST"
 fi

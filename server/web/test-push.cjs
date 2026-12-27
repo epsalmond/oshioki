@@ -473,7 +473,7 @@ async function testCompatibilityAndPermission() {
   await assert.rejects(failed.push.enablePushForDevice(null), /could not create a notification subscription/);
   assert.equal(failed.posts().length, 0);
 }
-async function testApprovalUsesAuthorizedEnrollment() {
+async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reject = false) {
   const sodium = require("libsodium-wrappers");
   await sodium.ready;
   const h = pushHarness({ subscription: false });
@@ -482,15 +482,33 @@ async function testApprovalUsesAuthorizedEnrollment() {
   h.stores.devices.set("first", { fingerprint: "first", apiToken: "first-token", boxSecret: encode(firstBox.privateKey), credentialId: encode([1, 1]) });
   h.stores.devices.set("second", { fingerprint: "second", apiToken: "second-token", boxSecret: encode(secondBox.privateKey), credentialId: encode([2, 2]) });
   const request = { version: 1, request_id: "second-request", host: "second-host", user: "eric", uid: 1000, runas_uid: 0,
-    command: "/usr/bin/true", argv: ["/usr/bin/true"], cwd: "/tmp", pid_chain: [], expires_at: 1900000000 };
+    command: "/usr/\u202ebin", argv: ["true", "a\u200bb", "שלום"], cwd: "/tmp\u2029\u3164\u115f\u034f", pid_chain: ["a\nb", "c"],
+    session: "\\u{202e}", expires_at: 1900000000 };
+  if (execution) Object.assign(request, { version, runas_uid: version === 4 ? 501 : 0, execution });
   const raw = Buffer.from(JSON.stringify(request));
-  const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
-  const shared = sodium.crypto_scalarmult(ephemeral.privateKey, secondBox.publicKey);
-  const sealed = { device_fingerprint: "second", ephemeral_pub: encode(ephemeral.publicKey), nonce: encode(nonce),
-    ciphertext: encode(sodium.crypto_aead_chacha20poly1305_ietf_encrypt(raw, null, null, nonce, shared)) };
+  function seal(bytes) {
+    const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
+    const shared = sodium.crypto_scalarmult(ephemeral.privateKey, secondBox.publicKey);
+    return { device_fingerprint: "second", ephemeral_pub: encode(ephemeral.publicKey), nonce: encode(nonce),
+      ciphertext: encode(sodium.crypto_aead_chacha20poly1305_ietf_encrypt(bytes, null, null, nonce, shared)) };
+  }
+  let sealed = seal(raw);
   const elements = new Map();
-  h.sandbox.document = { getElementById(id) {
-    if (!elements.has(id)) elements.set(id, { hidden: true, textContent: "", addEventListener(name, action) { this[name] = action; } });
+  h.sandbox.document = { createElement: tag => ({
+      tag, textContent: "", children: [],
+      append(...items) {
+        this.children.push(...items.filter(item => typeof item !== "string"));
+        this.textContent += items.map(item => item.textContent ?? item).join("");
+      },
+    }),
+    createDocumentFragment: () => ({ items: [], get firstChild() { return this.items[0]; }, append(item) { this.items.push(item); } }),
+    getElementById(id) {
+    if (!elements.has(id)) elements.set(id, { hidden: true, textContent: "",
+      replaceChildren(...items) {
+        items = items.flatMap(item => item.items ?? item);
+        this.children = items.filter(item => typeof item !== "string");
+        this.textContent = items.map(item => item.textContent ?? item).join("");
+      }, addEventListener(name, action) { this[name] = action; } });
     return elements.get(id);
   } };
   h.sandbox.location = { pathname: "/r/second-request", hostname: "sudo.test" };
@@ -517,14 +535,71 @@ async function testApprovalUsesAuthorizedEnrollment() {
     }
     return { ok: true, status: 200 };
   };
+  if (reject) {
+    await assert.rejects(vm.runInContext("approval()", h.sandbox), /request mismatch/);
+    assert.equal(credentialCalls, 0);
+    assert.ok(calls.every(call => call.options.method !== "POST"));
+    return;
+  }
   await vm.runInContext("approval()", h.sandbox);
   assert.equal(elements.get("host").textContent, "second-host");
+  assert.equal(elements.get("command").textContent, "/usr/\\u{202e}bin");
+  assert.equal(elements.get("argv").textContent, "true\n'a\\u{200b}b'\n'שלום'");
+  assert.equal(elements.get("process-chain").textContent, "a\\u{000a}b\nc");
+  assert.equal(elements.get("session").textContent, "\\u\\u{007b}202e}");
+  assert.equal(elements.get("cwd").textContent, "/tmp\\u{2029}\\u{3164}\\u{115f}\\u{034f}");
+  assert.equal(elements.get("argv").children.length, 3);
+  if (execution?.runas_euid === 0) {
+    assert.equal(elements.get("runas").textContent, "root (uid 0) (real uid 501)");
+  }
+  if (execution) {
+    assert.equal(elements.get("execution").hidden, false);
+    const details = elements.get("execution").textContent;
+    assert.ok(details.includes('Caller folder: "/home/me"'));
+    const expected = version === 1 ? ["If this folder is unavailable, runs in the caller's folder"] :
+      ["Effective UID: 0", "GID: 42", "Effective GID: 43", "Supplementary groups: [42, 44]",
+        'Root folder: "/jail"', "staff_r", "staff_t", "restricted"];
+    for (const field of expected) assert.ok(details.includes(field), details);
+  }
   await elements.get("approve").click();
   assert.equal(credentialCalls, 1);
   assert.deepEqual(calls.filter(call => call.options.method === "POST").map(call => call.options.headers.authorization), ["Bearer second-token", "Bearer second-token"]);
+  h.sandbox.window = { PublicKeyCredential: class {} };
+  h.sandbox.location.pathname = "/a/second-request";
+  sealed = seal(Buffer.from(JSON.stringify({
+    version: 2, type: "sudo_authentication_request", request_id: "second-request", expires_at: 1900000000,
+    trusted: { host: "host\u2066", pam_user: "אב גד", pam_uid: 42, invoking_uid: 7,
+      service: "sudo\u200f", tty: "tty\u2028" },
+    submitted: { session: "a\u202eb", invocation: { status: "available", argv: ["sudo", "x\u200dy"] } },
+  })));
+  await vm.runInContext("authentication()", h.sandbox);
+  assert.equal(elements.get("host").textContent, "host\\u{2066}");
+  assert.equal(elements.get("principal").textContent, "אב גד / 42");
+  assert.equal(elements.get("principal").children.length, 2);
+  assert.ok(elements.get("principal").children.every(child => child.tag === "bdi" && child.dir === "ltr"));
+  const words = elements.get("principal").children[0].children;
+  assert.deepEqual(words.map(word => word.textContent), ["אב", "גד"]);
+  assert.ok(words.every(word => word.tag === "bdi" && word.dir === "ltr"));
+  assert.equal(elements.get("invoking-user").textContent, "uid 7");
+  assert.equal(elements.get("service").textContent, "sudo\\u{200f}");
+  assert.equal(elements.get("tty").textContent, "tty\\u{2028}");
+  assert.equal(elements.get("session").textContent, "a\\u{202e}b");
+  assert.equal(elements.get("invocation").textContent, "sudo\n'x\\u{200d}y'");
+  h.sandbox.location.pathname = "/t/second-request";
+  const native = '{"hook_event_name":"PermissionRequest","tool_name":"Bash","cwd":"/tmp",' +
+    '"tool_input":{"line":"one\\ntwo\\\\u{202e}\u202e","id":9007199254740993}}';
+  sealed = seal(Buffer.from(JSON.stringify({
+    version: 3, type: "tool_approval_request", request_id: "second-request", expires_at: 1900000000,
+    harness: "claude", event: "PermissionRequest", tool_name: "Bash", cwd: "/tmp",
+    native_event_json: native, tool_input: JSON.parse(native).tool_input,
+  })));
+  await vm.runInContext("toolApproval()", h.sandbox);
+  assert.equal(elements.get("tool-input").textContent, native.replace("\u202e", "\\u{202e}"));
   available = false;
   const callCount = calls.length;
   await assert.rejects(vm.runInContext("approval()", h.sandbox), /no enrolled browser profile owns/);
+  await vm.runInContext("authentication()", h.sandbox);
+  assert.match(elements.get("status").textContent, /Enter your password at the terminal/);
   assert.equal(credentialCalls, 1);
   assert.ok(calls.slice(callCount).every(call => call.options.method !== "POST"));
 }
@@ -540,5 +615,12 @@ async function testApprovalUsesAuthorizedEnrollment() {
   await testAtomicBootstrapAndStaleSuccess();
   await testCompatibilityAndPermission();
   await testApprovalUsesAuthorizedEnrollment();
+  const folders = { caller_cwd: "/home/me", cwd_optional: true };
+  await testApprovalUsesAuthorizedEnrollment(folders, 1);
+  await testApprovalUsesAuthorizedEnrollment(folders, 4, true);
+  await testApprovalUsesAuthorizedEnrollment({ ...folders, runas_euid: 0 }, 1, true);
+  await testApprovalUsesAuthorizedEnrollment({ ...folders, runas_groups: [] }, 1, true);
+  const extended = JSON.parse(fs.readFileSync(`${__dirname}/../../tests/compat/goldens/request-execution.json`, "utf8"));
+  await testApprovalUsesAuthorizedEnrollment({ ...extended.execution, caller_cwd: "/home/me", runas_euid: 0 });
   console.log("multi-enrollment push lifecycle and approval identity tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

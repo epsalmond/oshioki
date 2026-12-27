@@ -43,6 +43,7 @@ fn request() -> RequestV1 {
         user: "eric".into(),
         uid: 1000,
         runas_uid: 0,
+        execution: None,
         cwd: "/home/eric".into(),
         tty: Some("/dev/pts/0".into()),
         command: "/usr/bin/true".into(),

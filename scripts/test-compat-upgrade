@@ -9,6 +9,13 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 cd "$REPO_ROOT"
 python3 "$SCRIPT_DIR/test-compat-rollback.py"
 
+# The hook refuses this test's software devices unless it can see that the
+# managed sudo rule is absent.
+if [ ! -x /etc/sudoers.d ] || [ -e /etc/sudoers.d/oshioki ]; then
+  echo "test-compat-upgrade: needs a host without /etc/sudoers.d/oshioki, and search permission on that directory" >&2
+  exit 2
+fi
+
 head_commit="$(git rev-parse HEAD)"
 PREV_TAG="${OSHIOKI_COMPAT_PREV_TAG:-}"
 if [ -n "$PREV_TAG" ]; then

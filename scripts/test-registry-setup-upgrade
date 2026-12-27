@@ -5,6 +5,7 @@ The Cargo integration test supplies its freshly built hook executable. All
 writes are to a temporary owned tree; no sudo, services, broker or devices.
 """
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -41,6 +42,10 @@ RECORD = {
 
 
 def main() -> None:
+    if len(sys.argv) == 1:
+        # The integration test builds the hook and calls this fixture with its path.
+        os.chdir(SOURCE.parent.parent)
+        os.execlp("cargo", "cargo", "test", "--locked", "-p", "oshioki-hook", "--test", "registry_setup_upgrade")
     hook = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="oshioki-registry-upgrade-") as temporary:
         root = Path(temporary)
@@ -75,6 +80,9 @@ def main() -> None:
         state["devices"][0]["sign_count"] = 42
         registry.write_text(json.dumps(state) + "\n", encoding="utf-8")
         registry.chmod(0o600)
+        owner = config / "owner.json"
+        owner.write_text(json.dumps([7] * 32), encoding="utf-8")
+        owner.chmod(0o600)
         before = registry.read_bytes()
         locks = [config / ".devices.lock", config / ".devices-lifecycle.lock"]
         identities = [(path.stat().st_dev, path.stat().st_ino) for path in locks]
@@ -85,6 +93,7 @@ def main() -> None:
             json.dumps(
                 {
                     "version": 1,
+                    "nonce": "0" * 32,
                     "origin": "https://phone.example",
                     "rp_id": "phone.example",
                     "nats_url": "nats://127.0.0.1:4222",
@@ -95,10 +104,13 @@ def main() -> None:
             encoding="utf-8",
         )
         staging.chmod(0o600)
+        digest = hashlib.sha256(staging.read_bytes()).hexdigest()
         for _ in range(2):  # Reconfiguration must remain idempotent.
-            phone._install_config(staging, config)
+            phone._install_config(staging, config, digest)
             assert stat.S_IMODE(config.stat().st_mode) == 0o700
             assert registry.read_bytes() == before
+            assert json.loads(owner.read_text()) == [7] * 32
+            assert stat.S_IMODE(owner.stat().st_mode) == 0o600
             assert identities == [
                 (path.stat().st_dev, path.stat().st_ino) for path in locks
             ]
@@ -125,7 +137,7 @@ def main() -> None:
 
         def refused(path: Path) -> None:
             try:
-                phone._install_config(staging, path)
+                phone._install_config(staging, path, digest)
             except phone.SetupError:
                 return
             raise AssertionError("unsafe config directory accepted")
