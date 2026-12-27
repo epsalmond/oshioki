@@ -100,7 +100,29 @@ for version in ("0.4.1", "0.4.2"):
     shutil.copy(test / "assets" / f"oshioki_{version}_amd64.deb", assets)
     shutil.copy(test / "assets" / f"SHA256SUMS-{version}", assets / "SHA256SUMS")
     (assets / f"oshioki-macos-arm64-{version}.tar.gz").write_bytes(b"disposable archive fixture")
-    subprocess.run([str(root / "scripts/release-provenance"), "sign", str(test / "signing-key.asc"), fingerprint, str(identity), str(assets)], check=True)
+    provenance = str(root / "scripts/release-provenance")
+    params = [str(test / "signing-key.asc"), fingerprint, str(identity)]
+    sign = [provenance, "sign", *params, str(assets)]
+    msi = assets / f"oshioki-windows-x64-{version}.msi"
+    missing = subprocess.run(sign, capture_output=True, text=True)
+    if not missing.returncode or msi.name not in missing.stderr:
+        raise AssertionError("release signing must require the Windows installer")
+    msi.write_bytes(b"disposable MSI fixture")
+    incomplete = subprocess.run(sign, capture_output=True, text=True)
+    if not incomplete.returncode or "SHA256SUMS" not in incomplete.stderr:
+        raise AssertionError("release signing accepted an incomplete checksum list")
+    names = [f"oshioki_{version}_amd64.deb", f"oshioki-macos-arm64-{version}.tar.gz", msi.name]
+    sums = subprocess.check_output(["sha256sum", *names], cwd=assets)
+    (assets / "SHA256SUMS").write_bytes(sums)
+    (test / "assets" / f"SHA256SUMS-{version}").write_bytes(sums)
+    subprocess.run(sign, check=True)
+    verify = [provenance, "verify", *params, str(assets / "RELEASE-PROVENANCE.json.asc"),
+              str(msi), str(assets / "SHA256SUMS")]
+    subprocess.run(verify, check=True)
+    msi.write_bytes(b"modified MSI")
+    tamper = subprocess.run(verify, capture_output=True, text=True)
+    if not tamper.returncode or "provenance package hash mismatch" not in tamper.stderr:
+        raise AssertionError("modified MSI passed verification")
     shutil.copy(assets / "RELEASE-PROVENANCE.json.asc", test / "assets" / f"PROVENANCE-{version}.asc")
 releases = json.loads((test / "releases.json").read_text())
 for release in releases:

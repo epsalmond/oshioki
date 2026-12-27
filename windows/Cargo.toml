@@ -1,0 +1,57 @@
+[package]
+name = "oshioki-windows"
+description = "Touch ID approved elevation for Windows hosts"
+edition = { workspace = true }
+rust-version = { workspace = true }
+version = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+publish = { workspace = true }
+
+# `osudo` asks; `oshioki-elevation-service` (LocalSystem) gets the signed
+# approval and runs the command. The approval rules live in the portable
+# library so the ordinary Linux test run covers them.
+
+[[bin]]
+name = "osudo"
+path = "src/bin/osudo.rs"
+
+[[bin]]
+name = "oshioki-elevation-service"
+path = "src/bin/service.rs"
+
+[dependencies]
+oshioki-protocol = { path = "../protocol" }
+oshioki-transport = { path = "../transport" }
+anyhow = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+url = "2.5"
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemServices",
+] }
+
+[dev-dependencies]
+async-nats = { workspace = true }
+p256 = { workspace = true }
+x25519-dalek = { workspace = true }
+
+[lints]
+workspace = true

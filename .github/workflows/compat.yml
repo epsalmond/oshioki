@@ -14,6 +14,9 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    uses: ./.github/workflows/windows.yml
+
   python-installers:
     strategy:
       fail-fast: false

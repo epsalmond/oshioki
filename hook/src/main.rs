@@ -43,6 +43,7 @@ use oshioki_protocol::{
     escape_for_terminal, verify_approval_v1, verify_deny_v1, verify_enrollment_v1,
     verify_native_approval_v1, verify_native_enrollment_v1, verify_software_native_enrollment_v1,
 };
+use oshioki_transport::https::device_lookup_status;
 use oshioki_transport::{HookProgress, HookTransport, HookTransportFailure, NatsTransport};
 
 const DEFAULT_CONFIG_DIR: &str = "/etc/oshioki";
@@ -127,6 +128,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Verb {
+    /// Check GitHub for a newer stable package. Does not download or install it.
+    CheckUpdate,
     /// An older installer needs the installed version's lower bound on rollback.
     #[command(hide = true)]
     UpgradeFloor,
@@ -273,6 +276,7 @@ async fn run(cli: Cli, checking: bool, lane: Result<()>) -> Result<()> {
             Ok(())
         }
         Ok(Verb::Status) => cmd_status(),
+        Ok(Verb::CheckUpdate) => oshioki_transport::releases::check().await,
         Ok(Verb::Watch) => cmd_watch().await,
         Ok(Verb::Approvals { command }) => approvals::run(command).await,
         Ok(Verb::Test) => cmd_test().await,
@@ -3555,24 +3559,6 @@ async fn server_device_active(directory: &Path, fingerprint: &str) -> Option<boo
     device_lookup_status(&output.stdout, fingerprint)
 }
 
-fn device_lookup_status(output: &[u8], fingerprint: &str) -> Option<bool> {
-    let mut parts = output.rsplitn(2, |byte| *byte == b'\n');
-    let status = parts.next()?;
-    let body = parts.next()?;
-    match status {
-        b"200" => {
-            let device: DevicePublicRecordV1 = serde_json::from_slice(body).ok()?;
-            device.validate().ok()?;
-            (device.active && device.fingerprint == fingerprint).then_some(true)
-        }
-        b"404" => {
-            let error: serde_json::Value = serde_json::from_slice(body).ok()?;
-            (error == serde_json::json!({"error": "request rejected"})).then_some(false)
-        }
-        _ => None,
-    }
-}
-
 async fn cmd_pin(expected: &str) -> Result<()> {
     let directory = config_dir();
     let config = load_hook_config_from(&directory)?;
@@ -4914,12 +4900,12 @@ mod tests {
 
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Manage Oshioki sudo approvals"), "{help}");
-        assert!(
-            !help
-                .lines()
-                .any(|line| line.trim_start().starts_with("check")),
-            "{help}"
-        );
+        let lists_command = |name: &str| {
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(!lists_command("check"), "{help}");
+        assert!(lists_command("check-update"), "{help}");
         assert!(!help.contains("plugin-protocol-version"), "{help}");
     }
 
@@ -4941,6 +4927,7 @@ mod tests {
             assert!(help.contains(value_name), "{name}: {help}");
         }
         for (name, description) in [
+            ("check-update", "Check GitHub for a newer stable package"),
             ("status", "Show sudo authentication"),
             ("watch", "Open browser approval pages"),
             ("test", "Send a synthetic request"),

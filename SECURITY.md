@@ -61,6 +61,30 @@ requests locally without loading review code from the server.
 If a device token is stolen, revoke that device on the host and enroll it
 again to get a new token. Removing a push subscription leaves the token valid.
 
+## Windows elevation
+
+Treat the caller, its process environment, working folder and pipe messages
+as untrusted. The service accepts only local connections, verifies the
+Windows token SID against its configured callers, and sends a sealed request
+to active, locally pinned Secure Enclave devices. It rechecks the pin,
+expiry and revocation epoch before starting a command. A broker receipt,
+a browser decision or an unsigned response cannot authorize elevation.
+Loss of connectivity or Touch ID leaves no password fallback.
+
+Approval grants SYSTEM rights to the program and its children. The Mac signs
+the resolved executable path, arguments, working directory and selected
+environment. A script's contents, indirect inputs and network downloads are
+outside that signature. Only approve commands whose effects and inputs you
+trust. The protected directory search and encoded PowerShell refusal help
+review commands. They cannot make a shell or arbitrary installer safe.
+Disconnects close the job. Effects that have already happened can persist.
+
+Windows administrators and SYSTEM control the installation, pipe policy
+and private state. Protect backups of `%ProgramData%\Oshioki` the same way.
+Check the [signed release provenance](docs/windows.md#get-and-verify-the-installer)
+before installation. The MSI lacks an Authenticode publisher signature.
+See [Windows recovery and revocation](docs/windows.md#revoke-and-recover).
+
 ## Scope notes for reviewers
 
 - Plaintext sudo commands must never enter SQLite, logs, notifications, or
@@ -76,6 +100,7 @@ again to get a new token. Removing a push subscription leaves the token valid.
   whether `/etc/sudoers.d/oshioki` exists.
 - Release agent builds must offer no prompt bypass: `run --auto` exists only
   under the `unattended` cargo feature.
-- `unsafe` is confined to the macOS `enclave` crate and the existing sudo
-  plugin's FFI, process, tty, and PAM boundary. New unsafe code elsewhere
-  will be rejected.
+- Keep `unsafe` inside the macOS `enclave` crate, the sudo plugin and PAM
+  boundaries, and `windows/src/win.rs` for Win32 handles, ACLs, pipe
+  authentication and process jobs. Review every ownership, threading and
+  impersonation invariant. Keep Windows policy and parsing in safe Rust.

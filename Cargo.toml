@@ -11,6 +11,7 @@ members = [
     "enclave",
     "pam",
     "relay",
+    "windows",
 ]
 
 # All version numbers and shared features live here. Member crates reference

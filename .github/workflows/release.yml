@@ -104,6 +104,16 @@ jobs:
             oshioki_*_amd64.deb
             build-deb-source.json
 
+  build-windows:
+    needs: gate
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_apt_repository }}
+    uses: ./.github/workflows/windows.yml
+    with:
+      source_commit: ${{ needs.gate.outputs.source_commit }}
+      tag_object: ${{ needs.gate.outputs.tag_object }}
+      version: ${{ needs.gate.outputs.version }}
+      publish: ${{ needs.gate.outputs.publish == 'true' }}
+
   build-mac:
     needs: gate
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_apt_repository }}
@@ -232,7 +242,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   release:
-    needs: [gate, build-deb, build-mac, compat]
+    needs: [gate, build-deb, build-mac, build-windows, compat]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -262,20 +272,22 @@ jobs:
         run: |
           cmp "$RUNNER_TEMP/release-source.json" artifacts/build-deb-source.json
           cmp "$RUNNER_TEMP/release-source.json" artifacts/build-mac-source.json
+          cmp "$RUNNER_TEMP/release-source.json" artifacts/build-windows-source.json
           test -n "$APT_SIGNING_PRIVATE_KEY"
           test -n "$APT_SIGNING_KEY_FINGERPRINT"
           umask 077
           key="$RUNNER_TEMP/oshioki-provenance-key.asc"
           trap 'rm -f "$key"' EXIT
           printf '%s' "$APT_SIGNING_PRIVATE_KEY" >"$key"
-          (cd artifacts && sha256sum oshioki_*_amd64.deb oshioki-macos-arm64-*.tar.gz > SHA256SUMS)
+          (cd artifacts && sha256sum oshioki_*_amd64.deb oshioki-macos-arm64-*.tar.gz oshioki-windows-x64-*.msi > SHA256SUMS)
           scripts/release-provenance sign "$key" "$APT_SIGNING_KEY_FINGERPRINT" \
             "$RUNNER_TEMP/release-source.json" artifacts
       - run: |
           gh release create "${GITHUB_REF#refs/tags/}" \
             --title "Oshioki ${GITHUB_REF#refs/tags/}" \
             --notes "See CHANGELOG.md for what is in this release." \
-            artifacts/oshioki_*_amd64.deb "artifacts/oshioki-macos-arm64-${{ needs.gate.outputs.version }}.tar.gz" artifacts/SHA256SUMS artifacts/RELEASE-PROVENANCE.json.asc
+            artifacts/oshioki_*_amd64.deb "artifacts/oshioki-macos-arm64-${{ needs.gate.outputs.version }}.tar.gz" \
+            "artifacts/oshioki-windows-x64-${{ needs.gate.outputs.version }}.msi" artifacts/SHA256SUMS artifacts/RELEASE-PROVENANCE.json.asc
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

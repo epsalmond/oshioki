@@ -60,8 +60,39 @@ Public protocol and persistence changes follow the
 golden and a matrix entry; incompatible semantics need a version and restore
 plan. Keep existing v1 cryptographic domains and test vectors unchanged.
 
-Unsafe code is limited to the existing enclave, sudo plugin, and PAM boundaries.
+Unsafe code is limited to the enclave, sudo plugin, PAM and Win32
+(`windows/src/win.rs`) boundaries.
 Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
+
+## Windows
+
+Use Windows 11 x64, the MSVC toolchain and Windows SDK, rustup and
+PowerShell 7.2 or later. Build only the Windows package on Windows. The
+Unix workspace includes platform-specific sudo, PAM and agent binaries.
+Run these commands in elevated PowerShell on a disposable test machine.
+
+```powershell
+cargo test --locked -p oshioki-windows
+cargo clippy --locked -p oshioki-windows --all-targets -- -D warnings
+.\windows\test-msi.ps1
+.\windows\build-msi.ps1
+.\windows\test-release.ps1
+```
+
+The scripts fetch checksum-pinned WiX and test-only NATS archives into
+`target\windows-msi`. The MSI test requires a fresh development installation
+area. It creates and removes `OshiokiDev`, uses a private loopback broker
+and signs only fixed `whoami` requests. Its pipe, state, registry entries
+and service name are separate from a release. The release test extracts
+and compares the MSI payload. Only the disposable hosted runner uses
+`-HostedRunner` to install production packages and check PATH and service
+removal. The Windows workflow runs for every PR and the release workflow.
+
+For manual standard-user verification on a test host, follow the
+[Windows guide](docs/windows.md) using a separate administrator and an
+allowed standard user. Confirm that the latter cannot read the private
+settings and that only an approved command returns the SYSTEM SID. Test
+denial, Ctrl+C, timeout and loss of the Mac before enabling routine use.
 
 ## Changing the direct upgrade range
 

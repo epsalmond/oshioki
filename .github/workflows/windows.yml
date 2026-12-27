@@ -1,0 +1,70 @@
+name: Windows
+on:
+  workflow_call:
+    inputs:
+      source_commit:
+        type: string
+      tag_object:
+        type: string
+      version:
+        type: string
+      publish:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  x64:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify exact source before building
+        if: inputs.publish
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          TAG_OBJECT: ${{ inputs.tag_object }}
+        run: python -X utf8 scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/build-windows-source.json"
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: windows-msvc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked -p oshioki-windows
+      - run: cargo clippy --locked -p oshioki-windows --all-targets -- -D warnings
+      - name: Test service isolation, decisions, failed upgrade and rollback
+        run: ./windows/test-msi.ps1
+      - name: Build the x64 MSI
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./windows/build-msi.ps1 -ExpectedVersion $env:VERSION
+      - name: Verify release payload and test published upgrade paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./windows/test-release.ps1 -HostedRunner
+      - name: Stage the package and verified source identity
+        if: inputs.version
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          Copy-Item "target/windows-msi/release/oshioki-windows-x64-$env:VERSION.msi" .
+          if ($env:PUBLISH -eq 'true') { Copy-Item "$env:RUNNER_TEMP/build-windows-source.json" . }
+      - uses: actions/upload-artifact@v4
+        if: inputs.version
+        with:
+          name: windows
+          if-no-files-found: error
+          path: |
+            oshioki-windows-x64-*.msi
+            build-windows-source.json

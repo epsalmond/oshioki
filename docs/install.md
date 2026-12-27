@@ -3,6 +3,13 @@
 Install on each machine that runs sudo and each Mac that approves requests.
 The browser login helper can be used on its own; it does not require sudo setup.
 
+## Windows 11 x64
+
+Follow the [Windows MSI and pairing guide](windows.md) to verify the signed
+release, install the service, allow a Windows account and pair a Mac. Keep
+administrator access independent of Oshioki. The service runs as SYSTEM and
+refuses commands when the Mac cannot approve them.
+
 ## macOS
 
 Apple Silicon packages are available through Homebrew:
@@ -58,10 +65,12 @@ dependency (3.9 or newer) for these commands. It does not include the Linux
 native agent or laptop setup helper; use a source build for those.
 
 The package installs `oshioki` outside `PATH`. To see the available commands
-before activating sudo approval, run this as your regular user.
+and check GitHub for a newer release before activating sudo approval, run
+these commands as your regular user.
 
 ```sh
 /usr/share/oshioki/oshioki --help
+/usr/share/oshioki/oshioki check-update
 ```
 
 You can set up [browser approvals for Codex or Claude Code](harness-approvals.md)

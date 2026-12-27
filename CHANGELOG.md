@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Request a noninteractive SYSTEM command from Windows 11 x64 with `osudo`
+  and approve it with Touch ID on a paired Mac. The MSI preserves settings
+  and device pins during installation, rollback and removal.
+- Check for a newer stable release with `osudo --check-update` on Windows
+  or `oshioki check-update` on Linux, including a standalone `.deb` install.
+
 ## [0.6.3] - 2026-12-27
 
 Version 0.6.2 was never published. Its tag was signed with the wrong key, so

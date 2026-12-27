@@ -20,6 +20,11 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def package_names(version):
+    return (f"oshioki_{version}_amd64.deb", f"oshioki-macos-arm64-{version}.tar.gz",
+            f"oshioki-windows-x64-{version}.msi")
+
+
 def run_gpg(home, *args):
     return subprocess.run(["gpg", "--homedir", str(home), "--batch", "--no-auto-key-retrieve",
                            *args], check=True, capture_output=True, text=True)
@@ -42,9 +47,13 @@ def process(mode, key, fingerprint, identity_path, *paths):
             require(len(paths) == 1, "sign requires an artifacts directory")
             assets = pathlib.Path(paths[0])
             version = identity["version"]
-            names = [f"oshioki_{version}_amd64.deb", f"oshioki-macos-arm64-{version}.tar.gz", "SHA256SUMS"]
-            manifest = {**identity, "repository": "epsalmond/oshioki",
-                        "sha256": {name: digest(assets / name) for name in names}}
+            hashes = {name: digest(assets / name) for name in package_names(version)}
+            checksums = assets / "SHA256SUMS"
+            expected = [f"{value}  {name}" for name, value in hashes.items()]
+            require(sorted(checksums.read_text().splitlines()) == sorted(expected),
+                    "SHA256SUMS must list each release package and its hash exactly once")
+            hashes["SHA256SUMS"] = digest(checksums)
+            manifest = {**identity, "repository": "epsalmond/oshioki", "sha256": hashes}
             unsigned = home / "provenance.json"
             unsigned.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
             output = assets / "RELEASE-PROVENANCE.json.asc"
@@ -62,7 +71,7 @@ def process(mode, key, fingerprint, identity_path, *paths):
             require(all(manifest.get(name) == value for name, value in identity.items()), "provenance source identity mismatch")
             require(manifest.get("repository") == "epsalmond/oshioki", "provenance repository mismatch")
             hashes = manifest["sha256"]
-            require(package.name == f"oshioki_{identity['version']}_amd64.deb", "package filename mismatch")
+            require(package.name in package_names(identity["version"]), "package filename mismatch")
             require(hashes.get(package.name) == digest(package), "provenance package hash mismatch")
             require(hashes.get("SHA256SUMS") == digest(checksums), "provenance checksum hash mismatch")
 

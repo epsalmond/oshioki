@@ -37,15 +37,21 @@ The workflow fetches full history, verifies SSH tag identity against reviewed
 main, requires direct commit targets reachable from main and matching
 workspace/package/lockfile versions, and pins builds to that exact commit.
 Verification requires a clean source tree. Before publication it checks the
-tag again and checks both build jobs' recorded source identities.
+tag again and checks the Debian, macOS and Windows jobs' recorded source
+identities. Every release must include `oshioki-windows-x64-X.Y.Z.msi` at
+the workspace version. The Windows job verifies its extracted contents,
+tests installer rollback and tests the supported upgrade paths on a clean
+runner. Skip only published tags that predate the MSI.
 
 The existing APT signing secret and fingerprint must be configured before a
 release: the publish job uses that signer to create
 `RELEASE-PROVENANCE.json.asc`, binding the verified tag object, source commit,
-version, package/archive hashes, and `SHA256SUMS` hash. The key is exposed
+version, Debian, macOS and MSI hashes, and the `SHA256SUMS` hash. The key is exposed
 only to the provenance signing step and APT signing step. This is a build
 provenance assertion by the release workflow, not a reproducible-build proof
-or Apple Developer ID signature. The SSH private signer never enters CI.
+or a platform signature. The Windows MSI ships without Authenticode.
+Publishers must keep the [Windows verifier](../windows/verify-msi.ps1)
+in sync with archive key rotations. The SSH private signer never enters CI.
 
 APT releases/rebuilds verify this manifest with the configured APT primary
 fingerprint, independently verify the SSH source tag, and then check package

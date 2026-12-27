@@ -4,7 +4,59 @@ Update matching components together: hook/plugin/PAM module, hook/local agent,
 and server/browser bundle/hooks. Remote browser relay peers should also use
 the same release. An update should preserve enrolled devices and fingerprints.
 
-## Before updating
+## Check for a newer release
+
+Run `osudo --check-update` on Windows. On Debian or Ubuntu, run
+`/usr/share/oshioki/oshioki check-update` as a regular user to check the
+package, even before activating sudo. If the activated helper is on PATH,
+`oshioki check-update` checks that copy. The two versions can differ.
+
+The command asks GitHub for the latest published stable release and compares
+version numbers. It changes no settings and installs nothing. A network
+error means the result is unknown. If your version predates this command,
+compare its version with [published releases](https://github.com/epsalmond/oshioki/releases).
+Installing a downloaded `.deb` does not add an update source. Configure
+the [signed apt repository](apt-repository.md) for normal apt updates.
+
+## Windows
+
+Finish active commands first. Keep an independent administrator session
+and the verified previous MSI. Back up `%ProgramData%\Oshioki` privately
+with ownership and ACLs intact. It contains credentials and any enrollment
+owner secret. Record the current pins with
+`& "$env:ProgramFiles\Oshioki\oshioki-elevation-service.exe" check`.
+
+Run `osudo --version` and check the target release's supported range.
+[Verify the new MSI](windows.md#get-and-verify-the-installer), then use
+the [same install command](windows.md#install) from administrator PowerShell.
+Windows Installer replaces both binaries in one transaction. Let it finish,
+check the version and service, compare the fingerprints and try
+`osudo whoami.exe /user` from the allowed account. No setup or pairing step
+is needed. Requests interrupted by service replacement must be retried.
+
+To go back one release, run that release's verified MSI with `/i` in the
+same way. Both releases must allow the change. Use the stepping stone in the
+[compatibility guide](compatibility.md#windows) if the installer refuses.
+A failed service start rolls the transaction back. If an upgrade fails,
+check the installed version, service and approval again before retrying.
+Never disable Windows Installer rollback or work around a refusal by
+deleting registry values. Only roll back to a release with the fixes you need.
+
+To uninstall, use **Settings → Apps → Installed apps → Oshioki → Uninstall**
+or run this in the installed version's download folder as administrator.
+
+```powershell
+$version = 'X.Y.Z'
+$msi = (Resolve-Path ".\oshioki-windows-x64-$version.msi").Path
+$remove = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /passive /norestart" -Wait -PassThru
+if ($remove.ExitCode -ne 0) { throw "Uninstall returned $($remove.ExitCode)" }
+```
+
+Removal leaves private settings, device pins, logs and the compatibility
+markers for reinstall. Revoke lost devices before removal. For a retired
+machine, also retire its broker credentials and protect any retained state.
+
+## Before updating Linux or macOS
 
 Keep the previous package and a second root shell available. Back up
 `/etc/oshioki`, the agent state directory, and server state, preserving ownership

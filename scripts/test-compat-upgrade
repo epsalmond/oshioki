@@ -237,6 +237,24 @@ if [ "$mixed_status" -ne 0 ]; then
   echo "mixed prev-hook/current-agent failed closed (status $mixed_status)"
 fi
 
+echo "Windows requester against the candidate native agent"
+# Before the first Windows release, exercise the candidate helper as well as
+# the frozen v1 prototype request. Once published, use the older code unchanged.
+windows_src="$PREV_SRC"
+windows_target="${OSHIOKI_COMPAT_PREV_TARGET:-$PREV_SRC/target}"
+if [ ! -e "$windows_src/windows/Cargo.toml" ]; then
+  echo "$PREV_TAG predates the Windows requester"
+  windows_src="$REPO_ROOT"
+  windows_target="$REPO_ROOT/target"
+fi
+cargo build --locked --manifest-path "$windows_src/Cargo.toml" --target-dir "$windows_target" \
+  -p oshioki-windows --example compat-request
+export OSHIOKI_COMPAT_WINDOWS="$windows_target/debug/examples/compat-request"
+cargo test --manifest-path "$REPO_ROOT/Cargo.toml" --locked -p oshioki-agent --lib --no-run
+run_with_timeout 30 cargo test --manifest-path "$REPO_ROOT/Cargo.toml" --locked \
+  -p oshioki-agent --lib tests::windows_request::previous_windows_accepts_current_agent -- --ignored --exact
+unset OSHIOKI_COMPAT_WINDOWS
+
 echo "identity restore through a test store"
 cargo test --manifest-path "$REPO_ROOT/Cargo.toml" --locked -p oshioki-agent --lib \
   tests::restoring_agent_json_prev_recovers_the_legacy_identity -- --exact
