@@ -134,6 +134,13 @@ Must keep working:
   continue.
 - New agent loading a previous-release identity file (embedded `box_secret`
   or `box_secret_ref`).
+- An updated browser can open an enrolled request on a previous server
+  without the inbox. An updated server still accepts the previous browser's
+  per-request calls. The 0.8 browser inbox must preserve the three lane names,
+  IDs and expiry times in `browser-inbox-items-v1.json`.
+- Direct requesters and servers from 0.8 onward use the v1 grant checks in
+  `tailscale-grant-checks-v1.json`. A broker-only server cannot grant either
+  scope. Setup must stop before changing the requester's configuration.
 - Previous-release enrolled hook with the candidate server and native or
   browser approver, including completing the same request across a server
   restart before its original expiry.

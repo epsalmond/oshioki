@@ -1,0 +1,12 @@
+[
+  {
+    "authorized": true,
+    "scope": "sudo",
+    "version": 1
+  },
+  {
+    "authorized": true,
+    "scope": "tools",
+    "version": 1
+  }
+]
