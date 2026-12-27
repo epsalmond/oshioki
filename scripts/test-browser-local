@@ -82,7 +82,7 @@ done
 npm --prefix "$REPO_ROOT/server/web" ci
 npm --prefix "$REPO_ROOT/server/web" exec playwright install chromium
 
-nats-server -js -sd "$STATE_ROOT/nats" -p "$NATS_PORT" \
+nats-server -a 127.0.0.1 -js -sd "$STATE_ROOT/nats" -p "$NATS_PORT" \
   --user oshioki --pass test-only >"$STATE_ROOT/nats.log" 2>&1 &
 NATS_PID=$!
 for _ in $(seq 1 50); do
@@ -149,7 +149,7 @@ OSHIOKI_HTTPS_PORT="$HTTPS_PORT" \
 NATS_URL="nats://127.0.0.1:$NATS_PORT" \
 NATS_USER=oshioki \
 NATS_PASS=test-only \
-  npm --prefix "$REPO_ROOT/server/web" run test:e2e -- "${PLAYWRIGHT_ARGS[@]}"
+  npm --prefix "$REPO_ROOT/server/web" run test:e2e -- --output="$STATE_ROOT/tests" --trace off "${PLAYWRIGHT_ARGS[@]}"
 
 TEST_OK=1
 echo "test-browser-local: PASS"

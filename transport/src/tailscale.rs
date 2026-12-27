@@ -34,14 +34,30 @@ pub struct TailscaleTransport {
     scope: Scope,
 }
 
+fn is_node_name(host: &str) -> bool {
+    let Some((node, tailnet)) = host
+        .strip_suffix(".ts.net")
+        .and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    [node, tailnet].into_iter().all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 pub fn validate_origin(origin: &str) -> Result<()> {
     let url = Url::parse(origin).context("invalid Tailscale origin")?;
     ensure!(
         url.scheme() == "https"
             && url.origin().ascii_serialization() == origin
-            && url
-                .host_str()
-                .is_some_and(|host| host.ends_with(".ts.net") && host.split('.').count() >= 4),
+            && url.port() != Some(0)
+            && url.host_str().is_some_and(is_node_name),
         "direct approvals need the canonical HTTPS origin of a Tailscale node"
     );
     Ok(())
@@ -306,6 +322,14 @@ mod tests {
             "http://host.example.ts.net",
             "https://host.example.test",
             "https://example.ts.net",
+            "https://a.b.c.ts.net",
+            "https://node..ts.net",
+            "https://-node.example.ts.net",
+            "https://node.example-.ts.net",
+            "https://node_two.example.ts.net",
+            "https://node.example.ts.net:0",
+            "https://node.example.ts.net:443",
+            "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.ts.net",
             "https://host.example.ts.net.other.test",
             "https://user@host.example.ts.net",
             "https://host.example.ts.net/path",
@@ -318,6 +342,8 @@ mod tests {
         for good in [
             "https://host.example.ts.net",
             "https://host.example.ts.net:18444",
+            "https://a.b.ts.net",
+            "https://node-2.tail-1.ts.net:65535",
         ] {
             validate_origin(good).unwrap();
         }

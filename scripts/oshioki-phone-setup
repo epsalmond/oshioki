@@ -380,8 +380,9 @@ def _health_request(base_url: str, *, expected_origin: str, expected_rp_id: str,
 
 def _direct_origin(value: str) -> tuple[str, str]:
     origin, host, port = _origin_parts(value)
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     if (value != origin or port == 443 or
-            not re.fullmatch(r"[a-z0-9-]+[.][a-z0-9-]+[.]ts[.]net", host)):
+            not re.fullmatch(rf"{label}[.]{label}[.]ts[.]net", host)):
         fail("use the canonical HTTPS origin of a Tailscale node, for example https://node.example.ts.net:18444")
     return origin, host
 

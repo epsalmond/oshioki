@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the release binaries over a disposable HTTPS tailnet and real browser."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,39 @@ def certificates(path):
     (path / "pair.pem").write_bytes((path / "server.key").read_bytes() + (path / "server.pem").read_bytes())
 
 
-def exercise(path):
+def prepare_pam(compose, path, browser):
+    # Configure sudo inside the disposable Ubuntu guest. Start with a
+    # temporary setup rule, then require authentication for the test command.
+    compose("exec", "-T", "pam", "bash", "-ceu", r"""
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq sudo python3 ca-certificates curl file procps >/dev/null
+        useradd -m -s /bin/bash fixture
+        install -m 0644 /fixture/ca.pem /usr/local/share/ca-certificates/fixture.crt
+        update-ca-certificates >/dev/null
+        install -m 0755 /fixture/oshioki /usr/local/sbin/oshioki
+        install -m 0755 /fixture/oshioki-phone-setup /usr/local/bin/oshioki-phone-setup
+        echo 'fixture ALL=(root) NOPASSWD: ALL' >/etc/sudoers.d/fixture
+        chmod 0440 /etc/sudoers.d/fixture
+        runuser -u fixture -- oshioki-phone-setup --direct --server-url "$OSHIOKI_ORIGIN"
+        echo 'fixture ALL=(root) PASSWD: /usr/bin/id -u' >/etc/sudoers.d/fixture
+        visudo -c >/dev/null
+        grep -qx OSHIOKI_TRANSPORT=tailscale /etc/oshioki/config.env
+    """)
+    for name, command in {
+        "PAM_HOOK": "/usr/local/sbin/oshioki",
+        "PAM_INSTALL": "bash -ceu 'cd /fixture; sha256sum liboshioki_pam.so >/run/SHA256SUMS; "
+                       "OSHIOKI_CHECKSUMS=/run/SHA256SUMS PAM_MODULE_BIN=/fixture/liboshioki_pam.so "
+                       "bash /fixture/install-oshioki-hook --contextual-pam'",
+        "PAM_SUDO": "runuser -u fixture -- sudo -k -S /usr/bin/id -u",
+    }.items():
+        script = path / name
+        script.write_text(f'#!/bin/sh\nexec docker compose exec -T pam {command} "$@"\n')
+        script.chmod(0o700)
+        browser["OSHIOKI_" + name] = str(script)
+
+
+def exercise(path, pam):
     certificates(path)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -47,6 +80,14 @@ def exercise(path):
         script = path / role
         script.write_text(f'#!/bin/sh\nexec docker compose exec -T {role} oshioki "$@"\n')
         script.chmod(0o700)
+    # Use a real terminal for the interactive setup command. The fingerprint
+    # comes back from the enrolled browser, just like a manual confirmation.
+    setup = path / "tools"
+    setup.write_text(
+        "#!/bin/sh\nexec docker compose exec -T requester script -qefc "
+        f"'oshioki approvals setup --profile tools --server-url {origin} --tailscale' /dev/null\n"
+    )
+    setup.chmod(0o700)
     env = dict(os.environ, COMPOSE_FILE=str(ROOT / "compose.tailscale.yaml"),
                COMPOSE_PROJECT_NAME="oshioki-direct-" + uuid.uuid4().hex,
                OSHIOKI_FIXTURE_USER=f"{os.getuid()}:{os.getgid()}",
@@ -56,6 +97,14 @@ def exercise(path):
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             raise SystemExit(f"missing executable {candidate}. Build the hook and server first")
         env[key] = str(candidate)
+
+    if pam:
+        module = Path(env.get("OSHIOKI_PAM_MODULE", ROOT / "target/release/liboshioki_pam.so")).resolve()
+        if not module.is_file():
+            raise SystemExit("Build the release oshioki-pam module before using --pam")
+        env.update(COMPOSE_PROFILES="pam", OSHIOKI_PAM_MODULE=str(module))
+    else:
+        env.pop("COMPOSE_PROFILES", None)
 
     def compose(*args, check=True):
         subprocess.run(["docker", "compose", *args], cwd=ROOT, env=env, check=check, timeout=240)
@@ -68,7 +117,9 @@ def exercise(path):
         compose("exec", "-T", "requester", "oshioki-phone-setup", "--direct", "--check", "--server-url", origin)
         browser = dict(env, OSHIOKI_TAILSCALE_FIXTURE="1", OSHIOKI_TEST_CONFIG_DIR=str(hook),
                        OSHIOKI_TLS_CERT=str(path / "server.pem"), OSHIOKI_OTHER_HOOK=str(path / "other"),
-                       OSHIOKI_REQUESTER_HOOK=str(path / "requester"))
+                       OSHIOKI_REQUESTER_HOOK=str(path / "requester"), OSHIOKI_TOOL_SETUP=str(setup))
+        if pam:
+            prepare_pam(compose, path, browser)
         subprocess.run(["npm", "--prefix", "server/web", "run", "test:e2e", "--", "protocol.spec.mjs",
                         "--grep", "direct Tailscale", "--trace", "off"], cwd=ROOT, env=browser, check=True,
                        timeout=240)
@@ -80,7 +131,10 @@ def exercise(path):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pam", action="store_true", help="also test real sudo in a disposable Ubuntu guest")
+    args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="oshioki-tailnet-") as name:
-        exercise(Path(name).resolve())
+        exercise(Path(name).resolve(), args.pam)
     print("Direct Tailscale approvals passed.")

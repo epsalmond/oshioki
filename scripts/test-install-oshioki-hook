@@ -404,13 +404,22 @@ if grep -Eq '^NATS_' "$DIRECT_ROOT/state/config.env"; then fail "direct install 
 if run_installer "$DIRECT_ROOT" --prelaunch --config-file "$DIRECT_ROOT/install.env" >"$DIRECT_ROOT/error" 2>&1; then
   fail "accepted a direct transport and broker together"
 fi
-for invalid in 'OSHIOKI_TRANSPORT=unknown' 'OSHIOKI_ORIGIN=http://node.example.ts.net' \
+for invalid in 'OSHIOKI_ORIGIN=18444' 'OSHIOKI_TRANSPORT=unknown' 'OSHIOKI_ORIGIN=http://node.example.ts.net' \
                'OSHIOKI_ORIGIN=https://other.example.ts.net' 'OSHIOKI_ORIGIN=https://node.example.ts.net:65536'; do
   cp "$DIRECT_ROOT/install.env" "$DIRECT_ROOT/bad.env"
   printf '%s\n' "$invalid" >> "$DIRECT_ROOT/bad.env"
   if INSTALL_NATS_URL='' INSTALL_NATS_PASS='' run_installer "$DIRECT_ROOT" --prelaunch \
        --config-file "$DIRECT_ROOT/bad.env" >"$DIRECT_ROOT/error" 2>&1; then
     fail "accepted invalid direct configuration $invalid"
+  fi
+done
+
+for invalid in '-node.example.ts.net' 'node.example-.ts.net' 'a.b.c.ts.net'; do
+  printf '%s\n' 'OSHIOKI_TRANSPORT=tailscale' "OSHIOKI_ORIGIN=https://$invalid" \
+    "OSHIOKI_RP_ID=$invalid" > "$DIRECT_ROOT/bad.env"
+  if INSTALL_NATS_URL='' INSTALL_NATS_PASS='' run_installer "$DIRECT_ROOT" --prelaunch \
+       --config-file "$DIRECT_ROOT/bad.env" >"$DIRECT_ROOT/error" 2>&1; then
+    fail "accepted invalid Tailscale hostname $invalid"
   fi
 done
 

@@ -108,8 +108,12 @@ class PhoneSetupTests(unittest.TestCase):
             self.assertEqual(phone.main(["--direct", "--server-url", origin, "--check"]), 1)
             check.return_value = {"version": 1, "scope": "sudo", "authorized": False}
             self.assertEqual(phone.main(["--direct", "--server-url", origin, "--check"]), 1)
-            for bad in ("https://phone.example", "https://example.ts.net", "https://phone.example.ts.net:443"):
-                self.assertEqual(phone.main(["--direct", "--server-url", bad, "--check"]), 1)
+            check.return_value = {"version": 1, "scope": "sudo", "authorized": True}
+            for bad in ("https://phone.example", "https://example.ts.net", "https://phone.example.ts.net:443",
+                        "https://-phone.example.ts.net", "https://phone.example-.ts.net",
+                        f"https://{'a' * 64}.example.ts.net", "https://a.b.c.ts.net"):
+                with self.subTest(origin=bad):
+                    self.assert_setup_error(phone._direct_origin, bad)
             self.assertEqual(phone.main(["--direct", "--server-url", origin, "--nats-config", str(self.nats_env), "--check"]), 1)
         self.assertFalse(self.config.exists())
         self.assertFalse(self.state.exists())

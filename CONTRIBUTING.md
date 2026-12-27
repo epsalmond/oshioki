@@ -29,6 +29,8 @@ Choose additional checks for the behavior changed:
 | `scripts/test-pam-acceptance` | PAM integration in a disposable container |
 | `scripts/test-setup-through-sudo` | Laptop and phone setup through real sudo, in a disposable container |
 | `scripts/test-oshioki-phone-setup` | Phone setup with service and privilege boundaries replaced |
+| `scripts/test-browser-local` | Browser enrollment, Web Push handling and passkey decisions on a private loopback broker |
+| `scripts/test-tailscale-direct` | [Isolated direct HTTPS tests](docs/tailscale.md#test-without-a-tailnet) with a simulated Tailscale daemon and real requesters |
 | `scripts/test-phone-broker` | Check sudo, tool and server permissions with an isolated loopback `nats-server` |
 | `scripts/test-prototype` | The terminal prototype in a pseudo-terminal (needs `cargo build -p oshioki-agent --examples`) |
 
