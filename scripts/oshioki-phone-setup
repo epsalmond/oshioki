@@ -742,7 +742,12 @@ def _parse_ss_listeners(output: bytes, requested_port: int) -> list[tuple[str, i
             fail("ss returned an invalid TCP listener port")
         if port != requested_port:
             continue
-        address, port = _socket_endpoint(raw_endpoint)
+        # Linux prints the device *outside* IPv6 brackets for sockets
+        # bound with SO_BINDTODEVICE. A scope never proves process ownership.
+        host = raw_endpoint.rsplit(":", 1)[0].removesuffix("%tailscale0")
+        if "%" in host:
+            fail("ss returned an unexpected TCP listener interface")
+        address, port = _socket_endpoint(f"{host}:{raw_port}")
         owners: set[str] = set()
         users = re.search(r"users:\((.*)\)$", line)
         if users is not None:
@@ -914,17 +919,21 @@ def _listener_addresses_match(first: str, second: str) -> bool:
     return False
 
 
+def _linux_listener_inventory(port: int) -> bytes:
+    binary = shutil.which("ss")
+    if not binary:
+        fail("cannot check HTTPS port ownership: install iproute2 (ss) or use --server-url")
+    result = _run([binary, "-H", "-ltnp", f"sport = :{port}"])
+    if result.returncode != 0:
+        fail("cannot inspect TCP listeners with ss; refusing Tailscale Serve setup")
+    return result.stdout
+
+
 def _port_listeners(port: int) -> list[tuple[str, int, set[str]]]:
     """Inspect TCP listeners with process names; inability to inspect fails closed."""
     platform = _platform()
     if platform == "Linux":
-        binary = shutil.which("ss")
-        if not binary:
-            fail("cannot check HTTPS port ownership: install iproute2 (ss) or use --server-url")
-        result = _run([binary, "-H", "-ltnp", f"sport = :{port}"])
-        if result.returncode != 0:
-            fail("cannot inspect TCP listeners with ss; refusing Tailscale Serve setup")
-        return _parse_ss_listeners(result.stdout, port)
+        return _parse_ss_listeners(_linux_listener_inventory(port), port)
     if platform == "Darwin":
         netstat_binary = shutil.which("netstat")
         if not netstat_binary:
@@ -1021,16 +1030,20 @@ def _quote_nats(value: str) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
+def _read_requester(path: Path, port: int) -> dict[str, str]:
+    values = _parse_nats_env(path)
+    if values["NATS_URL"] != f"nats://127.0.0.1:{port}" or values["NATS_USER"] != "oshioki-tools":
+        fail("unexpected tool requester configuration. Keep the original broker and account")
+    return values
+
+
 def _requester_credentials(state: Path, port: int) -> dict[str, str]:
     """The user profile never needs the sudo hook's or server's credentials."""
     path = state / "requester.env"
     _private_file(path, "tool requester credentials")
     url = f"nats://127.0.0.1:{port}"
     if path.exists():
-        values = _parse_nats_env(path)
-        if values["NATS_URL"] != url or values["NATS_USER"] != "oshioki-tools":
-            fail("unexpected tool requester configuration. Keep the original broker and account")
-        return values
+        return _read_requester(path, port)
     values = {"NATS_URL": url, "NATS_USER": "oshioki-tools", "NATS_PASS": secrets.token_urlsafe(32)}
     _atomic_write(path, "".join(f"{key}={value}\n" for key, value in values.items()).encode())
     return values
@@ -1701,6 +1714,34 @@ def _external_mode(args: argparse.Namespace, config_dir: Path) -> None:
     print("Next: sudo oshioki enroll")
 
 
+def _hidden_serve_sockets(port: int, addresses: set[str]) -> bool:
+    """Only a read-only check can proceed when Linux hides process names."""
+    inventory = _linux_listener_inventory(port)
+    listeners = _parse_ss_listeners(inventory, port)
+    lines = inventory.splitlines()
+    return (
+        len(lines) == len(listeners) == len(addresses)
+        and {address for address, _, _ in listeners} == addresses
+        and all(len(row) == 5 and row[3].endswith(f"%tailscale0:{port}".encode())
+                for row in (line.split() for line in lines))
+    )
+
+
+def _check_running_server(state: Path, args: argparse.Namespace, origin: str, rp_id: str) -> None:
+    """Inspect an existing setup without starting services or sending secrets."""
+    for url in (f"http://127.0.0.1:{args.server_port}", origin):
+        health = _health_request(url, expected_origin=origin, expected_rp_id=rp_id, tls=url == origin)
+        if health.get("transport") != "nats":
+            fail("the existing phone server did not report a healthy broker connection")
+    if not args.check:
+        _read_requester(state / "requester.env", args.nats_port)
+    print(f"Existing Oshioki server is reachable at {origin}/setup.")
+    print("Linux hid listener ownership. Only health was checked. No files, services or routes were changed.")
+    _report_web_push(health)
+    if not args.check:
+        print(f"Tool requester config: {state / 'requester.env'} (login not tested)")
+
+
 def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
     tailscale = _binary(args.tailscale_bin, TAILSCALE_ENV, [], "tailscale")
     nats_bin = _binary(args.nats_bin, NATS_ENV, [], "nats-server")
@@ -1721,6 +1762,16 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
         _check_runtime_compatibility(old_runtime, runtime_candidate)
     expected = _expected_serve(rp_id, https_port, args.server_port)
     existing_owned_route = _check_serve_route(tailscale, expected)
+    # Unprivileged ss usually cannot identify root's tailscaled. If the
+    # entire managed setup already exists, limit a tool-only rerun to health
+    # checks. Never use a hidden owner to authorize any setup mutation.
+    if (args.server_only and existing_owned_route and old_runtime is not None
+            and old_runtime["nats_bin"] == str(nats_bin)
+            and old_runtime["server_bin"] == str(server_bin)
+            and old_runtime["script"] == str(script)
+            and _platform() == "Linux" and _hidden_serve_sockets(https_port, tailscale_ips)):
+        _check_running_server(state, args, origin, rp_id)
+        return
     _check_https_listener(https_port, tailscale_ips, existing_owned_route)
     if args.check:
         print(f"Would run local Oshioki server at {origin} through Tailscale Serve (RP ID {rp_id}).")

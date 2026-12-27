@@ -727,6 +727,81 @@ LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*
             ("100.64.0.7", 18444, {"tailscaled"}),
         ])
 
+    def test_linux_scoped_serve_listeners_still_require_verified_ownership(self) -> None:
+        output = (
+            b'LISTEN 0 4096 100.64.0.7%tailscale0:18444 0.0.0.0:* users:(("tailscaled",pid=219,fd=3))\n'
+            b'LISTEN 0 4096 [fd7a:115c:a1e0::7]%tailscale0:18444 [::]:*\n'
+        )
+        self.assertEqual(phone._parse_ss_listeners(output, 18444), [
+            ("100.64.0.7", 18444, {"tailscaled"}),
+            ("fd7a:115c:a1e0::7", 18444, set()),
+        ])
+        for scope in (b"%eth0", b"%tailscale0%tailscale0", b"%", b"%tailscale0x"):
+            with self.subTest(scope=scope):
+                self.assert_setup_error(phone._parse_ss_listeners, output.replace(b"%tailscale0", scope), 18444)
+
+    def test_repeated_server_only_with_hidden_linux_owners_is_strictly_read_only(self) -> None:
+        origin = "https://phone.example:18444"
+        self._write_runtime(origin)
+        phone._requester_credentials(self.state, 14222)
+        args = phone._parser().parse_args(["--server-only", "--state-dir", str(self.state)])
+        route = phone._expected_serve("phone.example", 18444, 18443)
+        listeners = (
+            b"LISTEN 0 4096 100.64.0.7%tailscale0:18444 0.0.0.0:*\n"
+            b"LISTEN 0 4096 [fd7a:115c:a1e0::7]%tailscale0:18444 [::]:*\n"
+        )
+        inventory = subprocess.CompletedProcess([], 0, listeners, b"")
+        addresses = {"100.64.0.7", "fd7a:115c:a1e0::7"}
+        before = {p.name: p.read_bytes() for p in self.state.iterdir()}
+        health = {"transport": "nats"}
+        with mock.patch.object(phone, "_platform", return_value="Linux"), \
+             mock.patch.object(phone, "_binary", side_effect=lambda *a: Path("/usr/bin") / a[-1]), \
+             mock.patch.object(phone, "_script_path", return_value=Path("/usr/bin/oshioki-phone-setup")), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", origin, addresses)), \
+             mock.patch.object(phone, "_serve_config", return_value=route) as config, \
+             mock.patch.object(phone.shutil, "which", return_value="/usr/bin/ss"), \
+             mock.patch.object(phone, "_run", return_value=inventory) as run, \
+             mock.patch.object(phone, "_health_request", return_value=health) as query, \
+             mock.patch.object(phone, "_ensure_services", side_effect=AssertionError("must not touch services")), \
+             mock.patch.object(phone, "_nats_probe", side_effect=AssertionError("must not send credentials")), \
+             mock.patch.object(phone, "_sudo_install", side_effect=AssertionError("must not change sudo")):
+            for check in (True, False):
+                args.check = check
+                query.reset_mock()
+                phone._local_mode(args, self.config)
+                self.assertEqual([call.args[0] for call in query.call_args_list], ["http://127.0.0.1:18443", origin])
+            with mock.patch.object(phone, "_parse_nats_env", return_value={
+                "NATS_URL": "nats://127.0.0.1:14222", "NATS_USER": "oshioki-hook",
+            }) as read:
+                args.check = True
+                phone._local_mode(args, self.config)
+                read.assert_not_called()
+                args.check = False
+                self.assert_setup_error(phone._local_mode, args, self.config)
+            self.assertTrue(all(call.args[0][0] == "/usr/bin/ss" for call in run.call_args_list))
+            for bad in (
+                listeners.replace(b"%tailscale0", b""),
+                listeners.replace(b"100.64.0.7", b"0.0.0.0"),
+                listeners.replace(b"100.64.0.7", b"100.64.0.8"),
+                listeners + listeners,
+                listeners.replace(b"0.0.0.0:*", b'0.0.0.0:* users:(("nginx",pid=88,fd=3))'),
+            ):
+                inventory.stdout = bad
+                self.assert_setup_error(phone._local_mode, args, self.config)
+            inventory.stdout = listeners
+            config.return_value = {}
+            self.assert_setup_error(phone._local_mode, args, self.config)
+            config.return_value = route
+            args.server_only = False
+            self.assert_setup_error(phone._local_mode, args, self.config)
+            args.server_only = True
+            query.return_value = {"transport": "tailscale"}
+            self.assert_setup_error(phone._local_mode, args, self.config)
+            query.side_effect = phone.SetupError("unhealthy")
+            self.assert_setup_error(phone._local_mode, args, self.config)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.state.iterdir()})
+        self.assertFalse(self.config.exists())
+
     def test_linux_listener_adapter_filters_for_requested_port_before_parsing(self) -> None:
         output = b"""LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*
 LISTEN 0 128 100.64.0.7:18444 0.0.0.0:* users:((\"tailscaled\",pid=789,fd=4))
