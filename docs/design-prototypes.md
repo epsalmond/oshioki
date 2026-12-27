@@ -52,6 +52,10 @@ or permissions. After `npm ci --prefix server/web` and installing Playwright
 Chromium, run `node scripts/test-browser-prototype.mjs approvals.html screenshots`
 to check the scenarios and capture the pages at three widths.
 
+Compare [the 0.7 command review](images/browser-sudo-0.7.png) with
+[the 0.8 command review](images/browser-sudo.png) for the same sample.
+Check the arguments and open **Environment** to review both variables.
+
 ### Mac window
 
 The window and menu bar use the shipping interface. The unlock screen shows a
