@@ -99,6 +99,7 @@ remove_verified_sudoers_dropin() {
 }
 
 case "$1" in
+  abort-install|abort-upgrade) exit 0 ;;
   remove)
     # Mask, don't disable: the unit file is already deleted, so only a
     # mask (a symlink to /dev/null, no unit resolution) can neutralize

@@ -14,6 +14,28 @@ VAPID key beside it so phone subscriptions keep their server identity.
 
 Do not regenerate identities or enroll devices as a routine update step.
 
+## Choose the next release
+
+Run `/usr/local/sbin/oshioki --version` on the sudo host. This release can
+replace **0.5.1 or later** directly and can be rolled back to any published
+release in that range. From an older version, install 0.5.1 first, verify
+sudo in another terminal, then continue. For a longer rollback, go back to
+0.5.1 first and check that release's instructions. Repeat for each boundary.
+After a security fix, follow the [security policy](../SECURITY.md) and use a
+fixed release for recovery.
+
+Debian checks the installed version before unpacking, including the version
+left after removal with configuration retained. A first install has no
+previous version. Reinstalling the same version is supported. An unsupported
+jump names the release to install first. Leave the working setup in place
+and take that step instead of forcing the install.
+
+Check the target yourself before a downgrade. Packages predating these
+guards can accept a downgrade despite the installed package's refusal.
+In particular, dpkg retries a failed removal script with the incoming
+package's `prerm failed-upgrade`. Some older packages return success there.
+Older Mac installers also lack the guard.
+
 ## Homebrew
 
 ```sh
@@ -21,6 +43,13 @@ brew update
 brew upgrade epsalmond/oshioki/oshioki
 oshioki-laptop-setup --local
 ```
+
+Both laptop setup and the direct hook installer check the installed helper
+before replacing privileged files. A newer helper reports its own rollback
+limit. If the helper is missing or can't report its version, setup continues,
+because installing is how a broken helper gets repaired. Status and disable
+commands are never blocked. Homebrew itself may already have updated the
+user agent.
 
 In a logged-in GUI session, Homebrew refreshes a running `com.oshioki.agent`
 when its executable uses the formula's stable
@@ -72,8 +101,15 @@ download the new `.deb` and install it directly:
 sudo apt install ./oshioki_X.Y.Z_amd64.deb
 ```
 
-The package from this revision refreshes the hook when
-`/etc/oshioki/install.env` exists. First install, upgrade, reinstall and
+With `/etc/oshioki/install.env` the package refreshes the hook and
+regenerates its configuration. Without that file, an active contextual PAM
+or plugin installation still gets its hook and matching module or plugin.
+The installer keeps the existing configuration and enrollment. Older
+packages may leave newer binaries behind on rollback without that file.
+Check the installed helper version and restore matching binaries from backup
+if needed.
+
+First install, upgrade, reinstall and
 `dpkg-reconfigure` all leave an inactive plugin inactive. To activate it
 after testing an enrollment, follow [manual activation](install.md#activate-a-manually-configured-sudo-host).
 An active plugin stays configured. During replacement the installer removes

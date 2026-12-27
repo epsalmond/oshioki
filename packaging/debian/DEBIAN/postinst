@@ -11,6 +11,7 @@ STATE_DIR="${OSHIOKI_STATE_DIR:-/etc/oshioki}"
 # Same spelling and default as the installer's own PAM_D, so a test harness
 # or a packager overriding one overrides both.
 PAM_D="${PAM_D:-/etc/pam.d}"
+SUDO_CONF="${SUDO_CONF:-/etc/sudo.conf}"
 
 # A failed active refresh may have already withdrawn the managed rule.
 # Even a missing install.env must not turn that into a successful retry.
@@ -107,10 +108,26 @@ case "$1" in
           ;;
         *) exit "$prelaunch_status" ;;
       esac
+    elif pam_lane_active; then
+      # The locked PAM refresh below stages both binaries together.
+      :
+    elif [ -f "$SUDO_CONF" ] && grep -Eq '(^# BEGIN oshioki|^[[:space:]]*Plugin[[:space:]].*oshioki[.]so)' "$SUDO_CONF"; then
+      prelaunch_status=0
+      installer_hook --prelaunch --refresh-only --keep-config || prelaunch_status=$?
+      check_refresh
+      case "$prelaunch_status" in
+        0) ;;
+        4)
+          echo "oshioki: unsafe paths. The hook and plugin were left unchanged. After repair run as root: $INSTALLER --prelaunch --refresh-only --keep-config" >&2
+          ;;
+        *)
+          # A setup made by hand may not qualify for a refresh. An interrupted
+          # one already stopped in check_refresh, so sudo works as before.
+          echo "oshioki: warning: the hook and plugin were not refreshed and stay at their previous version. After fixing the problem above, run as root: $INSTALLER --prelaunch --refresh-only --keep-config" >&2
+          ;;
+      esac
     else
-      echo "oshioki: hook not refreshed (no $INSTALL_ENV). Existing hook state is unchanged." >&2
-      echo "oshioki: to set up the hook, create that file (0600, root-owned)" >&2
-      echo "oshioki: and follow the activation guide before running: $INSTALLER --prelaunch --config-file $INSTALL_ENV" >&2
+      echo "oshioki: no active sudo integration or $INSTALL_ENV. See the activation guide to set up the hook." >&2
     fi
 
     # Record enablement through the helper, not systemctl: it remembers what
@@ -165,9 +182,8 @@ case "$1" in
           echo "oshioki: re-run: $INSTALLER --contextual-pam --config-file $INSTALL_ENV" >&2
         }
       else
-        installer_hook --contextual-pam || {
-          echo "oshioki: the contextual PAM migration did not complete; sudo is unchanged." >&2
-          echo "oshioki: re-run: $INSTALLER --contextual-pam" >&2
+        installer_hook --contextual-pam --refresh-only || {
+          echo "oshioki: hook and PAM refresh did not complete. Inspect sudo and re-run as root: $INSTALLER --contextual-pam --refresh-only" >&2
         }
       fi
     fi

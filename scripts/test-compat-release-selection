@@ -68,9 +68,9 @@ print(pathlib.Path(os.environ["RELEASE_FIXTURE"]).read_text())
             self.git(*args, tag)
         return self.git("rev-parse", "HEAD")
 
-    def select(self, pages, expected=None, error=None, **env):
+    def select(self, pages, expected=None, error=None, args=(), **env):
         self.fixture.write_text(json.dumps(pages))
-        result = subprocess.run([str(SELECTOR)], cwd=self.repo, env={**self.env, **env},
+        result = subprocess.run([str(SELECTOR), *args], cwd=self.repo, env={**self.env, **env},
                                 capture_output=True, text=True)
         self.assertNotIn("unexpected-compilation", result.stderr)
         if error:
@@ -80,6 +80,46 @@ print(pathlib.Path(os.environ["RELEASE_FIXTURE"]).read_text())
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, expected + "\n")
+
+    def test_direct_upgrade_window(self):
+        self.git("checkout", "-q", "--detach", self.future)
+        floor = self.repo / "packaging/oldest-direct-upgrade"
+        floor.parent.mkdir()
+        cargo = self.repo / "Cargo.toml"
+        floor.write_text("0.4.3\n")
+        self.git("add", "packaging")
+        self.commit("v0.6.1")
+        self.commit()
+        pages = [[release("v0.6.1"), release("v0.4.3")], [release("v0.5.1")]]
+        args = ("--window",)
+        cargo.write_text('[workspace.package]\nversion = "0.6.2"\n')
+        self.select(pages, "v0.6.1\nv0.5.1\nv0.4.3", args=args)
+        self.select([*pages, [release("v0.5.2")]], error="missing published tags", args=args)
+        floor.write_text("0.5.0\n")
+        self.select(pages, error="published", args=args)
+        floor.write_text("0.6.1\n")
+        self.select(pages, error="new release line", args=args)
+        for version in ("0.7.0", "1.0.0"):
+            cargo.write_text(f'[workspace.package]\nversion = "{version}"\n')
+            self.select(pages, "v0.6.1", args=args)
+        floor.write_text("0.5.1\n")
+        self.select(pages, error="previous release", args=args)
+
+    def test_after_one_minor_releases_cannot_drop_the_floor(self):
+        self.git("checkout", "-q", "--detach", self.future)
+        floor = self.repo / "packaging/oldest-direct-upgrade"
+        floor.parent.mkdir()
+        floor.write_text("0.5.1\n")
+        self.git("add", "packaging")
+        self.commit("v1.9.10")
+        self.commit()
+        pages = [[release("v1.9.10"), release("v0.5.1")]]
+        floor.write_text("1.9.10\n")
+        cargo = self.repo / "Cargo.toml"
+        cargo.write_text('[workspace.package]\nversion = "1.10.0"\n')
+        self.select(pages, error="new release line", args=("--window",))
+        cargo.write_text('[workspace.package]\nversion = "2.0.0"\n')
+        self.select(pages, "v1.9.10", args=("--window",))
 
     def test_published_self_falls_back_to_older_release(self):
         self.select([[release("v0.5.1"), release("v0.4.3")]], "v0.4.3")

@@ -63,6 +63,25 @@ plan. Keep existing v1 cryptographic domains and test vectors unchanged.
 Unsafe code is limited to the existing enclave, sudo plugin, and PAM boundaries.
 Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
 
+## Changing the direct upgrade range
+
+Keep `packaging/oldest-direct-upgrade` at the oldest stable release that
+can upgrade and revert directly. Every published release from there through
+the previous release must work in both directions. Raise the floor only in
+the first release of a new major version (a new minor version before 1.0)
+and only to the last published release of the preceding line. This keeps a
+stepping stone for every user. Update the compatibility and update guides
+in the same change.
+
+With full Git history, tags and GitHub CLI access, set
+`GITHUB_REPOSITORY=epsalmond/oshioki` in the environment.
+`scripts/select-compat-previous-release --window` checks the rule and
+prints the releases to test. Run `scripts/test-upgrade-guards` offline.
+On Linux amd64, run `packaging/build-release-deb` then
+`scripts/test-upgrade-packages ./oshioki_X.Y.Z_amd64.deb` with Docker and
+Python 3.11 or later. The test checks each published package against its
+release checksums and runs real sudo only in disposable containers.
+
 ## Package verification
 
 `scripts/build-darwin-artifact OUTPUT_DIR` builds the Mac release, including

@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Exercise published .debs and the candidate with cold sudo in disposable containers.
+
+Run from a full checkout with GH_TOKEN, GITHUB_REPOSITORY and a built candidate
+.deb. Only the two test agents are built here. No host sudo or PAM changes.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = Path("/fixture")
+SHARE = Path("/usr/share/oshioki")
+CONFIG = Path("/etc/oshioki")
+STATE = Path("/home/fixture/state")
+SOCKET = STATE / "agent.sock"
+HOOK = Path("/usr/local/sbin/oshioki")
+PLUGIN = Path("/usr/local/libexec/sudo/oshioki.so")
+PASSWORD = b"package-fixture-only"
+PEER = "tests::biometric_fixture::package_pam_peer"
+
+
+def output(*args, **kwargs):
+    return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def published(tag, directory):
+    name = f"oshioki_{tag[1:]}_amd64.deb"
+    dest = directory / tag
+    subprocess.run(["gh", "release", "download", tag, "--repo", os.environ["GITHUB_REPOSITORY"],
+                    "--dir", dest, "--pattern", name, "--pattern", "SHA256SUMS"], check=True)
+    entries = [line.split() for line in (dest / "SHA256SUMS").read_text().splitlines()]
+    package = dest / name
+    if [row[0] for row in entries if len(row) == 2 and row[1] == name] != [digest(package)]:
+        raise RuntimeError(f"{tag}: missing, duplicate or incorrect SHA256SUMS entry for {name}")
+    if output("dpkg-deb", "-f", package, "Version") != tag[1:]:
+        raise RuntimeError(f"{tag}: incorrect package version")
+    package.rename(directory / f"{tag}.deb")
+    print(f"{tag}: verified {name}", flush=True)
+
+
+def test_agents(directory):
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "oshioki-agent",
+                    "--features", "unattended", "--target-dir", "target/unattended"], check=True)
+    shutil.copy("target/unattended/release/oshioki-agent", directory / "agent")
+    # A production agent cannot simulate the hardware-backed PAM assertion.
+    messages = output("cargo", "test", "--locked", "--lib", "-p", "oshioki-agent",
+                      "--no-run", "--message-format=json")
+    peer, = [msg["executable"] for msg in map(json.loads, messages.splitlines())
+             if msg.get("executable") and msg["target"]["name"] == "oshioki_agent"]
+    shutil.copy(peer, directory / "pam-peer")
+
+
+def container(directory, tag, lane):
+    name = "oshioki-upgrade-" + uuid.uuid4().hex
+    print(f"[{tag}/{lane}] starting", flush=True)
+    try:
+        subprocess.run(["docker", "run", "--rm", "--name", name, "-v", f"{directory}:/fixture:ro",
+                        "ubuntu:24.04", "bash", "-ceu", """
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq sudo python3 "/fixture/$1.deb" >/dev/null
+            exec python3 -u /fixture/test --inside "$@"
+        """, "test", tag, lane], check=True, timeout=360)
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
+
+
+def main(candidate):
+    os.chdir(ROOT)
+    tags = output("scripts/select-compat-previous-release", "--window").splitlines()
+    with tempfile.TemporaryDirectory(prefix="oshioki-packages-") as tmp:
+        directory = Path(tmp)
+        directory.chmod(0o755)
+        shutil.copy(__file__, directory / "test")
+        shutil.copy(candidate, directory / "candidate.deb")
+        shutil.copy("packaging/oldest-direct-upgrade", directory / "floor")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            downloads = [pool.submit(published, tag, directory) for tag in tags]
+            test_agents(directory)
+            for download in downloads:
+                download.result()
+            # Keep the candidate's guards on a package below the floor. Its
+            # prerm must honour a refusal when dpkg retries failed-upgrade.
+            tree = directory / "fake"
+            subprocess.run(["dpkg-deb", "-R", candidate, tree], check=True)
+            control = tree / "DEBIAN/control"
+            control.write_text("".join("Version: 0.0.1\n" if line.startswith("Version: ") else line
+                                       for line in control.read_text().splitlines(keepends=True)))
+            subprocess.run(["dpkg-deb", "--build", "--root-owner-group", tree,
+                            directory / "older.deb"], check=True)
+            jobs = [pool.submit(container, directory, tag, lane)
+                    for tag in [*tags, "older"] for lane in ("plugin", "pam")]
+            for job in jobs:
+                job.result()
+
+
+# Everything below runs inside Ubuntu. Run sudo with a controlling terminal
+# as the unprivileged account. A timeout or a signal is never a valid denial.
+def sudo(*flags, password=False, success=True):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp("runuser", ["runuser", "-u", "fixture", "--", "sudo", "-k", *flags, "id", "-u"])
+    data = b""
+    sent = False
+    deadline = time.monotonic() + 20
+    try:
+        while time.monotonic() < deadline:
+            if not select.select([fd], [], [], 0.25)[0]:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            data += chunk
+            # Older plugins include the account. New ones relay pam_unix.
+            prompts = (b"[sudo] password for", b"[sudo/oshioki] password for", b"[sudo/oshioki] Password:")
+            if password and not sent and any(prompt in data for prompt in prompts):
+                time.sleep(0.1)
+                os.write(fd, PASSWORD + b"\n")
+                sent = True
+        else:
+            os.kill(pid, signal.SIGKILL)
+            raise TimeoutError(f"sudo {flags} hung")
+    finally:
+        os.close(fd)
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    ran = any(line.strip() == b"0" for line in data.splitlines())
+    if code != (0 if success else 1) or ran != success or sent != password or PASSWORD in data:
+        raise RuntimeError(f"sudo {flags} exit {code}: {data.replace(PASSWORD, b'[redacted]')[-800:]}")
+
+
+@contextmanager
+def peer(executable, *args, ready):
+    log = Path("/tmp/peer.log")
+    with log.open("w") as stream, subprocess.Popen(
+        [executable, *args], cwd=STATE, user="fixture", group="fixture", extra_groups=[],
+        stdout=stream, stderr=subprocess.STDOUT,
+        env={**os.environ, "HOME": "/home/fixture", "OSHIOKI_PACKAGE_FIXTURE": "1", "RUST_LOG": "info"},
+    ) as process:
+        try:
+            for _ in range(100):
+                if ready.exists():
+                    yield log
+                    return
+                if process.poll() is not None:
+                    break
+                time.sleep(0.05)
+            raise RuntimeError(f"agent not ready: {log.read_text()[-800:]}")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=5)
+            SOCKET.unlink(missing_ok=True)
+
+
+@contextmanager
+def enrollment(lane):
+    subprocess.run(["useradd", "--user-group", "--create-home", "--shell", "/bin/bash", "fixture"], check=True)
+    subprocess.run(["chpasswd"], input=b"fixture:" + PASSWORD + b"\n", check=True)
+    rule = Path("/etc/sudoers.d/fixture")
+    auth = "NOPASSWD: " if lane == "plugin" else ""
+    rule.write_text(f"Defaults timestamp_timeout=0\nfixture ALL=(ALL:ALL) {auth}ALL\n")
+    rule.chmod(0o440)
+    subprocess.run(["install", "-d", "-o", "fixture", "-m", "0700", STATE], check=True)
+    if lane == "pam":
+        record = STATE / "record"
+        with peer("/fixture/pam-peer", "--ignored", "--exact", PEER, ready=record):
+            yield json.loads(record.read_text())
+    else:
+        agent = ["runuser", "-u", "fixture", "--", "/fixture/agent", "--state", STATE]
+        output(*agent, "init", "--signer", "software")
+        yield json.loads(output(*agent, "device-record", "--label", "package"))
+
+
+def check_sudo(lane):
+    if lane == "pam":
+        # No agent, then a simulated hardware match, then cancellation.
+        hidden = STATE / "offline"
+        SOCKET.rename(hidden)
+    sudo(password=True)
+    sudo("-i", password=True)
+    sudo("-n", success=False)
+    if lane == "pam":
+        hidden.rename(SOCKET)
+        answer = STATE / "answer"
+        answer.write_text("approve")
+        answer.chmod(0o644)
+        sudo()
+        sudo("-i")
+        (STATE / "answered").unlink()
+        answer.write_text("cancel")
+        sudo(password=True)
+        if not (STATE / "answered").exists():
+            raise RuntimeError("PAM did not reach the cancelling device")
+    else:
+        for mode in ("approve", "deny"):
+            with peer("/fixture/agent", "--state", STATE, "run", "--auto", mode, ready=SOCKET) as log:
+                sudo(success=mode == "approve")
+                if mode == "approve":
+                    sudo("-i")
+                if "socket decision answered" not in log.read_text():
+                    raise RuntimeError(f"missing {mode} decision: {log.read_text()[-800:]}")
+
+
+def install(lane, record):
+    (CONFIG / "devices.json").write_text(json.dumps({"version": 1, "devices": [record]}))
+    (CONFIG / "install.env").write_text(
+        "OSHIOKI_ORIGIN=https://sudo.test\nOSHIOKI_RP_ID=sudo.test\n"
+        f"OSHIOKI_AGENT_SOCKET={SOCKET}\nOSHIOKI_LOCAL=1\n")
+    for name in ("devices.json", "install.env"):
+        (CONFIG / name).chmod(0o600)
+    for mode in (["--prelaunch", "--contextual-pam"] if lane == "pam" else ["--prelaunch"]):
+        output(SHARE / "install-oshioki-hook", mode, "--config-file", CONFIG / "install.env",
+               env={**os.environ, "HOOK_BIN": str(SHARE / "oshioki"),
+                    "PLUGIN_BIN": str(SHARE / "liboshioki_plugin.so"),
+                    "PAM_MODULE_BIN": str(SHARE / "liboshioki_pam.so"),
+                    "OSHIOKI_CHECKSUMS": str(SHARE / "SHA256SUMS")})
+
+
+def exercise(tag, lane):
+    old = FIXTURES / f"{tag}.deb"
+    new = FIXTURES / "candidate.deb"
+    floor = (FIXTURES / "floor").read_text().strip()
+    with enrollment(lane) as record:
+        install(lane, record)
+        module = PLUGIN if lane == "plugin" else Path("/usr/lib/x86_64-linux-gnu/security/liboshioki_pam.so")
+        files = [Path("/etc/pam.d/sudo"), Path("/etc/pam.d/sudo-i"), Path("/etc/sudo.conf"),
+                 CONFIG / "config.env", CONFIG / "hook.json", CONFIG / "devices.json"]
+        policy = {path: path.read_bytes() for path in files}
+        old_pair = (digest(SHARE / "oshioki"), digest(SHARE / f"liboshioki_{lane}.so"))
+        for path in (HOOK, module):
+            shutil.copy(path, Path("/tmp") / path.name)
+
+        def check(stage, package, pair, status="installed"):
+            version = output("dpkg-deb", "-f", package, "Version")
+            actual = output("dpkg-query", "-W", "-f", "${Version} ${Status}", "oshioki")
+            if actual != f"{version} install ok {status}" or (digest(HOOK), digest(module)) != pair:
+                raise RuntimeError(f"{stage}: wrong installed binaries or dpkg status: {actual}")
+            for path, expected in policy.items():
+                if path.read_bytes() != expected:
+                    raise RuntimeError(f"{stage}: changed {path}")
+            if Path("/etc/sudoers.d/oshioki").exists():
+                raise RuntimeError(f"{stage}: unexpected managed sudoers grant")
+            print(f"[{tag}/{lane}] {stage}: testing sudo with {actual}")
+            check_sudo(lane)
+            print(f"[{tag}/{lane}] {stage}: password, -n, approval and "
+                  f"{'cancellation' if lane == 'pam' else 'denial'} passed")
+
+        def refuse(package, current, pair):
+            result = subprocess.run(["dpkg", "-i", package], capture_output=True, text=True)
+            if result.returncode == 0 or f"install {floor} first" not in result.stderr:
+                raise RuntimeError(f"expected refusal: {result.stderr}")
+            check("refused replacement", current, pair)
+
+        check("old", old, old_pair)
+        if tag == "older":
+            refuse(new, old, old_pair)
+            return
+        output("dpkg", "--unpack", new)
+        check("unpacked", new, old_pair, "unpacked")
+        source = SHARE / f"liboshioki_{lane}.so"
+        new_pair = (digest(SHARE / "oshioki"), digest(source))
+        output("dpkg", "--configure", "oshioki")
+        check("upgraded", new, new_pair)
+        output("dpkg", "-i", old)
+        check("reverted", old, old_pair)
+        (CONFIG / "install.env").unlink()
+        output("dpkg", "-i", new)
+        check("upgraded without install.env", new, new_pair)
+        if tag == "v" + floor:
+            refuse(FIXTURES / "older.deb", new, new_pair)
+        # The two matching pairs ran above. Force both interrupted swaps.
+        shutil.copyfile(Path("/tmp") / module.name, module)
+        check("old module + new hook", new, (new_pair[0], old_pair[1]))
+        shutil.copyfile(source, module)
+        shutil.copyfile(Path("/tmp/oshioki"), HOOK)
+        check("new module + old hook", new, (old_pair[0], new_pair[1]))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2:
+        main(Path(sys.argv[1]).resolve())
+    elif (len(sys.argv) == 4 and sys.argv[1] == "--inside" and
+          Path(__file__) == FIXTURES / "test" and Path("/.dockerenv").exists()):
+        exercise(*sys.argv[2:])
+    else:
+        sys.exit("usage: scripts/test-upgrade-packages CANDIDATE.deb")

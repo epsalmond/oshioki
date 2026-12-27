@@ -144,7 +144,7 @@ SH
 run_postinst() {
   PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin" \
     OSHIOKI_INSTALLER="${INSTALLER_OVERRIDE:-$TEST_ROOT/installer}" \
-    OSHIOKI_INSTALL_ENV="$CASE_ROOT/install.env" \
+    SUDO_CONF="$CASE_ROOT/sudo.conf" OSHIOKI_INSTALL_ENV="$CASE_ROOT/install.env" \
     OSHIOKI_STATE_DIR="$CASE_ROOT/state" FAKE_STAT_OWNER="${FAKE_STAT_OWNER:-0}" \
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
     STUB_LOG="$CASE_ROOT/installer.log" STUB_FAIL_MODE="${STUB_FAIL_MODE:-}" \
@@ -451,18 +451,30 @@ if [ -d /run/systemd/system ]; then
     fail "prerm did not stop the reconcile path unit"
 fi
 
-# A migrated host with no install.env still gets its module refreshed, by
-# the branch that calls the installer without --config-file.
-new_case postinst-migrated-no-env
-new_pam_fixture with-block
-make_stub_installer
-INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1
-grep -Fxq -- '--contextual-pam' "$CASE_ROOT/installer.log" ||
-  fail "postinst did not run --contextual-pam without a config file"
-if grep -q -- '--config-file' "$CASE_ROOT/installer.log"; then
-  fail "postinst named a config file that does not exist"
-fi
-grep -Fq 'hook not refreshed' "$CASE_ROOT/log" || fail "postinst did not report the missing install.env"
+# No install.env: refresh the binaries of the active lane only.
+for lane in pam plugin; do
+  new_case "postinst-$lane-no-env"
+  if [ "$lane" = pam ]; then
+    new_pam_fixture with-block
+    expected="--contextual-pam --refresh-only"
+  else
+    printf '%s\n' '# BEGIN oshioki' 'Plugin approval_exec /usr/local/libexec/sudo/oshioki.so' '# END oshioki' > "$CASE_ROOT/sudo.conf"
+    expected="--prelaunch --refresh-only --keep-config"
+  fi
+  make_stub_installer
+  INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1
+  [ "$(cat "$CASE_ROOT/installer.log")" = "$expected" ] ||
+    fail "postinst did not refresh the $lane pair without install.env"
+  if [ "$lane" = plugin ]; then
+    STUB_FAIL_MODE=--prelaunch STUB_FAIL_STATUS=4 INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" \
+      run_postinst >"$CASE_ROOT/log" 2>&1 || fail "unsafe paths blocked server setup without install.env"
+    grep -Fq -- "$CASE_ROOT/stub-installer $expected" "$CASE_ROOT/log" ||
+      fail "missing safe retry command for plugin host without install.env"
+    STUB_FAIL_MODE=--prelaunch STUB_FAIL_STATUS=1 INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" \
+      run_postinst >"$CASE_ROOT/log" 2>&1 || fail "an unrefreshed manual setup blocked the package"
+    grep -Fq 'were not refreshed' "$CASE_ROOT/log" || fail "did not report the skipped refresh"
+  fi
+done
 
 # Crash litter under $PAM_D is not a live lane.
 new_case postinst-pam-litter

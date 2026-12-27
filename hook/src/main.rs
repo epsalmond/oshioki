@@ -127,6 +127,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Verb {
+    /// An older installer needs the installed version's lower bound on rollback.
+    #[command(hide = true)]
+    UpgradeFloor,
     /// Private handshake used by the sudo plugin.
     #[command(hide = true)]
     Check {
@@ -265,6 +268,10 @@ async fn run(cli: Cli, checking: bool, lane: Result<()>) -> Result<()> {
         Ok(Verb::Revoke { fingerprint }) => cmd_revoke(&fingerprint).await,
         Ok(Verb::Pin { fingerprint }) => cmd_pin(&fingerprint).await,
         Ok(Verb::PinRecord { path }) => cmd_pin_record(&path),
+        Ok(Verb::UpgradeFloor) => {
+            print!("{}", include_str!("../../packaging/oldest-direct-upgrade"));
+            Ok(())
+        }
         Ok(Verb::Status) => cmd_status(),
         Ok(Verb::Watch) => cmd_watch().await,
         Ok(Verb::Approvals { command }) => approvals::run(command).await,

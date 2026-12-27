@@ -189,3 +189,45 @@ fn software_cannot_open_sign_or_answer_a_browser_ceremony() {
     assert!(software.authenticate(&opened, "test").is_err());
     assert!(software.sign_browser_relay(b"test", "test").is_err());
 }
+
+/// Private peer for scripts/test-upgrade-packages. Only the library test
+/// executable contains this signer. A new key lives for one container run.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the disposable package test container"]
+fn package_pam_peer() {
+    use oshioki_protocol::{
+        AliveV1,
+        socket_v1::{decode_frame_len, encode_frame},
+    };
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    assert_eq!(std::env::var("OSHIOKI_PACKAGE_FIXTURE").as_deref(), Ok("1"));
+    let agent = enclave_labelled_identity();
+    let listener = UnixListener::bind("agent.sock").unwrap();
+    let record = serde_json::to_vec(&agent.device_record("package fixture")).unwrap();
+    fs::write("record.tmp", record).unwrap();
+    fs::rename("record.tmp", "record").unwrap();
+    for connection in listener.incoming() {
+        let mut socket = connection.unwrap();
+        let mut prefix = [0; 4];
+        socket.read_exact(&mut prefix).unwrap();
+        let mut bytes = vec![0; decode_frame_len(prefix).unwrap()];
+        socket.read_exact(&mut bytes).unwrap();
+        let envelope: AuthEnvelopeV1 = serde_json::from_slice(&bytes).unwrap();
+        let opened = agent.open_auth_request(&envelope).unwrap().unwrap();
+        let alive = AliveV1::for_request(&opened.request.request_id);
+        let frame = encode_frame(&serde_json::to_vec(&alive).unwrap()).unwrap();
+        socket.write_all(&frame).unwrap();
+        // Cancellation is an acknowledged request with no assertion. PAM
+        // has no signed denial and must still offer the password path.
+        if fs::read_to_string("answer").unwrap() == "approve" {
+            let decision = agent.authenticate(&opened, "simulated match").unwrap();
+            let frame = encode_frame(&serde_json::to_vec(&decision).unwrap()).unwrap();
+            socket.write_all(&frame).unwrap();
+        }
+        fs::write("answered", &opened.request.request_id).unwrap();
+    }
+}

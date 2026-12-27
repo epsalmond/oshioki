@@ -31,14 +31,15 @@ sha256_stream() {
   fi
 }
 mkdir -p "$TEST_ROOT/fake-bin" "$TEST_ROOT/service/scripts" "$TEST_ROOT/service/target/release"
-cp "$SCRIPT_DIR/install-oshioki-hook" "$TEST_ROOT/service/scripts/"
+"$SCRIPT_DIR/../packaging/render-darwin-installer" > "$TEST_ROOT/service/scripts/install-oshioki-hook"
 case "$(uname -s)" in
   Darwin) BUILD_PLUGIN=liboshioki_plugin.dylib ;;
   Linux) BUILD_PLUGIN=liboshioki_plugin.so ;;
   *) fail "unsupported test operating system" ;;
 esac
 PLUGIN_NAME="oshioki.${BUILD_PLUGIN##*.}"
-cp /usr/bin/true "$TEST_ROOT/service/target/release/oshioki"
+printf '#!/bin/sh\necho "oshioki %s"\n' "$(cat "$SCRIPT_DIR/../packaging/oldest-direct-upgrade")" > "$TEST_ROOT/service/target/release/oshioki"
+chmod +x "$TEST_ROOT/service/target/release/oshioki"
 cp /usr/bin/true "$TEST_ROOT/service/target/release/$BUILD_PLUGIN"
 # The contextual-PAM modes only ever hash and copy this artifact; nothing in
 # the fake-root harness loads it, and the self-test is the fake helper.
@@ -678,6 +679,16 @@ for maintenance_user in admin ''; do
   grep -Fxq "Plugin approval_exec $REFRESH/plugin/$PLUGIN_NAME" "$REFRESH/sudo.conf" || fail "lost active plugin"
   grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$REFRESH/sudoers.d/oshioki" || fail "changed the managed account"
 done
+# A missing install.env must not make the installer regenerate config from
+# the maintenance user's environment or grant that account access.
+cp "$REFRESH/state/config.env" "$REFRESH/config.before"
+cp "$REFRESH/state/hook.json" "$REFRESH/hook.before"
+printf 'old plugin\n' > "$REFRESH/plugin/$PLUGIN_NAME"
+INSTALL_ORIGIN='' INSTALL_NATS_URL='' refresh_hook admin --keep-config
+cmp "$REFRESH/state/config.env" "$REFRESH/config.before"
+cmp "$REFRESH/state/hook.json" "$REFRESH/hook.before"
+cmp "$REFRESH/plugin/$PLUGIN_NAME" "$TEST_ROOT/service/target/release/$BUILD_PLUGIN"
+grep -Fq 'testuser ALL=' "$REFRESH/sudoers.d/oshioki" || fail "changed the managed account"
 pending="$REFRESH/state/prelaunch-refresh.pending"
 [ ! -e "$pending" ] || fail "successful refresh left recovery pending"
 # An edited or unmarked directive is not evidence of operator intent.
@@ -1890,6 +1901,30 @@ for service in sudo sudo-i; do
   cmp -s "$REFRESH/migrated/$service" "$REFRESH/pam.d/$service" || fail "the failed refresh changed $service"
 done
 
+# Simulate a stale pair without install.env. A failed second rename must
+# roll back the first and leave both configuration and enrollment intact.
+printf '#!/bin/sh\necho "oshioki %s" # stale\n' "$(cat "$SCRIPT_DIR/../packaging/oldest-direct-upgrade")" > "$REFRESH/sbin/oshioki"
+cp "$REFRESH/state/config.env" "$REFRESH/config.before"
+cp "$REFRESH/sudo.conf" "$REFRESH/sudo.before"
+if FAIL_REFRESH_RENAME=oshioki run_installer "$REFRESH" --contextual-pam --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "ignored failed hook rename"
+fi
+cmp "$REFRESH/v2/$PAM_MODULE_ARTIFACT" "$refresh_module"
+grep -q stale "$REFRESH/sbin/oshioki" || fail "failed refresh changed the helper"
+run_installer "$REFRESH" --contextual-pam --refresh-only >"$REFRESH/log" 2>&1 ||
+  { cat "$REFRESH/log" >&2; fail "failed to refresh PAM pair"; }
+cmp "$TEST_ROOT/service/target/release/oshioki" "$REFRESH/sbin/oshioki"
+cmp "$TEST_ROOT/service/target/release/$PAM_MODULE_ARTIFACT" "$refresh_module"
+# A stale helper must also be refreshed if the module already matches.
+printf '# stale\n' >> "$REFRESH/sbin/oshioki"
+run_installer "$REFRESH" --contextual-pam --refresh-only >"$REFRESH/log" 2>&1 ||
+  { cat "$REFRESH/log" >&2; fail "did not refresh a stale hook with a current module"; }
+cmp "$TEST_ROOT/service/target/release/oshioki" "$REFRESH/sbin/oshioki"
+cmp "$REFRESH/config.before" "$REFRESH/state/config.env"
+cmp "$REFRESH/sudo.before" "$REFRESH/sudo.conf"
+cmp "$REFRESH/migrated/sudo" "$REFRESH/pam.d/sudo"
+[ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "PAM refresh reactivated the rule"
+
 # Disable sweeps the refresh staging names too: nothing ever references
 # them, and one left by an interrupted refresh is a stray copy of the module.
 printf 'stray\n' > "$refresh_module.oshioki-new"
@@ -2241,7 +2276,7 @@ setup_darwin_host() {
   printf '{"version":1,"devices":[{"version":1,"kind":"secure-enclave","fingerprint":"x","active":true}]}\n' \
     > "$root/state/devices.json"
   printf '#includedir %s\n' "$root/sudoers.d" > "$root/sudoers"
-  cp /usr/bin/true "$root/sbin/oshioki"
+  cp "$TEST_ROOT/service/target/release/oshioki" "$root/sbin/oshioki"
   # The legacy lane, written directly: --prelaunch on this host would build a
   # Linux one, and what matters here is only that both artifacts exist for
   # the migration to retire.

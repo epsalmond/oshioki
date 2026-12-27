@@ -112,6 +112,7 @@ verified_setup() {
       /bin/bash "$work/oshioki-laptop-setup" --privileged-phase --local --values-file "$work/values" "$@"
       ;;
     --install-env)
+      if [ "$(uname -s)" = Darwin ]; then /bin/bash "$INSTALLER" --check-upgrade; fi
       mkdir -p "$(dirname "$OSHIOKI_INSTALL_ENV")"
       install -m 0600 "$work/values" "$OSHIOKI_INSTALL_ENV.new"
       mv -f "$OSHIOKI_INSTALL_ENV.new" "$OSHIOKI_INSTALL_ENV"
@@ -369,6 +370,11 @@ AGENT_NATS_USER_V=""
 AGENT_NATS_PASS_V=""
 
 [ -f "$INSTALLER" ] || die "installer not found: $INSTALLER (set INSTALLER)"
+# Run before identity creation, sudo or privileged configuration writes.
+# The private local phase repeats this before it writes install.env.
+if [ "$(uname -s)" = Darwin ]; then
+  SBIN_DIR="$(dirname "$INSTALLED_HOOK")" /bin/bash "$INSTALLER" --check-upgrade
+fi
 # Server mode needs the agent up front for pairing; local mode builds it
 # just below, so its check waits until the build block ran.
 if [ "$LOCAL" -eq 0 ]; then
@@ -649,6 +655,11 @@ check_config() {
 # Pin these once, before the first sudo, including for the separate
 # installer calls around server enrollment. Never refresh a digest on retry.
 prepare_setup() {
+  if [ "$(uname -s)" = Darwin ] && [ "$INSTALLER" = "$SCRIPT_DIR/install-oshioki-hook" ] &&
+     [ -f "$PARENT_DIR/packaging/render-darwin-installer" ]; then
+    "$PARENT_DIR/packaging/render-darwin-installer" > "$TMP_DIR/install-oshioki-hook"
+    INSTALLER="$TMP_DIR/install-oshioki-hook"
+  fi
   setup_digest="$(sha256_of "$SCRIPT_PATH")"
   installer_digest="$(sha256_of "$INSTALLER")"
   manifest_digest="$(sha256_of "$OSHIOKI_CHECKSUMS")"

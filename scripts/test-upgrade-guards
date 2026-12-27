@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Exercise the actual maintainer scripts and Mac preflight without sudo.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work="$(mktemp -d)"
+work="$(cd "$work" && pwd -P)"
+mkdir "$work/sbin"
+cleanup() {
+  rm -f "$work/preinst" "$work/prerm" "$work/log" "$work/uname" "$work/stat" "$work/sbin/oshioki" "$work/installer"
+  rmdir "$work/sbin" "$work"
+}
+trap cleanup EXIT
+fail() { echo "test-upgrade-guards: $*" >&2; exit 1; }
+floor="$(cat packaging/oldest-direct-upgrade)"
+refused() {
+  if "$@" >"$work/log" 2>&1; then fail "accepted $*"; fi
+  grep -Fq "install $floor first" "$work/log" || { cat "$work/log"; fail "missing stepping stone"; }
+}
+if [ "$(uname -s)" = Linux ]; then
+  for script in preinst prerm; do
+    sed "s/@FLOOR@/$floor/g" "packaging/debian/DEBIAN/$script" > "$work/$script"
+  done
+  sh "$work/preinst" install
+  sh "$work/preinst" install "$floor" "$floor"
+  sh "$work/preinst" upgrade "$floor" "$floor"
+  sh "$work/preinst" abort-upgrade 0.0.1
+  sh "$work/prerm" upgrade "$floor"
+  refused sh "$work/preinst" install 0.0.1 "$floor"
+  refused sh "$work/preinst" upgrade "$floor~rc1" "$floor"
+  refused sh "$work/prerm" upgrade 0.0.1
+  if sh "$work/prerm" failed-upgrade 9.0.0 "$floor"; then fail 'overrode failed prerm'; fi
+fi
+
+printf '#!/bin/sh\necho Darwin\n' > "$work/uname"
+printf '#!/bin/sh\ncase "$2" in %%u) echo 0;; *) echo 755;; esac\n' > "$work/stat"
+chmod +x "$work/uname" "$work/stat"
+export PATH="$work:$PATH" SBIN_DIR="$work/sbin" SUDO_PLUGIN_DIR="$work/plugin"
+export OSHIOKI_STATE_DIR="$work/state" SUDO_CONF="$work/sudo.conf" PAM_D="$work/pam"
+installer=scripts/install-oshioki-hook
+"$installer" --check-upgrade
+cat > "$work/sbin/oshioki" <<'SH'
+#!/bin/sh
+case "$1" in
+  --version) echo "oshioki $INSTALLED" ;;
+  upgrade-floor) echo "$OLD_FLOOR" ;;
+esac
+SH
+chmod +x "$work/sbin/oshioki"
+export INSTALLED=0.0.1
+for mode in --prelaunch --contextual-pam --check-upgrade; do
+  refused "$installer" "$mode" --dry-run
+done
+for mode in --local --reconfigure; do
+  INSTALLED_HOOK="$SBIN_DIR/oshioki" AGENT_BIN=/usr/bin/true SUDO=/usr/bin/false \
+    refused scripts/oshioki-laptop-setup "$mode" --yes
+done
+packaging/render-darwin-installer > "$work/installer"
+refused /bin/bash "$work/installer" --check-upgrade
+INSTALLED="$floor" "$installer" --check-upgrade
+INSTALLED=10.10.0 OLD_FLOOR="$floor" "$installer" --check-upgrade
+# Setup must stay able to repair a helper that no longer runs.
+INSTALLED=unknown "$installer" --check-upgrade 2>"$work/log" || fail 'blocked the repair of a broken helper'
+grep -Fq 'may repair it' "$work/log" || fail 'no warning about a broken helper'
+if INSTALLED=9.0.0 OLD_FLOOR=8.9.0 "$installer" --check-upgrade; then fail 'accepted unsupported downgrade'; fi
+grep -Fq 'oshioki $INSTALLED' "$work/sbin/oshioki" || fail 'replaced helper'
+[ ! -e "$work/state" ] && [ ! -e "$work/sudo.conf" ] && [ ! -e "$work/plugin" ] || fail 'changed host'
+echo 'upgrade guards: ok'

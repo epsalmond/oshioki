@@ -5,12 +5,13 @@ set -euo pipefail
 MODE=""
 DRY_RUN=0
 REFRESH_ONLY=0
+KEEP_CONFIG=0
 SUPERVISED=0
 CONFIG_FILE=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --prelaunch|--disable-prelaunch|--remove-sudoers-dropin|--prelaunch-status|--standalone-e2e|\
-    --reconcile-plugin-rule|\
+    --check-upgrade|--reconcile-plugin-rule|\
     --contextual-pam|--disable-contextual-pam|--contextual-pam-status)
       [ -z "$MODE" ] || { echo "install-oshioki-hook: choose exactly one mode" >&2; exit 2; }
       MODE="${1#--}"
@@ -22,6 +23,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --dry-run) DRY_RUN=1 ;;
     --refresh-only) REFRESH_ONLY=1 ;;
+    --keep-config) KEEP_CONFIG=1 ;;
     # Only --contextual-pam step 7 uses this: a live `sudo true` as the named
     # account, with an administrator present to approve the device prompt.
     --supervised) SUPERVISED=1 ;;
@@ -30,8 +32,12 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 [ -n "$MODE" ] || { echo "install-oshioki-hook: choose exactly one mode" >&2; exit 2; }
-if [ "$REFRESH_ONLY" -eq 1 ] && [ "$MODE" != prelaunch ]; then
-  echo "install-oshioki-hook: --refresh-only requires --prelaunch" >&2
+if [ "$KEEP_CONFIG" = 1 ] && [ "$MODE:$REFRESH_ONLY:$CONFIG_FILE" != prelaunch:1: ]; then
+  echo "install-oshioki-hook: --keep-config requires --prelaunch --refresh-only without --config-file" >&2
+  exit 2
+fi
+if [ "$REFRESH_ONLY" -eq 1 ] && [ "$MODE" != prelaunch ] && [ "$MODE" != contextual-pam ]; then
+  echo "install-oshioki-hook: --refresh-only requires --prelaunch or --contextual-pam" >&2
   exit 2
 fi
 
@@ -857,6 +863,7 @@ helper_path_secure() {
   [ "$((8#$mode & 8#111))" -ne 0 ] || return 1
   directory="$(dirname "$helper")"
   while :; do
+    [ ! -L "$directory" ] || return 1
     path_is_root_owned_and_tight "$directory" || return 1
     [ "$directory" != / ] || break
     directory="$(dirname "$directory")"
@@ -906,6 +913,56 @@ validate_plugin_paths() {
   fi
   if [ "$refused" = 1 ]; then exit "${1:-1}"; fi
 }
+
+# Compare numeric components (macOS has neither dpkg nor sort -V).
+version_before() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "[.]"); split(b, y, "[.]")
+    for (i = 1; i <= 3; i++) if (x[i]+0 != y[i]+0) exit !(x[i]+0 < y[i]+0)
+    exit 1
+  }'
+}
+
+check_mac_upgrade() {
+  local helper="$SBIN_DIR/oshioki" range='@UPGRADE_RANGE@' floor incoming installed banner
+  local version='^[0-9]+[.][0-9]+[.][0-9]+$'
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ -e "$helper" ] || [ -L "$helper" ] || return 0
+  case "$SBIN_DIR" in /*) ;; *) die "expected an absolute helper directory" ;; esac
+  helper_path_secure || die "unsafe installed helper: $helper"
+  if [[ "$range" = @* ]]; then
+    # Direct invocation from a source checkout.
+    floor="$(cat "$SERVICE_DIR/packaging/oldest-direct-upgrade")"
+    incoming="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$SERVICE_DIR/Cargo.toml")"
+  else
+    floor="${range% *}"
+    incoming="${range#* }"
+  fi
+  [[ "$floor" =~ $version && "$incoming" =~ $version ]] || die "invalid installer version range"
+  banner="$("$helper" --version 2>/dev/null)" || banner=""
+  installed="${banner#oshioki }"
+  if [ "$banner" = "$installed" ] || ! [[ "$installed" =~ $version ]]; then
+    # A helper that can't run is already broken, and installing is how it gets
+    # repaired. Refusing here would keep sudo approval broken.
+    echo "install-oshioki-hook: warning: cannot read the version of $helper; continuing, since this may repair it" >&2
+    return 0
+  fi
+  if version_before "$installed" "$floor"; then
+    die "cannot upgrade directly from $installed. Please install $floor first."
+  fi
+  if version_before "$incoming" "$installed"; then
+    floor="$("$helper" upgrade-floor)" || die "cannot determine the rollback limit of $installed"
+    [[ "$floor" =~ $version ]] || die "invalid rollback limit of $installed"
+    if version_before "$incoming" "$floor"; then
+      die "cannot go directly back to $incoming. Please install $floor first."
+    fi
+  fi
+}
+
+if [ "$MODE" = check-upgrade ]; then
+  check_mac_upgrade
+  exit 0
+fi
 
 # A Darwin PAM directory may be absent on a fresh host. It is safe to create
 # only the final leaf when every existing component is a root-owned directory
@@ -1443,12 +1500,12 @@ default_checksums() {
   return 1
 }
 
-pam_module_checksum_ok() {
-  local module="$1" manifest="$2" name expected
-  name="$(basename "$module")"
+artifact_checksum_ok() {
+  local artifact="$1" manifest="$2" name expected
+  name="$(basename "$artifact")"
   expected="$(awk -v name="$name" '$2 == name {print $1}' "$manifest")"
   [ "${#expected}" -eq 64 ] || return 1
-  [ "$(hash_file "$module")" = "$expected" ]
+  [ "$(hash_file "$artifact")" = "$expected" ]
 }
 
 # `common-auth` is shared by every service on the host. If our module ever
@@ -1712,6 +1769,9 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != contextual-pam-status ]; then
   trap 'handle_signal 143' TERM
 fi
 
+# Recheck under the installer lock, before changing any policy or files.
+case "$MODE" in prelaunch|standalone-e2e|contextual-pam) check_mac_upgrade ;; esac
+
 rewrite_block() {
   local action="$1" source="$2" destination="$3" tmp
   validate_block "$source"
@@ -1817,7 +1877,7 @@ if [ "$MODE" = contextual-pam-status ]; then
       # would mean `--contextual-pam-status` exits 0 on a host where the file
       # in the PAM search path was never checked against anything.
       pam_status_bad "module: $status_module present but no SHA256SUMS manifest was found to verify it against"
-    elif pam_module_checksum_ok "$status_module" "$status_manifest"; then
+    elif artifact_checksum_ok "$status_module" "$status_manifest"; then
       pam_status_ok "module: $status_module (sha256 matches $status_manifest)"
     else
       pam_status_bad "module: $status_module does not match $status_manifest"
@@ -1943,7 +2003,7 @@ if [ "$MODE" = contextual-pam ]; then
   PAM_CHECKSUMS="$(canonicalize "$PAM_CHECKSUMS")"
   { [ -f "$PAM_CHECKSUMS" ] && [ ! -L "$PAM_CHECKSUMS" ]; } ||
     die "missing artifact checksum manifest: $PAM_CHECKSUMS"
-  pam_module_checksum_ok "$PAM_MODULE_BIN" "$PAM_CHECKSUMS" ||
+  artifact_checksum_ok "$PAM_MODULE_BIN" "$PAM_CHECKSUMS" ||
     die "checksum mismatch for $(basename "$PAM_MODULE_BIN")"
   security_dir="$(discover_security_dir)"
   module_dest="$(pam_module_dest "$security_dir")"
@@ -1955,24 +2015,37 @@ if [ "$MODE" = contextual-pam ]; then
     die "$PAM_D/common-auth already references liboshioki_pam; refusing to touch this host"
   pam_trace "pam:prereq-ok"
 
+  # Without install.env, refresh the installed pair under this same lock.
+  # Never fall through to migration, which would edit policy.
+  if [ "$REFRESH_ONLY" = 1 ]; then
+    pam_lane_active && [ -f "$module_dest" ] && [ ! -L "$module_dest" ] ||
+      die "expected an active PAM lane and an installed module at $module_dest"
+    if has_our_plugin || [ -e "$SUDOERS_FILE" ] || [ -L "$SUDOERS_FILE" ] ||
+       [ -e "$STATE_DIR/prelaunch-refresh.pending" ]; then
+      die "inspect the legacy plugin and sudoers policy before refreshing PAM"
+    fi
+    [ -f "$HOOK_BIN" ] && [ ! -L "$HOOK_BIN" ] && artifact_checksum_ok "$HOOK_BIN" "$PAM_CHECKSUMS" ||
+      die "missing hook or checksum mismatch for $HOOK_BIN"
+  fi
+
   # Every contextual-only path (including already-current refreshes and
   # deferred enrollment) must leave state private before the helper can run.
   # This only tightens trusted directory permissions; registry/locks remain.
   prepare_state_directory
 
-  # --- Upgrade path: the lane is already live and only the module file is
-  # out of date. A package upgrade must refresh it, and must do so without
-  # going through the migration again: the PAM block stays exactly as it is,
-  # the replacement is proven to load before anything references it, and the
-  # swap is a single rename. A host with the block but no module falls
-  # through to the full migration below, which reinstalls and re-edits.
+  # Keep the existing PAM block. Prove the staged module loads before
+  # renaming it into place. Only explicit migration can recreate a missing
+  # module and edit the stack.
   if pam_lane_active && [ -f "$module_dest" ]; then
-    if pam_module_checksum_ok "$module_dest" "$PAM_CHECKSUMS"; then
+    if [ "$REFRESH_ONLY" = 0 ] && artifact_checksum_ok "$module_dest" "$PAM_CHECKSUMS"; then
       pam_trace "pam:refresh:current"
       echo "install-oshioki-hook: contextual PAM already current at $module_dest"
       exit 0
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
+      if [ "$REFRESH_ONLY" = 1 ]; then
+        printf 'DRY: stage %s beside %s/oshioki and replace the helper after module validation\n' "$HOOK_BIN" "$SBIN_DIR"
+      fi
       printf 'DRY: stage %s beside %s, self-test it, then rename it into place\n' \
         "$PAM_MODULE_BIN" "$module_dest"
       printf 'DRY: %s pam-selftest --module %s.oshioki-new\n' "$SBIN_DIR/oshioki" "$module_dest"
@@ -1987,8 +2060,14 @@ if [ "$MODE" = contextual-pam ]; then
       rm -f "$pam_staged"
       die "could not stage the replacement PAM module at $pam_staged; $module_dest is unchanged"
     fi
+    tester="$SBIN_DIR/oshioki"
+    if [ "$REFRESH_ONLY" = 1 ]; then
+      hook_staged="$(mktemp "$SBIN_DIR/oshioki.XXXXXX")"
+      install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$hook_staged"
+      tester="$hook_staged"
+    fi
     if [ "$FAIL_PAM_SELFTEST" = 1 ] ||
-       ! "$SBIN_DIR/oshioki" pam-selftest --module "$pam_staged"; then
+       ! "$tester" pam-selftest --module "$pam_staged"; then
       rm -f "$pam_staged"
       die "PAM module self-test failed for $pam_staged; $module_dest is unchanged"
     fi
@@ -2006,6 +2085,19 @@ if [ "$MODE" = contextual-pam ]; then
       mv -f "$pam_previous" "$module_dest" ||
         die "sudo -V failed after refreshing the module, and the previous module could not be restored from $pam_previous; restore it by hand or run --disable-contextual-pam"
       die "sudo -V failed after refreshing the module; restored the previous one"
+    fi
+    # The old helper remains live until the module passes validation.
+    # Both crossed pairs are supported, including an interrupted rename.
+    if [ -n "$hook_staged" ]; then
+      if ! mv -f "$hook_staged" "$SBIN_DIR/oshioki"; then
+        if ! mv -f "$pam_previous" "$module_dest"; then
+          # Keep the backup for recovery instead of unlinking it on exit.
+          pam_previous=""
+          die "restore $module_dest from $module_dest.oshioki-previous"
+        fi
+        die "could not replace the hook; restored the previous module"
+      fi
+      hook_staged=""
     fi
     rm -f "$pam_previous"
     pam_previous=""
@@ -2383,28 +2475,33 @@ if [ "$MODE" = disable-prelaunch ]; then
   echo "install-oshioki-hook: prelaunch disabled and sudo validated"; exit 0
 fi
 
-[ -n "$ORIGIN" ] || die "OSHIOKI_ORIGIN is required"
-[ -n "$RP_ID" ] || die "OSHIOKI_RP_ID is required"
-# Transports are explicit: an empty NATS_URL means socket-only (no NATS
-# keys are written at all, never placeholders), and an empty socket with an
-# empty URL means nothing could approve, which fails here rather than at
-# the first sudo. Credentials are both-or-neither on both sides of the
-# URL's presence: creds without a server, or a user without a password,
-# describe a NATS that cannot exist.
-if [ -z "$NATS_URL" ]; then
-  if [ -n "$NATS_USER" ] || [ -n "$NATS_PASS" ]; then
-    die "NATS_USER/NATS_PASS are set but NATS_URL is not; set all three or none"
-  fi
-  [ -n "$AGENT_SOCKET" ] || die "no approval transports: NATS_URL is empty and OSHIOKI_AGENT_SOCKET is not set"
+if [ "$KEEP_CONFIG" = 1 ]; then
+  has_our_plugin && [ -f "$STATE_DIR/config.env" ] && [ -f "$STATE_DIR/hook.json" ] ||
+    die "expected an active approval plugin and existing config.env and hook.json"
 else
-  if [ -n "$NATS_PASS" ]; then
-    [ -n "$NATS_USER" ] || NATS_USER="oshioki"
-  elif [ -n "$NATS_USER" ]; then
-    die "NATS_USER is set but NATS_PASS is not; set both or neither"
+  [ -n "$ORIGIN" ] || die "OSHIOKI_ORIGIN is required"
+  [ -n "$RP_ID" ] || die "OSHIOKI_RP_ID is required"
+  # Transports are explicit: an empty NATS_URL means socket-only (no NATS
+  # keys are written at all, never placeholders), and an empty socket with an
+  # empty URL means nothing could approve, which fails here rather than at
+  # the first sudo. Credentials are both-or-neither on both sides of the
+  # URL's presence: creds without a server, or a user without a password,
+  # describe a NATS that cannot exist.
+  if [ -z "$NATS_URL" ]; then
+    if [ -n "$NATS_USER" ] || [ -n "$NATS_PASS" ]; then
+      die "NATS_USER/NATS_PASS are set but NATS_URL is not; set all three or none"
+    fi
+    [ -n "$AGENT_SOCKET" ] || die "no approval transports: NATS_URL is empty and OSHIOKI_AGENT_SOCKET is not set"
+  else
+    if [ -n "$NATS_PASS" ]; then
+      [ -n "$NATS_USER" ] || NATS_USER="oshioki"
+    elif [ -n "$NATS_USER" ]; then
+      die "NATS_USER is set but NATS_PASS is not; set both or neither"
+    fi
   fi
-fi
-if needs_tls_warning; then
-  echo "install-oshioki-hook: warning: NATS_URL is plaintext to a non-loopback host, and the hook will refuse it: use tls://, or set OSHIOKI_ALLOW_PLAINTEXT_NATS=1 (testing only; see README.md)" >&2
+  if needs_tls_warning; then
+    echo "install-oshioki-hook: warning: NATS_URL is plaintext to a non-loopback host, and the hook will refuse it: use tls://, or set OSHIOKI_ALLOW_PLAINTEXT_NATS=1 (testing only; see README.md)" >&2
+  fi
 fi
 
 for artifact in "$HOOK_BIN" "$PLUGIN_BIN"; do
@@ -2505,7 +2602,9 @@ else
 fi
 prepare_state_directory
 
-if [ "$DRY_RUN" -eq 1 ]; then
+if [ "$KEEP_CONFIG" = 1 ]; then
+  echo "install-oshioki-hook: keeping existing configuration"
+elif [ "$DRY_RUN" -eq 1 ]; then
   if [ -n "$NATS_URL" ]; then printf 'DRY: write %s/config.env with NATS_PASS=<redacted>\n' "$STATE_DIR"; else printf 'DRY: write %s/config.env without NATS (socket-only)\n' "$STATE_DIR"; fi
   [ -z "$ALLOW_PLAINTEXT" ] || printf 'DRY: write OSHIOKI_ALLOW_PLAINTEXT_NATS=%s to config.env\n' "$ALLOW_PLAINTEXT"
   [ -z "$AGENT_SOCKET" ] || printf 'DRY: write OSHIOKI_AGENT_SOCKET=%s to config.env\n' "$AGENT_SOCKET"

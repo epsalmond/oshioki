@@ -79,7 +79,8 @@ for key in CFBundleShortVersionString CFBundleVersion; do
   [ "$got" = "$CARGO_VERSION" ] ||
     { echo "Oshioki.app $key is $got, not the Cargo version $CARGO_VERSION" >&2; exit 1; }
 done
-install -m 0755 "$ROOT/scripts/install-oshioki-hook" "$OUTPUT/install-oshioki-hook"
+"$ROOT/packaging/render-darwin-installer" > "$OUTPUT/install-oshioki-hook"
+chmod 0755 "$OUTPUT/install-oshioki-hook"
 install -m 0755 "$ROOT/scripts/oshioki-laptop-setup" "$OUTPUT/oshioki-laptop-setup"
 install -m 0755 "$ROOT/scripts/oshioki-phone-setup" "$OUTPUT/oshioki-phone-setup"
 install -m 0755 "$ROOT/scripts/oshioki-google-login-setup" "$OUTPUT/oshioki-google-login-setup"
