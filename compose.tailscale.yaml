@@ -23,6 +23,20 @@ services:
     # Deliberately share the enrollment and owner secret. Only the node
     # returned by WhoIs distinguishes this caller from the original one.
     <<: *requester
+  # sudo and PAM run only inside this disposable guest. Every host mount
+  # is read-only and the guest never receives a host runtime socket.
+  pam:
+    profiles: [pam]
+    image: ubuntu:24.04
+    environment:
+      OSHIOKI_ORIGIN: "${OSHIOKI_ORIGIN}"
+    volumes:
+      - "${OSHIOKI_HOOK}:/fixture/oshioki:ro"
+      - "${OSHIOKI_PAM_MODULE:-./target/release/liboshioki_pam.so}:/fixture/liboshioki_pam.so:ro"
+      - "${OSHIOKI_FIXTURE_DIR}/ca.pem:/fixture/ca.pem:ro"
+      - ./scripts/oshioki-phone-setup:/fixture/oshioki-phone-setup:ro
+      - ./scripts/install-oshioki-hook:/fixture/install-oshioki-hook:ro
+    command: ["sleep", "infinity"]
   server:
     image: python:3.13-slim
     user: "${OSHIOKI_FIXTURE_USER}"

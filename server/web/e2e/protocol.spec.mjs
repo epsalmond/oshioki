@@ -649,6 +649,56 @@ if (process.env.OSHIOKI_COMPAT_CONTINUITY === "1") {
 }
 
 if (direct) {
+  async function pendingId(page, device, lane) {
+    let requestId;
+    await expect.poll(async () => {
+      requestId = await page.evaluate(async ({ token, lane }) => {
+        const response = await fetch("/api/v1/browser/pending", {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        return (await response.json()).requests?.find(item => item.lane === lane)?.request_id;
+      }, { token: device.apiToken, lane });
+      return requestId;
+    }, { timeout: 12_000 }).toMatch(/^[0-9a-f-]{36}$/);
+    return requestId;
+  }
+
+  if (process.env.OSHIOKI_PAM_SUDO) {
+    test("direct Tailscale PAM requires a verified browser assertion to run sudo", async ({ browser }) => {
+      const profile = await virtualProfile(browser, []);
+      const { page } = profile;
+      const invoke = binary => hook([], binary);
+      const sudo = () => invoke(process.env.OSHIOKI_PAM_SUDO);
+      const pamHook = process.env.OSHIOKI_PAM_HOOK;
+      const device = await enroll(profile, pamHook);
+      enrolledFingerprints.delete(device.fingerprint); // This guest has its own registry.
+      const requiresPassword = async () => {
+        const result = await sudo().exited;
+        expect(result.code, result.stderr).toBe(1);
+        expect(result.stderr).toMatch(/password/i);
+        expect(result.stdout.trim()).toBe("");
+      };
+      await requiresPassword();
+      const install = await invoke(process.env.OSHIOKI_PAM_INSTALL).exited;
+      expect(install.code, install.stderr).toBe(0);
+      const pending = sudo();
+      const id = await pendingId(page, device, "auth");
+      await navigate(page, `${origin}/a/${id}`);
+      await expect(page.locator("#principal")).toContainText("fixture");
+      await expect(page.locator("#service")).toHaveText("sudo");
+      await expect(page.locator("#invocation")).toContainText("/usr/bin/id");
+      await page.locator("#authenticate").click();
+      await expect(page.locator("#status")).toHaveText("Authentication sent.");
+      const granted = await pending.exited;
+      expect(granted.code, granted.stderr).toBe(0);
+      expect(granted.stdout.trim()).toBe("0");
+      const revoked = await hook(["revoke", device.fingerprint], pamHook).exited;
+      expect(revoked.code, revoked.stderr).toBe(0);
+      await requiresPassword();
+      await profile.context.close();
+    });
+  }
+
   test("direct Tailscale tool profile signs a single Codex and Claude Code decision", async ({ browser }) => {
     const profile = await virtualProfile(browser, []);
     const { page } = profile;
@@ -669,16 +719,7 @@ if (direct) {
     for (const [harness, behavior] of [["codex", "allow"], ["claude", "deny"]]) {
       const request = hook(["approvals", "request", "--harness", harness], hookBinary, true);
       request.child.stdin.end(input);
-      let requestId;
-      await expect.poll(async () => {
-        requestId = await page.evaluate(async token => {
-          const response = await fetch("/api/v1/browser/pending", {
-            headers: { authorization: `Bearer ${token}` },
-          });
-          return (await response.json()).requests?.find(item => item.lane === "tool")?.request_id;
-        }, device.apiToken);
-        return requestId;
-      }, { timeout: 12_000 }).toMatch(/^[0-9a-f-]{36}$/);
+      const requestId = await pendingId(page, device, "tool");
       await navigate(page, `${origin}/t/${requestId}`);
       await expect(page.locator("#tool-input")).toHaveText(input);
       await page.getByRole("button", { name: behavior === "allow" ? "Approve once" : "Deny" }).click();

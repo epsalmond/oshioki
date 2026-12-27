@@ -154,3 +154,9 @@ regular user with Docker Compose 2.36 or later and OpenSSL. The test creates
 an isolated bridge, a disposable CA and a simulated Tailscale local API.
 It uses real HTTPS, the normal binaries and a virtual WebAuthn authenticator.
 No host trust store or live tailnet is changed.
+
+For the full test, also build `oshioki-pam` in release mode and run
+`scripts/test-tailscale-direct --pam`. An Ubuntu container configures
+direct HTTPS, enrolls the browser and installs the PAM module. It checks
+that `sudo id -u` needs a password before installation and after revocation,
+and returns zero with a verified browser assertion in between.

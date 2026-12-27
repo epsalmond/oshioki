@@ -167,7 +167,12 @@ authentication, password recovery, status, rollback, baseline timestamps, and
 terminal cancellation. Those observations are not validation of future builds
 or every PAM layout.
 
-Remaining acceptance scope includes browser WebAuthn through real PAM,
-additional OS/service layouts, custom authentication/account/session stacks,
-MFA and lockout variants, and advanced timestamp/principal policies.
-Keep migration opt-in; the installer intentionally refuses custom layouts.
+[The direct Tailscale fixture](../docs/tailscale.md#test-without-a-tailnet)
+exercises real Ubuntu sudo and PAM with Chromium and a virtual WebAuthn
+authenticator. It checks password fallback before installation and after
+revocation. A physical phone and push delivery still need supervised checks.
+
+Remaining acceptance scope includes additional OS/service layouts, custom
+authentication/account/session stacks, MFA and lockout variants, and advanced
+timestamp/principal policies. Keep migration opt-in. The installer
+intentionally refuses custom layouts.

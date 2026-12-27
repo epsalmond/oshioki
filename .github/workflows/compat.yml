@@ -110,7 +110,8 @@ jobs:
           OSHIOKI_HOOK="$PWD/target/release/oshioki" \
           OSHIOKI_SERVER="$PWD/target/release/oshioki-server" \
             scripts/test-browser-local
-          scripts/test-tailscale-direct
+          cargo build --locked --release -p oshioki-pam
+          scripts/test-tailscale-direct --pam
 
   upgrade-packages:
     runs-on: ubuntu-24.04

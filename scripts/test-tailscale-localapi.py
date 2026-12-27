@@ -32,10 +32,14 @@ class Handler(BaseHTTPRequestHandler):
             body = Path("/pair.pem").read_bytes()
         elif url.path == "/localapi/v0/whois":
             address, _, source_port = query["addr"][0].rpartition(":")
-            # Only the two client containers are grant holders. A browser
-            # still uses normal token and WebAuthn authentication.
-            for service in ("requester", "other"):
-                if source_port.isdecimal() and socket.gethostbyname(service) == address:
+            # Only client containers are grant holders. A browser still uses
+            # normal token and WebAuthn authentication.
+            for service in ("requester", "other", "pam"):
+                try:
+                    client = socket.gethostbyname(service)
+                except socket.gaierror:
+                    continue
+                if source_port.isdecimal() and client == address:
                     break
             else:
                 self.send_error(403)
