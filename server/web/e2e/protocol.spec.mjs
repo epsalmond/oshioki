@@ -9,7 +9,9 @@ import { join } from "node:path";
 import { URL } from "node:url";
 import { startTlsProxy } from "../../../scripts/e2e-tls-proxy.mjs";
 
-const hookBinary = process.env.OSHIOKI_HOOK ?? "/work/target/release/oshioki";
+const direct = process.env.OSHIOKI_TAILSCALE_FIXTURE === "1";
+const hookBinary = direct ? process.env.OSHIOKI_REQUESTER_HOOK :
+  process.env.OSHIOKI_HOOK ?? "/work/target/release/oshioki";
 const hookConfigDir = process.env.OSHIOKI_TEST_CONFIG_DIR;
 const origin = process.env.OSHIOKI_ORIGIN ?? "https://sudo.test";
 const natsOptions = {
@@ -24,7 +26,7 @@ const enrolledFingerprints = new Set();
 
 // The same proxy the rest of the E2E runs as a standalone process.
 test.beforeAll(async () => {
-  proxy = await startTlsProxy();
+  if (!direct) proxy = await startTlsProxy();
 });
 
 test.afterAll(async () => {
@@ -146,7 +148,8 @@ async function enrolledDevice(page, fingerprint = null) {
 }
 
 async function enrollmentUrl(processHandle) {
-  const match = await waitForMatch(processHandle, /https:\/\/sudo\.test(?::[0-9]+)?\/enroll\/[0-9a-f-]+#[A-Za-z0-9_-]+/);
+  const match = await waitForMatch(processHandle, /https:\/\/(?:sudo\.test|node\.example\.ts\.net)(?::[0-9]+)?\/enroll\/[0-9a-f-]+#[A-Za-z0-9_-]+/);
+  expect(new URL(match[0]).origin).toBe(origin);
   return match[0];
 }
 
@@ -643,6 +646,58 @@ if (process.env.OSHIOKI_COMPAT_CONTINUITY === "1") {
       }
     });
   }
+}
+
+if (direct) {
+  test("direct Tailscale enrollment, node isolation, approve, deny, timeout and revoke", async ({ browser }) => {
+    const profile = await virtualProfile(browser, []);
+    const { page } = profile;
+    const device = await enroll(profile);
+    const inbox = () => page.evaluate(async token => {
+      const response = await fetch("/api/v1/browser/pending", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      return { status: response.status, ...await response.json() };
+    }, device.apiToken);
+    const other = await hook(["test"], process.env.OSHIOKI_OTHER_HOOK).exited;
+    expect(other.code).not.toBe(0);
+    expect(other.stderr).toContain("Tailscale did not authorize");
+    expect((await inbox()).requests).toEqual([]);
+    for (const action of ["approve", "deny", "expire"]) {
+      const started = Date.now();
+      const pending = hook(["test"]);
+      await waitForMatch(pending, /Request delivered; waiting for approver/, 8_000);
+      const { requests } = await inbox();
+      expect(requests).toHaveLength(1);
+      const [{ lane, request_id: id }] = requests;
+      expect(lane).toBe("request");
+      if (action !== "expire") {
+        await navigate(page, `${origin}/r/${id}`);
+        await expect(page.locator("#argv")).toHaveText("/usr/bin/true");
+        await page.locator(`#${action}`).click();
+        await expect(page.locator("#status")).toContainText(action === "approve" ? "Approval sent" : "Denied");
+      }
+      const result = await pending.exited;
+      if (action === "approve") {
+        expect(result.code, result.stderr).toBe(0);
+      } else if (action === "deny") {
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("request explicitly denied");
+      } else {
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toMatch(/expired|deadline|timed out/i);
+        expect(Date.now() - started).toBeGreaterThan(80_000);
+      }
+      expect((await inbox()).requests).toEqual([]);
+    }
+    const revoked = await hook(["revoke", device.fingerprint]).exited;
+    expect(revoked.code, revoked.stderr).toBe(0);
+    enrolledFingerprints.delete(device.fingerprint);
+    expect(await inbox()).toEqual({
+      status: 410, version: 1, error: "enrollment_revoked", fingerprint: device.fingerprint,
+    });
+    await profile.context.close();
+  });
 }
 
 test("two browser profiles enroll independently and own their approvals", async ({ browser }) => {
