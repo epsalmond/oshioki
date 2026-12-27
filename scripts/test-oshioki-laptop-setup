@@ -632,7 +632,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     SOCKET_TO_MAKE="$TEST_ROOT/home/.config/oshioki/agent.sock" \
     APPLIED_CONFIG="$TEST_ROOT/applied-config.env" \
     PLUGIN_ENABLED_FILE="$TEST_ROOT/plugin-enabled" \
-    PAM_LANE_FILE="$TEST_ROOT/pam-lane" \
+    PAM_LANE_FILE="$TEST_ROOT/pam-lane" PAM_D="${SETUP_PAM_D:-$TEST_ROOT/no-pam.d}" \
     PAM_MODULE_BIN="${PAM_MODULE_BIN:-$TEST_ROOT/stage/liboshioki_pam.so}" \
     CALL_LOG="$TEST_ROOT/calls.log" \
     HOLDER_PIDS="$TEST_ROOT/holder-pids" \
@@ -793,6 +793,23 @@ grep -Fq 'contextual PAM migration requested' "$TEST_ROOT/ctxpam.log" ||
   fail "--contextual-pam never reached the migration"
 grep -Fq 'OK    pam entries' "$TEST_ROOT/ctxpam.log" ||
   fail "--contextual-pam never ran its own status"
+
+# An upgrade reruns setup without the flag. A host already using PAM must
+# still get its module updated, without calling that a migration.
+mkdir -p "$TEST_ROOT/pam.d"
+for service in sudo sudo_local; do
+  printf '%s\n' '# BEGIN oshioki pam' 'auth sufficient liboshioki_pam' '# END oshioki pam' > "$TEST_ROOT/pam.d/$service"
+done
+SETUP_PAM_D="$TEST_ROOT/pam.d" DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam-update.log" 2>&1 ||
+  { sed -n '1,40p' "$TEST_ROOT/pam-update.log" >&2; fail "plain setup on a PAM host did not finish"; }
+grep -Fq 'sudo already uses Oshioki through PAM' "$TEST_ROOT/pam-update.log" || fail "setup did not notice the PAM host"
+grep -Fxq 'contextual PAM enabled' "$TEST_ROOT/pam-update.log" || fail "setup left the PAM module on the old version"
+if grep -Fq 'migration requested' "$TEST_ROOT/pam-update.log"; then fail "setup called a PAM update a migration"; fi
+# Without a module to install there is nothing to update. Say so and carry on.
+SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_MODULE_BIN="$TEST_ROOT/missing-module" DEVICES_ACTIVE=1 \
+  run_setup --yes >"$TEST_ROOT/pam-no-module.log" 2>&1 || fail "a missing PAM module stopped setup"
+grep -Fq 'the PAM module was not updated' "$TEST_ROOT/pam-no-module.log" || fail "setup hid the skipped PAM update"
+if grep -Fxq 'contextual PAM enabled' "$TEST_ROOT/pam-no-module.log"; then fail "setup updated PAM without a module"; fi
 
 # On a host where the installer refuses the plugin lane (exit 3, sudo-rs),
 # setup warns and still reaches the --contextual-pam migration that the

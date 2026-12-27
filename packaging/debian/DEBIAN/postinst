@@ -178,6 +178,11 @@ case "$1" in
       fi
     fi
 
+    apt_dir="${OSHIOKI_APT_DIR:-/etc/apt}"
+    if ! grep -Rqs 'epsalmond\.github\.io/oshioki' "$apt_dir/sources.list" "$apt_dir/sources.list.d"; then
+      echo "oshioki: apt won't offer updates until you add the Oshioki repository: https://github.com/epsalmond/oshioki/blob/main/docs/apt-repository.md"
+    fi
+
     # The contextual PAM lane, last and never fatal. Last because everything
     # above -- service user, state, hook, unit -- is what the lane runs on,
     # and because a migration that cannot happen yet must not leave the

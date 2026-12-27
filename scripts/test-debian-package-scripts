@@ -146,7 +146,7 @@ run_postinst() {
     SUDOERS_D="$CASE_ROOT/sudoers.d" OSHIOKI_INSTALLER="${INSTALLER_OVERRIDE:-$TEST_ROOT/installer}" \
     SUDO_CONF="$CASE_ROOT/sudo.conf" OSHIOKI_INSTALL_ENV="$CASE_ROOT/install.env" \
     OSHIOKI_STATE_DIR="$CASE_ROOT/state" FAKE_STAT_OWNER="${FAKE_STAT_OWNER:-0}" \
-    PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
+    PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" OSHIOKI_APT_DIR="$CASE_ROOT/apt" \
     STUB_LOG="$CASE_ROOT/installer.log" STUB_FAIL_MODE="${STUB_FAIL_MODE:-}" \
     STUB_FAIL_STATUS="${STUB_FAIL_STATUS:-1}" UNIT_LOG="${UNIT_LOG:-}" \
     bash "${POSTINST_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst}" configure "$@"
@@ -493,6 +493,21 @@ for lane in pam plugin; do
       run_postinst >"$CASE_ROOT/log" 2>&1 || fail "an unrefreshed manual setup blocked the package"
     grep -Fq 'were not refreshed' "$CASE_ROOT/log" || fail "did not report the skipped refresh"
   fi
+done
+
+# A downloaded package gets no updates from apt. Say so only while no
+# Oshioki source is configured.
+new_case postinst-apt-hint
+new_pam_fixture without-block
+make_stub_installer
+mkdir -p "$CASE_ROOT/apt/sources.list.d"
+INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1 || fail "postinst failed without an apt source"
+grep -Fq 'docs/apt-repository.md' "$CASE_ROOT/log" || fail "postinst did not mention the apt repository"
+for name in oshioki.list oshioki.sources; do
+  echo 'https://epsalmond.github.io/oshioki stable main' > "$CASE_ROOT/apt/sources.list.d/$name"
+  INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1 || fail "postinst failed with $name"
+  if grep -Fq 'docs/apt-repository.md' "$CASE_ROOT/log"; then fail "postinst repeated the hint with $name"; fi
+  rm "$CASE_ROOT/apt/sources.list.d/$name"
 done
 
 # Crash litter under $PAM_D is not a live lane.

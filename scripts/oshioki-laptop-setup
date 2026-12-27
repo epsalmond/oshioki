@@ -328,6 +328,23 @@ if [ -z "$PAM_MODULE_BIN" ]; then
     break
   done
 fi
+# The hook and the PAM module must stay on the same version. A host that
+# already uses PAM gets both updated, without having to repeat the flag.
+PAM_UPDATE=0
+if [ "$(uname -s)" = Darwin ]; then pam_services=sudo_local; else pam_services="sudo sudo-i"; fi
+for service in $pam_services; do
+  if grep -Eqs '^# BEGIN oshioki pam|^[[:space:]]*auth[[:space:]].*liboshioki_pam' "${PAM_D:-/etc/pam.d}/$service"; then
+    PAM_UPDATE=1
+  fi
+done
+if [ "$PAM_UPDATE" -eq 1 ] && [ "$CONTEXTUAL_PAM" -eq 0 ] && [ "$PRIVILEGED" -eq 0 ]; then
+  if [ -f "$PAM_MODULE_BIN" ]; then
+    info "sudo already uses Oshioki through PAM; setup will update its module too"
+    CONTEXTUAL_PAM=1
+  else
+    info "warning: no $pam_module_name found next to this script, so the PAM module was not updated"
+  fi
+fi
 INSTALLED_HOOK="${INSTALLED_HOOK:-/usr/local/sbin/oshioki}"
 # Seconds to wait for `oshioki enroll` to print its URL. Deliberately longer
 # than the hook's own transport timeouts so a reachability problem is
@@ -886,16 +903,22 @@ nats_probe_reachable() {
 # Migrate only after installation, pairing and plugin verification.
 PAM_RESULT=ok
 migrate_pam() {
-  info "contextual PAM migration requested (--contextual-pam):"
-  info "  - installs $PAM_MODULE_BIN into this host's PAM security directory"
-  info "  - adds one oshioki auth entry to the sudo PAM stack"
-  info "  - removes the approval plugin block and the NOPASSWD sudoers rule"
-  info "  - roll back with: install-oshioki-hook --disable-contextual-pam"
-  info "  - inspect with:   install-oshioki-hook --contextual-pam-status"
-  info "Keep a second root shell open until the status above reads all OK."
+  local change=migration
+  if [ "$PAM_UPDATE" -eq 1 ]; then
+    change=update
+    info "updating the PAM module; sudo keeps using Oshioki through PAM"
+  else
+    info "contextual PAM migration requested (--contextual-pam):"
+    info "  - installs $PAM_MODULE_BIN into this host's PAM security directory"
+    info "  - adds one oshioki auth entry to the sudo PAM stack"
+    info "  - removes the approval plugin block and the NOPASSWD sudoers rule"
+    info "  - roll back with: install-oshioki-hook --disable-contextual-pam"
+    info "  - inspect with:   install-oshioki-hook --contextual-pam-status"
+  fi
+  info "Keep a second root shell open until the status below reads all OK."
   run_installer --contextual-pam --dry-run || { PAM_RESULT=refused; return 0; }
   if [ "$YES" -eq 0 ]; then
-    printf 'Apply the PAM migration above? [y/N]: ' >&2
+    printf 'Apply the PAM %s above? [y/N]: ' "$change" >&2
     IFS= read -r answer || true
     case "$answer" in y|Y) ;; *) PAM_RESULT=declined; return 0 ;; esac
   fi
@@ -908,6 +931,8 @@ check_migration() {
   case "$PAM_RESULT" in
     ok) ;;
     declined|refused)
+      [ "$PAM_UPDATE" -eq 0 ] ||
+        die "PAM update $PAM_RESULT. sudo keeps the previous PAM module. Run setup again to update it."
       die "PAM migration $PAM_RESULT. The preceding sudo configuration remains in effect. Check --prelaunch-status before closing your root shell." ;;
     *)
       die "PAM migration $PAM_RESULT. The sudo configuration may have changed. Keep your root shell open and check --contextual-pam-status and --prelaunch-status." ;;

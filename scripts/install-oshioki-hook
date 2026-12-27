@@ -2218,7 +2218,6 @@ if [ "$MODE" = contextual-pam ]; then
     pam_previous=""
     pam_trace "pam:refresh:committed"
     echo "install-oshioki-hook: contextual PAM module refreshed at $module_dest"
-    contextual_pam_noninteractive_note
     exit 0
   fi
 
@@ -2848,7 +2847,11 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
       exit "$EXIT_PLUGIN_REFUSED"
     fi
     validate_sudo || die "sudo -V failed after refreshing the disabled hook"
-    echo "install-oshioki-hook: keeping the approval plugin disabled; run --prelaunch without --refresh-only to activate it" >&2
+    if pam_lane_active; then
+      echo "install-oshioki-hook: hook refreshed; sudo keeps using Oshioki through PAM"
+    else
+      echo "install-oshioki-hook: keeping the approval plugin disabled; run --prelaunch without --refresh-only to activate it" >&2
+    fi
     exit 0
   fi
   validate_refresh_block
