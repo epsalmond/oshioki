@@ -47,6 +47,14 @@ def exercise(path):
         script = path / role
         script.write_text(f'#!/bin/sh\nexec docker compose exec -T {role} oshioki "$@"\n')
         script.chmod(0o700)
+    # Use a real terminal for the interactive setup command. The fingerprint
+    # comes back from the enrolled browser, just like a manual confirmation.
+    setup = path / "tools"
+    setup.write_text(
+        "#!/bin/sh\nexec docker compose exec -T requester script -qefc "
+        f"'oshioki approvals setup --profile tools --server-url {origin} --tailscale' /dev/null\n"
+    )
+    setup.chmod(0o700)
     env = dict(os.environ, COMPOSE_FILE=str(ROOT / "compose.tailscale.yaml"),
                COMPOSE_PROJECT_NAME="oshioki-direct-" + uuid.uuid4().hex,
                OSHIOKI_FIXTURE_USER=f"{os.getuid()}:{os.getgid()}",
@@ -68,7 +76,7 @@ def exercise(path):
         compose("exec", "-T", "requester", "oshioki-phone-setup", "--direct", "--check", "--server-url", origin)
         browser = dict(env, OSHIOKI_TAILSCALE_FIXTURE="1", OSHIOKI_TEST_CONFIG_DIR=str(hook),
                        OSHIOKI_TLS_CERT=str(path / "server.pem"), OSHIOKI_OTHER_HOOK=str(path / "other"),
-                       OSHIOKI_REQUESTER_HOOK=str(path / "requester"))
+                       OSHIOKI_REQUESTER_HOOK=str(path / "requester"), OSHIOKI_TOOL_SETUP=str(setup))
         subprocess.run(["npm", "--prefix", "server/web", "run", "test:e2e", "--", "protocol.spec.mjs",
                         "--grep", "direct Tailscale", "--trace", "off"], cwd=ROOT, env=browser, check=True,
                        timeout=240)

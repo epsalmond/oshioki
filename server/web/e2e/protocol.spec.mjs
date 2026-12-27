@@ -61,13 +61,13 @@ function confirmsFingerprint(binary) {
   return spawnSync(binary, ["enroll", "--help"], { encoding: "utf8" }).stdout.includes("--expect-fingerprint");
 }
 
-function hook(args, binary = hookBinary) {
+function hook(args, binary = hookBinary, input = false) {
   const confirm = args[0] === "enroll" && confirmsFingerprint(binary);
   const child = spawn(binary, confirm ? [...args, "--expect-fingerprint", "-"] : args, {
     env: hookConfigDir
       ? { ...process.env, OSHIOKI_CONFIG_DIR: hookConfigDir }
       : process.env,
-    stdio: [confirm ? "pipe" : "ignore", "pipe", "pipe"],
+    stdio: [confirm || input ? "pipe" : "ignore", "pipe", "pipe"],
   });
   let stdout = "";
   let stderr = "";
@@ -649,6 +649,48 @@ if (process.env.OSHIOKI_COMPAT_CONTINUITY === "1") {
 }
 
 if (direct) {
+  test("direct Tailscale tool profile signs a single Codex and Claude Code decision", async ({ browser }) => {
+    const profile = await virtualProfile(browser, []);
+    const { page } = profile;
+    const setup = hook([], process.env.OSHIOKI_TOOL_SETUP, true);
+    await navigate(page, await enrollmentUrl(setup));
+    await page.getByRole("button", { name: "Continue" }).click();
+    const fingerprint = await deviceFingerprint(page);
+    await waitForMatch(setup, /Fingerprint \(1\/3\):/);
+    setup.child.stdin.end(fingerprint.slice(0, 12) + "\n");
+    await expect(page.locator("#status")).toContainText("Enrolled as");
+    const ready = await setup.exited;
+    expect(ready.code, ready.stderr).toBe(0);
+    const device = await enrolledDevice(page, fingerprint);
+    const input = JSON.stringify({
+      hook_event_name: "PermissionRequest", tool_name: "Bash", cwd: "/work",
+      tool_input: { command: "git status", description: "Inspect worktree" },
+    });
+    for (const [harness, behavior] of [["codex", "allow"], ["claude", "deny"]]) {
+      const request = hook(["approvals", "request", "--harness", harness], hookBinary, true);
+      request.child.stdin.end(input);
+      let requestId;
+      await expect.poll(async () => {
+        requestId = await page.evaluate(async token => {
+          const response = await fetch("/api/v1/browser/pending", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          return (await response.json()).requests?.find(item => item.lane === "tool")?.request_id;
+        }, device.apiToken);
+        return requestId;
+      }, { timeout: 12_000 }).toMatch(/^[0-9a-f-]{36}$/);
+      await navigate(page, `${origin}/t/${requestId}`);
+      await expect(page.locator("#tool-input")).toHaveText(input);
+      await page.getByRole("button", { name: behavior === "allow" ? "Approve once" : "Deny" }).click();
+      await expect(page.locator("#status")).toContainText(behavior === "allow" ? "Approved once" : "Denied");
+      const result = await request.exited;
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.stdout, result.stderr).not.toBe("");
+      expect(JSON.parse(result.stdout).hookSpecificOutput.decision.behavior).toBe(behavior);
+    }
+    await profile.context.close();
+  });
+
   test("direct Tailscale enrollment, node isolation, approve, deny, timeout and revoke", async ({ browser }) => {
     const profile = await virtualProfile(browser, []);
     const { page } = profile;
