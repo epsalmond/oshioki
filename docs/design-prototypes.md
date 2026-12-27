@@ -50,7 +50,10 @@ check the partial-command warning for sudo authentication, and compare the exact
 tool input with the agent description. It runs offline with no real keys, notifications
 or permissions. After `npm ci --prefix server/web` and installing Playwright
 Chromium, run `node scripts/test-browser-prototype.mjs approvals.html screenshots`
-to check the scenarios and capture the pages at three widths.
+to check the scenarios and capture the pages at three widths. Set
+`OSHIOKI_BROWSER_ENGINE=webkit` or `OSHIOKI_BROWSER_ENGINE=firefox` to
+repeat the walkthrough with another installed Playwright engine. Use a
+different screenshot directory for each run.
 
 Compare [the 0.7 command review](images/browser-sudo-0.7.png) with
 [the 0.8 command review](images/browser-sudo.png) for the same sample.
