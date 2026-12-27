@@ -291,7 +291,9 @@ async fn failed_direct_activation_keeps_the_first_browser_working() {
         assert_eq!(during.registry.devices, vec![first.clone()]);
         anyhow::bail!("activation interrupted")
     }).await.unwrap_err();
-    assert!(failed.to_string().contains("activation interrupted"));
+    assert!(format!("{failed:#}").contains("activation interrupted"));
+    assert!(failed.to_string().contains("local approval list is unchanged"));
+    assert!(failed.to_string().contains(&second.fingerprint));
     let snapshot = registry::decision_snapshot(&dir).await.unwrap();
     assert_eq!(snapshot.registry.devices, vec![first.clone()]);
     let command = build_synthetic_request();

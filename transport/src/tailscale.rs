@@ -116,19 +116,27 @@ impl TailscaleTransport {
     }
 
     async fn send(&self, operation: &str, body: Vec<u8>, deadline: Instant) -> Result<Response> {
+        let response = self.post(operation, body, deadline).await?;
+        Self::check_status(response)
+    }
+
+    async fn post(&self, operation: &str, body: Vec<u8>, deadline: Instant) -> Result<Response> {
         let request = self
             .client
             .post(format!("{}/{operation}", self.base))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .bearer_auth(encode_base64url(&self.owner.0))
             .body(body);
-        let response = timeout_at(
+        timeout_at(
             deadline.min(Instant::now() + CONNECTION_LIMIT),
             request.send(),
         )
         .await
         .map_err(|_| unavailable("Tailscale server did not confirm delivery in time"))?
-        .map_err(|_| unavailable("could not reach the Tailscale HTTPS server"))?;
+        .map_err(|_| unavailable("could not reach the Tailscale HTTPS server"))
+    }
+
+    fn check_status(response: Response) -> Result<Response> {
         if !response.status().is_success() {
             let message = match response.status().as_u16() {
                 401 | 403 => "Tailscale did not authorize this node, host or enrollment",
@@ -288,8 +296,16 @@ impl HookTransport for TailscaleTransport {
     fn publish_activation(&self, activation: &ActivationV1) -> BoxFuture<'_, ()> {
         let payload = serde_json::to_vec(activation);
         Box::pin(async move {
-            self.send("activate", payload?, Instant::now() + CONNECTION_LIMIT)
-                .await?;
+            // Only activation is idempotent under the same owner and exact
+            // record. Retry once if no HTTP response arrived. An explicit
+            // refusal is final, and the hook still verifies the stored record.
+            let payload = payload?;
+            let deadline = Instant::now() + CONNECTION_LIMIT * 2;
+            let response = match self.post("activate", payload.clone(), deadline).await {
+                Ok(response) => response,
+                Err(_) => self.post("activate", payload, deadline).await?,
+            };
+            Self::check_status(response)?;
             Ok(())
         })
     }
@@ -315,6 +331,79 @@ impl HookTransport for TailscaleTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn activation_retries_a_lost_response_but_never_a_refusal() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let activation = ActivationV1 {
+            version: 1,
+            enrollment_id: "test-invitation".into(),
+            device: oshioki_protocol::DevicePublicRecordV1 {
+                version: 1,
+                kind: oshioki_protocol::DeviceKindV1::Webauthn,
+                fingerprint: "test-device".into(),
+                credential_id: "test-id".into(),
+                credential_public_key: "test-key".into(),
+                box_public_key: "test-box".into(),
+                label: "test".into(),
+                api_token_hash: "test-hash".into(),
+                sign_count: 0,
+                active: true,
+            },
+        };
+        for lose_first in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = TailscaleTransport {
+                client: Client::builder().no_proxy().build().unwrap(),
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                owner: OwnerSecret([7; 32]),
+                scope: Scope::Sudo,
+            };
+            let expected = serde_json::to_vec(&activation).unwrap();
+            let server = async {
+                for attempt in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut message = Vec::new();
+                    while !message.ends_with(&expected) {
+                        assert!(stream.read_buf(&mut message).await.unwrap() > 0);
+                        assert!(message.len() < 4096);
+                    }
+                    assert!(message.starts_with(b"POST /activate HTTP/1.1\r\n"));
+                    if lose_first && attempt == 0 {
+                        // The server committed this exact record but its reply was lost.
+                        continue;
+                    }
+                    let status = if lose_first {
+                        "204 No Content"
+                    } else {
+                        "403 Forbidden"
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    break;
+                }
+            };
+            let call = async {
+                let result = transport.publish_activation(&activation).await;
+                assert_eq!(result.is_ok(), lose_first);
+                if !lose_first {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("did not authorize")
+                    );
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(call, server) })
+                .await
+                .unwrap();
+        }
+    }
 
     #[test]
     fn direct_origin_must_be_canonical_and_private() {

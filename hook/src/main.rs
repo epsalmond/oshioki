@@ -3254,7 +3254,7 @@ async fn activate_device(
     }
     if direct {
         bail!(
-            "server confirmation for {} timed out ({}). The local approval list is unchanged. Check the server connection and enroll a fresh browser credential",
+            "server confirmation for {} timed out ({}). Check the server connection and enroll a fresh browser credential",
             device.fingerprint,
             escape_for_terminal(&last_error)
         );
@@ -3350,7 +3350,13 @@ where
         registry::check_pin(directory, device)?;
         tokio::time::timeout(ENROLLMENT_TRANSPORT_TIMEOUT, activate())
             .await
-            .context("direct activation timed out. The local approval list is unchanged")??;
+            .context("direct activation timed out. The local approval list is unchanged")?
+            .with_context(|| {
+                format!(
+                    "could not confirm {}. The local approval list is unchanged",
+                    device.fingerprint
+                )
+            })?;
         return registry::pin(directory, device).with_context(|| {
             format!("server activated {} but this host could not save the pin. Check the registry before retrying", device.fingerprint)
         });
