@@ -23,7 +23,7 @@ The supported unit is the Windows x64 MSI, including `osudo.exe` and the
 LocalSystem service. Only versions with a published MSI are installation
 targets. The experimental 0.5.2 branch requires
 [one-time migration](windows.md#prototype-migration). No release through
-0.6.1 included Windows.
+0.6.3 included Windows.
 
 Both ends of a version change must allow the move. Each package takes its
 floor from `packaging/oldest-direct-upgrade`. The installed version and its

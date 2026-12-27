@@ -99,6 +99,16 @@ brew upgrade epsalmond/oshioki/oshioki
 oshioki-laptop-setup --local
 ```
 
+Leave out `--local` if this Mac uses an Oshioki server. If sudo already uses
+Oshioki through PAM, setup updates the PAM module too. Keep a root shell open
+until setup reports that `sudo true` succeeded.
+
+If phone setup runs the server on this Mac, restart it to load the new version:
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/com.oshioki.phone-server.server"
+```
+
 Both laptop setup and the direct hook installer check the installed helper
 before replacing privileged files. A newer helper reports its own rollback
 limit. If the helper is missing or can't report its version, setup continues,
@@ -124,8 +134,7 @@ Retry any approval interrupted by the restart.
 
 Privileged hook, plugin, and PAM updates still require the setup step above;
 automating those components is tracked in [#48](https://github.com/epsalmond/oshioki/issues/48).
-Use the setup mode you originally chose: omit `--local` for server-backed
-laptop setup. An existing PAM installation stays on PAM. Ordinary re-runs
+An existing PAM installation stays on PAM. Ordinary re-runs
 preserve the agent's configured NATS credentials; `--reconfigure` replaces them.
 
 If this Mac only runs browser ceremonies, the package upgrade is enough.
@@ -141,16 +150,17 @@ rollback or reinstall of an older package, follow
 [restore ordinary sudo](../RUNBOOK.md#restore-ordinary-sudo) to keep an
 inactive host on password sudo. Older versions ignore pending recovery.
 
-With the signed [apt repository](apt-repository.md) configured, explicitly
-check for and install updates when you choose:
+With the signed [apt repository](apt-repository.md) configured, update only
+Oshioki:
 
 ```sh
 sudo apt update
-sudo apt upgrade
+sudo apt install --only-upgrade oshioki
 ```
 
-For a one-time update on a machine installed directly from a release package,
-download the new `.deb` and install it directly:
+If you installed a downloaded `.deb`, apt doesn't know about new versions.
+[Add the repository](apt-repository.md) to get them. Your devices and settings
+stay as they are. You can also download each new `.deb` and install it directly:
 
 ```sh
 sudo apt install ./oshioki_X.Y.Z_amd64.deb

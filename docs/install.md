@@ -55,6 +55,9 @@ For a one-time install without configuring the repository, download the amd64
 sudo apt install ./oshioki_X.Y.Z_amd64.deb
 ```
 
+A package installed this way gets no updates from apt until you add the
+repository.
+
 The package includes the sudo hook, plugin, PAM module, server, phone setup
 helper, browser relay, and the opt-in `oshioki-google-login-setup` and
 `oshioki-browser-service` commands. Python 3 is installed as a runtime

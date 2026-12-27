@@ -178,6 +178,20 @@ case "$1" in
       fi
     fi
 
+    # Ubuntu release upgrades can switch other sources off, so look for one
+    # that is in use.
+    apt_dir="${OSHIOKI_APT_DIR:-/etc/apt}"
+    apt_source=""
+    for source in "$apt_dir/sources.list" "$apt_dir"/sources.list.d/*.list "$apt_dir"/sources.list.d/*.sources; do
+      if grep -Eqs '^[[:space:]]*(deb[[:space:]]|URIs:).*epsalmond\.github\.io/oshioki' "$source" &&
+         ! grep -Eiqs '^Enabled:[[:space:]]*(no|false|off|disable|without)[[:space:]]*$' "$source"; then
+        apt_source="$source"
+      fi
+    done
+    if [ -z "$apt_source" ]; then
+      echo "oshioki: apt won't offer updates until you add the Oshioki repository: https://github.com/epsalmond/oshioki/blob/main/docs/apt-repository.md"
+    fi
+
     # The contextual PAM lane, last and never fatal. Last because everything
     # above -- service user, state, hook, unit -- is what the lane runs on,
     # and because a migration that cannot happen yet must not leave the

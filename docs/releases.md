@@ -21,8 +21,12 @@ annotated tag on the exact reviewed main commit, then verify it:
 ```sh
 git fetch origin main --tags
 git tag -s v0.4.1 REVIEWED_COMMIT_SHA -m 'Oshioki v0.4.1'
-scripts/verify-release-tag v0.4.1 REVIEWED_COMMIT_SHA
+scripts/verify-release-tag v0.4.1 REVIEWED_COMMIT_SHA &&
+  git push origin refs/tags/v0.4.1
 ```
+
+Run this on the host that holds the pinned release key. A pushed tag can't be
+moved or deleted, so a tag that fails the check must never be pushed.
 
 Substitute the intended new version and commit; never move an existing tag.
 Record the verifier's tag-object and source-commit SHAs. Tag creation/push

@@ -28,7 +28,7 @@ Keep verification in place and leave machine-wide policy unchanged.
 ## Get and verify the installer
 
 Use a release that lists **oshioki-windows-x64-X.Y.Z.msi**. Releases through
-0.6.1 have no Windows package. Download the MSI, `SHA256SUMS` and
+0.6.3 have no Windows package. Download the MSI, `SHA256SUMS` and
 `RELEASE-PROVENANCE.json.asc` from the
 [same release](https://github.com/epsalmond/oshioki/releases) into a folder
 you control. Keep each release in its own folder, including the previous
