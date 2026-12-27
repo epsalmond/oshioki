@@ -2611,14 +2611,7 @@ pub(crate) mod tests {
             };
             serde_json::to_value(items).unwrap()
         };
-        assert_eq!(
-            pending(token, 21),
-            serde_json::json!([
-                {"lane":"auth","request_id":"request-1","expires_at":80},
-                {"lane":"tool","request_id":"request-1","expires_at":109},
-                {"lane":"request","request_id":"request-1","expires_at":110}
-            ])
-        );
+        crate::tests::assert_http_golden("browser-inbox-items-v1.json", &pending(token, 21));
         assert_eq!(pending(b"second", 21), serde_json::json!([]));
         assert!(store.browser_pending(b"unknown", 21).unwrap().is_none());
         store

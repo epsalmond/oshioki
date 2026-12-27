@@ -2073,6 +2073,19 @@ mod tests {
     use sha2::Digest as _;
     use tower::util::ServiceExt as _;
 
+    // Regenerate with OSHIOKI_WRITE_COMPAT_GOLDENS=1 cargo test -p oshioki-server.
+    pub(super) fn assert_http_golden(name: &str, value: &serde_json::Value) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/compat/goldens")
+            .join(name);
+        let pretty = serde_json::to_string_pretty(value).unwrap() + "\n";
+        if std::env::var_os("OSHIOKI_WRITE_COMPAT_GOLDENS").is_some() {
+            std::fs::write(path, pretty).unwrap();
+        } else {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), pretty, "{name}");
+        }
+    }
+
     #[test]
     fn mapped_ipv4_addresses_follow_ipv4_public_address_policy() {
         let cases = [

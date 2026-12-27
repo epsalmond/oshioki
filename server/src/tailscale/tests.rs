@@ -269,19 +269,22 @@ async fn direct_state_cannot_change_transports_or_origins() {
 #[tokio::test]
 async fn check_verifies_the_nodes_grant_without_starting_an_enrollment() {
     let fixture = Fixture::new("direct-check");
-    for (node, expected) in [(2, StatusCode::OK), (4, StatusCode::FORBIDDEN)] {
+    let mut allowed = Vec::new();
+    for (scope, node, expected) in [
+        ("sudo", 2, StatusCode::OK),
+        ("sudo", 4, StatusCode::FORBIDDEN),
+        ("tools", 4, StatusCode::OK),
+    ] {
         let request = Request::builder()
-            .uri("/api/v1/tailscale/sudo/check")
+            .uri(format!("/api/v1/tailscale/{scope}/check"))
             .extension(Peer(format!("100.64.0.{node}:1234").parse().unwrap()))
             .body(Body::empty())
             .unwrap();
         let response = fixture.app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected);
         if expected == StatusCode::OK {
-            assert_eq!(
-                reply::<serde_json::Value>(response).await,
-                json!({"version":1, "scope":"sudo", "authorized":true})
-            );
+            allowed.push(reply::<serde_json::Value>(response).await);
         }
     }
+    crate::tests::assert_http_golden("tailscale-grant-checks-v1.json", &json!(allowed));
 }
