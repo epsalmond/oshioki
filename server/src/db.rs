@@ -575,6 +575,35 @@ impl Store {
         Ok(same_owner(stored.as_deref(), Some(owner)))
     }
 
+    // A lost activation response may be retried over direct HTTPS. A retry
+    // can only acknowledge the original live record. It never writes a row.
+    #[cfg(target_os = "linux")]
+    pub fn direct_activation_matches(
+        &self,
+        id: &str,
+        device: &DevicePublicRecordV1,
+        owner: &[u8],
+        now: i64,
+    ) -> Result<bool> {
+        let record: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT d.public_record_json FROM enrollments e
+             JOIN enrollment_owners eo ON eo.id=e.id
+             JOIN devices d ON d.fingerprint=e.fingerprint
+             JOIN device_owners own ON own.fingerprint=d.fingerprint
+             WHERE e.id=?1 AND e.status='active' AND e.expires_at>?2 AND d.active=1
+             AND eo.owner_hash=?3 AND own.owner_hash=?3",
+                params![id, now, owner],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        Ok(serde_json::from_str::<DevicePublicRecordV1>(&record)? == *device)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn direct_reply(&self, kind: &str, id: &str) -> Result<Option<Vec<u8>>> {
         self.lock()?

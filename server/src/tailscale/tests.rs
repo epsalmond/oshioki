@@ -210,6 +210,51 @@ async fn enrollment_is_bound_to_one_node_profile_and_grant_through_revocation() 
 }
 
 #[tokio::test]
+async fn direct_activation_retry_requires_the_same_active_record_and_owner() {
+    let fixture = Fixture::new("direct-repeat");
+    let fingerprint = fixture.enroll().await;
+    let mut device = test_device();
+    device.api_token_hash = encode_base64url(&Sha256::digest(DEVICE_TOKEN.as_bytes()));
+    let activation = ActivationV1 {
+        version: 1,
+        enrollment_id: ID.into(),
+        device,
+    };
+    fixture
+        .assert_other_owners_denied("activate", &activation)
+        .await;
+    assert_eq!(
+        fixture.host("activate", &activation).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let mut changed = json!(activation);
+    changed["device"]["label"] = json!("different label");
+    assert_eq!(
+        fixture.host("activate", &changed).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let revoke = json!({"fingerprint": fingerprint});
+    assert_eq!(
+        fixture.host("revoke", &revoke).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        !fixture
+            .host("activate", &activation)
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        fixture
+            .host("command", &command_envelope(ID, &fingerprint))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn concurrent_command_and_auth_only_receive_their_own_browser_decision() {
     let fixture = Fixture::new("direct-lanes");
     let fingerprint = fixture.enroll().await;

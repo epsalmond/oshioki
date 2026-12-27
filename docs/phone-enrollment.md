@@ -75,6 +75,25 @@ That option configures the host without starting services. The server's
 `OSHIOKI_ORIGIN` must match the HTTPS URL and `OSHIOKI_RP_ID` its hostname.
 See [server requirements](requirements.md) if you operate that deployment.
 
+### Rotate an existing host’s NATS credentials
+
+Phone setup preserves the broker and credentials of a paired host. It
+refuses to replace either, even when only the password changed. For an
+external broker, keep an independent administrator session open and keep
+the old hook account working until you have verified its replacement.
+
+1. Give the new account the existing hook permissions on the same broker.
+   Keep the server, agent and tool accounts separate. Check the new
+   credentials with `"$PHONE_SETUP" --check --server-url https://sudo.example.com --nats-config /path/to/hook-nats.env`, using your actual origin.
+2. Back up the host’s [configuration files](configuration.md) securely.
+   As root, update `NATS_USER` and `NATS_PASS` in `/etc/oshioki/config.env`
+   and in `/etc/oshioki/install.env` if present. Preserve the other settings,
+   ownership and permissions. Avoid putting passwords in commands or logs.
+   Leave the device registry, owner key, broker URL and browser origin intact.
+3. Test a new approval and a denial from a second terminal. If either fails,
+   restore both configurations and test again. Retire the old account only
+   after every host that used it has switched successfully.
+
 ## 2. Enroll
 
 On a fresh Debian or Ubuntu package install, run
@@ -212,7 +231,7 @@ if approvals must work while a laptop sleeps.
 | Some enrollments need attention | Retry Enable notifications; confirm each enrollment is still active. Successful registrations remain saved. |
 | Notification ownership unavailable | Use the app's explicit Replace notification subscription action after checking that the desired enrollments are saved. |
 | Server needs an update | Update the shared backend and refresh the app before enabling multi-enrollment notifications. |
-| Server confirmation timed out | The host may already have pinned the device. Inspect status and re-enroll once the server is healthy. |
+| Server confirmation timed out | Check the host’s status before retrying. With NATS the device may already be pinned. Direct Tailscale keeps the original list until confirmation. Once the server is healthy, enroll a fresh credential if needed. |
 
 Local browser development can use `oshioki enroll --allow-localhost`; that
 does not make the URL reachable from a phone.
