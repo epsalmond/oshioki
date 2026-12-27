@@ -15,6 +15,7 @@ scripts/prototype ledger-terminal
 
 | Name | Shows | Runs on |
 | --- | --- | --- |
+| `browser` | Browser setup, pending requests and passkey decisions | Any modern browser |
 | `ledger-terminal` | Oshioki with sample history in a terminal | macOS and Linux |
 | `ledger-mac` | Oshioki with sample history in a Mac window | macOS |
 | `approval-window` | The [Touch ID approval window](mac-approvals.md) | macOS with Touch ID |
@@ -36,6 +37,20 @@ choose Unlock to try again. Both start with ordinary sample history. Name a scen
 other data, for example `scripts/prototype ledger-terminal difficult`:
 `everyday`, `difficult`, `busy`, `no-history`, `recording-off`,
 `recording-stopped`, `not-recorded` or `unreadable`.
+
+### Browser
+
+Run `scripts/prototype browser approvals.html` and open the new file in a browser.
+Choose a scenario at the bottom. Open each request, check the identity or exact
+input, then make a decision and select the **Oshioki** mark to return. **Refresh** brings back
+the sample requests. **First use** simulates enrollment and notification setup.
+Try a narrow screen and dark mode. The prototype uses the actual templates,
+styles and review formatters. Expand **Environment** before approving a command,
+check the partial-command warning for sudo authentication, and compare the exact
+tool input with the agent description. It runs offline with no real keys, notifications
+or permissions. After `npm ci --prefix server/web` and installing Playwright
+Chromium, run `node scripts/test-browser-prototype.mjs approvals.html screenshots`
+to check the scenarios and capture the pages at three widths.
 
 ### Mac window
 

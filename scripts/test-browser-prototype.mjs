@@ -1,0 +1,60 @@
+// Run after npm ci --prefix server/web and an export via scripts/prototype.
+import { strict as assert } from "node:assert";
+import { createRequire } from "node:module";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const { chromium } = createRequire(new URL("../server/web/package.json", import.meta.url))("playwright");
+const [file, output] = process.argv.slice(2);
+assert(file, "usage: node scripts/test-browser-prototype.mjs FILE [SCREENSHOT_DIR]");
+if (output) await mkdir(output, { recursive: true });
+const browser = await chromium.launch();
+try {
+  for (const [width, height, colorScheme] of [[390, 844, "light"], [320, 640, "dark"], [1024, 768, "light"]]) {
+    const page = await browser.newPage({ viewport: { width, height }, colorScheme, locale: "en-US" });
+    page.setDefaultTimeout(4000);
+    const failures = [];
+    page.on("request", request => {
+      if (/^https?:/.test(request.url())) failures.push(request.url());
+    });
+    page.on("pageerror", error => failures.push(error.message));
+    page.on("console", message => { if (message.type() === "error") failures.push(message.text()); });
+    await page.goto(pathToFileURL(file).href);
+    const scenario = page.getByRole("combobox");
+    const shot = async name => {
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + " overflowed");
+      if (output) await page.locator("main").screenshot({ path: join(output, name + "-" + width + ".png") });
+    };
+    assert.equal(await page.locator("#pending a").count(), 3);
+    await shot("inbox");
+    for (const [name, button] of [["request", "approve"], ["auth", "authenticate"], ["tool", "deny"]]) {
+      await page.locator("#pending a").first().click();
+      await shot(name);
+      if (name === "request") {
+        await page.locator("summary").click();
+        assert.match(await page.locator("#env").innerText(), /C.UTF-8/);
+        assert.match(await page.locator("#title").innerText(), /Run as administrator on build/);
+      }
+      if (name === "auth") assert.match(await page.locator("#warning").innerText(), /partial command/);
+      await page.locator("#" + button).click();
+      assert(await page.locator("#actions").isHidden());
+      await page.locator(".brand").click();
+    }
+    assert.equal(await page.locator("#pending a").count(), 0);
+    await page.locator("#refresh").click();
+    assert.equal(await page.locator("#pending a").count(), 3);
+    await page.locator("#add").click();
+    assert(await page.locator("#enrollment-url").isVisible());
+    await scenario.selectOption("setup");
+    await shot("setup");
+    await page.locator("#continue-enrollment").click();
+    await shot("enroll");
+    await page.locator("#enroll").click();
+    await page.locator("#enable-notifications").click();
+    assert.match(await page.locator("#push-server").innerText(), /2 of 2/);
+    assert.deepEqual(failures, []);
+    await page.close();
+  }
+} finally { await browser.close(); }
+console.log("Offline browser prototype passed at 320, 390 and 1024 pixels.");
