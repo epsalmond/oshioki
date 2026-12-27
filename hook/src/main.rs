@@ -44,6 +44,7 @@ use oshioki_protocol::{
     verify_native_approval_v1, verify_native_enrollment_v1, verify_software_native_enrollment_v1,
 };
 use oshioki_transport::https::device_lookup_status;
+use oshioki_transport::tailscale::{Scope, TailscaleTransport};
 use oshioki_transport::{HookProgress, HookTransport, HookTransportFailure, NatsTransport};
 
 const DEFAULT_CONFIG_DIR: &str = "/etc/oshioki";
@@ -217,6 +218,7 @@ struct EnrollmentStateV1 {
 #[derive(Debug, Deserialize)]
 struct ServerHealthV1 {
     status: String,
+    transport: Option<String>,
     #[serde(default)]
     origin: Option<String>,
     #[serde(default)]
@@ -667,7 +669,7 @@ mod logging {
                 tracing::info!(target: "audit", request_id = "r1", "sudo request approved");
                 tracing::warn!(target: "audit", error = "deadline", "sudo request denied");
                 tracing::warn!("counter regressed");
-                tracing::info!("no agent on the socket; trying NATS");
+                tracing::info!("no agent on the socket; trying the remote transport");
                 tracing::info!(target: "oshioki_transport::nats", "connected successfully");
                 tracing::info!(target: "async_nats", "event: connected");
             });
@@ -680,7 +682,10 @@ mod logging {
             let (terminal, _) = run_both(None);
             assert!(terminal.contains("counter regressed"), "{terminal}");
             assert!(!terminal.contains("sudo request"), "{terminal}");
-            assert!(!terminal.contains("trying NATS"), "{terminal}");
+            assert!(
+                !terminal.contains("trying the remote transport"),
+                "{terminal}"
+            );
             assert!(!terminal.contains("connected"), "{terminal}");
         }
 
@@ -721,10 +726,16 @@ mod logging {
         #[test]
         fn a_real_override_opens_the_terminal_for_development() {
             let (terminal, seen) = run_both(Some("info"));
-            assert!(terminal.contains("trying NATS"), "{terminal}");
+            assert!(
+                terminal.contains("trying the remote transport"),
+                "{terminal}"
+            );
             assert!(terminal.contains("counter regressed"), "{terminal}");
             let (terminal, _) = run_both(Some("debug"));
-            assert!(terminal.contains("trying NATS"), "{terminal}");
+            assert!(
+                terminal.contains("trying the remote transport"),
+                "{terminal}"
+            );
             assert!(terminal.contains("connected"), "{terminal}");
             assert!(!terminal.contains("sudo request"), "{terminal}");
             // The system log is not the terminal's to change.
@@ -733,7 +744,10 @@ mod logging {
             let (terminal, _) = run_both(Some("audit=info"));
             assert!(terminal.contains("sudo request approved"), "{terminal}");
             assert!(terminal.contains("sudo request denied"), "{terminal}");
-            assert!(!terminal.contains("trying NATS"), "{terminal}");
+            assert!(
+                !terminal.contains("trying the remote transport"),
+                "{terminal}"
+            );
         }
 
         #[test]
@@ -845,9 +859,9 @@ async fn execute_request_at(
     // keeps its password lane. Revoking the last device, a registry another
     // sudo holds for longer than the lock budget, or a broken config.env must
     // not leave sudo with no way in.
-    let nats_url = transports_from(directory)
+    let remote = transports_from(directory)
         .map_err(|error| host_fault("read the transport configuration", &error))?
-        .nats_url;
+        .remote;
     let raw_request = request
         .raw_json()
         .map_err(|error| host_fault("serialize the approval request", &error.into()))?;
@@ -940,16 +954,16 @@ async fn execute_request_at(
                 .await,
             );
         }
-        SocketOutcome::Unconfigured => match &nats_url {
+        SocketOutcome::Unconfigured => match &remote {
             Some(url) => {
-                debug!("no agent socket configured; trying NATS");
-                nats_fallback(
+                debug!("no agent socket configured; trying the remote transport");
+                remote_fallback(
                     directory,
                     &request,
                     payload,
                     deadline,
                     url,
-                    NatsFallbackOptions {
+                    RemoteFallbackOptions {
                         announce_url,
                         has_browser_recipient,
                     },
@@ -965,21 +979,21 @@ async fn execute_request_at(
                 )));
             }
         },
-        SocketOutcome::Silent(SocketSilence::NoAgent { path, error }) => match &nats_url {
+        SocketOutcome::Silent(SocketSilence::NoAgent { path, error }) => match &remote {
             Some(url) => {
                 eprintln!(
                     "Transport failed: socket {}: {}",
                     sanitize_terminal_text(&path.display().to_string()),
                     sanitize_terminal_text(&error)
                 );
-                debug!(path = %path.display(), "no agent on the socket; trying NATS");
-                nats_fallback(
+                debug!(path = %path.display(), "no agent on the socket; trying the remote transport");
+                remote_fallback(
                     directory,
                     &request,
                     payload,
                     deadline,
                     url,
-                    NatsFallbackOptions {
+                    RemoteFallbackOptions {
                         announce_url,
                         has_browser_recipient,
                     },
@@ -1000,20 +1014,20 @@ async fn execute_request_at(
                 )));
             }
         },
-        SocketOutcome::Silent(SocketSilence::NoAck { path, error }) => match &nats_url {
+        SocketOutcome::Silent(SocketSilence::NoAck { path, error }) => match &remote {
             Some(url) => {
                 eprintln!(
                     "Daemon not responding: socket {}: {}",
                     sanitize_terminal_text(&path.display().to_string()),
                     sanitize_terminal_text(&error)
                 );
-                nats_fallback(
+                remote_fallback(
                     directory,
                     &request,
                     payload,
                     deadline,
                     url,
-                    NatsFallbackOptions {
+                    RemoteFallbackOptions {
                         announce_url,
                         has_browser_recipient,
                     },
@@ -1052,7 +1066,7 @@ async fn execute_request_at(
     first_valid_decision(decisions, deadline, |decision| {
         apply_decision(
             decision,
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &request,
             &raw_request,
             &active,
@@ -1065,11 +1079,11 @@ async fn execute_request_at(
 
 /// Where a decision came from. It decides who may vouch for an unsigned
 /// denial: only the server's record can, and only for a decision the server
-/// relayed over NATS. Nothing on the local socket is ever unsigned.
+/// relayed over NATS or direct HTTPS. Nothing on the local socket is ever unsigned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecisionLane {
     Socket,
-    Nats,
+    Remote,
 }
 
 /// The socket lane's answer for a decision it carried. An authenticated
@@ -1147,16 +1161,38 @@ where
 #[derive(Debug)]
 struct Transports {
     socket: Option<PathBuf>,
-    nats_url: Option<String>,
+    remote: Option<RemoteTarget>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteTarget {
+    Nats(String),
+    Tailscale(String),
+}
+
+impl RemoteTarget {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Nats(_) => "NATS",
+            Self::Tailscale(_) => "Tailscale",
+        }
+    }
+    fn display(&self) -> String {
+        match self {
+            Self::Nats(url) => nats_display_url(url),
+            Self::Tailscale(origin) => origin.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-struct NatsFallbackOptions {
+struct RemoteFallbackOptions {
     announce_url: bool,
     has_browser_recipient: bool,
 }
 
-/// Reads the transport set from `config.env`. A missing or empty
+/// Reads the socket and remote transport from the protected configuration.
+/// A missing or empty
 /// `OSHIOKI_AGENT_SOCKET` means no socket transport; a missing or empty
 /// `NATS_URL` means no NATS transport (socket-only). Both absent is a
 /// configuration error, not a fallback: there is nothing to fall back to.
@@ -1167,12 +1203,18 @@ fn transports_from(directory: &Path) -> Result<Transports> {
             .get("OSHIOKI_AGENT_SOCKET")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from),
-        nats_url: env
-            .get("NATS_URL")
-            .filter(|value| !value.is_empty())
-            .cloned(),
+        remote: match selected_transport(&env)? {
+            "tailscale" => Some(RemoteTarget::Tailscale(
+                load_hook_config_from(directory)?.origin,
+            )),
+            _ => env
+                .get("NATS_URL")
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .map(RemoteTarget::Nats),
+        },
     };
-    if transports.socket.is_none() && transports.nats_url.is_none() {
+    if transports.socket.is_none() && transports.remote.is_none() {
         bail!(
             "no approval transports configured: OSHIOKI_AGENT_SOCKET is unset and NATS_URL is not set in {}",
             directory.join("config.env").display()
@@ -1181,17 +1223,17 @@ fn transports_from(directory: &Path) -> Result<Transports> {
     Ok(transports)
 }
 
-/// Runs the NATS fallback for a request the socket did not answer. Only
-/// called when `config.env` names a NATS URL. Failures name the server and
+/// Runs the remote fallback for a request the socket did not answer. Only
+/// called when a remote transport is configured. Failures name the server and
 /// the failed step with the credentials redacted, so a dead or
 /// misconfigured NATS reads as what it is instead of a library error.
-async fn nats_fallback(
+async fn remote_fallback(
     directory: &Path,
     request: &RequestV1,
     payload: Vec<u8>,
     deadline: tokio::time::Instant,
-    nats_url: &str,
-    options: NatsFallbackOptions,
+    remote: &RemoteTarget,
+    options: RemoteFallbackOptions,
     progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
 ) -> Result<oshioki_transport::DecisionStream<DecisionV1>> {
     let remaining = deadline
@@ -1199,36 +1241,37 @@ async fn nats_fallback(
         .unwrap_or(Duration::ZERO);
     if remaining.is_zero() {
         return Err(approval_unavailable(
-            "sudo decision deadline exceeded before the NATS fallback ran",
+            "sudo decision deadline exceeded before the remote fallback ran",
         ));
     }
-    let display = nats_display_url(nats_url);
+    let name = remote.name();
+    let display = remote.display();
     let connect_timeout = remaining.min(DAEMON_ACK_TIMEOUT);
     let transport = match tokio::time::timeout(connect_timeout, transport_from(directory)).await {
         Err(_) => {
             let error = format!(
-                "NATS connection timed out after {}ms",
+                "{name} connection timed out after {}ms",
                 connect_timeout.as_millis()
             );
             eprintln!(
-                "Transport failed: NATS fallback to {}: {}",
+                "Transport failed: {name} fallback to {}: {}",
                 sanitize_terminal_text(&display),
                 sanitize_terminal_text(&error)
             );
             return Err(approval_unavailable(format!(
-                "NATS fallback to {display} failed: connect: {error}"
+                "{name} fallback to {display} failed: connect: {error}"
             )));
         }
         Ok(transport) => match transport {
             Ok(transport) => transport,
             Err(error) => {
                 eprintln!(
-                    "Transport failed: NATS fallback to {} failed: connect: {}",
+                    "Transport failed: {name} fallback to {} failed: connect: {}",
                     sanitize_terminal_text(&display),
                     display_error(&error)
                 );
                 return Err(approval_unavailable(format!(
-                    "NATS fallback to {display} failed: connect: {error:#}"
+                    "{name} fallback to {display} failed: connect: {error:#}"
                 )));
             }
         },
@@ -1238,7 +1281,7 @@ async fn nats_fallback(
         .unwrap_or(Duration::ZERO);
     if remaining.is_zero() {
         return Err(approval_unavailable(
-            "sudo decision deadline exceeded before the NATS verdict wait",
+            "sudo decision deadline exceeded before the remote verdict wait",
         ));
     }
     // The link is a convenience for a browser recipient; a missing or invalid
@@ -1266,9 +1309,9 @@ async fn nats_fallback(
             progress,
         )
         .await
-        .with_context(|| format!("NATS fallback to {display} failed: wait for a verdict"))?;
+        .with_context(|| format!("{name} fallback to {display} failed: wait for a verdict"))?;
     Ok(Box::pin(decisions.map(move |item| {
-        item.with_context(|| format!("NATS fallback to {display} failed: wait for a verdict"))
+        item.with_context(|| format!("{name} fallback to {display} failed: wait for a verdict"))
     })))
 }
 
@@ -1791,7 +1834,7 @@ async fn apply_decision(
                 // and nothing on the local socket is relayed by the server, so
                 // an unsigned denial is only ever a candidate for a pinned
                 // browser device over NATS, and the server is asked only then.
-                if lane != DecisionLane::Nats {
+                if lane != DecisionLane::Remote {
                     return Err(invalid_decision(
                         "unsigned denial on the local socket; only the server relays unsigned denials",
                     ));
@@ -2347,9 +2390,9 @@ async fn execute_auth_request_at(
     // root's own configuration, reading root's own registry, and serializing
     // a request this process just built. None of it is an answer about the
     // operator, so all of it stays password-eligible (`host_fault`).
-    let nats_url = transports_from(directory)
+    let remote = transports_from(directory)
         .map_err(|error| host_fault("read the transport configuration", &error))?
-        .nats_url;
+        .remote;
     let raw_request = request
         .raw_json()
         .map_err(|error| host_fault("serialize the authentication request", &error.into()))?;
@@ -2426,7 +2469,7 @@ async fn execute_auth_request_at(
             &request,
             payload,
             deadline,
-            nats_url.as_deref(),
+            remote.as_ref(),
             has_browser_recipient,
             &progress,
         )
@@ -2435,7 +2478,7 @@ async fn execute_auth_request_at(
             // See `socket_decision_outcome`: a socket decision this host
             // cannot authenticate is unavailable, never `PAM_AUTH_ERR`.
             PendingDecision::Socket(decision) => socket_decision_outcome(apply(decision).await),
-            PendingDecision::Nats(decisions) => {
+            PendingDecision::Remote(decisions) => {
                 first_valid_decision(decisions, deadline, &apply).await
             }
         }
@@ -2444,22 +2487,22 @@ async fn execute_auth_request_at(
 }
 
 /// Where a lane's decision will come from once a transport has taken the
-/// request: the one decision the local socket carried, or the NATS
+/// request: the one decision the local socket carried, or the remote
 /// candidates to read until one is valid.
 enum PendingDecision<T> {
     Socket(T),
-    Nats(oshioki_transport::DecisionStream<T>),
+    Remote(oshioki_transport::DecisionStream<T>),
 }
 
 /// The same two-transport matrix `execute_request_at` uses, on the
-/// authentication lane. A configured socket is tried first and NATS picks up
+/// authentication lane. A configured socket is tried first and the remote transport picks up
 /// whatever budget is left, so one PAM call can never outlive its deadline.
 async fn await_auth_decision(
     directory: &Path,
     request: &AuthRequestV1,
     payload: Vec<u8>,
     deadline: tokio::time::Instant,
-    nats_url: Option<&str>,
+    remote: Option<&RemoteTarget>,
     has_browser_recipient: bool,
     progress: &std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
 ) -> Result<PendingDecision<AuthDecisionV1>> {
@@ -2523,7 +2566,7 @@ async fn await_auth_decision(
                 )));
             }
         };
-    let Some(nats_url) = nats_url else {
+    let Some(remote) = remote else {
         return Err(approval_unavailable(match silence {
             Some(detail) => format!(
                 "{detail} and no NATS fallback is configured — abandoning authentication request {}",
@@ -2534,61 +2577,62 @@ async fn await_auth_decision(
             None => "no authentication transport is configured".to_owned(),
         }));
     };
-    nats_auth_fallback(
+    remote_auth_fallback(
         directory,
         request,
         payload,
         deadline,
-        nats_url,
+        remote,
         has_browser_recipient,
         progress.clone(),
     )
     .await
-    .map(PendingDecision::Nats)
+    .map(PendingDecision::Remote)
 }
 
-async fn nats_auth_fallback(
+async fn remote_auth_fallback(
     directory: &Path,
     request: &AuthRequestV1,
     payload: Vec<u8>,
     deadline: tokio::time::Instant,
-    nats_url: &str,
+    remote: &RemoteTarget,
     has_browser_recipient: bool,
     progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
 ) -> Result<oshioki_transport::DecisionStream<AuthDecisionV1>> {
-    let display = nats_display_url(nats_url);
+    let name = remote.name();
+    let display = remote.display();
     let remaining = deadline
         .checked_duration_since(tokio::time::Instant::now())
         .unwrap_or(Duration::ZERO);
     if remaining.is_zero() {
         return Err(approval_unavailable(
-            "authentication deadline exceeded before the NATS fallback ran",
+            "authentication deadline exceeded before the remote fallback ran",
         ));
     }
     let connect_timeout = remaining.min(DAEMON_ACK_TIMEOUT);
     let transport = match tokio::time::timeout(connect_timeout, transport_from(directory)).await {
         Err(_) => {
             let error = format!(
-                "NATS connection timed out after {}ms",
+                "{name} connection timed out after {}ms",
                 connect_timeout.as_millis()
             );
             eprintln!(
-                "Transport failed: NATS fallback to {}: {}",
+                "Transport failed: {name} fallback to {}: {}",
                 sanitize_terminal_text(&display),
                 sanitize_terminal_text(&error)
             );
             return Err(approval_unavailable(format!(
-                "NATS fallback to {display} failed: connect: {error}"
+                "{name} fallback to {display} failed: connect: {error}"
             )));
         }
         Ok(Err(error)) => {
             eprintln!(
-                "Transport failed: NATS fallback to {} failed: connect: {}",
+                "Transport failed: {name} fallback to {} failed: connect: {}",
                 sanitize_terminal_text(&display),
                 display_error(&error)
             );
             return Err(approval_unavailable(format!(
-                "NATS fallback to {display} failed: connect: {error:#}"
+                "{name} fallback to {display} failed: connect: {error:#}"
             )));
         }
         Ok(Ok(transport)) => transport,
@@ -2598,7 +2642,7 @@ async fn nats_auth_fallback(
         .unwrap_or(Duration::ZERO);
     if remaining.is_zero() {
         return Err(approval_unavailable(
-            "authentication deadline exceeded before the NATS verdict wait",
+            "authentication deadline exceeded before the remote verdict wait",
         ));
     }
     // The authentication page lives at `/a/<id>`, not `/r/<id>`: the server
@@ -2626,9 +2670,9 @@ async fn nats_auth_fallback(
             progress,
         )
         .await
-        .with_context(|| format!("NATS fallback to {display} failed: wait for a verdict"))?;
+        .with_context(|| format!("{name} fallback to {display} failed: wait for a verdict"))?;
     Ok(Box::pin(decisions.map(move |item| {
-        item.with_context(|| format!("NATS fallback to {display} failed: wait for a verdict"))
+        item.with_context(|| format!("{name} fallback to {display} failed: wait for a verdict"))
     })))
 }
 
@@ -2840,8 +2884,13 @@ fn is_local_only_enrollment_host(host: &Host<&str>) -> bool {
 async fn preflight_enrollment_server(
     config: &HookConfigV1,
     origin: &Url,
-    curl: CurlConfig,
-) -> Result<()> {
+    directory: &Path,
+) -> Result<bool> {
+    let curl = CurlConfig::for_directory(directory);
+    let direct = selected_transport(&read_env_file(&directory.join("config.env"))?)? == "tailscale";
+    if direct {
+        oshioki_transport::tailscale::validate_origin(&config.origin)?;
+    }
     let health_url = origin
         .join("/healthz")
         .map_err(|_| anyhow::anyhow!("invalid enrollment health URL"))?;
@@ -2850,7 +2899,12 @@ async fn preflight_enrollment_server(
         .context("enrollment server health check failed")?;
     let health: ServerHealthV1 = serde_json::from_slice(&body)
         .context("enrollment server returned an invalid health response")?;
-    validate_server_health(config, &health)
+    validate_server_health(config, &health)?;
+    match health.transport.as_deref() {
+        Some("tailscale") if direct && health.origin.is_some() => Ok(true),
+        Some("nats") | None if !direct => Ok(false),
+        _ => bail!("enrollment server and requester use different approval transports"),
+    }
 }
 
 fn validate_server_health(config: &HookConfigV1, health: &ServerHealthV1) -> Result<()> {
@@ -2873,10 +2927,10 @@ fn validate_server_health(config: &HookConfigV1, health: &ServerHealthV1) -> Res
 fn enrollment_transport_display(directory: &Path) -> String {
     transports_from(directory)
         .ok()
-        .and_then(|transports| transports.nats_url)
+        .and_then(|transports| transports.remote)
         .map_or_else(
             || "the configured approval transport".to_owned(),
-            |url| nats_display_url(&url),
+            |target| target.display(),
         )
 }
 
@@ -2887,12 +2941,12 @@ fn enrollment_transport_display(directory: &Path) -> String {
 /// `oshioki-laptop-setup` could only report as "enrollment produced no URL".
 async fn enrollment_transport(
     directory: &Path,
-    nats_display: &str,
+    remote_display: &str,
 ) -> Result<Box<dyn HookTransport>> {
     match tokio::time::timeout(ENROLLMENT_TRANSPORT_TIMEOUT, transport_from(directory)).await {
         Err(_) => bail!(
             "enrollment could not connect to {} within {}s: start the NATS server, or fix NATS_URL in {}/config.env",
-            nats_display,
+            remote_display,
             ENROLLMENT_TRANSPORT_TIMEOUT.as_secs(),
             directory.display()
         ),
@@ -3051,7 +3105,7 @@ async fn cmd_enroll(
     validate_confirmation(expected, io::stdin().is_terminal(), browser_only)?;
     let config = load_hook_config_from(directory)?;
     let origin = enrollment_origin(&config, allow_localhost, browser_only)?;
-    preflight_enrollment_server(&config, &origin, CurlConfig::for_directory(directory)).await?;
+    let direct = preflight_enrollment_server(&config, &origin, directory).await?;
     let state = if let Some(id) = resume {
         load_enrollment_state_at(directory, id)?
     } else {
@@ -3066,11 +3120,12 @@ async fn cmd_enroll(
     let secret_bytes: [u8; 32] = oshioki_protocol::decode_base64url(&state.secret)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid enrollment secret"))?;
-    let nats_display = enrollment_transport_display(directory);
-    let transport = enrollment_transport(directory, &nats_display).await?;
+    let remote_display = enrollment_transport_display(directory);
+    let owner = registry::enrollment_owner(directory)?;
+    let transport = enrollment_transport(directory, &remote_display).await?;
     let reply_subject = format!("oshioki.enrollment.submission.{}", state.enrollment_id);
     let intent = EnrollmentIntentV1 {
-        owner_secret: Some(registry::enrollment_owner(directory)?),
+        owner_secret: Some(owner),
         version: VERSION_V1,
         enrollment_id: state.enrollment_id.clone(),
         secret_hash: URL_SAFE_NO_PAD.encode(Sha256::digest(secret_bytes)),
@@ -3094,12 +3149,12 @@ async fn cmd_enroll(
     {
         Err(_) => bail!(
             "enrollment intent was not acknowledged by {} within {}s: the enrollment server may not be subscribed",
-            nats_display,
+            remote_display,
             ENROLLMENT_TRANSPORT_TIMEOUT.as_secs()
         ),
         Ok(result) => result?,
     };
-    if browser_only {
+    if browser_only || direct {
         println!("Enrollment URL (expires in five minutes):\n  {enrollment_url}");
     } else {
         println!(
@@ -4314,21 +4369,43 @@ fn atomic_write_json_with<T: Serialize>(
 }
 
 /// Reads the selected transport name from `config.env`, failing closed on an
-/// unknown value. Absent or empty means `nats`, the only backend. The flag
+/// unknown value. Absent or empty means `nats`. The flag
 /// comes from `config.env` rather than the process environment: sudo scrubs
 /// the environment, so this file is the hook's only channel.
-fn selected_transport(directory: &Path) -> Result<String> {
-    let env = read_env_file(&directory.join("config.env"))?;
+fn selected_transport(env: &HashMap<String, String>) -> Result<&'static str> {
     match env.get("OSHIOKI_TRANSPORT").map(String::as_str) {
-        None | Some("" | "nats") => Ok("nats".to_owned()),
+        None | Some("" | "nats") => Ok("nats"),
+        Some("tailscale") => {
+            if ["NATS_URL", "NATS_USER", "NATS_PASS"]
+                .iter()
+                .any(|key| env.get(*key).is_some_and(|s| !s.is_empty()))
+            {
+                bail!("choose one remote transport, Tailscale or NATS");
+            }
+            Ok("tailscale")
+        }
         Some(other) => bail!("unsupported transport: {other}"),
     }
 }
 
-/// Selects the hook transport named by `OSHIOKI_TRANSPORT` in `config.env`.
+/// Read transport selection only from the protected configuration file.
 async fn transport_from(directory: &Path) -> Result<Box<dyn HookTransport>> {
-    let name = selected_transport(directory)?;
-    debug_assert_eq!(name, "nats");
+    let env = read_env_file(&directory.join("config.env"))?;
+    if selected_transport(&env)? == "tailscale" {
+        let config = load_hook_config_from(directory)?;
+        let scope = match env.get("OSHIOKI_TAILSCALE_SCOPE").map(String::as_str) {
+            None | Some("sudo") => Scope::Sudo,
+            Some("tools") => Scope::Tools,
+            Some(_) => bail!("unknown Tailscale approval scope"),
+        };
+        let owner =
+            registry::owner_secret(directory)?.context("missing Tailscale enrollment owner")?;
+        return Ok(Box::new(TailscaleTransport::new(
+            &config.origin,
+            owner,
+            scope,
+        )?));
+    }
     Ok(Box::new(NatsTransport::from_config_dir(directory).await?))
 }
 fn read_env_file(path: &Path) -> Result<HashMap<String, String>> {
@@ -5501,7 +5578,7 @@ mod tests {
         for decision in genuine {
             let error = apply_decision(
                 decision,
-                DecisionLane::Nats,
+                DecisionLane::Remote,
                 &request,
                 &raw,
                 std::slice::from_ref(&device),
@@ -5543,7 +5620,7 @@ mod tests {
         for decision in forged {
             let error = apply_decision(
                 decision,
-                DecisionLane::Nats,
+                DecisionLane::Remote,
                 &request,
                 &raw,
                 std::slice::from_ref(&device),
@@ -5643,7 +5720,7 @@ mod tests {
         ) -> Result<()> {
             apply_decision(
                 decision,
-                DecisionLane::Nats,
+                DecisionLane::Remote,
                 request,
                 &[],
                 active,
@@ -6196,7 +6273,7 @@ mod tests {
         .unwrap();
         apply_decision(
             decision,
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &request,
             &raw,
             std::slice::from_ref(&device),
@@ -6630,6 +6707,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn transports_direct_requires_a_valid_origin_and_exclusive_remote_config() {
+        let dir = socket_test_dir("direct-transport");
+        let config = dir.join("config.env");
+        std::fs::write(
+            &config,
+            "OSHIOKI_TRANSPORT=tailscale\nOSHIOKI_AGENT_SOCKET=/tmp/local.sock\n",
+        )
+        .unwrap();
+        assert!(transports_from(&dir).is_err());
+        let origin = "https://approvals.example.ts.net:18444";
+        let mut hook = enrollment_config(origin);
+        hook.rp_id = "approvals.example.ts.net".to_owned();
+        std::fs::write(dir.join("hook.json"), serde_json::to_vec(&hook).unwrap()).unwrap();
+        let transports = transports_from(&dir).unwrap();
+        assert!(transports.socket.is_some());
+        assert_eq!(
+            transports.remote,
+            Some(RemoteTarget::Tailscale(origin.into()))
+        );
+        assert!(
+            transport_from(&dir).await.is_err(),
+            "a missing owner must fail closed"
+        );
+        registry::enrollment_owner(&dir).unwrap();
+        transport_from(&dir).await.unwrap();
+        std::fs::write(
+            &config,
+            "OSHIOKI_TRANSPORT=tailscale\nNATS_URL=nats://127.0.0.1:4222\n",
+        )
+        .unwrap();
+        assert!(transports_from(&dir).is_err());
+        assert!(transport_from(&dir).await.is_err());
+        std::fs::write(
+            &config,
+            "OSHIOKI_TRANSPORT=unknown\nNATS_URL=nats://127.0.0.1:4222\n",
+        )
+        .unwrap();
+        assert!(transports_from(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A config naming neither transport fails before any request is built,
     /// not at the first sudo afterwards.
     #[test]
@@ -6652,7 +6771,7 @@ mod tests {
         socket_test_config_no_nats(&dir, Some(Path::new("/tmp/agent.sock")));
         let transports = transports_from(&dir).unwrap();
         assert!(transports.socket.is_some());
-        assert!(transports.nats_url.is_none());
+        assert!(transports.remote.is_none());
         let _ = std::fs::remove_dir_all(&dir);
 
         let dir = socket_test_dir("nats-only");
@@ -6660,8 +6779,8 @@ mod tests {
         let transports = transports_from(&dir).unwrap();
         assert!(transports.socket.is_none());
         assert_eq!(
-            transports.nats_url.as_deref(),
-            Some("nats://127.0.0.1:4222")
+            transports.remote,
+            Some(RemoteTarget::Nats("nats://127.0.0.1:4222".into()))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7012,13 +7131,13 @@ mod tests {
         let dir = socket_test_dir("native-no-browser-config");
         std::fs::write(dir.join("config.env"), format!("NATS_URL={url}\n")).unwrap();
         let request = build_synthetic_request();
-        let error = nats_fallback(
+        let error = remote_fallback(
             &dir,
             &request,
             b"{}".to_vec(),
             tokio::time::Instant::now() + Duration::from_secs(5),
-            &url,
-            NatsFallbackOptions {
+            &RemoteTarget::Nats(url.clone()),
+            RemoteFallbackOptions {
                 announce_url: true,
                 has_browser_recipient: false,
             },
@@ -7048,13 +7167,13 @@ mod tests {
         .unwrap();
         let request = build_synthetic_request();
         let started = std::time::Instant::now();
-        let error = nats_fallback(
+        let error = remote_fallback(
             &dir,
             &request,
             b"{}".to_vec(),
             tokio::time::Instant::now() + Duration::from_secs(90),
-            &format!("nats://127.0.0.1:{port}"),
-            NatsFallbackOptions {
+            &RemoteTarget::Nats(format!("nats://127.0.0.1:{port}")),
+            RemoteFallbackOptions {
                 announce_url: false,
                 has_browser_recipient: true,
             },
@@ -7112,7 +7231,7 @@ mod tests {
             .unwrap();
         let error = apply_decision(
             decision,
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &request,
             &[],
             &[device],
@@ -7169,7 +7288,7 @@ mod tests {
             .unwrap();
         apply_decision(
             decision,
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &request,
             &raw,
             std::slice::from_ref(&device),

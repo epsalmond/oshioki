@@ -92,7 +92,7 @@ async fn revocation_stale_command_and_auth_cannot_restore_or_accept_positive_or_
             }
             let error = apply_decision(
                 revocation_command_decision(&key, &device, &command, &command_raw, counter),
-                DecisionLane::Nats,
+                DecisionLane::Remote,
                 &command,
                 &command_raw,
                 &snapshot.registry.devices,
@@ -153,7 +153,7 @@ async fn revocation_stale_native_both_command_kinds_and_auth_fail_without_write(
             assert!(
                 apply_decision(
                     revocation_native_command(&key, &device, &command, &raw),
-                    DecisionLane::Nats,
+                    DecisionLane::Remote,
                     &command,
                     &raw,
                     &snapshot.registry.devices,
@@ -202,7 +202,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
     // A passed gate before revoke is allowed ordering, not cancellable execution.
     apply_decision(
         revocation_command_decision(&key, &device, &command, &raw, 0),
-        DecisionLane::Nats,
+        DecisionLane::Remote,
         &command,
         &raw,
         &old.registry.devices,
@@ -218,7 +218,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
     assert!(
         apply_decision(
             revocation_command_decision(&key, &device, &command, &raw, 17),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &old.registry.devices,
@@ -245,7 +245,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
     let next_raw = next.raw_json().unwrap();
     apply_decision(
         revocation_command_decision(&key, &device, &next, &next_raw, 18),
-        DecisionLane::Nats,
+        DecisionLane::Remote,
         &next,
         &next_raw,
         &fresh.registry.devices,
@@ -288,7 +288,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
     for counter in [40, 9, 0] {
         apply_decision(
             revocation_command_decision(&key, &device, &command, &raw, counter),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &snapshot.registry.devices,
@@ -358,7 +358,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
     assert!(
         apply_decision(
             revocation_command_decision(&key, &device, &command, &raw, 70),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &snapshot.registry.devices,
@@ -422,7 +422,7 @@ async fn revocation_exact_identity_gate_rejects_token_kind_and_key_changes_but_a
         seed_registry(&dir, vec![changed]);
         let error = apply_decision(
             revocation_native_command(&key, &device, &command, &raw),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &snapshot.registry.devices,
@@ -450,7 +450,7 @@ async fn revocation_exact_identity_gate_rejects_token_kind_and_key_changes_but_a
     seed_registry(&dir, vec![metadata]);
     apply_decision(
         revocation_native_command(&key, &device, &command, &raw),
-        DecisionLane::Nats,
+        DecisionLane::Remote,
         &command,
         &raw,
         &snapshot.registry.devices,

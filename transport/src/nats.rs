@@ -57,7 +57,7 @@ fn receipt_matches(bytes: &[u8], request_id: &str, position: ReceiptPosition) ->
 
 /// The command decision `bytes` carry for `request_id`, or `None` when the
 /// message is anything else. Shape and signature checks stay in the hook.
-fn command_decision_for(bytes: &[u8], request_id: &str) -> Option<DecisionV1> {
+pub(crate) fn command_decision_for(bytes: &[u8], request_id: &str) -> Option<DecisionV1> {
     let Ok(ControlMessageOutcome::Message(ControlMessageV1::Decision(decision))) =
         oshioki_protocol::decode_control_message(bytes)
     else {
@@ -72,7 +72,7 @@ fn command_decision_for(bytes: &[u8], request_id: &str) -> Option<DecisionV1> {
 }
 
 /// The authentication decision `bytes` carry for `request_id`, or `None`.
-fn auth_decision_for(bytes: &[u8], request_id: &str) -> Option<AuthDecisionV1> {
+pub(crate) fn auth_decision_for(bytes: &[u8], request_id: &str) -> Option<AuthDecisionV1> {
     let Ok(ControlMessageOutcome::Message(ControlMessageV1::AuthDecision(decision))) =
         oshioki_protocol::decode_control_message(bytes)
     else {

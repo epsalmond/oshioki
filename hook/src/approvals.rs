@@ -6,7 +6,7 @@ use oshioki_protocol::{
     DeviceKindV1, HookConfigV1, ToolApprovalDecisionV1, ToolApprovalRequestV1, ToolContextV1,
     ToolDecisionActionV1, ToolHarnessV1, seal_tool_request_v1, verify_tool_decision_v1,
 };
-use oshioki_transport::{HookProgress, HookTransport, NatsTransport};
+use oshioki_transport::{HookProgress, HookTransport, NatsTransport, tailscale};
 use rand::RngCore as _;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -79,8 +79,15 @@ pub(super) enum ApprovalCommand {
         #[arg(long)]
         server_url: String,
         /// Owner-only NATS requester credentials for this user.
+        #[arg(
+            long,
+            required_unless_present = "tailscale",
+            conflicts_with = "tailscale"
+        )]
+        nats_config: Option<PathBuf>,
+        /// Connect directly to a Tailscale approval server without a broker.
         #[arg(long)]
-        nats_config: PathBuf,
+        tailscale: bool,
     },
     /// Add the one-shot permission hook to user configuration.
     Install {
@@ -111,7 +118,8 @@ pub(super) async fn run(command: ApprovalCommand) -> Result<()> {
             profile,
             server_url,
             nats_config,
-        } => setup(&profile, &server_url, &nats_config).await,
+            tailscale: _,
+        } => setup(&profile, &server_url, nats_config.as_deref()).await,
         ApprovalCommand::Install { harnesses } => install(harnesses),
         ApprovalCommand::Request {
             harness,
@@ -134,11 +142,25 @@ pub(super) async fn run(command: ApprovalCommand) -> Result<()> {
     }
 }
 
-async fn setup(profile: &str, server_url: &str, nats_config: &Path) -> Result<()> {
+const DIRECT_CONFIG: &str = "OSHIOKI_TRANSPORT=tailscale\nOSHIOKI_TAILSCALE_SCOPE=tools\n";
+
+fn direct_config() -> HashMap<String, String> {
+    HashMap::from([
+        ("OSHIOKI_TRANSPORT".to_owned(), "tailscale".to_owned()),
+        ("OSHIOKI_TAILSCALE_SCOPE".to_owned(), "tools".to_owned()),
+    ])
+}
+
+async fn setup(profile: &str, server_url: &str, nats_config: Option<&Path>) -> Result<()> {
     require_user_session()?;
     validate_profile_id(profile)?;
-    let credentials = read_nats_config(nats_config)?;
     let config = hook_config(server_url)?;
+    let credentials = if let Some(path) = nats_config {
+        read_nats_config(path)?
+    } else {
+        tailscale::validate_origin(&config.origin)?;
+        direct_config()
+    };
     let root = approvals_root()?;
     ensure_approvals_tree(&root)?;
     let profile_dir = root.join(profile);
@@ -161,14 +183,18 @@ async fn setup(profile: &str, server_url: &str, nats_config: &Path) -> Result<()
         let current = read_profile_credentials(&credentials_path)?;
         if current != credentials {
             bail!(
-                "profile already exists with different NATS credentials; choose another --profile"
+                "profile already exists with a different transport or credentials. Choose another --profile"
             );
         }
     } else {
-        let contents = format!(
-            "NATS_URL={}\nNATS_USER={}\nNATS_PASS={}\n",
-            credentials["NATS_URL"], credentials["NATS_USER"], credentials["NATS_PASS"]
-        );
+        let contents = if nats_config.is_none() {
+            DIRECT_CONFIG.to_owned()
+        } else {
+            format!(
+                "NATS_URL={}\nNATS_USER={}\nNATS_PASS={}\n",
+                credentials["NATS_URL"], credentials["NATS_USER"], credentials["NATS_PASS"]
+            )
+        };
         write_atomic(&credentials_path, contents.as_bytes(), 0o600, true)?;
     }
 
@@ -467,9 +493,19 @@ async fn request_decision(harness: HarnessArg) -> Result<ToolDecisionActionV1> {
     // Connect before starting the signed lifetime so the 85-second wait and
     // verification fit inside the request's 90-second validity window.
     let profile_credentials = read_profile_credentials(&directory.join(CONFIG_ENV_FILE))?;
-    oshioki_protocol::check_nats_url(&profile_credentials["NATS_URL"], false)
-        .context("invalid profile requester NATS URL")?;
-    let transport = NatsTransport::from_config_dir(&directory).await?;
+    let transport: Box<dyn HookTransport> = if profile_credentials == direct_config() {
+        let owner = super::registry::owner_secret(&directory)?
+            .context("missing Tailscale enrollment owner")?;
+        Box::new(tailscale::TailscaleTransport::new(
+            &config.origin,
+            owner,
+            tailscale::Scope::Tools,
+        )?)
+    } else {
+        oshioki_protocol::check_nats_url(&profile_credentials["NATS_URL"], false)
+            .context("invalid profile requester NATS URL")?;
+        Box::new(NatsTransport::from_config_dir(&directory).await?)
+    };
     let request = tool_request(harness, native_event)?;
     let (raw_request, envelope) = seal_tool_request_v1(&request, &devices)?;
     let payload = serde_json::to_vec(&envelope)?;
@@ -801,6 +837,9 @@ fn read_nats_config(path: &Path) -> Result<HashMap<String, String>> {
 fn read_profile_credentials(path: &Path) -> Result<HashMap<String, String>> {
     ensure_user_private_file(path)?;
     let text = String::from_utf8(read_bounded_file(path, MAX_PROFILE_CREDENTIAL_BYTES)?)?;
+    if text == DIRECT_CONFIG {
+        return Ok(direct_config());
+    }
     let mut values = HashMap::new();
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=')

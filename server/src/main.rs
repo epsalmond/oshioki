@@ -1,6 +1,8 @@
 //! Persistent relay and browser application for sudo approval.
 
 mod db;
+#[cfg(target_os = "linux")]
+mod tailscale;
 
 #[cfg(test)]
 mod crypto_compat_tests;
@@ -180,12 +182,30 @@ async fn main() -> Result<()> {
         .validate()
         .context("validate server origin and RP ID")?;
     info!(origin=%runtime_config.origin, rp_id=%runtime_config.rp_id, "validated server WebAuthn configuration");
+    #[cfg(target_os = "linux")]
+    let direct = if std::env::var("OSHIOKI_TRANSPORT").as_deref() == Ok("tailscale") {
+        Some(tailscale::Endpoint::open(&origin, &listen).await?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let transport: Arc<dyn ServerTransport> = if let Some(endpoint) = &direct {
+        endpoint.transport.clone()
+    } else {
+        transport_from_env().await?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let transport = transport_from_env().await?;
     let store = Arc::new(Store::open(FsPath::new(&database_path))?);
+    #[cfg(target_os = "linux")]
+    store.pin_transport(transport.direct().then_some(&origin))?;
+    #[cfg(not(target_os = "linux"))]
+    store.pin_transport(None)?;
     store.ready()?;
     let vapid = Arc::new(load_vapid_config(FsPath::new(&database_path), &origin)?);
     let state = AppState {
         store,
-        transport: transport_from_env().await?,
+        transport,
         dist_root: Arc::new(PathBuf::from(dist_root)),
         artifact_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ARTIFACTS)),
         consumer_last_ok: Arc::new(AtomicI64::new(0)),
@@ -197,7 +217,28 @@ async fn main() -> Result<()> {
         vapid,
     };
     spawn_workers(&state);
-    let app = Router::new()
+    let app = browser_routes();
+    #[cfg(target_os = "linux")]
+    let app = match &direct {
+        Some(endpoint) => app.merge(endpoint.routes()),
+        None => app,
+    };
+    let app = app
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state);
+    #[cfg(target_os = "linux")]
+    if let Some(endpoint) = direct {
+        return endpoint.serve(app).await;
+    }
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    info!(listen, "sudo approval server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn browser_routes() -> Router<AppState> {
+    Router::new()
         .route("/r/:id", get(request_page))
         .route("/t/:id", get(tool_approval_page))
         .route("/a/:id", get(authentication_page))
@@ -251,13 +292,6 @@ async fn main() -> Result<()> {
         .route("/api/v1/devices/:fingerprint", get(get_device))
         .route("/healthz", get(health))
         .route("/dist/v1/darwin-arm64/*path", get(dist_file))
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY))
-        .layer(middleware::from_fn(security_headers))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
-    info!(listen, "sudo approval server listening");
-    axum::serve(listener, app).await?;
-    Ok(())
 }
 
 fn load_vapid_config(state_path: &FsPath, origin: &str) -> Result<VapidConfig> {
@@ -382,7 +416,7 @@ fn sync_parent_directory(parent: &FsPath) -> Result<()> {
     Ok(())
 }
 
-fn spawn_workers(state: &AppState) {
+fn spawn_broker_consumers(state: &AppState) {
     let request_state = state.clone();
     tokio::spawn(async move {
         loop {
@@ -401,6 +435,12 @@ fn spawn_workers(state: &AppState) {
             }
         }
     });
+}
+
+fn spawn_workers(state: &AppState) {
+    if !state.transport.direct() {
+        spawn_broker_consumers(state);
+    }
     let verdict_state = state.clone();
     tokio::spawn(async move { verdict_worker(verdict_state).await });
     let notification_state = state.clone();
@@ -761,6 +801,8 @@ async fn verdict_worker(state: AppState) {
 /// health check (driven by the verdict lane) stays green.
 async fn ntfy_worker(state: AppState) {
     let http = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .tls_built_in_webpki_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
@@ -908,6 +950,8 @@ async fn send_push(state: &AppState, item: &db::PushItem) -> Result<PushDelivery
     }
     let pinned = addresses[0];
     let client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .tls_built_in_webpki_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(5))
@@ -1813,7 +1857,11 @@ async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         .ready()
         .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE))?;
     let current = now();
-    let consumer_age = current - state.consumer_last_ok.load(Ordering::Relaxed);
+    let consumer_age = if state.transport.direct() {
+        0
+    } else {
+        current - state.consumer_last_ok.load(Ordering::Relaxed)
+    };
     let outbox_age = current - state.outbox_last_ok.load(Ordering::Relaxed);
     let push_worker_age = current - state.push_worker_last_ok.load(Ordering::Relaxed);
     if consumer_age > 30 || outbox_age > 30 {
@@ -1821,6 +1869,7 @@ async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>
     }
     Ok(Json(json!({
         "status":"ok",
+        "transport": if state.transport.direct() { "tailscale" } else { "nats" },
         "consumer_age_seconds":consumer_age,
             "outbox_age_seconds":outbox_age,
             "push_worker_age_seconds":push_worker_age,
@@ -1996,9 +2045,7 @@ fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError> {
         .map(ToOwned::to_owned)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED))
 }
-/// Selects the server transport named by `OSHIOKI_TRANSPORT`. Absent or
-/// empty means `nats`, the only backend; anything else fails closed before
-/// the listener binds — an unknown transport must never silently use NATS.
+/// The direct listener is handled separately on Linux. Unknown names always fail closed.
 async fn transport_from_env() -> Result<Arc<dyn ServerTransport>> {
     match std::env::var("OSHIOKI_TRANSPORT").as_deref() {
         Err(_) | Ok("" | "nats") => Ok(Arc::new(NatsTransport::from_env().await?)),
@@ -2090,7 +2137,11 @@ mod tests {
         Arc::new(Semaphore::new(MAX_CONCURRENT_ARTIFACTS))
     }
 
-    fn health_state(name: &str, consumer_age: i64, outbox_age: i64) -> (PathBuf, AppState) {
+    pub(crate) fn health_state(
+        name: &str,
+        consumer_age: i64,
+        outbox_age: i64,
+    ) -> (PathBuf, AppState) {
         let dir =
             std::env::temp_dir().join(format!("oshioki-health-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3256,7 +3307,7 @@ mod tests {
         (dir, state, transport, token)
     }
 
-    fn auth_envelope(id: &str, fingerprint: &str) -> AuthEnvelopeV1 {
+    pub(crate) fn auth_envelope(id: &str, fingerprint: &str) -> AuthEnvelopeV1 {
         let issued_at = now() - 1;
         AuthEnvelopeV1 {
             message_type: AUTH_ENVELOPE_TYPE.into(),
@@ -3274,7 +3325,7 @@ mod tests {
         }
     }
 
-    fn command_envelope(id: &str, fingerprint: &str) -> RequestEnvelopeV1 {
+    pub(crate) fn command_envelope(id: &str, fingerprint: &str) -> RequestEnvelopeV1 {
         let issued_at = now() - 1;
         RequestEnvelopeV1 {
             version: oshioki_protocol::VERSION_V1,
@@ -3409,7 +3460,7 @@ mod tests {
         }
     }
 
-    fn webauthn_assertion(id: &str, fingerprint: &str) -> AuthApproveWebauthnV1 {
+    pub(crate) fn webauthn_assertion(id: &str, fingerprint: &str) -> AuthApproveWebauthnV1 {
         AuthApproveWebauthnV1 {
             version: oshioki_protocol::AUTH_WIRE_VERSION,
             request_id: id.into(),
@@ -4078,7 +4129,7 @@ mod tests {
         assert!(!page.to_lowercase().contains("deny"));
     }
 
-    fn test_device() -> oshioki_protocol::DevicePublicRecordV1 {
+    pub(crate) fn test_device() -> oshioki_protocol::DevicePublicRecordV1 {
         let credential_id = vec![1; 16];
         let signing = p256::ecdsa::SigningKey::from_slice(&[2; 32]).unwrap();
         let point = signing.verifying_key().to_sec1_point(false);

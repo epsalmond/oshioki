@@ -510,6 +510,83 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Direct replies have a different trust boundary from broker messages.
+    /// Never drain one transport's pending outbox through the other.
+    pub fn pin_transport(&self, direct_origin: Option<&str>) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pinned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tailscale_origin')",
+            [], |row| row.get(0))?;
+        if pinned {
+            let origin: String =
+                tx.query_row("SELECT origin FROM tailscale_origin", [], |row| row.get(0))?;
+            if direct_origin != Some(&origin) {
+                bail!("this state belongs to another Tailscale origin or transport");
+            }
+        } else if let Some(origin) = direct_origin {
+            let populated: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices UNION ALL SELECT 1 FROM enrollments
+                   UNION ALL SELECT 1 FROM requests UNION ALL SELECT 1 FROM auth_requests
+                   UNION ALL SELECT 1 FROM tool_requests UNION ALL SELECT 1 FROM outbox)",
+                [],
+                |row| row.get(0),
+            )?;
+            if populated {
+                bail!("use new server state for direct Tailscale approvals");
+            }
+            tx.execute("CREATE TABLE tailscale_origin (origin TEXT NOT NULL)", [])?;
+            tx.execute("INSERT INTO tailscale_origin VALUES (?1)", [origin])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn owns_enrollment(&self, id: &str, owner: &[u8]) -> Result<bool> {
+        let stored: Option<Vec<u8>> = self
+            .lock()?
+            .query_row(
+                "SELECT owner_hash FROM enrollment_owners WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(same_owner(stored.as_deref(), Some(owner)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn owns_browser(
+        &self,
+        fingerprint: &str,
+        owner: &[u8],
+        require_active: bool,
+    ) -> Result<bool> {
+        let stored: Option<Vec<u8>> = self
+            .lock()?
+            .query_row(
+                "SELECT owner_hash FROM devices JOIN device_owners USING(fingerprint)
+             WHERE fingerprint=?1 AND (active=1 OR NOT ?2)
+             AND COALESCE(json_extract(public_record_json, '$.kind'), 'webauthn')='webauthn'",
+                params![fingerprint, require_active],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(same_owner(stored.as_deref(), Some(owner)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn direct_reply(&self, kind: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        self.lock()?
+            .query_row(
+                "SELECT payload FROM outbox WHERE kind=?1 AND dedupe_key=?2",
+                params![kind, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("look up a direct reply")
+    }
+
     pub fn create_enrollment(
         &self,
         id: &str,
@@ -2345,7 +2422,7 @@ COMMIT;
 ";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("db_push_tests.rs");
     use super::*;
     use oshioki_protocol::{
@@ -4067,7 +4144,10 @@ mod tests {
         store.activate_enrollment("later", &device, 150).unwrap();
     }
 
-    fn browser_submission(id: &str, device: &DevicePublicRecordV1) -> EnrollmentSubmissionV1 {
+    pub(crate) fn browser_submission(
+        id: &str,
+        device: &DevicePublicRecordV1,
+    ) -> EnrollmentSubmissionV1 {
         EnrollmentSubmissionV1::Webauthn(WebauthnEnrollmentSubmissionV1 {
             version: VERSION_V1,
             enrollment_id: id.into(),

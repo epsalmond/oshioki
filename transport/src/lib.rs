@@ -3,12 +3,14 @@
 //! those subjects, the v1 JSON envelopes and the sealed bodies inside them,
 //! is defined by `oshioki-protocol` and is identical on every transport.
 //! `OSHIOKI_TRANSPORT` selects the backend at startup; `nats` is the default
-//! and the only one this crate ships today, and `mock` serves unit tests.
+//! and the direct HTTPS client is available with the `tailscale` feature.
 
 pub mod https;
 pub mod mock;
 pub mod nats;
 pub mod releases;
+#[cfg(feature = "tailscale")]
+pub mod tailscale;
 
 use std::pin::Pin;
 use std::{error::Error as StdError, fmt};
@@ -219,6 +221,11 @@ pub struct JetStreamMessage {
 /// What the server needs from a transport: the durable request source plus
 /// plain subscribe/publish for the enrollment, verdict, and revocation lanes.
 pub trait ServerTransport: Send + Sync {
+    /// Direct HTTPS handles requests and enrollment in its HTTP routes.
+    fn direct(&self) -> bool {
+        false
+    }
+
     /// Opens the durable request source. The stream yields one batch per
     /// delivery; batches stay one message each, matching today's consumer.
     /// The liveness heartbeat stays in the server, not here.
