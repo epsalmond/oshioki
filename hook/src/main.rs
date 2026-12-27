@@ -4900,12 +4900,12 @@ mod tests {
 
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Manage Oshioki sudo approvals"), "{help}");
-        assert!(
-            !help
-                .lines()
-                .any(|line| line.trim_start().starts_with("check")),
-            "{help}"
-        );
+        let lists_command = |name: &str| {
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(!lists_command("check"), "{help}");
+        assert!(lists_command("check-update"), "{help}");
         assert!(!help.contains("plugin-protocol-version"), "{help}");
     }
 
@@ -4927,6 +4927,7 @@ mod tests {
             assert!(help.contains(value_name), "{name}: {help}");
         }
         for (name, description) in [
+            ("check-update", "Check GitHub for a newer stable package"),
             ("status", "Show sudo authentication"),
             ("watch", "Open browser approval pages"),
             ("test", "Send a synthetic request"),
