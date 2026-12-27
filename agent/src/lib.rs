@@ -1011,6 +1011,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     mod biometric_fixture;
+    mod windows_request;
 
     #[derive(Default)]
     struct RecordingStore {
