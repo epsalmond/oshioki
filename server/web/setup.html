@@ -9,17 +9,38 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
   <link rel="stylesheet" href="/assets/app.css">
-  <title>Set up Oshioki</title>
+  <title>Oshioki</title>
 </head>
 <body data-page="setup">
   <main>
-    <h1>Set up Oshioki</h1>
-    <p id="status">Paste the complete enrollment URL printed by <code>sudo oshioki enroll</code>.</p>
-    <label for="enrollment-url">Enrollment URL</label>
-    <input id="enrollment-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…/enroll/…#…">
-    <button id="continue-enrollment" type="button">Continue</button>
-    <p>On iPhone or iPad, add Oshioki to the Home Screen before completing enrollment. The enrollment secret stays in the URL fragment and is cleared after the enrollment page opens.</p>
-    <p>After enrollment, enable notifications as a separate action. If this browser cannot use Web Push, the passkey enrollment still works.</p>
+    <header>
+      <a class="brand" href="/setup"><img src="/assets/icon-192.png" width="32" height="32" alt="">Oshioki</a>
+    </header>
+    <section id="inbox" hidden>
+      <div class="inbox-title">
+        <h1>Requests</h1>
+        <button class="secondary" type="button" id="refresh">Refresh</button>
+      </div>
+      <p id="inbox-status" role="status">Checking for requests…</p>
+      <ul id="pending"></ul>
+    </section>
+    <section id="push-panel" hidden aria-labelledby="push-heading">
+      <h2 id="push-heading">Notifications</h2>
+      <p id="push-support">Checking browser notification support…</p>
+      <p id="push-server">Notification registration has not been checked.</p>
+      <button id="enable-notifications" type="button">Enable notifications</button>
+      <p id="push-help">Each enrollment keeps its own approval key.</p>
+    </section>
+    <button class="secondary" type="button" id="add" aria-expanded="false" aria-controls="pair" hidden>Add an enrollment</button>
+    <section id="pair">
+      <h1 id="setup-heading">Set up Oshioki</h1>
+      <p id="status" role="status">On iPhone or iPad, add this page to your Home Screen and open it there before enrolling.</p>
+      <label for="enrollment-url">Enrollment URL</label>
+      <input id="enrollment-url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…/enroll/…#…">
+      <p class="hint">Paste the complete link from the host. Keep it private.</p>
+      <button id="continue-enrollment" type="button">Continue</button>
+      <p class="hint">Use your device’s passkey to verify decisions. Notifications are optional and can be enabled after enrollment.</p>
+    </section>
   </main>
   <script src="/assets/app.js"></script>
 </body>

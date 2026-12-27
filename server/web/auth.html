@@ -13,8 +13,12 @@
 </head>
 <body data-page="auth">
   <main>
+    <header>
+      <a class="brand" href="/setup"><img src="/assets/icon-192.png" width="32" height="32" alt="">Oshioki</a>
+      <a class="home" href="/setup">All requests</a>
+    </header>
     <h1>Authenticate sudo</h1>
-    <p id="status">Loading encrypted authentication request…</p>
+    <p id="status" role="status">Loading encrypted authentication request…</p>
     <dl id="request" hidden>
       <dt>Host</dt><dd id="host"></dd>
       <dt>Authenticating</dt><dd id="principal"></dd>
@@ -24,12 +28,9 @@
       <dt id="session-label" hidden>Session</dt><dd id="session" hidden></dd>
       <dt>Submitted invocation</dt><dd id="invocation"></dd>
     </dl>
-    <p id="invocation-note" hidden>The submitted invocation is context captured before sudo
-      decided what to run. It is not the command this authentication approves, and no signature
-      here authorizes a particular command.</p>
+    <p id="invocation-note" hidden>This verifies your identity for sudo. The submitted invocation is context only. Sudo decides what to run.</p>
     <div id="actions" hidden><button id="authenticate" type="button">Authenticate</button></div>
-    <p id="cancel-note" hidden>To refuse, close this page: nothing is sent, and sudo asks for
-      your password at the terminal instead.</p>
+    <p id="cancel-note" hidden>To refuse, close this page. Sudo will ask for your password at the terminal.</p>
   </main>
   <script src="/assets/libsodium.js"></script><script src="/assets/app.js"></script>
 </body>

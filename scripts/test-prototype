@@ -483,7 +483,7 @@ def launch(*arguments: str) -> subprocess.CompletedProcess[str]:
 
 def check_launcher() -> None:
     names = launch("list").stdout.split()
-    assert names == ["ledger-terminal", "ledger-mac", "approval-window"], names
+    assert names == ["ledger-terminal", "ledger-mac", "approval-window", "browser"], names
     shown = launch("--help")
     assert shown.returncode == 0 and all(name in shown.stdout for name in names), shown
     for arguments in ((), ("no-such-prototype",)):

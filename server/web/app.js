@@ -369,11 +369,11 @@ function setPushText(id, value) {
 async function updatePushUi(device) {
   const support = pushSupport();
   if (!support.supported) {
-    setPushText("push-support", "Web Push is unavailable in this browser or context. Enrollment still works; use a supported HTTPS browser or Home Screen app for notifications.");
+    setPushText("push-support", "Web Push is unavailable in this browser or context. Enrollment still works. Use a supported HTTPS browser or Home Screen app for notifications.");
     const button = document.getElementById("enable-notifications"); if (button) button.hidden = true;
     return;
   }
-  setPushText("push-support", Notification.permission === "granted" ? "Browser notification permission is granted." : "Notifications are separate from passkey enrollment and require a button tap.");
+  setPushText("push-support", Notification.permission === "granted" ? "This browser allows notifications." : "Tap the button to allow notifications on this device.");
   const button = document.getElementById("enable-notifications"); if (button) button.hidden = false;
   const showError = error => {
     setPushText("push-server", error.message || "Notification registration needs attention.");
@@ -389,7 +389,7 @@ async function updatePushUi(device) {
       button.textContent = "Replace notification subscription";
       button.dataset.pushReplace = "true";
     } else if (button) {
-      button.textContent = "Enable notifications";
+      button.textContent = result?.registered > 0 && result.registered === result.total ? "Refresh registration" : "Enable notifications";
       delete button.dataset.pushReplace;
     }
   };
@@ -404,9 +404,9 @@ async function updatePushUi(device) {
       button.disabled = true;
       try {
         const result = await enablePushForDevice(device, { replace: button.dataset.pushReplace === "true" });
-        setPushText("push-support", "Browser notification permission is granted.");
+        setPushText("push-support", "This browser allows notifications.");
         showResult(result);
-        setPushText("push-help", "Notifications cover saved enrollments in this browser app. Each enrollment keeps its own approval key.");
+        setPushText("push-help", "Each enrollment keeps its own approval key.");
       } catch (error) { showError(error); }
       finally { button.disabled = false; }
     });
@@ -425,8 +425,139 @@ function parseEnrollmentUrl(value, origin = location.origin) {
   if (parsed.search || !parsed.hash.slice(1) || !/^[A-Za-z0-9_-]{1,256}$/.test(parsed.hash.slice(1))) throw new Error("the enrollment URL must include its fragment secret");
   return `${parsed.pathname}${parsed.hash}`;
 }
+const pendingKinds = new Map([
+  ["request", ["Sudo approval", "r"]],
+  ["auth", ["Authenticate sudo", "a"]],
+  ["tool", ["Tool permission request", "t"]],
+]);
+
+function validatePending({ lane, request_id, expires_at }) {
+  if (!pendingKinds.has(lane) || typeof request_id !== "string" || !SAFE_PUSH_ID.test(request_id) ||
+      !Number.isSafeInteger(expires_at) || !Number.isFinite(new Date(expires_at * 1000).getTime())) {
+    throw new Error("invalid pending request");
+  }
+}
+
+function pendingLink({ lane, request_id, expires_at }) {
+  const [title, path] = pendingKinds.get(lane);
+  const item = document.createElement("li");
+  const link = document.createElement("a");
+  link.href = "/" + path + "/" + request_id;
+  const label = document.createElement("strong");
+  label.textContent = title;
+  const expiry = document.createElement("span");
+  expiry.textContent = "Expires " + new Date(expires_at * 1000).toLocaleTimeString();
+  link.append(label, expiry);
+  item.append(link);
+  return item;
+}
+
+function renderInbox(requests, incomplete, removed) {
+  const items = [...requests.values()].sort((a, b) => a.expires_at - b.expires_at);
+  document.getElementById("pending").replaceChildren(...items.map(pendingLink));
+  const status = incomplete ? "Some requests could not be checked. Refresh or use the link on the host."
+    : items.length ? "Open a request to review it on this device." : "No requests waiting.";
+  text("inbox-status", removed ? "Removed a revoked enrollment. " + status : status);
+}
+
+function showInbox(enrolled) {
+  for (const id of ["inbox", "push-panel", "add"]) document.getElementById(id).hidden = !enrolled;
+  const add = document.getElementById("add");
+  document.getElementById("pair").hidden = enrolled && add.getAttribute("aria-expanded") !== "true";
+  document.getElementById("setup-heading").hidden = enrolled;
+}
+
+function bindAddEnrollment() {
+  const add = document.getElementById("add");
+  const pair = document.getElementById("pair");
+  add.addEventListener("click", () => {
+    pair.hidden = !pair.hidden;
+    add.setAttribute("aria-expanded", String(!pair.hidden));
+    add.textContent = pair.hidden ? "Add an enrollment" : "Cancel";
+    if (!pair.hidden) document.getElementById("enrollment-url").focus();
+    else document.getElementById("enrollment-url").value = "";
+  });
+}
+
+// A 401 on a request can mean a different saved enrollment owns it. Remove
+// secrets only after an explicit revocation, in the same transaction that
+// checks a concurrent enrollment has not replaced the credential.
+async function removeRevokedDevice(device) {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(["devices", "settings"], "readwrite");
+      const devices = tx.objectStore("devices");
+      const settings = tx.objectStore("settings");
+      const read = devices.get(device.fingerprint);
+      let removed = false;
+      read.onsuccess = () => {
+        if (read.result?.apiToken !== device.apiToken) return;
+        devices.delete(device.fingerprint);
+        removed = true;
+        const binding = settings.get(PUSH_BINDING_KEY);
+        binding.onsuccess = () => {
+          const value = binding.result?.value;
+          if (!value?.registrations) return;
+          delete value.registrations[device.fingerprint];
+          settings.put({ key: PUSH_BINDING_KEY, value });
+        };
+        const owner = settings.get("pushOwnerFingerprint");
+        owner.onsuccess = () => {
+          if (owner.result?.value !== device.fingerprint) return;
+          settings.delete("pushOwnerFingerprint");
+          settings.delete("pushSubscriptionId");
+        };
+      };
+      tx.oncomplete = () => resolve(removed);
+      tx.onabort = () => reject(tx.error || new Error("could not remove revoked enrollment"));
+    });
+  } finally { db.close(); }
+}
+
+async function loadInbox() {
+  const button = document.getElementById("refresh");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const devices = eligiblePushDevices(await allDevices());
+    showInbox(devices.length > 0);
+    if (!devices.length) return;
+    text("inbox-status", "Checking for requests…");
+    const requests = new Map();
+    let incomplete = false;
+    let removed = false;
+    await Promise.all(devices.map(async device => {
+      try {
+        const response = await fetch("/api/v1/browser/pending", {
+          cache: "no-store", redirect: "error", headers: { authorization: "Bearer " + device.apiToken },
+        });
+        const data = await response.json();
+        if (response.status === 410 && data.version === 1 && data.error === "enrollment_revoked" &&
+            data.fingerprint === device.fingerprint) {
+          if (await removeRevokedDevice(device)) removed = true;
+          return;
+        }
+        if (!response.ok || data.version !== 1 || !Array.isArray(data.requests)) throw new Error();
+        for (const entry of data.requests) {
+          validatePending(entry);
+          requests.set(entry.lane + ":" + entry.request_id, entry);
+        }
+      } catch { incomplete = true; }
+    }));
+    const active = eligiblePushDevices(await allDevices());
+    if (!active.length) {
+      showInbox(false);
+      if (removed) text("status", "This enrollment was revoked. Use a new link from the host to enroll again.");
+      return;
+    }
+    renderInbox(requests, incomplete, removed);
+    void updatePushUi(active[0]).catch(() => setPushText("push-server", "Notification registration needs attention."));
+  } finally { button.disabled = false; }
+}
+
 async function setupPage() {
-  await registerPushWorker().catch(error => console.error(error));
+  void registerPushWorker().catch(error => console.error(error));
   const input = document.getElementById("enrollment-url");
   const button = document.getElementById("continue-enrollment");
   button.addEventListener("click", () => {
@@ -438,6 +569,13 @@ async function setupPage() {
       location.assign(target);
     } catch (error) { text("status", error.message); }
   });
+  bindAddEnrollment();
+  const refresh = () => loadInbox().catch(() => text("status", "Could not read saved enrollments. Check browser storage and try again."));
+  document.getElementById("refresh").addEventListener("click", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void refresh();
+  });
+  await refresh();
 }
 
 function initializePushPage() {
@@ -563,7 +701,7 @@ async function enrollment() {
   if (!fragment) throw new Error("missing enrollment secret");
   const secret = unb64(fragment); if (secret.length !== 32) throw new Error("bad enrollment secret");
   const registrationChallenge = await enrollmentMac(secret, REGISTRATION_DOMAIN, []);
-  const button = document.getElementById("enroll"); button.hidden = false; text("status", "Touch ID or Face ID will create a credential for this browser profile.");
+  const button = document.getElementById("enroll"); button.hidden = false; text("status", "Create a passkey for this browser. Your device may ask for Face ID, a fingerprint or a PIN.");
   // If the second prompt is cancelled, use the passkey already created on this page.
   let credential;
   button.addEventListener("click", async function continueEnrollment() {
@@ -575,7 +713,7 @@ async function enrollment() {
         challenge: registrationChallenge, rp: { id: location.hostname, name: "Sudo approval" },
         user: { id: crypto.getRandomValues(new Uint8Array(32)), name: `sudo-${enrollmentId}`, displayName: "Sudo approval" },
         pubKeyCredParams: [{ type: "public-key", alg: -7 }], timeout: 120000,
-        authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "required", userVerification: "required" },
+        authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
         attestation: "none",
       }});
       const box = sodium.crypto_box_keypair();
@@ -695,20 +833,36 @@ async function approval() {
   reviewLines("env", formatEnvironment(request.env ?? []));
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
-  document.getElementById("deny").addEventListener("click", async () => {
-    const body = { version: 1, request_id: id, device_fingerprint: selected.device.fingerprint };
-    const response = await fetch(`/api/v1/requests/${id}/deny`, { method: "POST", headers, body: JSON.stringify(body) });
-    if (!response.ok) throw new Error(`deny failed ${response.status}`); text("status", "Denied."); document.getElementById("actions").hidden = true;
-  }, { once: true });
-  document.getElementById("approve").addEventListener("click", async () => {
-    const challenge = await sha256(APPROVE_DOMAIN, raw);
-    const assertion = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname,
-      allowCredentials: [{ type: "public-key", id: unb64(selected.device.credentialId) }], userVerification: "required", timeout: 90000 } });
-    const body = { version: 1, request_id: id, device_fingerprint: selected.device.fingerprint, credential_id: b64(assertion.rawId),
-      authenticator_data: b64(assertion.response.authenticatorData), client_data_json: b64(assertion.response.clientDataJSON), signature: b64(assertion.response.signature) };
-    const response = await fetch(`/api/v1/requests/${id}/approve`, { method: "POST", headers, body: JSON.stringify(body) });
-    if (!response.ok) throw new Error(`approval failed ${response.status}`); text("status", "Approval sent."); document.getElementById("actions").hidden = true;
-  }, { once: true });
+  const approve = document.getElementById("approve");
+  const deny = document.getElementById("deny");
+  let sending = false;
+  async function submit(action) {
+    if (sending) return;
+    sending = true;
+    approve.disabled = deny.disabled = true;
+    try {
+      const body = { version: 1, request_id: id, device_fingerprint: selected.device.fingerprint };
+      if (action === "approve") {
+        const challenge = await sha256(APPROVE_DOMAIN, raw);
+        const assertion = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname,
+          allowCredentials: [{ type: "public-key", id: unb64(selected.device.credentialId) }], userVerification: "required", timeout: 90000 } });
+        Object.assign(body, { credential_id: b64(assertion.rawId), authenticator_data: b64(assertion.response.authenticatorData),
+          client_data_json: b64(assertion.response.clientDataJSON), signature: b64(assertion.response.signature) });
+      }
+      const response = await fetch(`/api/v1/requests/${id}/${action}`, { method: "POST", headers, body: JSON.stringify(body) });
+      if (!response.ok) throw new Error("decision failed");
+      text("status", action === "approve" ? "Approval sent." : "Denied.");
+      document.getElementById("actions").hidden = true;
+    } catch (error) {
+      text("status", error?.name === "NotAllowedError" || error?.name === "AbortError"
+        ? "Passkey cancelled. No decision was sent. Try again or close this page."
+        : "Could not confirm delivery. Check the terminal before trying again.");
+      sending = false;
+      approve.disabled = deny.disabled = false;
+    }
+  }
+  approve.addEventListener("click", () => submit("approve"));
+  deny.addEventListener("click", () => submit("deny"));
 }
 
 async function toolApproval() {
@@ -776,6 +930,7 @@ async function toolApproval() {
   if (request.description) {
     review("description", request.description);
     document.getElementById("description").hidden = false;
+    document.getElementById("agent-context").hidden = false;
   }
   text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`);
   for (const element of ["request", "input-heading", "tool-input", "actions", "cancel-note"]) {
@@ -821,10 +976,10 @@ async function toolApproval() {
       document.getElementById("cancel-note").hidden = true;
     } catch (error) {
       if (error?.name === "NotAllowedError" || error?.name === "AbortError") {
-        text("status", "Passkey cancelled. No decision was sent; the native permission prompt remains available.");
+        text("status", "Passkey cancelled. No decision was sent. The original permission prompt remains open.");
       } else {
         console.error(error);
-        text("status", "The decision could not be verified. No decision was sent; the native permission prompt remains available.");
+        text("status", "Could not confirm delivery. Check the original permission prompt before trying again.");
       }
       sending = false;
       approveButton.disabled = false;
@@ -926,7 +1081,7 @@ if (typeof globalThis !== "undefined") {
 if (typeof document !== "undefined" && document.body) {
   const page = document.body.dataset.page;
   let flow;
-  initializePushPage();
+  if (page !== "setup") initializePushPage();
   if (page === "setup") flow = setupPage();
   else if (page === "enroll") flow = enrollment();
   else if (page === "auth") flow = authentication();

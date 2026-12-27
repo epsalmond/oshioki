@@ -13,9 +13,12 @@
 </head>
 <body data-page="tool">
   <main>
+    <header>
+      <a class="brand" href="/setup"><img src="/assets/icon-192.png" width="32" height="32" alt="">Oshioki</a>
+      <a class="home" href="/setup">All requests</a>
+    </header>
     <h1>Tool permission request</h1>
-    <p id="status">Loading encrypted request…</p>
-    <p id="description" hidden></p>
+    <p id="status" role="status">Loading encrypted request…</p>
     <dl id="request" hidden>
       <dt>Harness</dt><dd id="harness"></dd>
       <dt>Tool</dt><dd id="tool"></dd>
@@ -26,11 +29,15 @@
     </dl>
     <h2 id="input-heading" hidden>Exact native permission request (signed JSON)</h2>
     <pre id="tool-input" hidden></pre>
+    <aside id="agent-context" hidden>
+      <h2>Agent description</h2>
+      <p id="description" hidden></p>
+    </aside>
     <div id="actions" hidden>
       <button id="approve" type="button">Approve once</button>
       <button id="deny" type="button">Deny</button>
     </div>
-    <p id="cancel-note" hidden>Passkey cancellation sends no decision; the native permission prompt remains available.</p>
+    <p id="cancel-note" hidden>Cancelling the passkey prompt leaves the original permission prompt open.</p>
   </main>
   <script src="/assets/libsodium.js"></script>
   <script src="/assets/tool-approval-v1.js"></script>

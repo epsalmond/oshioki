@@ -8,13 +8,17 @@
   <meta name="apple-mobile-web-app-title" content="Oshioki">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
-  <title>Enroll sudo approval</title>
+  <title>Enroll this browser</title>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body data-page="enroll">
   <main>
+    <header>
+      <a class="brand" href="/setup"><img src="/assets/icon-192.png" width="32" height="32" alt="">Oshioki</a>
+      <a class="home" href="/setup">All requests</a>
+    </header>
     <h1>Enroll this browser</h1>
-    <p id="status">Preparing secure enrollment…</p>
+    <p id="status" role="status">Preparing secure enrollment…</p>
     <code id="fingerprint"></code>
     <details id="full-fingerprint" hidden>
       <summary>Full fingerprint for automated enrollment</summary>
@@ -26,7 +30,7 @@
       <p id="push-support">Checking browser notification support…</p>
       <p id="push-server">Notification registration has not been checked.</p>
       <button id="enable-notifications" type="button">Enable notifications</button>
-      <p id="push-help">Enable notifications for all enrollments saved in this browser app. Each enrollment keeps its own approval key.</p>
+      <p id="push-help">Each enrollment keeps its own approval key.</p>
     </section>
   </main>
   <script src="/assets/libsodium.js"></script><script src="/assets/app.js"></script>
