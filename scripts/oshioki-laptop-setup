@@ -172,6 +172,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+[ "$PAM_AUTO" -eq 0 ] || [ "$PRIVILEGED" -eq 1 ] || die "--update-pam is internal; use --contextual-pam"
 
 # The script elevates once by itself (step 2); running the whole thing as
 # root poisons user-owned files instead (the app bundle lost its readable
@@ -909,6 +910,7 @@ nats_probe_reachable() {
 
 # Migrate only after installation, pairing and plugin verification.
 PAM_RESULT=ok
+PAM_WORKING=1
 migrate_pam() {
   if [ "$PAM_UPDATE" -eq 1 ]; then
     info "updating the PAM module for sudo"
@@ -922,8 +924,8 @@ migrate_pam() {
   fi
   info "Keep a second root shell open until the status below reads all OK."
   run_installer --contextual-pam --dry-run || { PAM_RESULT=refused; return 0; }
-  # An update found on its own changes no sudo policy, and the plan was
-  # already approved. Only a migration needs its own answer.
+  # An update found on its own keeps the PAM setup this host already has,
+  # and the plan was already approved. Only a migration needs its own answer.
   if [ "$YES" -eq 0 ] && [ "$PAM_AUTO" -eq 0 ]; then
     printf 'Apply the PAM %s above? [y/N]: ' "$PAM_CHANGE" >&2
     IFS= read -r answer || true
@@ -938,6 +940,8 @@ check_migration() {
   case "$PAM_AUTO:$PAM_RESULT" in
     *:ok) ;;
     1:refused)
+      [ "$PAM_WORKING" -eq 1 ] ||
+        die "the PAM setup for sudo is incomplete and could not be repaired, for the reasons above. Keep your root shell open and check: sudo install-oshioki-hook --contextual-pam-status"
       info "warning: the PAM module was not updated, for the reason above. sudo keeps working with the previous module." ;;
     1:unverified)
       info "warning: the PAM check above reported a problem. Fix it, then check again with: sudo install-oshioki-hook --contextual-pam-status" ;;
@@ -1640,8 +1644,10 @@ if [ "$LOCAL" -eq 0 ]; then
   # the verdict. Without --contextual-pam the plugin lane is the whole
   # install, so a bad status is still fatal.
   if [ "$CONTEXTUAL_PAM" -eq 1 ]; then
-    run_installer --prelaunch-status ||
-      info "the contextual PAM migration below is what repairs this"
+    run_installer --prelaunch-status || {
+      PAM_WORKING=0
+      info "the PAM $PAM_CHANGE below is what repairs this"
+    }
   elif [ "$PLUGIN_REFUSED" -eq 1 ]; then
     run_installer --prelaunch-status ||
       info "warning: sudo approval is not active through the plugin on this host"

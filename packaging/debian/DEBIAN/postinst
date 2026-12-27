@@ -184,7 +184,7 @@ case "$1" in
     apt_source=""
     for source in "$apt_dir/sources.list" "$apt_dir"/sources.list.d/*.list "$apt_dir"/sources.list.d/*.sources; do
       if grep -Eqs '^[[:space:]]*(deb[[:space:]]|URIs:).*epsalmond\.github\.io/oshioki' "$source" &&
-         ! grep -Eiqs '^Enabled:[[:space:]]*no' "$source"; then
+         ! grep -Eiqs '^Enabled:[[:space:]]*(no|false|off|disable|without)[[:space:]]*$' "$source"; then
         apt_source="$source"
       fi
     done

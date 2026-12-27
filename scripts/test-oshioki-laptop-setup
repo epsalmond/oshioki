@@ -215,6 +215,7 @@ case "$mode --dry-run=$dry" in
     if [ -f "$AGENT_STATE/pinned" ] || [ "${DEVICES_ACTIVE:-0}" = 1 ]; then : > "$PLUGIN_ENABLED_FILE"; fi
     ;;
   "--prelaunch-status --dry-run=0")
+    [ "${PAM_MODULE_MISSING:-0}" = 0 ] || { echo "contextual PAM lane active but its module is missing" >&2; exit 1; }
     # Mirrors the real installer: a host on the contextual PAM lane has no
     # plugin block by design and says so instead of reporting disabled.
     if [ -n "${PAM_LANE_FILE:-}" ] && [ -f "$PAM_LANE_FILE" ]; then
@@ -657,7 +658,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     OSHIOKI_AGENT_NATS_URL="${OSHIOKI_AGENT_NATS_URL-$SETUP_NATS_URL}" \
     OSHIOKI_AGENT_NATS_USER="${OSHIOKI_AGENT_NATS_USER-oshioki-agent}" \
     OSHIOKI_AGENT_NATS_PASS="${OSHIOKI_AGENT_NATS_PASS-agent-secret}" \
-    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" \
+    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" PAM_MODULE_MISSING="${PAM_MODULE_MISSING:-0}" \
     REFUSE_UPGRADE="${REFUSE_UPGRADE:-0}" SEEN_CHECKSUMS="${SEEN_CHECKSUMS:-}" \
     ENROLL_MODE="${ENROLL_MODE:-url}" \
     OSHIOKI_ENROLL_URL_TIMEOUT="${OSHIOKI_ENROLL_URL_TIMEOUT:-60}" \
@@ -692,7 +693,7 @@ run_setup_local() {
     INSTALLED_HOOK="$TEST_ROOT/fake-bin/oshioki" \
     OSHIOKI_INSTALL_ENV="$TEST_ROOT/etc/install.env" \
     OSHIOKI_ORIGIN="${OSHIOKI_ORIGIN:-https://laptop.test}" OSHIOKI_RP_ID="laptop.test" \
-    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" \
+    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" PAM_MODULE_MISSING="${PAM_MODULE_MISSING:-0}" \
     "$TEST_ROOT/stage/oshioki-laptop-setup" "$@" </dev/null
 }
 
@@ -812,6 +813,13 @@ if grep -Fq 'migration requested' "$TEST_ROOT/pam-update.log"; then fail "setup 
 SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam-custom.log" 2>&1 ||
   { sed -n '1,60p' "$TEST_ROOT/pam-custom.log" >&2; fail "a customised PAM file stopped an ordinary upgrade"; }
 grep -Fq 'warning: the PAM module was not updated' "$TEST_ROOT/pam-custom.log" || fail "setup hid the refused PAM update"
+# If the module is already missing, a refused repair isn't a working setup.
+if SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_MODULE_MISSING=1 PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam-gone.log" 2>&1; then
+  fail "setup reported success while the PAM module was missing"
+fi
+grep -Fq 'could not be repaired' "$TEST_ROOT/pam-gone.log" || { tail -20 "$TEST_ROOT/pam-gone.log" >&2; fail "setup did not explain the missing PAM module"; }
+if grep -Fq 'keeps working' "$TEST_ROOT/pam-gone.log"; then fail "setup claimed a missing module works"; fi
+if run_setup --yes --update-pam >"$TEST_ROOT/pam-internal.log" 2>&1; then fail "setup accepted its internal flag"; fi
 if SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes --contextual-pam >"$TEST_ROOT/pam-custom.log" 2>&1; then
   fail "setup reported success for a refused --contextual-pam"
 fi

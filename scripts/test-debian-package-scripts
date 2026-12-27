@@ -506,7 +506,7 @@ grep -Fq 'docs/apt-repository.md' "$CASE_ROOT/log" || fail "postinst did not men
 for name in oshioki.list oshioki.sources; do
   case "$name" in
     *.list) line='deb [arch=amd64] https://epsalmond.github.io/oshioki stable main'; off="# $line" ;;
-    *) line=$'Types: deb\nURIs: https://epsalmond.github.io/oshioki'; off="$line"$'\nEnabled: no' ;;
+    *) line=$'Types: deb\nURIs: https://epsalmond.github.io/oshioki'; off="$line"$'\nEnabled: false' ;;
   esac
   echo "$off" > "$CASE_ROOT/apt/sources.list.d/$name"
   INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1 || fail "postinst failed with $name off"
