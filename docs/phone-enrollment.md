@@ -1,7 +1,11 @@
-# Approve sudo from a phone
+# Approve sudo from a phone or desktop browser
 
 Run setup and enrollment on the host whose sudo the phone will approve.
-The phone opens a URL; it does not run the `oshioki` command.
+The browser opens an HTTPS link. Use a browser that supports WebAuthn
+with user verification. Your device can offer Face ID, a fingerprint, a
+PIN or a security key with user verification. Oshioki cannot require one
+particular biometric. Enroll only on a server whose operator and web
+code you trust. See [browser trust](architecture.md#browser-approval-trust).
 
 ## 1. Make the server reachable
 
@@ -10,11 +14,12 @@ The phone opens a URL; it does not run the `oshioki` command.
 | Setup | Prerequisites |
 | --- | --- |
 | Tailscale (managed local server) | Python 3, `oshioki-server`, `nats-server`, Tailscale running on the host, and the phone on the same tailnet |
+| [Direct Tailscale HTTPS](tailscale.md#direct-https) | A separate Linux server and an explicit `sudo` grant for this requester. Follow the direct setup guide, then continue at step 2. |
 | Existing HTTPS server | An Oshioki origin trusted and reachable by host and phone, plus this host's NATS credentials |
 
 Run the helper as your normal user. On Debian or Ubuntu, `/usr/sbin` may
 be missing from your `PATH`. Set the helper path in the shell you will use
-for either setup.
+for setup.
 
 ```sh
 PHONE_SETUP=/usr/sbin/oshioki-phone-setup
@@ -23,7 +28,7 @@ PHONE_SETUP=/usr/sbin/oshioki-phone-setup
 For Homebrew, use `PHONE_SETUP=oshioki-phone-setup`. From the root of a
 source checkout, use `PHONE_SETUP="$PWD/scripts/oshioki-phone-setup"`.
 
-Both modes check `/usr/bin/python3` before changing files or services.
+Setup and activation check `/usr/bin/python3` before changing files or services.
 On macOS, the Python interpreter that runs as root is only as trustworthy
 as the selected developer tools. Use `xcode-select -p` to check the selected
 directory and install or select trusted Command Line Tools if needed.
@@ -31,7 +36,7 @@ The [setup check](install.md#what-setup-verifies) covers the script and the
 exact configuration prepared for this run. The broker password stays out
 of the command line.
 
-For Tailscale, install NATS if needed (on macOS, `brew install nats-server`).
+For managed Tailscale Serve, install NATS if needed (on macOS, `brew install nats-server`).
 Check the prerequisites and review the proposed configuration.
 
 ```sh
@@ -56,8 +61,11 @@ Choose another free port with `--https-port <port>` if needed. You can request
 setup refuses if another process already listens there. Use `--server-url`
 with your existing HTTPS proxy when that proxy should keep serving the phone.
 
-For an existing server, put `NATS_URL`, `NATS_USER`, and `NATS_PASS` in a
-mode-600 file, then:
+To check an existing endpoint without changing files or using broker
+credentials, run `"$PHONE_SETUP" --check --server-url https://sudo.example.com`.
+It checks HTTPS, the origin and the relying-party ID. For an existing
+broker-backed server, put `NATS_URL`, `NATS_USER`, and `NATS_PASS` in a
+mode-600 file and run the following command.
 
 ```sh
 "$PHONE_SETUP" --server-url https://sudo.example.com --nats-config /path/to/hook-nats.env
@@ -79,7 +87,7 @@ sudo oshioki enroll
 
 Keep that command running. The printed URL expires after five minutes.
 
-On iPhone or iPad:
+On iPhone or iPad, use a [Home Screen web app](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/) for Web Push.
 
 1. In Safari, open `/setup` on your Oshioki HTTPS origin (for example,
    `https://sudo.example.com/setup`). Choose **Add to Home Screen** and leave
@@ -95,18 +103,21 @@ On iPhone or iPad:
    the last 15 seconds of the invitation. If the kind is wrong or the phone
    shows no fingerprint, press Enter to cancel. Update an older server
    before getting a new invitation.
-5. After activation, tap Enable notifications.
+5. After activation, tap **Enable notifications** if you want Web Push.
 
 Other supported browsers can open the enrollment URL directly. Enroll each
 browser profile separately. An enrollment completed in a Safari tab may not
 be available to the Home Screen app; use a fresh URL in the app if necessary.
-A denied notification permission does not undo enrollment, but prevents push
-delivery.
+If notifications are unavailable, open `/setup` in the enrolled browser
+and tap **Refresh** under **Requests**. The list shows pending requests,
+their type and expiry. Open a request to decrypt it on your device. Check
+the command or input and the requesting host before you approve. If you
+cancel the passkey prompt, you can try again until the request expires.
 
 To approve requests from several hosts in one installed app, configure those
-hosts to use the **same HTTPS origin and Oshioki backend** with the shared NATS
-lanes. Repeat enrollment from each host and open each complete enrollment URL
-inside that same installed app. Every enrollment keeps its own bearer, passkey,
+hosts to use the **same HTTPS origin and Oshioki backend**. Use either
+one broker or one direct server. Choose **Add an enrollment** and repeat
+enrollment from each host inside that same installed app. Every enrollment keeps its own bearer, passkey,
 and decryption key; notifications use one browser subscription for all saved
 enrollments. Adding an enrollment to an app with notifications enabled registers
 it automatically without another permission prompt. Enable notifications retries
@@ -131,7 +142,9 @@ sudo oshioki test
 ```
 
 Use the full hook path above if it is not installed yet. Confirm that the phone
-receives a notification, opens the request, and completes approval.
+opens the request and completes approval. With push enabled, check the
+notification and tap it to open the request. Also try a denial and check
+that the host rejects it.
 
 Then [activate sudo on the host](install.md#activate-a-manually-configured-sudo-host)
 and approve a real `sudo true`. Setup configures reachability; enrollment and
@@ -140,7 +153,7 @@ activation are separate steps.
 ## Keep it working
 
 The phone must reach the same HTTPS origin when a notification is tapped.
-With Tailscale Serve, that means an active tailnet connection. Keep the hostname
+Both Tailscale setups require an active tailnet connection. Keep the hostname
 stable: passkeys are scoped to the RP ID. Do not substitute `localhost`;
 on the phone it refers to the phone itself.
 

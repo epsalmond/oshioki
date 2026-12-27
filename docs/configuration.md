@@ -92,10 +92,12 @@ These apply separately to the hook, server, and native agent:
 | `NATS_URL` | Broker URL; use `tls://` outside loopback. TLS checks hostname and system trust roots. |
 | `NATS_USER`, `NATS_PASS` | Set both together. Give each role its own credentials. |
 | `OSHIOKI_ALLOW_PLAINTEXT_NATS` | Development-only override: `1`, `true`, or `yes`. |
-| `OSHIOKI_TRANSPORT` | `nats`, the only configurable backend (hook/server). |
+| `OSHIOKI_TRANSPORT` | Defaults to `nats`. Set `tailscale` on a fresh Linux server and its browser requesters for [direct HTTPS](tailscale.md#direct-https). |
 
-A hook without `NATS_URL` must have a local socket. An agent without it serves
-only the socket. Browser approvals always need the server/NATS path.
+In the default mode, a hook without `NATS_URL` must have a local socket.
+An agent without it serves only the socket. Direct HTTPS uses the server
+origin in `hook.json` and the requester's private `owner.json`. Leave NATS
+settings out of a direct profile. Native remote agents still use NATS.
 
 Laptop setup takes the **agent's** role from `OSHIOKI_AGENT_NATS_URL`,
 `OSHIOKI_AGENT_NATS_USER`, and `OSHIOKI_AGENT_NATS_PASS`. In server mode those
@@ -109,7 +111,7 @@ environment unless `--reconfigure` is supplied.
 | --- | --- |
 | `OSHIOKI_CONFIG_DIR` | Hook state directory for operator verbs, default `/etc/oshioki`; a user-owned directory keeps the caller's curl config for development. Ignored by the sudo `check` and `authenticate` verbs. |
 | `OSHIOKI_ORIGIN`, `OSHIOKI_RP_ID` | Installer inputs for the browser origin and relying-party hostname. |
-| `OSHIOKI_AGENT_SOCKET` | Socket path in hook `config.env`; tried before NATS. |
+| `OSHIOKI_AGENT_SOCKET` | Socket path in hook `config.env`, tried before the remote transport. |
 | `OSHIOKI_LOG` | Hook terminal logging, e.g. `info` or `audit=info`; set in `config.env`. |
 | `OSHIOKI_CONTEXTUAL_PAM=1` | Explicit opt-in for Debian package migration; laptop setup also accepts it in the environment or `--contextual-pam`. |
 | `OSHIOKI_SUDO_USER` | User for the plugin's sudoers rule; otherwise the installer uses `SUDO_USER`. |
@@ -134,7 +136,7 @@ These are binary defaults, not Compose test values:
 
 | Variable | Default / meaning |
 | --- | --- |
-| `OSHIOKI_LISTEN` | `127.0.0.1:8443`; put HTTPS in front of this HTTP listener. |
+| `OSHIOKI_LISTEN` | Defaults to `127.0.0.1:8443` behind an HTTPS proxy. Direct mode requires the Linux node's Tailscale IP and the HTTPS origin's port. |
 | `OSHIOKI_ORIGIN` | Public HTTPS origin; must match the hook and browser. |
 | `OSHIOKI_RP_ID` | WebAuthn relying-party hostname. Keep stable after enrollment. |
 | `OSHIOKI_STATE_PATH` | Writable SQLite database path; use persistent storage. |

@@ -2,14 +2,17 @@
 
 Local Mac sudo and local Google login need no server.
 For a phone on your tailnet, [phone setup](phone-enrollment.md) provisions the
-server and broker. This page is for operating a shared deployment.
+server and broker. For [direct HTTPS over Tailscale](tailscale.md), use a
+separate Linux server with a fresh database and follow the grant and TLS
+instructions there. The storage, browser and notification requirements
+below apply to both deployments.
 
 ## Runtime
 
 Provide:
 
-- NATS 2.10 or newer with JetStream, reachable by hooks, server, and native agents.
-- An existing `OSHIOKI` stream covering `oshioki.request.>` and `oshioki.auth.>`.
+- In broker mode, NATS 2.10 or newer with JetStream, reachable by hooks, server and native agents.
+- In broker mode, an existing `OSHIOKI` stream covering `oshioki.request.>` and `oshioki.auth.>`.
   The server repairs an older stream's subjects, but does not create a missing one.
 - One active Oshioki server per SQLite database, with a persistent writable
   `OSHIOKI_STATE_PATH` and persistent VAPID key for Web Push.
@@ -26,7 +29,7 @@ See [supported sudo](install.md#supported-sudo).
 
 The Debian package includes `oshioki-server.service`, running as user
 `oshioki` with `/etc/oshioki/server.env`. Start it after provisioning its
-environment and broker. A fresh package install enables the unit but does not
+environment and selected transport. A fresh package install enables the unit but does not
 start it. An example environment ships under
 `/usr/share/doc/oshioki/examples/server.env.example`.
 
@@ -34,7 +37,7 @@ Homebrew includes the server binary. Manage it through phone setup or your
 own service supervisor. The repository also has a Compose development stack;
 its credentials and plaintext networking are for tests.
 
-## Network and roles
+## NATS network and roles
 
 Use TLS for NATS outside loopback, with a certificate trusted by the client
 and matching its hostname. Give the hook, agent, and server separate users.
