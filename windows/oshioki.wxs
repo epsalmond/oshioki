@@ -1,0 +1,67 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="$(var.Product)" Manufacturer="Oshioki" Version="$(var.Version)"
+           UpgradeCode="$(var.UpgradeCode)" Scope="perMachine" InstallerVersion="500" Language="1033">
+    <MediaTemplate EmbedCab="yes" />
+    <!-- Remove the old product inside the transaction. StartServices must
+         succeed before InstallFinalize commits the replacement. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowDowngrades="yes" />
+    <Launch Condition="Installed OR (NOT RollbackDisabled AND NOT DISABLEROLLBACK)"
+            Message="Enable Windows Installer rollback before installing Oshioki." />
+
+    <Property Id="UNMANAGEDSERVICE" Secure="yes">
+      <RegistrySearch Id="FindService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\$(var.Service)"
+                      Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR NOT UNMANAGEDSERVICE OR WIX_UPGRADE_DETECTED"
+            Message="Remove the unmanaged $(var.Service) service with the prototype installer before installing this MSI. Keep the settings." />
+
+    <!-- Registry searches also cover reinstalls after removal with retained
+         settings. Both packages must support the direct move. Values are
+         fixed-width strings to keep e.g. 0.10.0 above 0.9.0 in MSI. -->
+    <Property Id="OLDVERSION" Secure="yes">
+      <RegistrySearch Id="FindVersion" Root="HKLM" Key="Software\$(var.Product)"
+                      Name="Version" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OLDFLOOR" Secure="yes">
+      <RegistrySearch Id="FindFloor" Root="HKLM" Key="Software\$(var.Product)"
+                      Name="Floor" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR (NOT OLDVERSION AND NOT OLDFLOOR AND NOT WIX_UPGRADE_DETECTED) OR
+                       (OLDVERSION AND OLDFLOOR AND OLDVERSION &gt;= &quot;$(var.FloorKey)&quot; AND OLDFLOOR &lt;= &quot;$(var.VersionKey)&quot;)"
+            Message="Unsupported Oshioki version change. For upgrades install $(var.Floor) first. For rollback use the installed version's oldest supported release." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="OshiokiFolder" Name="$(var.Product)">
+        <Component Id="Client" Guid="*">
+          <File Id="Osudo" Source="$(var.Bin)\osudo.exe" KeyPath="yes" />
+          <?ifndef Development ?>
+          <Environment Id="CommandPath" Name="PATH" Value="[OshiokiFolder]" Action="set"
+                       Part="last" System="yes" Permanent="no" />
+          <?endif?>
+        </Component>
+        <Component Id="Setup" Guid="*">
+          <File Id="SetupScript" Source="$(var.Setup)" KeyPath="yes" />
+        </Component>
+        <Component Id="Daemon" Guid="*">
+          <File Id="DaemonExe" Source="$(var.Bin)\oshioki-elevation-service.exe" KeyPath="yes" />
+          <ServiceInstall Id="Register" Name="$(var.Service)" DisplayName="$(var.Product) elevation"
+                          Description="Run one command as SYSTEM after approval by a pinned Mac."
+                          Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" Arguments="$(var.Arguments)" />
+          <ServiceControl Id="Run" Name="$(var.Service)" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+        <Component Id="Compatibility" Guid="*" Permanent="yes">
+          <RegistryValue Root="HKLM" Key="Software\$(var.Product)" Name="Version" Type="string"
+                         Value="$(var.VersionKey)" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\$(var.Product)" Name="Floor" Type="string"
+                         Value="$(var.FloorKey)" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Complete" Title="$(var.Product)" Level="1">
+      <ComponentRef Id="Client" />
+      <ComponentRef Id="Setup" />
+      <ComponentRef Id="Daemon" />
+      <ComponentRef Id="Compatibility" />
+    </Feature>
+  </Package>
+</Wix>
