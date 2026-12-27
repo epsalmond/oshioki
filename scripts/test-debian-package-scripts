@@ -504,7 +504,14 @@ mkdir -p "$CASE_ROOT/apt/sources.list.d"
 INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1 || fail "postinst failed without an apt source"
 grep -Fq 'docs/apt-repository.md' "$CASE_ROOT/log" || fail "postinst did not mention the apt repository"
 for name in oshioki.list oshioki.sources; do
-  echo 'https://epsalmond.github.io/oshioki stable main' > "$CASE_ROOT/apt/sources.list.d/$name"
+  case "$name" in
+    *.list) line='deb [arch=amd64] https://epsalmond.github.io/oshioki stable main'; off="# $line" ;;
+    *) line=$'Types: deb\nURIs: https://epsalmond.github.io/oshioki'; off="$line"$'\nEnabled: no' ;;
+  esac
+  echo "$off" > "$CASE_ROOT/apt/sources.list.d/$name"
+  INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1 || fail "postinst failed with $name off"
+  grep -Fq 'docs/apt-repository.md' "$CASE_ROOT/log" || fail "postinst ignored a disabled $name"
+  echo "$line" > "$CASE_ROOT/apt/sources.list.d/$name"
   INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1 || fail "postinst failed with $name"
   if grep -Fq 'docs/apt-repository.md' "$CASE_ROOT/log"; then fail "postinst repeated the hint with $name"; fi
   rm "$CASE_ROOT/apt/sources.list.d/$name"

@@ -223,7 +223,9 @@ case "$mode --dry-run=$dry" in
     fi
     [ -f "$PLUGIN_ENABLED_FILE" ]
     ;;
-  "--contextual-pam --dry-run=1") echo "DRY: PAM migration plan" ;;
+  "--contextual-pam --dry-run=1")
+    [ "${PAM_REFUSED:-0}" = 0 ] || { echo "install-oshioki-hook: refusing a customised PAM stack" >&2; exit 1; }
+    echo "DRY: PAM migration plan" ;;
   "--contextual-pam --dry-run=0")
     [ -n "${PAM_MODULE_BIN:-}" ] || { echo "fake installer got no PAM_MODULE_BIN" >&2; exit 1; }
     : > "$PAM_LANE_FILE"
@@ -655,7 +657,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     OSHIOKI_AGENT_NATS_URL="${OSHIOKI_AGENT_NATS_URL-$SETUP_NATS_URL}" \
     OSHIOKI_AGENT_NATS_USER="${OSHIOKI_AGENT_NATS_USER-oshioki-agent}" \
     OSHIOKI_AGENT_NATS_PASS="${OSHIOKI_AGENT_NATS_PASS-agent-secret}" \
-    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" \
+    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" \
     REFUSE_UPGRADE="${REFUSE_UPGRADE:-0}" SEEN_CHECKSUMS="${SEEN_CHECKSUMS:-}" \
     ENROLL_MODE="${ENROLL_MODE:-url}" \
     OSHIOKI_ENROLL_URL_TIMEOUT="${OSHIOKI_ENROLL_URL_TIMEOUT:-60}" \
@@ -690,7 +692,7 @@ run_setup_local() {
     INSTALLED_HOOK="$TEST_ROOT/fake-bin/oshioki" \
     OSHIOKI_INSTALL_ENV="$TEST_ROOT/etc/install.env" \
     OSHIOKI_ORIGIN="${OSHIOKI_ORIGIN:-https://laptop.test}" OSHIOKI_RP_ID="laptop.test" \
-    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" \
+    DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" PAM_REFUSED="${PAM_REFUSED:-0}" \
     "$TEST_ROOT/stage/oshioki-laptop-setup" "$@" </dev/null
 }
 
@@ -805,6 +807,15 @@ SETUP_PAM_D="$TEST_ROOT/pam.d" DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam
 grep -Fq 'sudo already uses Oshioki through PAM' "$TEST_ROOT/pam-update.log" || fail "setup did not notice the PAM host"
 grep -Fxq 'contextual PAM enabled' "$TEST_ROOT/pam-update.log" || fail "setup left the PAM module on the old version"
 if grep -Fq 'migration requested' "$TEST_ROOT/pam-update.log"; then fail "setup called a PAM update a migration"; fi
+# Someone may have customised that PAM file since. The rest of the upgrade
+# still counts, and sudo keeps its working module. An explicit request fails.
+SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes >"$TEST_ROOT/pam-custom.log" 2>&1 ||
+  { sed -n '1,60p' "$TEST_ROOT/pam-custom.log" >&2; fail "a customised PAM file stopped an ordinary upgrade"; }
+grep -Fq 'warning: the PAM module was not updated' "$TEST_ROOT/pam-custom.log" || fail "setup hid the refused PAM update"
+if SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_REFUSED=1 DEVICES_ACTIVE=1 run_setup --yes --contextual-pam >"$TEST_ROOT/pam-custom.log" 2>&1; then
+  fail "setup reported success for a refused --contextual-pam"
+fi
+grep -Fq 'PAM update refused' "$TEST_ROOT/pam-custom.log" || fail "a refused request was not explained"
 # Without a module to install there is nothing to update. Say so and carry on.
 SETUP_PAM_D="$TEST_ROOT/pam.d" PAM_MODULE_BIN="$TEST_ROOT/missing-module" DEVICES_ACTIVE=1 \
   run_setup --yes >"$TEST_ROOT/pam-no-module.log" 2>&1 || fail "a missing PAM module stopped setup"

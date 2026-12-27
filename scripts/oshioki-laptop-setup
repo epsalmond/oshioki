@@ -136,6 +136,7 @@ RECONFIGURE=0
 LOCAL=0
 PRIVILEGED=0
 VALUES_FILE=""
+PAM_AUTO=0
 # Opt-in, never the default: the contextual PAM lane replaces the approval
 # plugin and the blanket NOPASSWD rule with a PAM auth entry, and a laptop
 # that gets it by surprise is a laptop whose sudo changed shape without its
@@ -150,6 +151,7 @@ while [ "$#" -gt 0 ]; do
     --local) LOCAL=1 ;;
     --privileged-phase) PRIVILEGED=1 ;;
     --contextual-pam) CONTEXTUAL_PAM=1 ;;
+    --update-pam) CONTEXTUAL_PAM=1; PAM_AUTO=1 ;; # internal, for the privileged phase
     --values-file)
       [ "$#" -ge 2 ] || die "--values-file requires a path"
       VALUES_FILE="$2"; shift
@@ -328,23 +330,6 @@ if [ -z "$PAM_MODULE_BIN" ]; then
     break
   done
 fi
-# The hook and the PAM module must stay on the same version. A host that
-# already uses PAM gets both updated, without having to repeat the flag.
-PAM_UPDATE=0
-if [ "$(uname -s)" = Darwin ]; then pam_services=sudo_local; else pam_services="sudo sudo-i"; fi
-for service in $pam_services; do
-  if grep -Eqs '^# BEGIN oshioki pam|^[[:space:]]*auth[[:space:]].*liboshioki_pam' "${PAM_D:-/etc/pam.d}/$service"; then
-    PAM_UPDATE=1
-  fi
-done
-if [ "$PAM_UPDATE" -eq 1 ] && [ "$CONTEXTUAL_PAM" -eq 0 ] && [ "$PRIVILEGED" -eq 0 ]; then
-  if [ -f "$PAM_MODULE_BIN" ]; then
-    info "sudo already uses Oshioki through PAM; setup will update its module too"
-    CONTEXTUAL_PAM=1
-  else
-    info "warning: no $pam_module_name found next to this script, so the PAM module was not updated"
-  fi
-fi
 INSTALLED_HOOK="${INSTALLED_HOOK:-/usr/local/sbin/oshioki}"
 # Seconds to wait for `oshioki enroll` to print its URL. Deliberately longer
 # than the hook's own transport timeouts so a reachability problem is
@@ -451,6 +436,28 @@ if [ "$LOCAL" -eq 1 ] && [ "$PRIVILEGED" -eq 0 ]; then
       [ -x "$bundle_bin" ] || die "app bundle has no agent binary: $bundle_bin"
       AGENT_BIN="$bundle_bin"
     fi
+  fi
+fi
+
+# The hook and the PAM module must stay on the same version. A host that
+# already uses PAM gets both updated, without having to repeat the flag.
+# That is a bonus: a module we can't update must not stop the rest of setup.
+PAM_UPDATE=0
+PAM_CHANGE=migration
+if [ "$(uname -s)" = Darwin ]; then pam_services=sudo_local; else pam_services="sudo sudo-i"; fi
+for service in $pam_services; do
+  if grep -Eqs '^# BEGIN oshioki pam|^[[:space:]]*auth[[:space:]].*liboshioki_pam' "${PAM_D:-/etc/pam.d}/$service"; then
+    PAM_UPDATE=1
+    PAM_CHANGE=update
+  fi
+done
+if [ "$PAM_UPDATE" -eq 1 ] && [ "$CONTEXTUAL_PAM" -eq 0 ] && [ "$PRIVILEGED" -eq 0 ]; then
+  if [ -f "$PAM_MODULE_BIN" ] && [ -f "${OSHIOKI_CHECKSUMS:-}" ] && checksum_status "$pam_module_name" "$PAM_MODULE_BIN"; then
+    info "sudo already uses Oshioki through PAM; setup will update its module too"
+    CONTEXTUAL_PAM=1
+    PAM_AUTO=1
+  else
+    info "warning: no verified $pam_module_name found next to this script, so the PAM module was not updated"
   fi
 fi
 
@@ -714,12 +721,12 @@ sudo_setup() {
   case "$1" in
     --local)
       purpose="install and enable"
-      [ "$CONTEXTUAL_PAM" = 0 ] || purpose="$purpose with PAM migration"
+      [ "$CONTEXTUAL_PAM" = 0 ] || purpose="$purpose with PAM $PAM_CHANGE"
       values_hash="$values_digest"; record_hash="$record_digest" ;;
     --install-env) purpose="write configuration"; values_hash="$env_digest" ;;
     --prelaunch-status) purpose="check sudo plugin" ;;
-    --contextual-pam-status) purpose="check PAM migration" ;;
-    --contextual-pam) purpose="apply PAM migration" ;;
+    --contextual-pam-status) purpose="check PAM $PAM_CHANGE" ;;
+    --contextual-pam) purpose="apply PAM $PAM_CHANGE" ;;
     --prelaunch)
       purpose="install and enable"
       case " $* " in *" --refresh-only "*) purpose="refresh before pairing" ;; esac ;;
@@ -903,10 +910,8 @@ nats_probe_reachable() {
 # Migrate only after installation, pairing and plugin verification.
 PAM_RESULT=ok
 migrate_pam() {
-  local change=migration
   if [ "$PAM_UPDATE" -eq 1 ]; then
-    change=update
-    info "updating the PAM module; sudo keeps using Oshioki through PAM"
+    info "updating the PAM module for sudo"
   else
     info "contextual PAM migration requested (--contextual-pam):"
     info "  - installs $PAM_MODULE_BIN into this host's PAM security directory"
@@ -917,8 +922,10 @@ migrate_pam() {
   fi
   info "Keep a second root shell open until the status below reads all OK."
   run_installer --contextual-pam --dry-run || { PAM_RESULT=refused; return 0; }
-  if [ "$YES" -eq 0 ]; then
-    printf 'Apply the PAM %s above? [y/N]: ' "$change" >&2
+  # An update found on its own changes no sudo policy, and the plan was
+  # already approved. Only a migration needs its own answer.
+  if [ "$YES" -eq 0 ] && [ "$PAM_AUTO" -eq 0 ]; then
+    printf 'Apply the PAM %s above? [y/N]: ' "$PAM_CHANGE" >&2
     IFS= read -r answer || true
     case "$answer" in y|Y) ;; *) PAM_RESULT=declined; return 0 ;; esac
   fi
@@ -928,14 +935,16 @@ migrate_pam() {
 }
 
 check_migration() {
-  case "$PAM_RESULT" in
-    ok) ;;
-    declined|refused)
-      [ "$PAM_UPDATE" -eq 0 ] ||
-        die "PAM update $PAM_RESULT. sudo keeps the previous PAM module. Run setup again to update it."
-      die "PAM migration $PAM_RESULT. The preceding sudo configuration remains in effect. Check --prelaunch-status before closing your root shell." ;;
+  case "$PAM_AUTO:$PAM_RESULT" in
+    *:ok) ;;
+    1:refused)
+      info "warning: the PAM module was not updated, for the reason above. sudo keeps working with the previous module." ;;
+    1:unverified)
+      info "warning: the PAM check above reported a problem. Fix it, then check again with: sudo install-oshioki-hook --contextual-pam-status" ;;
+    *:declined|*:refused)
+      die "PAM $PAM_CHANGE $PAM_RESULT. The preceding sudo configuration remains in effect. Check --prelaunch-status before closing your root shell." ;;
     *)
-      die "PAM migration $PAM_RESULT. The sudo configuration may have changed. Keep your root shell open and check --contextual-pam-status and --prelaunch-status." ;;
+      die "PAM $PAM_CHANGE $PAM_RESULT. The sudo configuration may have changed. Keep your root shell open and check --contextual-pam-status and --prelaunch-status." ;;
   esac
 }
 
@@ -1242,7 +1251,8 @@ if [ "$LOCAL" -eq 1 ]; then
   # enable. Flags forward; the empty expansion vanishes.
   phase_flags=""
   if [ "$YES" -eq 1 ]; then phase_flags="--yes"; fi
-  if [ "$CONTEXTUAL_PAM" -eq 1 ]; then phase_flags="$phase_flags --contextual-pam"; fi
+  if [ "$PAM_AUTO" -eq 1 ]; then phase_flags="$phase_flags --update-pam"
+  elif [ "$CONTEXTUAL_PAM" -eq 1 ]; then phase_flags="$phase_flags --contextual-pam"; fi
   if [ "$RECONFIGURE" -eq 1 ]; then phase_flags="$phase_flags --reconfigure"; fi
   # The phase's value block comes back through a file, not a command
   # substitution: `$(...)` runs its body in a forked subshell, and a sudo

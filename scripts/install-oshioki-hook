@@ -2847,7 +2847,9 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
       exit "$EXIT_PLUGIN_REFUSED"
     fi
     validate_sudo || die "sudo -V failed after refreshing the disabled hook"
-    if pam_lane_active; then
+    if pam_lane_active && [ "$DRY_RUN" -eq 1 ]; then
+      echo "DRY: refresh the hook only; sudo keeps using Oshioki through PAM"
+    elif pam_lane_active; then
       echo "install-oshioki-hook: hook refreshed; sudo keeps using Oshioki through PAM"
     else
       echo "install-oshioki-hook: keeping the approval plugin disabled; run --prelaunch without --refresh-only to activate it" >&2
