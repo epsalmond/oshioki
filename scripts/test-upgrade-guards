@@ -25,6 +25,8 @@ if [ "$(uname -s)" = Linux ]; then
   sh "$work/preinst" upgrade "$floor" "$floor"
   sh "$work/preinst" abort-upgrade 0.0.1
   sh "$work/prerm" upgrade "$floor"
+  sh "$work/prerm" failed-upgrade "$floor" "$floor"
+  sh "$work/prerm" failed-upgrade "$floor" 9.0.0
   refused sh "$work/preinst" install 0.0.1 "$floor"
   refused sh "$work/preinst" upgrade "$floor~rc1" "$floor"
   refused sh "$work/prerm" upgrade 0.0.1
@@ -32,7 +34,7 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 
 printf '#!/bin/sh\necho Darwin\n' > "$work/uname"
-printf '#!/bin/sh\ncase "$2" in %%u) echo 0;; *) echo 755;; esac\n' > "$work/stat"
+printf '#!/bin/sh\nif [ "$3" = "$UNSAFE" ]; then echo 501; exit; fi\ncase "$2" in %%u) echo 0;; *) echo 755;; esac\n' > "$work/stat"
 chmod +x "$work/uname" "$work/stat"
 export PATH="$work:$PATH" SBIN_DIR="$work/sbin" SUDO_PLUGIN_DIR="$work/plugin"
 export OSHIOKI_STATE_DIR="$work/state" SUDO_CONF="$work/sudo.conf" PAM_D="$work/pam"
@@ -47,6 +49,8 @@ esac
 SH
 chmod +x "$work/sbin/oshioki"
 export INSTALLED=0.0.1
+if UNSAFE="$SBIN_DIR" "$installer" --check-upgrade 2>"$work/log"; then fail "accepted unsafe helper path"; fi
+grep -Fq "chown root $SBIN_DIR" "$work/log" || fail "missing directory repair"
 for mode in --prelaunch --contextual-pam --check-upgrade; do
   refused "$installer" "$mode" --dry-run
 done

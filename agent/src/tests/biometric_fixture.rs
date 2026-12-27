@@ -195,9 +195,9 @@ fn software_cannot_open_sign_or_answer_a_browser_ceremony() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires the disposable package test container"]
-fn package_pam_peer() {
+fn package_peer() {
     use oshioki_protocol::{
-        AliveV1,
+        AliveV1, RequestEnvelopeV1,
         socket_v1::{decode_frame_len, encode_frame},
     };
     use std::fs;
@@ -216,18 +216,37 @@ fn package_pam_peer() {
         socket.read_exact(&mut prefix).unwrap();
         let mut bytes = vec![0; decode_frame_len(prefix).unwrap()];
         socket.read_exact(&mut bytes).unwrap();
-        let envelope: AuthEnvelopeV1 = serde_json::from_slice(&bytes).unwrap();
-        let opened = agent.open_auth_request(&envelope).unwrap().unwrap();
-        let alive = AliveV1::for_request(&opened.request.request_id);
-        let frame = encode_frame(&serde_json::to_vec(&alive).unwrap()).unwrap();
-        socket.write_all(&frame).unwrap();
-        // Cancellation is an acknowledged request with no assertion. PAM
-        // has no signed denial and must still offer the password path.
-        if fs::read_to_string("answer").unwrap() == "approve" {
-            let decision = agent.authenticate(&opened, "simulated match").unwrap();
-            let frame = encode_frame(&serde_json::to_vec(&decision).unwrap()).unwrap();
-            socket.write_all(&frame).unwrap();
+        let answer = fs::read_to_string("answer").unwrap();
+        let (id, response) = if std::env::var_os("OSHIOKI_PACKAGE_PLUGIN").is_some() {
+            let envelope: RequestEnvelopeV1 = serde_json::from_slice(&bytes).unwrap();
+            let opened = agent.open_request(&envelope).unwrap().unwrap();
+            let decision = match answer.as_str() {
+                "approve" => agent.approve(&opened, "fixture"),
+                "deny" => agent.deny(&opened, "fixture"),
+                _ => panic!("unexpected package decision"),
+            }
+            .unwrap();
+            (
+                opened.request.request_id,
+                Some(serde_json::to_vec(&decision).unwrap()),
+            )
+        } else {
+            let envelope: AuthEnvelopeV1 = serde_json::from_slice(&bytes).unwrap();
+            let opened = agent.open_auth_request(&envelope).unwrap().unwrap();
+            // PAM cancellation acknowledges the request without an assertion.
+            let decision = (answer == "approve").then(|| {
+                let assertion = agent.authenticate(&opened, "simulated match").unwrap();
+                serde_json::to_vec(&assertion).unwrap()
+            });
+            (opened.request.request_id, decision)
+        };
+        let alive = AliveV1::for_request(&id);
+        socket
+            .write_all(&encode_frame(&serde_json::to_vec(&alive).unwrap()).unwrap())
+            .unwrap();
+        fs::write("answered", &answer).unwrap();
+        if let Some(payload) = response {
+            socket.write_all(&encode_frame(&payload).unwrap()).unwrap();
         }
-        fs::write("answered", &opened.request.request_id).unwrap();
     }
 }

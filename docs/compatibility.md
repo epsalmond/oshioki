@@ -243,24 +243,26 @@ permanent outage. The required checks are:
    checks real sudo in both Linux setups before and after unpack, configure,
    rollback and a second upgrade without `install.env`. It tests both crossed
    binary pairs and verifies that refused replacements preserve access.
+   A separate account relies solely on the managed rule. Tests require
+   signed decisions for that account, exercise the 0.4.2 helper left
+   behind by older packages and recover an interrupted refresh.
    A disposable signer simulates a successful biometric match. Cancelling a
    PAM request must leave password authentication available. A signed command
    denial must stop execution.
 7. Unsupported mixes fail closed with a diagnostic or unavailable-with-fallback;
    they do not hang or silently allow.
 
-Both CI upgrade jobs use `scripts/select-compat-previous-release` to set
-`OSHIOKI_COMPAT_PREV_TAG` to the highest version among published, non-draft,
-non-prerelease GitHub releases whose existing `vMAJOR.MINOR.PATCH` tag is a
-strict ancestor of the checked-out candidate. The selector reads every release
-page and requires full Git history and tags. It excludes the candidate itself,
-future or divergent commits, and unpublished tags (such as the failed `v0.5.0`
-release), so post-publication and historical reruns keep a valid predecessor.
-It fails with a diagnostic when none exists.
+Both CI upgrade jobs run `scripts/select-compat-previous-release --window`.
+The selector reads every release page, checks the floor and prints all
+published stable versions from the floor up to but excluding the candidate
+version in `Cargo.toml`. This includes maintenance releases from other
+branches. Drafts, prereleases and unpublished tags are excluded. Fetch full
+Git history and tags so the selector can verify the predecessor's floor.
 
-The selector's `--window` mode checks floor changes and prints every
-eligible tag down to the floor in descending order. The server, agent and
-browser test also runs from the floor when it differs from the predecessor.
+CI sets `OSHIOKI_COMPAT_PREV_TAG` to the highest version in that range.
+The server, agent and browser test also runs from the floor when it differs
+from the predecessor. The selector without `--window` retains its local
+ancestor-based behavior.
 
 For local runs, set `OSHIOKI_COMPAT_PREV_TAG` explicitly to select a baseline
 when unpublished tags exist. This operator override requires an existing
@@ -268,7 +270,7 @@ version tag pointing to a different commit; it does not enforce GitHub
 publication or ancestry. Without an override, the upgrade script selects the
 newest local tag pointing to a different commit. To use CI's published-release
 policy locally, export `GITHUB_REPOSITORY=epsalmond/oshioki` and run
-`tag="$(scripts/select-compat-previous-release)" && OSHIOKI_COMPAT_PREV_TAG="$tag" scripts/test-compat-upgrade`.
+`tags="$(scripts/select-compat-previous-release --window)" && OSHIOKI_COMPAT_PREV_TAG="$(head -n1 <<< "$tags")" scripts/test-compat-upgrade`.
 
 `scripts/test-compat-upgrade` keeps the previous-release hook waiting while
 the server restarts. The candidate native agent subscribes before that

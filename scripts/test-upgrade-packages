@@ -30,8 +30,10 @@ STATE = Path("/home/fixture/state")
 SOCKET = STATE / "agent.sock"
 HOOK = Path("/usr/local/sbin/oshioki")
 PLUGIN = Path("/usr/local/libexec/sudo/oshioki.so")
+RULE = Path("/etc/sudoers.d/oshioki")
+PENDING = CONFIG / "prelaunch-refresh.pending"
 PASSWORD = b"package-fixture-only"
-PEER = "tests::biometric_fixture::package_pam_peer"
+PEER = "tests::biometric_fixture::package_peer"
 
 
 def output(*args, **kwargs):
@@ -67,7 +69,7 @@ def test_agents(directory):
                       "--no-run", "--message-format=json")
     peer, = [msg["executable"] for msg in map(json.loads, messages.splitlines())
              if msg.get("executable") and msg["target"]["name"] == "oshioki_agent"]
-    shutil.copy(peer, directory / "pam-peer")
+    shutil.copy(peer, directory / "hardware-peer")
 
 
 def container(directory, tag, lane):
@@ -95,7 +97,9 @@ def main(candidate):
         shutil.copy(candidate, directory / "candidate.deb")
         shutil.copy("packaging/oldest-direct-upgrade", directory / "floor")
         with ThreadPoolExecutor(max_workers=4) as pool:
-            downloads = [pool.submit(published, tag, directory) for tag in tags]
+            # Keep the exact stale-helper reproduction even after the floor moves.
+            downloads = [pool.submit(published, tag, directory)
+                         for tag in sorted(set(tags) | {"v0.4.2", "v0.5.1", "v0.6.1"})]
             test_agents(directory)
             for download in downloads:
                 download.result()
@@ -110,6 +114,8 @@ def main(candidate):
                             directory / "older.deb"], check=True)
             jobs = [pool.submit(container, directory, tag, lane)
                     for tag in [*tags, "older"] for lane in ("plugin", "pam")]
+            jobs.extend(pool.submit(container, directory, tag, "managed")
+                        for tag in [*tags, "v0.4.2"])
             for job in jobs:
                 job.result()
 
@@ -154,12 +160,13 @@ def sudo(*flags, password=False, success=True):
 
 
 @contextmanager
-def peer(executable, *args, ready):
+def peer(executable, *args, ready, plugin=False):
     log = Path("/tmp/peer.log")
     with log.open("w") as stream, subprocess.Popen(
         [executable, *args], cwd=STATE, user="fixture", group="fixture", extra_groups=[],
         stdout=stream, stderr=subprocess.STDOUT,
-        env={**os.environ, "HOME": "/home/fixture", "OSHIOKI_PACKAGE_FIXTURE": "1", "RUST_LOG": "info"},
+        env={**os.environ, "HOME": "/home/fixture", "OSHIOKI_PACKAGE_FIXTURE": "1", "RUST_LOG": "info",
+             **({"OSHIOKI_PACKAGE_PLUGIN": "1"} if plugin else {})},
     ) as process:
         try:
             for _ in range(100):
@@ -183,12 +190,15 @@ def enrollment(lane):
     subprocess.run(["chpasswd"], input=b"fixture:" + PASSWORD + b"\n", check=True)
     rule = Path("/etc/sudoers.d/fixture")
     auth = "NOPASSWD: " if lane == "plugin" else ""
-    rule.write_text(f"Defaults timestamp_timeout=0\nfixture ALL=(ALL:ALL) {auth}ALL\n")
+    # No other grant can mask loss of the package-managed account.
+    grant = "" if lane == "managed" else f"fixture ALL=(ALL:ALL) {auth}ALL\n"
+    rule.write_text("Defaults timestamp_timeout=0\n" + grant)
     rule.chmod(0o440)
     subprocess.run(["install", "-d", "-o", "fixture", "-m", "0700", STATE], check=True)
-    if lane == "pam":
+    if lane != "plugin":
         record = STATE / "record"
-        with peer("/fixture/pam-peer", "--ignored", "--exact", PEER, ready=record):
+        with peer("/fixture/hardware-peer", "--ignored", "--exact", PEER,
+                  ready=record, plugin=lane == "managed"):
             yield json.loads(record.read_text())
     else:
         agent = ["runuser", "-u", "fixture", "--", "/fixture/agent", "--state", STATE]
@@ -197,25 +207,25 @@ def enrollment(lane):
 
 
 def check_sudo(lane):
-    if lane == "pam":
-        # No agent, then a simulated hardware match, then cancellation.
+    if lane != "plugin":
         hidden = STATE / "offline"
         SOCKET.rename(hidden)
     sudo(password=True)
     sudo("-i", password=True)
     sudo("-n", success=False)
-    if lane == "pam":
+    if lane != "plugin":
         hidden.rename(SOCKET)
         answer = STATE / "answer"
-        answer.write_text("approve")
-        answer.chmod(0o644)
-        sudo()
-        sudo("-i")
-        (STATE / "answered").unlink()
-        answer.write_text("cancel")
-        sudo(password=True)
-        if not (STATE / "answered").exists():
-            raise RuntimeError("PAM did not reach the cancelling device")
+        answered = STATE / "answered"
+        # Require a fresh decision for each command, including login shells.
+        for flags, mode in [((), "approve"), (("-i",), "approve"),
+                            ((), "cancel" if lane == "pam" else "deny")]:
+            answered.unlink(missing_ok=True)
+            answer.write_text(mode)
+            answer.chmod(0o644)
+            sudo(*flags, password=mode == "cancel", success=mode != "deny")
+            if not answered.exists() or answered.read_text() != mode:
+                raise RuntimeError(f"{lane} did not reach the device for {mode}")
     else:
         for mode in ("approve", "deny"):
             with peer("/fixture/agent", "--state", STATE, "run", "--auto", mode, ready=SOCKET) as log:
@@ -235,10 +245,36 @@ def install(lane, record):
         (CONFIG / name).chmod(0o600)
     for mode in (["--prelaunch", "--contextual-pam"] if lane == "pam" else ["--prelaunch"]):
         output(SHARE / "install-oshioki-hook", mode, "--config-file", CONFIG / "install.env",
-               env={**os.environ, "HOOK_BIN": str(SHARE / "oshioki"),
+               env={**os.environ, "OSHIOKI_SUDO_USER": "fixture" if lane == "managed" else "",
+                    "HOOK_BIN": str(SHARE / "oshioki"),
                     "PLUGIN_BIN": str(SHARE / "liboshioki_plugin.so"),
                     "PAM_MODULE_BIN": str(SHARE / "liboshioki_pam.so"),
                     "OSHIOKI_CHECKSUMS": str(SHARE / "SHA256SUMS")})
+
+
+def interrupted_refresh(new):
+    # Fail publication of the rule in both the forward and rollback paths.
+    # This leaves a real root-only pending record from the packaged installer.
+    with tempfile.TemporaryDirectory() as tmp:
+        shim = Path(tmp) / "mv"
+        shim.write_text(f"""#!/bin/sh
+for arg do
+    if [ "$arg" = "{RULE}" ]; then exit 1; fi
+done
+exec /usr/bin/mv "$@"
+""")
+        shim.chmod(0o755)
+        result = subprocess.run(["dpkg", "-i", new], capture_output=True, text=True,
+                                env={**os.environ, "PATH": tmp + ":" + os.environ["PATH"]})
+    if RULE.exists() or not PENDING.is_file() or PENDING.read_text() != "plugin=active\nmanaged_user=fixture\n":
+        raise RuntimeError(f"did not interrupt rule publication: {result.stderr}")
+    command = f"{SHARE}/install-oshioki-hook --restore-refresh"
+    if result.returncode == 0 or command not in result.stderr.splitlines():
+        raise RuntimeError(f"missing restore instructions: {result.stderr}")
+    output(*command.split(), env={**os.environ, "SUDO_USER": "other"})
+    if PENDING.exists() or (CONFIG / "install.env").exists() or not RULE.exists():
+        raise RuntimeError("restore lost the rule, left pending state or regenerated install.env")
+    output("dpkg", "--configure", "oshioki")
 
 
 def exercise(tag, lane):
@@ -247,11 +283,12 @@ def exercise(tag, lane):
     floor = (FIXTURES / "floor").read_text().strip()
     with enrollment(lane) as record:
         install(lane, record)
-        module = PLUGIN if lane == "plugin" else Path("/usr/lib/x86_64-linux-gnu/security/liboshioki_pam.so")
+        component = "pam" if lane == "pam" else "plugin"
+        module = PLUGIN if component == "plugin" else Path("/usr/lib/x86_64-linux-gnu/security/liboshioki_pam.so")
         files = [Path("/etc/pam.d/sudo"), Path("/etc/pam.d/sudo-i"), Path("/etc/sudo.conf"),
                  CONFIG / "config.env", CONFIG / "hook.json", CONFIG / "devices.json"]
         policy = {path: path.read_bytes() for path in files}
-        old_pair = (digest(SHARE / "oshioki"), digest(SHARE / f"liboshioki_{lane}.so"))
+        old_pair = (digest(SHARE / "oshioki"), digest(SHARE / f"liboshioki_{component}.so"))
         for path in (HOOK, module):
             shutil.copy(path, Path("/tmp") / path.name)
 
@@ -263,7 +300,10 @@ def exercise(tag, lane):
             for path, expected in policy.items():
                 if path.read_bytes() != expected:
                     raise RuntimeError(f"{stage}: changed {path}")
-            if Path("/etc/sudoers.d/oshioki").exists():
+            if lane == "managed":
+                if RULE.read_text() != "fixture ALL=(ALL) NOSETENV: NOPASSWD: ALL\n":
+                    raise RuntimeError(f"{stage}: lost or changed the managed account")
+            elif RULE.exists():
                 raise RuntimeError(f"{stage}: unexpected managed sudoers grant")
             print(f"[{tag}/{lane}] {stage}: testing sudo with {actual}")
             check_sudo(lane)
@@ -277,20 +317,35 @@ def exercise(tag, lane):
             check("refused replacement", current, pair)
 
         check("old", old, old_pair)
+        if tag == "v0.4.2":
+            (CONFIG / "install.env").unlink()
+            for step in ("v0.5.1", "v0.6.1"):
+                package = FIXTURES / f"{step}.deb"
+                output("dpkg", "-i", package)
+                check(f"stale helper at {step}", package, old_pair)
+            output("dpkg", "-i", new)
+            check("preserved pre-banner plugin", new, old_pair)
+            if PENDING.exists():
+                raise RuntimeError("stale helper started a refresh")
+            return
         if tag == "older":
             refuse(new, old, old_pair)
             return
         output("dpkg", "--unpack", new)
         check("unpacked", new, old_pair, "unpacked")
-        source = SHARE / f"liboshioki_{lane}.so"
+        source = SHARE / f"liboshioki_{component}.so"
         new_pair = (digest(SHARE / "oshioki"), digest(source))
         output("dpkg", "--configure", "oshioki")
         check("upgraded", new, new_pair)
-        output("dpkg", "-i", old)
+        # Early packages re-activate for the caller on downgrade.
+        output("dpkg", "-i", old, env={**os.environ, "SUDO_USER": "fixture" if lane == "managed" else ""})
         check("reverted", old, old_pair)
         (CONFIG / "install.env").unlink()
         output("dpkg", "-i", new)
         check("upgraded without install.env", new, new_pair)
+        if lane == "managed" and tag == "v" + floor:
+            interrupted_refresh(new)
+            check("restored the interrupted refresh", new, new_pair)
         if tag == "v" + floor:
             refuse(FIXTURES / "older.deb", new, new_pair)
         # The two matching pairs ran above. Force both interrupted swaps.

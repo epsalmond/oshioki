@@ -13,7 +13,7 @@ def command(*args, check=True):
     return subprocess.run(args, check=check, capture_output=True, text=True)
 
 
-def predecessors():
+def predecessors(candidate=None):
     repository = os.environ.get("GITHUB_REPOSITORY")
     if not repository:
         raise ValueError("GITHUB_REPOSITORY must name the published-release repository")
@@ -33,10 +33,14 @@ def predecessors():
     # Use the same version ordering as the local upgrade runner. Publication
     # time/order does not make a backfilled old release the newest version.
     tags = command("git", "tag", "--sort=-v:refname").stdout.splitlines()
-    if sys.argv[1:] == ["--window"]:
+    if candidate is not None:
+        # Maintenance releases may live on a branch we never merge.
+        published = {tag for tag in published if version(tag[1:]) < candidate}
         missing = published.difference(tags)
         if missing:
             raise ValueError(f"missing published tags: {', '.join(sorted(missing))}. Fetch full history and tags")
+        yield from (tag for tag in tags if tag in published)
+        return
     for tag in tags:
         if tag not in published:
             continue
@@ -58,7 +62,7 @@ def version(value):
     return tuple(map(int, value.split(".")))
 
 
-def window(tags):
+def window(tags, current):
     path = Path("packaging/oldest-direct-upgrade")
     floor = path.read_text().strip()
     version(floor)
@@ -74,22 +78,24 @@ def window(tags):
     if version(floor) > version(prior):
         if "v" + floor != previous:
             raise ValueError("raise the floor only to the previous release")
-        import tomllib
-        manifest = tomllib.loads(Path("Cargo.toml").read_text())
-        current = version(manifest["workspace"]["package"]["version"])
         if not (current[0] > old[0] or current[0] == old[0] == 0 and current[1] > old[1]):
             raise ValueError("raise the floor only at the start of a new release line")
     return tags[:tags.index("v" + floor) + 1]
 
 
 def main():
-    tags = predecessors()
+    candidate = None
+    if sys.argv[1:] == ["--window"]:
+        import tomllib
+        manifest = tomllib.loads(Path("Cargo.toml").read_text())
+        candidate = version(manifest["workspace"]["package"]["version"])
+    tags = predecessors(candidate)
     previous = next(tags, None)
     if not previous:
         raise ValueError("no eligible published stable version tag (vMAJOR.MINOR.PATCH) "
-                         "is a strict ancestor of HEAD; fetch full history and tags")
-    if sys.argv[1:] == ["--window"]:
-        print(*window([previous, *tags]), sep="\n")
+                         "found; fetch full history and tags")
+    if candidate is not None:
+        print(*window([previous, *tags], candidate), sep="\n")
     elif len(sys.argv) == 1:
         print(previous)
     else:

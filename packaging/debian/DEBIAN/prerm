@@ -21,9 +21,12 @@ case "$1" in
     ;;
   failed-upgrade)
     # dpkg retries a failed outgoing prerm with the incoming one. Success
-    # here would override the installed package's refusal and allow unpack.
-    echo "oshioki: the installed package refused replacement. Keeping $2." >&2
-    exit 1
+    # on downgrade would bypass its floor. A newer or identical package
+    # must still be able to repair a broken outgoing script.
+    if dpkg --compare-versions "$3" lt "$2"; then
+      echo "oshioki: the installed package refused replacement. Keeping $2." >&2
+      exit 1
+    fi
     ;;
   remove|purge)
     # The drift watcher runs this package's installer; stop it before the

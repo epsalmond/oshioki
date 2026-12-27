@@ -18,8 +18,11 @@ Do not regenerate identities or enroll devices as a routine update step.
 
 Run `/usr/local/sbin/oshioki --version` on the sudo host. This release can
 replace **0.5.1 or later** directly and can be rolled back to any published
-release in that range. From an older version, install 0.5.1 first, verify
-sudo in another terminal, then continue. For a longer rollback, go back to
+release in that range. From an older version, bring the **installed helper
+and its plugin or PAM module** to 0.5.1 first. Verify the helper version and
+test sudo in another terminal before continuing. On Debian, follow the
+[stepping-stone instructions](#when-the-package-and-helper-versions-differ)
+if the helper is behind the package. For a longer rollback, go back to
 0.5.1 first and check that release's instructions. Repeat for each boundary.
 After a security fix, follow the [security policy](../SECURITY.md) and use a
 fixed release for recovery.
@@ -102,12 +105,42 @@ sudo apt install ./oshioki_X.Y.Z_amd64.deb
 ```
 
 With `/etc/oshioki/install.env` the package refreshes the hook and
-regenerates its configuration. Without that file, an active contextual PAM
-or plugin installation still gets its hook and matching module or plugin.
-The installer keeps the existing configuration and enrollment. Older
-packages may leave newer binaries behind on rollback without that file.
-Check the installed helper version and restore matching binaries from backup
-if needed.
+regenerates its configuration. Without that file it keeps configuration
+and enrollment. It updates a supported plugin and hook together. On a PAM
+host with intact managed entries it can also replace a missing or
+non-executable helper and restore a missing module without editing PAM.
+Older packages may leave newer binaries behind on rollback without that
+file. Check the helper version after every step.
+
+### When the package and helper versions differ
+
+Compare `dpkg-query -W oshioki` with `/usr/local/sbin/oshioki --version`.
+Earlier packages could leave the entire plugin installation behind when
+`install.env` was missing. Installing the 0.5.1 package alone may leave
+the old helper in place. If the installer cannot identify a supported
+helper, it warns and skips the plugin refresh. It still removes a managed
+grant if sudo-rs is installed or the plugin directive has disappeared.
+
+For a plugin host with a helper older than 0.5.1 and no `install.env`:
+
+1. Keep a root shell and verify the enrollment and existing account in
+   `/etc/sudoers.d/oshioki`. If the helper version is unknown, confirm it
+   from your backup before choosing a release. Keep the working setup
+   intact until you have the matching private configuration.
+2. Install the verified 0.5.1 package while `install.env` is absent.
+   Restore the matching `/etc/oshioki/install.env` from backup as root,
+   mode 0600. If you configured the plugin manually, reconstruct those
+   original settings using the [installation guide](install.md).
+3. In the root shell run `unset SUDO_USER OSHIOKI_SUDO_USER`. Only for an
+   existing managed rule, set `export OSHIOKI_SUDO_USER=ACCOUNT` using the
+   verified login. Run
+   `/usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env`
+   and then `unset OSHIOKI_SUDO_USER`.
+4. Confirm the helper reports 0.5.1, inspect the rule and run `sudo -k`
+   followed by `sudo true` as the intended user. Only then install the
+   target package and repeat those checks.
+
+### What package configuration changes
 
 First install, upgrade, reinstall and
 `dpkg-reconfigure` all leave an inactive plugin inactive. To activate it
@@ -146,9 +179,15 @@ managed rule. Never source this file or delete it to unblock a retry.
 2. Run `unset SUDO_USER OSHIOKI_SUDO_USER` in the recovery shell. Check for
    a separate PAM opt-in. Use `/usr/share/oshioki/install-oshioki-hook` with
    **one** of the following choices.
-   - To return to ordinary sudo, run `--disable-prelaunch` and follow the
+   - To return to ordinary sudo, first verify an independent sudo grant.
+     Run `--disable-prelaunch` and follow the
      [runbook](../RUNBOOK.md#restore-ordinary-sudo) for any active PAM setup.
-   - To restore approval, check the device, transport and private input file.
+   - Without `install.env`, verify the recorded login and existing configuration,
+     then run `/usr/share/oshioki/install-oshioki-hook --restore-refresh`.
+     This keeps the configuration and checks plugin loading, hardware
+     enrollment and sudoers before restoring the recorded account's rule.
+     An empty account restores only the plugin.
+   - With `install.env`, check the device, transport and private input file.
      Run `--prelaunch --config-file /etc/oshioki/install.env`. Set
      `OSHIOKI_SUDO_USER` explicitly for that command only if you intend a
      passwordless rule for that specific account.

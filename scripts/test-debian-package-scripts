@@ -143,7 +143,7 @@ SH
 }
 run_postinst() {
   PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin" \
-    OSHIOKI_INSTALLER="${INSTALLER_OVERRIDE:-$TEST_ROOT/installer}" \
+    SUDOERS_D="$CASE_ROOT/sudoers.d" OSHIOKI_INSTALLER="${INSTALLER_OVERRIDE:-$TEST_ROOT/installer}" \
     SUDO_CONF="$CASE_ROOT/sudo.conf" OSHIOKI_INSTALL_ENV="$CASE_ROOT/install.env" \
     OSHIOKI_STATE_DIR="$CASE_ROOT/state" FAKE_STAT_OWNER="${FAKE_STAT_OWNER:-0}" \
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
@@ -376,6 +376,16 @@ for previous in 0.5.1 ''; do
   [ ! -s "$CASE_ROOT/installer.log" ] || fail "pending recovery invoked installer"
   rm -f "$CASE_ROOT/install.env"
 done
+
+grep -Fq -- "$CASE_ROOT/stub-installer --restore-refresh" "$CASE_ROOT/log" || fail "no restore without install.env"
+if grep -q -- '--config-file' "$CASE_ROOT/log"; then fail "restore requires absent file"; fi
+
+new_case postinst-orphan-rule
+make_stub_installer
+mkdir -p "$CASE_ROOT/sudoers.d"
+echo 'fixture ALL=(ALL) NOSETENV: NOPASSWD: ALL' > "$CASE_ROOT/sudoers.d/oshioki"
+INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" run_postinst >"$CASE_ROOT/log" 2>&1
+grep -q -- '--reconcile-plugin-rule' "$CASE_ROOT/installer.log" || fail "forgot orphaned rule"
 
 # The opt-in key alone is enough on a host with no PAM block yet.
 new_case postinst-optin-key

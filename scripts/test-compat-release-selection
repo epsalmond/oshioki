@@ -105,6 +105,17 @@ print(pathlib.Path(os.environ["RELEASE_FIXTURE"]).read_text())
         floor.write_text("0.5.1\n")
         self.select(pages, error="previous release", args=args)
 
+    def test_window_includes_maintenance_branches_below_candidate(self):
+        self.git("checkout", "-q", "--detach", self.old)
+        self.commit("v0.5.9")
+        self.git("checkout", "-q", "--detach", self.future)
+        self.commit()
+        (self.repo / "packaging").mkdir()
+        (self.repo / "packaging/oldest-direct-upgrade").write_text("0.5.1\n")
+        (self.repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.6.0"\n')
+        pages = [[release(tag) for tag in ("v0.5.1", "v0.5.9", "v0.6.0", "v0.7.0")]]
+        self.select(pages, "v0.5.9\nv0.5.1", args=("--window",))
+
     def test_after_one_minor_releases_cannot_drop_the_floor(self):
         self.git("checkout", "-q", "--detach", self.future)
         floor = self.repo / "packaging/oldest-direct-upgrade"

@@ -12,6 +12,7 @@ STATE_DIR="${OSHIOKI_STATE_DIR:-/etc/oshioki}"
 # or a packager overriding one overrides both.
 PAM_D="${PAM_D:-/etc/pam.d}"
 SUDO_CONF="${SUDO_CONF:-/etc/sudo.conf}"
+SUDOERS_FILE="${SUDOERS_D:-/etc/sudoers.d}/oshioki"
 
 # A failed active refresh may have already withdrawn the managed rule.
 # Even a missing install.env must not turn that into a successful retry.
@@ -19,7 +20,13 @@ check_refresh() {
   pending="$STATE_DIR/prelaunch-refresh.pending"
   if [ -e "$pending" ] || [ -L "$pending" ]; then
     echo "oshioki: interrupted sudo refresh. Keep root access and inspect $pending and the actual sudo policy." >&2
-    echo "oshioki: unset SUDO_USER and OSHIOKI_SUDO_USER in the recovery shell. Fix the failure and explicitly choose $INSTALLER --disable-prelaunch or restore with $INSTALLER --prelaunch --config-file $INSTALL_ENV (set OSHIOKI_SUDO_USER only for the intended rule)." >&2
+    if [ -f "$INSTALL_ENV" ]; then
+      echo "oshioki: unset SUDO_USER and OSHIOKI_SUDO_USER in the recovery shell. Fix the failure and explicitly choose $INSTALLER --disable-prelaunch or restore with $INSTALLER --prelaunch --config-file $INSTALL_ENV (set OSHIOKI_SUDO_USER only for the intended rule)." >&2
+    else
+      echo "oshioki: after verifying the recorded account and fixing the failure, run as root:" >&2
+      echo "$INSTALLER --restore-refresh" >&2
+      echo "oshioki: to disable instead run $INSTALLER --disable-prelaunch" >&2
+    fi
     echo "oshioki: verify sudo, then retry dpkg --configure oshioki." >&2
     exit 1
   fi
@@ -78,6 +85,11 @@ case "$1" in
     fi
     install -d -m 0700 -o root -g root "$STATE_DIR"
 
+    # Withdraw a verified orphan even when setup files are missing or
+    # config validation will fail. The watcher knows about legacy plugins.
+    if [ -e "$SUDOERS_FILE" ] || [ -L "$SUDOERS_FILE" ]; then
+      installer_hook --reconcile-plugin-rule
+    fi
     check_refresh
     if [ -f "$INSTALL_ENV" ]; then
       # --prelaunch first, always: it writes the hook state (config.env,
