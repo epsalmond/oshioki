@@ -80,7 +80,10 @@ Native agents receive requests over NATS; they do not need browser HTTP APIs.
 
 Web Push is built in; ntfy is optional. Neither notifications nor infrastructure
 logs may contain decrypted command/environment data. Web Push carries only
-request identifiers; ntfy may also carry host, user, and the request URL.
+request identifiers. The push provider must resolve to public addresses,
+even when the approval server is private. DNS64 with the well-known
+`64:ff9b::/96` prefix is supported for public IPv4 providers.
+ntfy may also carry the host, user and request URL.
 
 ## Verify and maintain
 

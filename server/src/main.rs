@@ -1113,12 +1113,19 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 return is_public_ip(std::net::IpAddr::V4(ipv4));
             }
             let segments = ip.segments();
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+            // DNS64 may use the RFC 6052 well-known prefix for an IPv4 provider.
+            // Apply the same policy to the embedded destination.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [.., a, b, c, d] = ip.octets();
+                return is_public_ip(std::net::IpAddr::V4([a, b, c, d].into()));
+            }
+            // IANA global unicast, excluding IETF protocol assignments, 6to4
+            // and both documentation prefixes.
+            (segments[0] & 0xe000) == 0x2000
+                && !matches!(
+                    (segments[0], segments[1]),
+                    (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
+                )
         }
     }
 }
@@ -2084,6 +2091,40 @@ mod tests {
                 expected,
                 "unexpected public-address classification for {address}"
             );
+        }
+    }
+
+    #[test]
+    fn push_provider_requires_public_routing_for_ipv6_and_nat64() {
+        for address in [
+            "::",
+            "::1",
+            "::192.0.2.1",
+            "::ffff:0:192.0.2.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::100.64.0.1",
+            "64:ff9b::169.254.0.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "100:0:0:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002:c000:201::1",
+            "3fff:fff::1",
+            "5f00::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(!is_public_ip(address.parse().unwrap()), "{address}");
+        }
+        for address in [
+            "64:ff9b::8.8.8.8",
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+        ] {
+            assert!(is_public_ip(address.parse().unwrap()), "{address}");
         }
     }
 
