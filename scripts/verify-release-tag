@@ -2,6 +2,7 @@
 """Verify a release using the committed SSH policy on reviewed origin/main."""
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -48,14 +49,19 @@ def verify(tag, expected_commit=None, expected_object=None):
         policy = pathlib.Path(directory)
         for name in ("allowed_signers", "revoked_keys"):
             content = git("show", f"{main}:.github/signing/{name}")
-            (policy / name).write_text(content + "\n")
+            (policy / name).write_text(content + "\n", newline="\n")
         require((policy / "allowed_signers").read_text().strip(), "missing allowed signers")
+        keygen = "/usr/bin/ssh-keygen"
+        if os.name == "nt":
+            # Use the same OpenSSH distribution as Git for Windows. The
+            # inbox Win32 verifier can hang on Git's verification pipe.
+            keygen = (pathlib.Path(os.environ["ProgramFiles"]) / "Git/usr/bin/ssh-keygen.exe").as_posix()
         subprocess.run([
-            "git", "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=/usr/bin/ssh-keygen",
-            "-c", f"gpg.ssh.allowedSignersFile={policy / 'allowed_signers'}",
-            "-c", f"gpg.ssh.revocationFile={policy / 'revoked_keys'}",
+            "git", "-c", "gpg.format=ssh", "-c", f"gpg.ssh.program={keygen}",
+            "-c", f"gpg.ssh.allowedSignersFile={(policy / 'allowed_signers').as_posix()}",
+            "-c", f"gpg.ssh.revocationFile={(policy / 'revoked_keys').as_posix()}",
             "verify-tag", ref,
-        ], check=True)
+        ], check=True, timeout=30)
     manifest = tomllib.loads(git("show", f"{commit}:Cargo.toml"))
     require(manifest["workspace"]["package"]["version"] == version, "workspace version mismatch")
     names = set()
@@ -75,7 +81,9 @@ if __name__ == "__main__":
     try:
         if not 2 <= len(sys.argv) <= 4:
             raise ValueError("usage: verify-release-tag TAG [EXPECTED_COMMIT [EXPECTED_TAG_OBJECT]]")
+        # Compare source identities byte for byte across all three runners.
+        sys.stdout.reconfigure(newline="\n")
         print(json.dumps(verify(*sys.argv[1:]), sort_keys=True))
-    except (ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"verify-release-tag: {error}", file=sys.stderr)
         sys.exit(1)

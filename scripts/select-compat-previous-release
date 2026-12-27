@@ -72,8 +72,8 @@ def window(tags, current):
     old = version(previous[1:])
     # Before the first release carrying the file, compare against the
     # original compatibility promise. Never bump this historical baseline.
-    files = command("git", "ls-tree", "--name-only", previous, str(path))
-    prior = (command("git", "show", f"{previous}:{path}").stdout.strip()
+    files = command("git", "ls-tree", "--name-only", previous, path.as_posix())
+    prior = (command("git", "show", f"{previous}:{path.as_posix()}").stdout.strip()
              if files.stdout else "0.5.1")
     if version(floor) > version(prior):
         if "v" + floor != previous:
