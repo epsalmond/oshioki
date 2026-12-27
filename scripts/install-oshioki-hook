@@ -2673,9 +2673,11 @@ else
     ''|nats) ;;
     tailscale)
       [ -z "$NATS_URL$NATS_USER$NATS_PASS" ] || die "choose Tailscale or NATS, not both"
-      [[ "$RP_ID" =~ ^[a-z0-9-]+[.][a-z0-9-]+[.]ts[.]net$ ]] ||
+      dns_label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+      [[ "$RP_ID" =~ ^${dns_label}[.]${dns_label}[.]ts[.]net$ ]] ||
         die "set OSHIOKI_RP_ID to the server's Tailscale DNS name"
       if [ "$ORIGIN" != "https://$RP_ID" ]; then
+        [[ "$ORIGIN" == "https://$RP_ID:"* ]] || die "use the HTTPS origin of the Tailscale node"
         port="${ORIGIN#"https://$RP_ID:"}"
         [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ] && [ "$port" -ne 443 ] ||
           die "use the canonical HTTPS origin of the Tailscale node"
