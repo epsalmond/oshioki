@@ -84,6 +84,10 @@ jobs:
       - name: NATS lane repair
         run: scripts/test-nats-lane-upgrade
       - name: Mixed-version upgrade
-        run: scripts/test-compat-upgrade
+        run: |
+          # The test runs the hook without root. It must be able to see that
+          # there is no managed sudo rule, or it refuses software devices.
+          sudo chmod o+x /etc/sudoers.d
+          scripts/test-compat-upgrade
         env:
           OSHIOKI_COMPAT_PREV_TARGET: ${{ runner.temp }}/compat-prev-target
