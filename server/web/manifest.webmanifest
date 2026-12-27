@@ -5,20 +5,20 @@
   "start_url": "/setup",
   "scope": "/",
   "display": "standalone",
-  "theme_color": "#08783e",
+  "theme_color": "#1e2128",
   "background_color": "#ffffff",
   "icons": [
     {
-      "src": "/assets/icon-192.png",
+      "src": "/assets/icon-192.png?seal=1",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
-      "src": "/assets/icon-512.png",
+      "src": "/assets/icon-512.png?seal=1",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

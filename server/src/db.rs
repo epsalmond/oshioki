@@ -62,6 +62,18 @@ pub struct OutboxItem {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PendingRequest {
+    lane: String,
+    request_id: String,
+    expires_at: i64,
+}
+
+pub enum BrowserInbox {
+    Active(Vec<PendingRequest>),
+    Revoked(String),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PushStatus {
     pub version: u8,
@@ -395,6 +407,51 @@ impl Store {
         Ok(id)
     }
 
+    // The browser can recover a missed notification without downloading,
+    // decrypting or acknowledging any request. Keep all reads on one snapshot.
+    pub fn browser_pending(&self, token: &[u8], now: i64) -> Result<Option<BrowserInbox>> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let device: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT fingerprint, active FROM devices WHERE api_token_hash=?1
+             AND COALESCE(json_extract(public_record_json, '$.kind'), 'webauthn')='webauthn'",
+                [Sha256::digest(token).to_vec()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((fingerprint, active)) = device else {
+            return Ok(None);
+        };
+        if !active {
+            return Ok(Some(BrowserInbox::Revoked(fingerprint)));
+        }
+        let mut statement = tx.prepare(
+            "SELECT 'request' AS lane, r.id, r.expires_at FROM requests r
+               JOIN sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             UNION ALL
+             SELECT 'auth', r.id, r.expires_at FROM auth_requests r
+               JOIN auth_sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             UNION ALL
+             SELECT 'tool', r.id, r.expires_at FROM tool_requests r
+               JOIN tool_sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             ORDER BY expires_at, lane, id LIMIT 128",
+        )?;
+        let items = statement
+            .query_map(params![fingerprint, now], |row| {
+                Ok(PendingRequest {
+                    lane: row.get(0)?,
+                    request_id: row.get(1)?,
+                    expires_at: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(BrowserInbox::Active(items)))
+    }
+
     pub fn push_status(&self, token: &[u8]) -> Result<PushStatus> {
         let token_hash = Sha256::digest(token).to_vec();
         let connection = self.lock()?;
@@ -451,6 +508,112 @@ impl Store {
         }
         transaction.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Direct replies have a different trust boundary from broker messages.
+    /// Never drain one transport's pending outbox through the other.
+    pub fn pin_transport(&self, direct_origin: Option<&str>) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pinned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tailscale_origin')",
+            [], |row| row.get(0))?;
+        if pinned {
+            let origin: String =
+                tx.query_row("SELECT origin FROM tailscale_origin", [], |row| row.get(0))?;
+            if direct_origin != Some(&origin) {
+                bail!("this state belongs to another Tailscale origin or transport");
+            }
+        } else if let Some(origin) = direct_origin {
+            let populated: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices UNION ALL SELECT 1 FROM enrollments
+                   UNION ALL SELECT 1 FROM requests UNION ALL SELECT 1 FROM auth_requests
+                   UNION ALL SELECT 1 FROM tool_requests UNION ALL SELECT 1 FROM outbox)",
+                [],
+                |row| row.get(0),
+            )?;
+            if populated {
+                bail!("use new server state for direct Tailscale approvals");
+            }
+            tx.execute("CREATE TABLE tailscale_origin (origin TEXT NOT NULL)", [])?;
+            tx.execute("INSERT INTO tailscale_origin VALUES (?1)", [origin])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn owns_enrollment(&self, id: &str, owner: &[u8]) -> Result<bool> {
+        let stored: Option<Vec<u8>> = self
+            .lock()?
+            .query_row(
+                "SELECT owner_hash FROM enrollment_owners WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(same_owner(stored.as_deref(), Some(owner)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn owns_browser(
+        &self,
+        fingerprint: &str,
+        owner: &[u8],
+        require_active: bool,
+    ) -> Result<bool> {
+        let stored: Option<Vec<u8>> = self
+            .lock()?
+            .query_row(
+                "SELECT owner_hash FROM devices JOIN device_owners USING(fingerprint)
+             WHERE fingerprint=?1 AND (active=1 OR NOT ?2)
+             AND COALESCE(json_extract(public_record_json, '$.kind'), 'webauthn')='webauthn'",
+                params![fingerprint, require_active],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(same_owner(stored.as_deref(), Some(owner)))
+    }
+
+    // A lost activation response may be retried over direct HTTPS. A retry
+    // can only acknowledge the original live record. It never writes a row.
+    #[cfg(target_os = "linux")]
+    pub fn direct_activation_matches(
+        &self,
+        id: &str,
+        device: &DevicePublicRecordV1,
+        owner: &[u8],
+        now: i64,
+    ) -> Result<bool> {
+        let record: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT d.public_record_json FROM enrollments e
+             JOIN enrollment_owners eo ON eo.id=e.id
+             JOIN devices d ON d.fingerprint=e.fingerprint
+             JOIN device_owners own ON own.fingerprint=d.fingerprint
+             WHERE e.id=?1 AND e.status='active' AND e.expires_at>?2 AND d.active=1
+             AND eo.owner_hash=?3 AND own.owner_hash=?3",
+                params![id, now, owner],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        Ok(serde_json::from_str::<DevicePublicRecordV1>(&record)? == *device)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn direct_reply(&self, kind: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        self.lock()?
+            .query_row(
+                "SELECT payload FROM outbox WHERE kind=?1 AND dedupe_key=?2",
+                params![kind, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("look up a direct reply")
     }
 
     pub fn create_enrollment(
@@ -2288,7 +2451,7 @@ COMMIT;
 ";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("db_push_tests.rs");
     use super::*;
     use oshioki_protocol::{
@@ -2448,6 +2611,53 @@ mod tests {
                 ciphertext: encode_base64url(&[6; 32]),
             }],
         }
+    }
+
+    #[test]
+    fn browser_pending_is_private_and_excludes_expired_and_decided_requests() {
+        let store = Store::memory().unwrap();
+        let token = b"first";
+        let first = device(token);
+        let second = alternate_device(b"second");
+        store.put_device(&first).unwrap();
+        store.put_device(&second).unwrap();
+        let command = envelope(&first.fingerprint);
+        let auth = auth_envelope(&first.fingerprint, &command.request_id, 20);
+        let tool = tool_envelope(&first.fingerprint, &command.request_id, 20);
+        store
+            .ingest_request(&serde_json::to_vec(&command).unwrap(), &command, 20)
+            .unwrap();
+        store
+            .ingest_auth_request(&serde_json::to_vec(&auth).unwrap(), &auth, 20)
+            .unwrap();
+        store
+            .ingest_tool_request(&serde_json::to_vec(&tool).unwrap(), &tool, 20)
+            .unwrap();
+        let pending = |token: &[u8], now| {
+            let Some(BrowserInbox::Active(items)) = store.browser_pending(token, now).unwrap()
+            else {
+                panic!("expected an active enrollment");
+            };
+            serde_json::to_value(items).unwrap()
+        };
+        crate::tests::assert_http_golden("browser-inbox-items-v1.json", &pending(token, 21));
+        assert_eq!(pending(b"second", 21), serde_json::json!([]));
+        assert!(store.browser_pending(b"unknown", 21).unwrap().is_none());
+        store
+            .lock()
+            .unwrap()
+            .execute("UPDATE tool_requests SET state='decided'", [])
+            .unwrap();
+        assert_eq!(
+            pending(token, 80),
+            serde_json::json!([
+                {"lane":"request","request_id":"request-1","expires_at":110}
+            ])
+        );
+        assert_eq!(pending(token, 110), serde_json::json!([]));
+        assert!(store.revoke_device(&first.fingerprint, None).unwrap());
+        assert!(matches!(store.browser_pending(token, 21).unwrap(),
+            Some(BrowserInbox::Revoked(fingerprint)) if fingerprint == first.fingerprint));
     }
 
     #[test]
@@ -3956,7 +4166,10 @@ mod tests {
         store.activate_enrollment("later", &device, 150).unwrap();
     }
 
-    fn browser_submission(id: &str, device: &DevicePublicRecordV1) -> EnrollmentSubmissionV1 {
+    pub(crate) fn browser_submission(
+        id: &str,
+        device: &DevicePublicRecordV1,
+    ) -> EnrollmentSubmissionV1 {
         EnrollmentSubmissionV1::Webauthn(WebauthnEnrollmentSubmissionV1 {
             version: VERSION_V1,
             enrollment_id: id.into(),

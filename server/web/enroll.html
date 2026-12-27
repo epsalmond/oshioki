@@ -3,30 +3,35 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#08783e">
+  <meta name="theme-color" content="#1e2128">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Oshioki">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
-  <title>Enroll sudo approval</title>
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?seal=1">
+  <title>Enroll this browser</title>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body data-page="enroll">
   <main>
+    <header>
+      <a class="brand" href="/setup" aria-label="Oshioki, all requests"><img src="/assets/icon-192.png?seal=1" width="42" height="42" alt="">Oshioki</a>
+      <a class="home" href="/setup">All requests</a>
+    </header>
     <h1>Enroll this browser</h1>
-    <p id="status">Preparing secure enrollment…</p>
+    <p id="status" role="status">Preparing secure enrollment…</p>
     <code id="fingerprint"></code>
     <details id="full-fingerprint" hidden>
       <summary>Full fingerprint for automated enrollment</summary>
       <code id="full-value"></code>
     </details>
+    <p class="hint" id="home-screen">For iPhone or iPad notifications, first add <a href="/setup">Oshioki setup</a> to the Home Screen. Open it there and paste the original enrollment link.</p>
     <button id="enroll" type="button" hidden>Continue</button>
     <section id="push-panel" hidden aria-labelledby="push-heading">
       <h2 id="push-heading">Notifications</h2>
       <p id="push-support">Checking browser notification support…</p>
       <p id="push-server">Notification registration has not been checked.</p>
       <button id="enable-notifications" type="button">Enable notifications</button>
-      <p id="push-help">Enable notifications for all enrollments saved in this browser app. Each enrollment keeps its own approval key.</p>
+      <p id="push-help">Each enrollment keeps its own approval key.</p>
     </section>
   </main>
   <script src="/assets/libsodium.js"></script><script src="/assets/app.js"></script>

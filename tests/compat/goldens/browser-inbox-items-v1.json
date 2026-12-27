@@ -1,0 +1,17 @@
+[
+  {
+    "expires_at": 80,
+    "lane": "auth",
+    "request_id": "request-1"
+  },
+  {
+    "expires_at": 109,
+    "lane": "tool",
+    "request_id": "request-1"
+  },
+  {
+    "expires_at": 110,
+    "lane": "request",
+    "request_id": "request-1"
+  }
+]

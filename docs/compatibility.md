@@ -89,6 +89,23 @@ signature, expiry, and revocation checks continue to apply. This contract
 does not promise availability while a phone or server is offline, extend a
 request's lifetime, or grant access to an invalid or revoked enrollment.
 
+## Browser and transport upgrades in 0.8.0
+
+An existing installation keeps its socket or NATS configuration and
+enrollments. The browser inbox reads only live request IDs, types and expiry
+times for the current enrollment. An older server may lack that endpoint.
+A missing endpoint, an unknown token or a failed connection must leave
+browser keys intact. Only a confirmed revocation for the matching
+fingerprint removes that enrollment from the browser.
+
+[Direct Tailscale HTTPS](tailscale.md) requires a 0.8.0 or newer server and
+requester, a separate database and a fresh enrollment. The server pins the
+direct origin in SQLite. It refuses to reuse a populated broker database in
+direct mode or to start in broker mode against direct state. Restore the
+original configuration and its matching state together when rolling back.
+Native Mac agents and Windows SYSTEM requests continue to use their
+existing transports.
+
 ## Server record ownership
 
 | Hook | Server | Enrollment and revocation |
@@ -117,6 +134,13 @@ Must keep working:
   continue.
 - New agent loading a previous-release identity file (embedded `box_secret`
   or `box_secret_ref`).
+- An updated browser can open an enrolled request on a previous server
+  without the inbox. An updated server still accepts the previous browser's
+  per-request calls. The 0.8 browser inbox must preserve the three lane names,
+  IDs and expiry times in `browser-inbox-items-v1.json`.
+- Direct requesters and servers from 0.8 onward use the v1 grant checks in
+  `tailscale-grant-checks-v1.json`. A broker-only server cannot grant either
+  scope. Setup must stop before changing the requester's configuration.
 - Previous-release enrolled hook with the candidate server and native or
   browser approver, including completing the same request across a server
   restart before its original expiry.

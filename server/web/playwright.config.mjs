@@ -10,7 +10,8 @@ function disposableCertificatePin() {
   return createHash("sha256").update(publicKey).digest("base64");
 }
 
-const launchArgs = ["--host-resolver-rules=MAP sudo.test 127.0.0.1"];
+const fixtureHost = process.env.OSHIOKI_TAILSCALE_FIXTURE === "1" ? "node.example.ts.net" : "sudo.test";
+const launchArgs = [`--host-resolver-rules=MAP ${fixtureHost} 127.0.0.1`];
 const certificatePin = disposableCertificatePin();
 if (certificatePin) launchArgs.push(`--ignore-certificate-errors-spki-list=${certificatePin}`);
 

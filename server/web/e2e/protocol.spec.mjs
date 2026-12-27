@@ -8,8 +8,11 @@ import https from "node:https";
 import { join } from "node:path";
 import { URL } from "node:url";
 import { startTlsProxy } from "../../../scripts/e2e-tls-proxy.mjs";
+import { navigate } from "./navigate.mjs";
 
-const hookBinary = process.env.OSHIOKI_HOOK ?? "/work/target/release/oshioki";
+const direct = process.env.OSHIOKI_TAILSCALE_FIXTURE === "1";
+const hookBinary = direct ? process.env.OSHIOKI_REQUESTER_HOOK :
+  process.env.OSHIOKI_HOOK ?? "/work/target/release/oshioki";
 const hookConfigDir = process.env.OSHIOKI_TEST_CONFIG_DIR;
 const origin = process.env.OSHIOKI_ORIGIN ?? "https://sudo.test";
 const natsOptions = {
@@ -24,7 +27,7 @@ const enrolledFingerprints = new Set();
 
 // The same proxy the rest of the E2E runs as a standalone process.
 test.beforeAll(async () => {
-  proxy = await startTlsProxy();
+  if (!direct) proxy = await startTlsProxy();
 });
 
 test.afterAll(async () => {
@@ -59,13 +62,13 @@ function confirmsFingerprint(binary) {
   return spawnSync(binary, ["enroll", "--help"], { encoding: "utf8" }).stdout.includes("--expect-fingerprint");
 }
 
-function hook(args, binary = hookBinary) {
+function hook(args, binary = hookBinary, input = false) {
   const confirm = args[0] === "enroll" && confirmsFingerprint(binary);
   const child = spawn(binary, confirm ? [...args, "--expect-fingerprint", "-"] : args, {
     env: hookConfigDir
       ? { ...process.env, OSHIOKI_CONFIG_DIR: hookConfigDir }
       : process.env,
-    stdio: [confirm ? "pipe" : "ignore", "pipe", "pipe"],
+    stdio: [confirm || input ? "pipe" : "ignore", "pipe", "pipe"],
   });
   let stdout = "";
   let stderr = "";
@@ -104,7 +107,7 @@ async function waitForMatch(processHandle, pattern, timeoutMs = 15_000) {
   throw new Error(`timed out waiting for hook output ${pattern}: ${processHandle.output()}`);
 }
 
-async function virtualProfile(browser, consoleErrors, { consoleLocations = false } = {}) {
+async function virtualProfile(browser, consoleErrors, { consoleLocations = false, transport = "internal" } = {}) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
   page.on("console", (message) => {
@@ -118,7 +121,7 @@ async function virtualProfile(browser, consoleErrors, { consoleLocations = false
     options: {
       protocol: "ctap2",
       ctap2Version: "ctap2_1",
-      transport: "internal",
+      transport,
       hasResidentKey: true,
       hasUserVerification: true,
       isUserVerified: true,
@@ -146,18 +149,9 @@ async function enrolledDevice(page, fingerprint = null) {
 }
 
 async function enrollmentUrl(processHandle) {
-  const match = await waitForMatch(processHandle, /https:\/\/sudo\.test(?::[0-9]+)?\/enroll\/[0-9a-f-]+#[A-Za-z0-9_-]+/);
+  const match = await waitForMatch(processHandle, /https:\/\/(?:sudo\.test|node\.example\.ts\.net)(?::[0-9]+)?\/enroll\/[0-9a-f-]+#[A-Za-z0-9_-]+/);
+  expect(new URL(match[0]).origin).toBe(origin);
   return match[0];
-}
-
-async function navigate(page, url) {
-  try {
-    await page.goto(url);
-  } catch (error) {
-    if (!error.message.includes("ERR_NETWORK_CHANGED")) throw error;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    await page.goto(url);
-  }
 }
 
 async function deviceFingerprint(page) {
@@ -310,7 +304,7 @@ async function requestWith(profile, device, action, { binary = hookBinary, befor
   await expect(profile.page.locator("#actions")).toBeVisible();
   // `oshioki test` builds a request that targets root, and the page names the
   // target rather than leaving sudo's default implicit.
-  await expect(profile.page.locator("#runas")).toHaveText("root (uid 0)");
+  await expect(profile.page.locator("#runas")).toHaveText("UID 0 · root on Unix · SYSTEM on Windows");
   await expect(profile.page.locator("#command")).toHaveText("/usr/bin/true");
   await expect(profile.page.locator("#argv")).toHaveText("/usr/bin/true");
 
@@ -489,7 +483,11 @@ async function exerciseToolDecision(profile, device, action) {
   }
   expect(request.native_event_json).toContain('"large_value":9007199254740993');
   expect(requestJson).toContain('"large_value":9007199254740993');
-  expect(await profile.page.locator("img").count()).toBe(0);
+  // The header deliberately has an application icon. Tool-provided markup
+  // must remain literal text everywhere else, including the description.
+  await expect(profile.page.locator("img:not(header .brand > img)")).toHaveCount(0);
+  await expect(profile.page.locator("header .brand > img")).toHaveAttribute("src", /^\/assets\/icon-192\.png/);
+  await expect(profile.page.locator("#agent-context")).toBeVisible();
   const acknowledged = JSON.parse(Buffer.from(await acknowledgement.message).toString("utf8"));
   expect(acknowledged).toEqual({ type: "tool_approval_ack", version: 3, request_id: requestId });
 
@@ -644,6 +642,289 @@ if (process.env.OSHIOKI_COMPAT_CONTINUITY === "1") {
     });
   }
 }
+
+async function tapPush(page, lane, id, path, body) {
+  await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  // A first enrollment page can predate the service worker. Start from
+  // the installed app so WindowClient.navigate is permitted in Chromium.
+  await navigate(page, `${origin}/setup`);
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  const payload = { version: 1, lane, request_id: id };
+  const worker = page.context().serviceWorkers().find(item => item.url().endsWith("/service-worker-tool-v1.js"));
+  expect(worker).toBeTruthy();
+  const notification = await worker.evaluate(async payload => {
+    // Chromium won't synthesize a trusted OS tap. Capture the notification
+    // and replace only the focus step. The installed worker navigates the
+    // real client and the normal page still has to unlock a WebAuthn key.
+    let shown;
+    self.registration.showNotification = async (title, options) => { shown = { title, ...options }; };
+    const dispatch = async event => {
+      const work = [];
+      event.waitUntil = promise => work.push(promise);
+      self.dispatchEvent(event);
+      await Promise.all(work);
+    };
+    await dispatch(new PushEvent("push", {
+      data: JSON.stringify(payload),
+    }));
+    const click = new ExtendableEvent("notificationclick");
+    click.notification = { ...shown, close() {} };
+    const match = self.clients.matchAll.bind(self.clients);
+    self.clients.matchAll = async options => (await match(options)).map(client => ({
+      url: client.url,
+      navigate: async url => await client.navigate(url) ? { focus: async () => {} } : null,
+    }));
+    await dispatch(click);
+    return shown;
+  }, payload);
+  expect(notification.title).toBe("Oshioki");
+  expect(notification.body).toBe(body);
+  expect(notification.data).toEqual(payload);
+  await expect(page).toHaveURL(`${origin}/${path}/${id}`);
+}
+
+test("a push opens a sealed request and a verified passkey completes it", async ({ browser }) => {
+  const profile = await virtualProfile(browser, []);
+  const { context, page } = profile;
+  await context.grantPermissions(["notifications"], { origin });
+  const device = await enroll(profile);
+  const { envelope, processHandle } = await pendingRequest();
+  await waitForMatch(processHandle, /Request delivered; waiting for approver/, 5_000);
+  await waitForRouted(page, envelope.request_id, device.apiToken);
+  await tapPush(page, "request", envelope.request_id, "r", "A sudo approval needs your attention.");
+  await expect(page.locator("#argv")).toHaveText("/usr/bin/true");
+  await page.locator("#approve").click();
+  await expect(page.locator("#status")).toContainText("Approval sent");
+  const result = await processHandle.exited;
+  expect(result.code, result.stderr).toBe(0);
+  await context.close();
+});
+
+test("inbox works without push and a roaming passkey can retry a cancelled approval", async ({ browser }) => {
+  const profile = await virtualProfile(browser, [], { transport: "usb" });
+  const { context, page } = profile;
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "PushManager", { value: undefined });
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    let cancel = location.pathname.startsWith("/r/");
+    navigator.credentials.get = options => {
+      if (!cancel) return get(options);
+      cancel = false;
+      return Promise.reject(new DOMException("cancelled", "NotAllowedError"));
+    };
+  });
+  await enroll(profile);
+  const { envelope, processHandle } = await pendingRequest();
+  await waitForMatch(processHandle, /Request delivered; waiting for approver/, 5_000);
+  await navigate(page, `${origin}/setup`);
+  const link = page.locator("#pending a");
+  await expect(link).toHaveCount(1);
+  await expect(link).toHaveAttribute("href", `/r/${envelope.request_id}`);
+  await expect(link).not.toContainText("/usr/bin/true");
+  let approvals = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith("/approve")) approvals++;
+  });
+  await link.click();
+  await page.locator("#approve").click();
+  await expect(page.locator("#status")).toContainText("Passkey cancelled");
+  expect(approvals).toBe(0);
+  expect(processHandle.child.exitCode).toBeNull();
+  await page.locator("#approve").click();
+  await expect(page.locator("#status")).toContainText("Approval sent");
+  expect(approvals).toBe(1);
+  const result = await processHandle.exited;
+  expect(result.code, result.stderr).toBe(0);
+  await navigate(page, `${origin}/setup`);
+  await expect(page.locator("#inbox-status")).toHaveText("No requests waiting.");
+  await context.close();
+});
+
+test("inbox removes only a confirmed revoked enrollment and keeps keys on a generic rejection", async ({ browser }) => {
+  const profile = await virtualProfile(browser, []);
+  const { context, page } = profile;
+  const [first, second] = [await enroll(profile), await enroll(profile)];
+  const endpoint = `${origin}/api/v1/browser/pending`;
+  await page.route(endpoint, route => route.fulfill({
+    status: 401, contentType: "application/json", body: JSON.stringify({ error: "request rejected" }),
+  }));
+  await navigate(page, `${origin}/setup`);
+  await expect(page.locator("#inbox-status")).toContainText("could not be checked");
+  for (const saved of [first, second]) {
+    expect((await enrolledDevice(page, saved.fingerprint)).boxSecret).toBe(saved.boxSecret);
+  }
+  await page.unroute(endpoint);
+  const removal = await hook(["revoke", first.fingerprint]).exited;
+  expect(removal.code, removal.stderr).toBe(0);
+  enrolledFingerprints.delete(first.fingerprint);
+  await page.locator("#refresh").click();
+  await expect(page.locator("#inbox-status")).toContainText("Removed a revoked enrollment");
+  expect(await enrolledDevice(page, first.fingerprint)).toBeUndefined();
+  expect((await enrolledDevice(page, second.fingerprint)).boxSecret).toBe(second.boxSecret);
+  await requestWith(profile, second, "approve");
+  await context.close();
+});
+
+if (direct) {
+  async function pendingId(page, device, lane) {
+    let requestId;
+    await expect.poll(async () => {
+      requestId = await page.evaluate(async ({ token, lane }) => {
+        const response = await fetch("/api/v1/browser/pending", {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        return (await response.json()).requests?.find(item => item.lane === lane)?.request_id;
+      }, { token: device.apiToken, lane });
+      return requestId;
+    }, { timeout: 12_000 }).toMatch(/^[0-9a-f-]{36}$/);
+    return requestId;
+  }
+
+  if (process.env.OSHIOKI_PAM_SUDO) {
+    test("direct Tailscale PAM requires a verified browser assertion to run sudo", async ({ browser }) => {
+      const profile = await virtualProfile(browser, []);
+      const { page } = profile;
+      const invoke = binary => hook([], binary);
+      const sudo = () => invoke(process.env.OSHIOKI_PAM_SUDO);
+      const pamHook = process.env.OSHIOKI_PAM_HOOK;
+      await profile.context.grantPermissions(["notifications"], { origin });
+      const device = await enroll(profile, pamHook);
+      enrolledFingerprints.delete(device.fingerprint); // This guest has its own registry.
+      const requiresPassword = async () => {
+        const result = await sudo().exited;
+        expect(result.code, result.stderr).toBe(1);
+        expect(result.stderr).toMatch(/password/i);
+        expect(result.stdout.trim()).toBe("");
+      };
+      await requiresPassword();
+      const install = await invoke(process.env.OSHIOKI_PAM_INSTALL).exited;
+      expect(install.code, install.stderr).toBe(0);
+      const pending = sudo();
+      const id = await pendingId(page, device, "auth");
+      await tapPush(page, "auth", id, "a", "Sudo authentication needs your attention.");
+      await expect(page.locator("#principal")).toContainText("fixture");
+      await expect(page.locator("#service")).toHaveText("sudo");
+      await expect(page.locator("#invocation")).toContainText("/usr/bin/id");
+      await page.locator("#authenticate").click();
+      await expect(page.locator("#status")).toHaveText("Authentication sent.");
+      const granted = await pending.exited;
+      expect(granted.code, granted.stderr).toBe(0);
+      expect(granted.stdout.trim()).toBe("0");
+      const revoked = await hook(["revoke", device.fingerprint], pamHook).exited;
+      expect(revoked.code, revoked.stderr).toBe(0);
+      await requiresPassword();
+      await profile.context.close();
+    });
+  }
+
+  test("direct Tailscale tool profile signs a single Codex and Claude Code decision", async ({ browser }) => {
+    const profile = await virtualProfile(browser, []);
+    const { page } = profile;
+    await profile.context.grantPermissions(["notifications"], { origin });
+    const setup = hook([], process.env.OSHIOKI_TOOL_SETUP, true);
+    await navigate(page, await enrollmentUrl(setup));
+    await page.getByRole("button", { name: "Continue" }).click();
+    const fingerprint = await deviceFingerprint(page);
+    await waitForMatch(setup, /Fingerprint \(1\/3\):/);
+    setup.child.stdin.end(fingerprint.slice(0, 12) + "\n");
+    await expect(page.locator("#status")).toContainText("Enrolled as");
+    const ready = await setup.exited;
+    expect(ready.code, ready.stderr).toBe(0);
+    const device = await enrolledDevice(page, fingerprint);
+    const input = JSON.stringify({
+      hook_event_name: "PermissionRequest", tool_name: "Bash", cwd: "/work",
+      tool_input: { command: "git status", description: "Inspect worktree" },
+    });
+    for (const [harness, behavior] of [["codex", "allow"], ["claude", "deny"]]) {
+      const request = hook(["approvals", "request", "--harness", harness], hookBinary, true);
+      request.child.stdin.end(input);
+      const requestId = await pendingId(page, device, "tool");
+      if (behavior === "allow") {
+        await tapPush(page, "tool", requestId, "t", "A tool permission request needs your attention.");
+      } else {
+        await navigate(page, `${origin}/t/${requestId}`);
+      }
+      await expect(page.locator("#tool-input")).toHaveText(input);
+      await page.getByRole("button", { name: behavior === "allow" ? "Approve once" : "Deny" }).click();
+      await expect(page.locator("#status")).toContainText(behavior === "allow" ? "Approved once" : "Denied");
+      const result = await request.exited;
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.stdout, result.stderr).not.toBe("");
+      expect(JSON.parse(result.stdout).hookSpecificOutput.decision.behavior).toBe(behavior);
+    }
+    await profile.context.close();
+  });
+
+  test("direct Tailscale enrollment, node isolation, approve, deny, timeout and revoke", async ({ browser }) => {
+    const profile = await virtualProfile(browser, []);
+    const { page } = profile;
+    const device = await enroll(profile);
+    const inbox = () => page.evaluate(async token => {
+      const response = await fetch("/api/v1/browser/pending", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      return { status: response.status, ...await response.json() };
+    }, device.apiToken);
+    const other = await hook(["test"], process.env.OSHIOKI_OTHER_HOOK).exited;
+    expect(other.code).not.toBe(0);
+    expect(other.stderr).toContain("Tailscale did not authorize");
+    expect((await inbox()).requests).toEqual([]);
+    for (const action of ["approve", "deny", "expire"]) {
+      const started = Date.now();
+      const pending = hook(["test"]);
+      await waitForMatch(pending, /Request delivered; waiting for approver/, 8_000);
+      const { requests } = await inbox();
+      expect(requests).toHaveLength(1);
+      const [{ lane, request_id: id }] = requests;
+      expect(lane).toBe("request");
+      if (action !== "expire") {
+        await navigate(page, `${origin}/r/${id}`);
+        await expect(page.locator("#argv")).toHaveText("/usr/bin/true");
+        await page.locator(`#${action}`).click();
+        await expect(page.locator("#status")).toContainText(action === "approve" ? "Approval sent" : "Denied");
+      }
+      const result = await pending.exited;
+      if (action === "approve") {
+        expect(result.code, result.stderr).toBe(0);
+      } else if (action === "deny") {
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("request explicitly denied");
+      } else {
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toMatch(/expired|deadline|timed out/i);
+        expect(Date.now() - started).toBeGreaterThan(80_000);
+      }
+      expect((await inbox()).requests).toEqual([]);
+    }
+    const revoked = await hook(["revoke", device.fingerprint]).exited;
+    expect(revoked.code, revoked.stderr).toBe(0);
+    enrolledFingerprints.delete(device.fingerprint);
+    expect(await inbox()).toEqual({
+      status: 410, version: 1, error: "enrollment_revoked", fingerprint: device.fingerprint,
+    });
+    await profile.context.close();
+  });
+}
+
+test("a fast or slow browser clock does not shorten or extend the approval countdown", async ({ browser }) => {
+  for (const offset of [3600, -3600]) {
+    const profile = await virtualProfile(browser, []);
+    const device = await enroll(profile);
+    await profile.page.addInitScript(seconds => {
+      if (location.pathname.startsWith("/r/")) Date.now = () => new Date().getTime() + seconds * 1000;
+    }, offset);
+    await requestWith(profile, device, offset > 0 ? "approve" : "deny", {
+      beforeApprove: async envelope => {
+        const remaining = await profile.page.locator("#remaining").innerText();
+        expect(remaining).toMatch(/^\d+s left$/);
+        const seconds = Number.parseInt(remaining, 10);
+        expect(seconds).toBeGreaterThan(0);
+        expect(seconds).toBeLessThanOrEqual(envelope.expires_at - envelope.issued_at);
+      },
+    });
+    await profile.context.close();
+  }
+});
 
 test("two browser profiles enroll independently and own their approvals", async ({ browser }) => {
   const consoleErrors = [];

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
+### Added
+
+- Review pending sudo and tool requests in a browser inbox. Open a Web
+  Push notification or refresh the inbox, then use a passkey to approve.
+  The browser shows the command, caller, working folder and environment.
+- Send sealed requests directly to a Linux approval server over Tailscale
+  HTTPS. Grant each requester access to sudo, tool permissions or both.
+- Run a private Tailscale Serve instance for Codex and Claude Code with
+  `oshioki-phone-setup --server-only`. It uses separate tool credentials
+  and leaves the machine's sudo settings alone.
+
+### Fixed
+
+- Keep other browser enrollments and notifications working when one
+  enrollment is revoked. Connection failures leave saved keys in place.
+- Preserve the broker connection for paired approvers during phone setup.
+  Managed brokers now grant the subjects needed for authentication and
+  tool decisions.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

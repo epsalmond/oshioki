@@ -83,6 +83,7 @@ STATE_DIR="${OSHIOKI_STATE_DIR:-/etc/oshioki}"
 SUDOERS_D="${SUDOERS_D:-/etc/sudoers.d}"
 MAIN_SUDOERS="${MAIN_SUDOERS:-/etc/sudoers}"
 SUDOERS_FILE="$SUDOERS_D/oshioki"
+TRANSPORT="${OSHIOKI_TRANSPORT:-}"
 ORIGIN="${OSHIOKI_ORIGIN:-}"
 RP_ID="${OSHIOKI_RP_ID:-}"
 NATS_URL="${NATS_URL:-}"
@@ -677,6 +678,7 @@ load_config_file() {
       [[:space:]]*|*[[:space:]]|\"*\"|\'*\') die "config value must be unquoted and untrimmed: $key" ;;
     esac
     case "$key" in
+      OSHIOKI_TRANSPORT) TRANSPORT="$value" ;;
       OSHIOKI_ORIGIN) ORIGIN="$value" ;;
       OSHIOKI_RP_ID) RP_ID="$value" ;;
       NATS_URL) NATS_URL="$value" ;;
@@ -2667,7 +2669,23 @@ if [ "$KEEP_CONFIG" = 1 ]; then
 else
   [ -n "$ORIGIN" ] || die "OSHIOKI_ORIGIN is required"
   [ -n "$RP_ID" ] || die "OSHIOKI_RP_ID is required"
-  # Transports are explicit: an empty NATS_URL means socket-only (no NATS
+  case "$TRANSPORT" in
+    ''|nats) ;;
+    tailscale)
+      [ -z "$NATS_URL$NATS_USER$NATS_PASS" ] || die "choose Tailscale or NATS, not both"
+      dns_label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+      [[ "$RP_ID" =~ ^${dns_label}[.]${dns_label}[.]ts[.]net$ ]] ||
+        die "set OSHIOKI_RP_ID to the server's Tailscale DNS name"
+      if [ "$ORIGIN" != "https://$RP_ID" ]; then
+        [[ "$ORIGIN" == "https://$RP_ID:"* ]] || die "use the HTTPS origin of the Tailscale node"
+        port="${ORIGIN#"https://$RP_ID:"}"
+        [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ] && [ "$port" -ne 443 ] ||
+          die "use the canonical HTTPS origin of the Tailscale node"
+      fi
+      ;;
+    *) die "unsupported OSHIOKI_TRANSPORT" ;;
+  esac
+  # Without direct transport, an empty NATS_URL means socket-only (no NATS
   # keys are written at all, never placeholders), and an empty socket with an
   # empty URL means nothing could approve, which fails here rather than at
   # the first sudo. Credentials are both-or-neither on both sides of the
@@ -2677,7 +2695,7 @@ else
     if [ -n "$NATS_USER" ] || [ -n "$NATS_PASS" ]; then
       die "NATS_USER/NATS_PASS are set but NATS_URL is not; set all three or none"
     fi
-    [ -n "$AGENT_SOCKET" ] || die "no approval transports: NATS_URL is empty and OSHIOKI_AGENT_SOCKET is not set"
+    [ "$TRANSPORT" = tailscale ] || [ -n "$AGENT_SOCKET" ] || die "no approval transports: NATS_URL is empty and OSHIOKI_AGENT_SOCKET is not set"
   else
     if [ -n "$NATS_PASS" ]; then
       [ -n "$NATS_USER" ] || NATS_USER="oshioki"
@@ -2728,6 +2746,7 @@ fi
 
 stage_configuration() {
   config_staged="$(mktemp "$STATE_DIR/config.env.XXXXXX")"
+  [ "$TRANSPORT" != tailscale ] || printf 'OSHIOKI_TRANSPORT=tailscale\n' > "$config_staged"
   [ -z "$NATS_URL" ] || printf 'NATS_URL=%s\n' "$NATS_URL" > "$config_staged"
   [ -z "$NATS_URL" ] || [ -z "$NATS_PASS" ] || printf 'NATS_USER=%s\nNATS_PASS=%s\n' "$NATS_USER" "$NATS_PASS" >> "$config_staged"
   [ -z "$ALLOW_PLAINTEXT" ] || printf 'OSHIOKI_ALLOW_PLAINTEXT_NATS=%s\n' "$ALLOW_PLAINTEXT" >> "$config_staged"
@@ -2827,7 +2846,13 @@ if [ "$refresh_active" = 0 ]; then prepare_state_directory; fi
 if [ "$KEEP_CONFIG" = 1 ]; then
   echo "install-oshioki-hook: keeping existing configuration"
 elif [ "$DRY_RUN" -eq 1 ]; then
-  if [ -n "$NATS_URL" ]; then printf 'DRY: write %s/config.env with NATS_PASS=<redacted>\n' "$STATE_DIR"; else printf 'DRY: write %s/config.env without NATS (socket-only)\n' "$STATE_DIR"; fi
+  if [ "$TRANSPORT" = tailscale ]; then
+    printf 'DRY: write %s/config.env for direct Tailscale approvals\n' "$STATE_DIR"
+  elif [ -n "$NATS_URL" ]; then
+    printf 'DRY: write %s/config.env with NATS_PASS=<redacted>\n' "$STATE_DIR"
+  else
+    printf 'DRY: write %s/config.env without NATS (socket-only)\n' "$STATE_DIR"
+  fi
   [ -z "$ALLOW_PLAINTEXT" ] || printf 'DRY: write OSHIOKI_ALLOW_PLAINTEXT_NATS=%s to config.env\n' "$ALLOW_PLAINTEXT"
   [ -z "$AGENT_SOCKET" ] || printf 'DRY: write OSHIOKI_AGENT_SOCKET=%s to config.env\n' "$AGENT_SOCKET"
   printf 'DRY: write %s/hook.json for origin %s and RP ID %s\n' "$STATE_DIR" "$ORIGIN" "$RP_ID"

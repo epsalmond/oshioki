@@ -87,6 +87,10 @@ jobs:
           tags="$(scripts/select-compat-previous-release --window)"
           tag="$(head -n1 <<< "$tags")"
           echo "OSHIOKI_COMPAT_PREV_TAG=$tag" >> "$GITHUB_ENV"
+      - name: Managed phone setup and broker permissions
+        run: |
+          python3 scripts/test-oshioki-phone-setup
+          scripts/test-phone-broker
       - name: NATS lane repair
         run: scripts/test-nats-lane-upgrade
       - name: Mixed-version upgrade
@@ -101,6 +105,13 @@ jobs:
           fi
         env:
           OSHIOKI_COMPAT_PREV_TARGET: ${{ runner.temp }}/compat-prev-target
+      - name: Browser approvals over NATS and direct Tailscale HTTPS
+        run: |
+          OSHIOKI_HOOK="$PWD/target/release/oshioki" \
+          OSHIOKI_SERVER="$PWD/target/release/oshioki-server" \
+            scripts/test-browser-local
+          cargo build --locked --release -p oshioki-pam
+          scripts/test-tailscale-direct --pam
 
   upgrade-packages:
     runs-on: ubuntu-24.04

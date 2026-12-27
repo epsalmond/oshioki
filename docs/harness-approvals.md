@@ -22,8 +22,50 @@ OSHIOKI=/usr/share/oshioki/oshioki
 For Homebrew, use `OSHIOKI=oshioki`. For a release build from source, run
 `OSHIOKI="$PWD/target/release/oshioki"` from the checkout root.
 
+Choose one of these connections.
+
+### On this machine with Tailscale Serve
+
+For a private server on the same Mac or Linux machine as your agent,
+install the [managed phone server prerequisites](phone-enrollment.md#1-make-the-server-reachable).
+Run the following as your normal user. On Homebrew use `oshioki-phone-setup`
+in place of `/usr/sbin/oshioki-phone-setup`.
+
+```sh
+/usr/sbin/oshioki-phone-setup --server-only --check
+/usr/sbin/oshioki-phone-setup --server-only
+```
+
+This starts the server and a loopback broker without changing sudo.
+Use the printed HTTPS origin **without** `/setup` and the printed
+`requester.env` path. Keep this file private on the same machine.
+
+```sh
+"$OSHIOKI" approvals setup --profile work \
+  --server-url https://node.example.ts.net:18444 \
+  --nats-config ~/.local/share/oshioki/phone-server/requester.env
+```
+
+On Linux, `ss` can hide the process that owns the Serve port. When the
+saved settings and the entire route still match, repeating `--server-only`
+can check the running loopback and HTTPS endpoints without modifying the
+server. That check does not test the tool login. The profile setup above
+tests the credentials. Setup still refuses to take over an occupied port.
+
+### Directly to a separate Tailscale server
+
+Ask the operator for the [direct server origin and `tools` grant](tailscale.md).
+Use a fresh profile. This connection needs no NATS credentials.
+
+```sh
+"$OSHIOKI" approvals setup --profile work --tailscale \
+  --server-url https://node.example.ts.net:18444
+```
+
+### With an existing NATS server
+
 Ask the server operator for a private NATS requester config containing only
-`NATS_URL`, `NATS_USER`, and `NATS_PASS`; it must be owned by your account and
+`NATS_URL`, `NATS_USER`, and `NATS_PASS`. It must be owned by your account and
 mode `0600`.
 
 ```sh
@@ -33,21 +75,26 @@ mode `0600`.
   --nats-config ~/.config/oshioki/requester.env
 ```
 
+### Finish enrollment
+
 Setup creates a fresh profile below
 `${XDG_CONFIG_HOME:-~/.config}/oshioki/approvals/work`, stores its enrollment
 and device records in owner-only files, and prints a browser enrollment URL.
-Open the Oshioki browser app, go to `/setup`, paste the complete URL, and finish
+Open `/setup` in the browser app. Choose **Add an enrollment** if you
+already have one, paste the complete URL and finish
 the passkey prompt. Check the reported kind and type the first 12 characters
 of the fingerprint shown in the browser at the setup terminal.
 See [phone enrollment](phone-enrollment.md) for browser and
 passkey requirements.
 The profile remains separate from `/etc/oshioki`; setup does not copy the host's
 sudo credentials or pinned devices. Running setup again with the same server
-and NATS credentials selects the profile and reuses its enrolled browser. Use a
+and transport settings selects the profile and reuses its enrolled browser. Use a
 new profile name to connect a different server or credential.
 
-The profile's NATS user needs only the subjects used by enrollment and this
-requester:
+### Broker permissions
+
+For NATS deployments, grant the profile only the subjects used by enrollment
+and this requester.
 
 | Direction from the profile | Subjects |
 | --- | --- |

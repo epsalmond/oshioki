@@ -8,12 +8,13 @@ For operating instructions, start with [the README](../README.md).
 [Configuration](configuration.md) and [server requirements](requirements.md)
 describe deployment settings.
 
-## Three distinct operations
+## What a decision authorizes
 
 | Operation | What approval authorizes | Components |
 | --- | --- | --- |
 | Command approval | Exact sudo command and effective environment | Sudo approval plugin, hook, native agent or browser |
 | Contextual authentication | Sudo authentication with advisory invocation context | PAM module, hook, hardware-backed native agent or browser |
+| Tool permission | One Codex or Claude Code invocation, including its original input | User-owned permission adapter, server and browser |
 | Google browser ceremony | Establishing or renewing the configured Google account through the helper | Browser relay, Mac Secure Enclave; optional NATS and SSH |
 
 These use distinct signed purposes. A ceremony approval is not a sudo approval,
@@ -55,8 +56,9 @@ The plugin's private payload carries an environment-complete marker and count.
 The hook checks both, so an older plugin cannot silently omit environment data.
 Display emphasis and truncated prompt summaries do not limit signature coverage.
 
-Locally the hook can send the envelope over the agent's Unix socket. Remotely
-it publishes through NATS/JetStream. The server commits the envelope and each
+Locally the hook can send the envelope over the agent's Unix socket.
+Remote approvals use NATS/JetStream or [direct HTTPS over Tailscale](tailscale.md)
+for browser-only profiles. The server commits the envelope and each
 recipient's sealed body to SQLite before acknowledging delivery. Repeated
 identical request IDs are idempotent; different bytes under the same ID are
 rejected.
@@ -89,8 +91,9 @@ signature, an unsigned denial the server does not confirm) is ignored and the
 hook keeps waiting, because anyone who can publish on the verdict subject can
 send one. A verified denial ends command approval. No valid decision by the
 deadline is unavailable, never a denial. The hook's command-approval deadline
-is 90 seconds. Server decisions and outbox records commit together; the outbox
-retries publication after restart.
+is 90 seconds. Server decisions and outbox records commit together.
+A broker-backed server retries NATS publication after restart. Direct
+requesters wait on the original HTTPS connection for their own reply.
 
 Liveness is separate from approval:
 
@@ -180,7 +183,7 @@ loss, it has no ownership history to check. Another publisher with the public
 record could register it first and block re-enrollment. Existing local pins
 still require genuine device signatures. Restore a trusted backup to recover
 ownership or pair a fresh identity on each host.
-See [broker permissions](requirements.md#network-and-roles).
+See [broker permissions](requirements.md#nats-network-and-roles).
 
 Native pairing publishes its signed proof through NATS. Native agents do not
 use the HTTP submission endpoint. After pinning, the host confirms server
@@ -213,6 +216,12 @@ membership or outbox row refers to them. Removing one membership leaves other
 enrollments on that endpoint intact. Delivery uses leased outbox work with
 bounded attempts. Revocation disables subscriptions and abandons work with no
 remaining recipient. Preserve the private VAPID key across restarts and updates.
+
+The browser can also list pending requests with each enrollment's bearer.
+The inbox returns only the type, ID and expiry for active, addressed requests.
+It neither downloads the sealed bodies nor acknowledges delivery. A confirmed
+revocation removes just the matching local enrollment. A connection error
+or an unrecognized bearer leaves local keys in place.
 
 Push payloads contain only version, operation type, and request ID. The service
 worker opens a same-origin request route; approval still requires local

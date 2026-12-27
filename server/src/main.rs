@@ -1,6 +1,8 @@
 //! Persistent relay and browser application for sudo approval.
 
 mod db;
+#[cfg(target_os = "linux")]
+mod tailscale;
 
 #[cfg(test)]
 mod crypto_compat_tests;
@@ -180,12 +182,30 @@ async fn main() -> Result<()> {
         .validate()
         .context("validate server origin and RP ID")?;
     info!(origin=%runtime_config.origin, rp_id=%runtime_config.rp_id, "validated server WebAuthn configuration");
+    #[cfg(target_os = "linux")]
+    let direct = if std::env::var("OSHIOKI_TRANSPORT").as_deref() == Ok("tailscale") {
+        Some(tailscale::Endpoint::open(&origin, &listen).await?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let transport: Arc<dyn ServerTransport> = if let Some(endpoint) = &direct {
+        endpoint.transport.clone()
+    } else {
+        transport_from_env().await?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let transport = transport_from_env().await?;
     let store = Arc::new(Store::open(FsPath::new(&database_path))?);
+    #[cfg(target_os = "linux")]
+    store.pin_transport(transport.direct().then_some(&origin))?;
+    #[cfg(not(target_os = "linux"))]
+    store.pin_transport(None)?;
     store.ready()?;
     let vapid = Arc::new(load_vapid_config(FsPath::new(&database_path), &origin)?);
     let state = AppState {
         store,
-        transport: transport_from_env().await?,
+        transport,
         dist_root: Arc::new(PathBuf::from(dist_root)),
         artifact_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ARTIFACTS)),
         consumer_last_ok: Arc::new(AtomicI64::new(0)),
@@ -197,7 +217,28 @@ async fn main() -> Result<()> {
         vapid,
     };
     spawn_workers(&state);
-    let app = Router::new()
+    let app = browser_routes();
+    #[cfg(target_os = "linux")]
+    let app = match &direct {
+        Some(endpoint) => app.merge(endpoint.routes()),
+        None => app,
+    };
+    let app = app
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state);
+    #[cfg(target_os = "linux")]
+    if let Some(endpoint) = direct {
+        return endpoint.serve(app).await;
+    }
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    info!(listen, "sudo approval server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn browser_routes() -> Router<AppState> {
+    Router::new()
         .route("/r/:id", get(request_page))
         .route("/t/:id", get(tool_approval_page))
         .route("/a/:id", get(authentication_page))
@@ -237,6 +278,7 @@ async fn main() -> Result<()> {
             post(submit_enrollment),
         )
         .route("/api/v1/enrollments/:id/status", get(enrollment_status))
+        .route("/api/v1/browser/pending", get(browser_pending))
         .route("/api/v1/push/config", get(push_config))
         .route("/api/v1/push/status", get(push_status))
         .route(
@@ -250,13 +292,6 @@ async fn main() -> Result<()> {
         .route("/api/v1/devices/:fingerprint", get(get_device))
         .route("/healthz", get(health))
         .route("/dist/v1/darwin-arm64/*path", get(dist_file))
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY))
-        .layer(middleware::from_fn(security_headers))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
-    info!(listen, "sudo approval server listening");
-    axum::serve(listener, app).await?;
-    Ok(())
 }
 
 fn load_vapid_config(state_path: &FsPath, origin: &str) -> Result<VapidConfig> {
@@ -381,7 +416,7 @@ fn sync_parent_directory(parent: &FsPath) -> Result<()> {
     Ok(())
 }
 
-fn spawn_workers(state: &AppState) {
+fn spawn_broker_consumers(state: &AppState) {
     let request_state = state.clone();
     tokio::spawn(async move {
         loop {
@@ -400,6 +435,12 @@ fn spawn_workers(state: &AppState) {
             }
         }
     });
+}
+
+fn spawn_workers(state: &AppState) {
+    if !state.transport.direct() {
+        spawn_broker_consumers(state);
+    }
     let verdict_state = state.clone();
     tokio::spawn(async move { verdict_worker(verdict_state).await });
     let notification_state = state.clone();
@@ -760,6 +801,8 @@ async fn verdict_worker(state: AppState) {
 /// health check (driven by the verdict lane) stays green.
 async fn ntfy_worker(state: AppState) {
     let http = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .tls_built_in_webpki_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
@@ -907,6 +950,8 @@ async fn send_push(state: &AppState, item: &db::PushItem) -> Result<PushDelivery
     }
     let pinned = addresses[0];
     let client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .tls_built_in_webpki_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(5))
@@ -1068,12 +1113,19 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 return is_public_ip(std::net::IpAddr::V4(ipv4));
             }
             let segments = ip.segments();
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+            // DNS64 may use the RFC 6052 well-known prefix for an IPv4 provider.
+            // Apply the same policy to the embedded destination.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [.., a, b, c, d] = ip.octets();
+                return is_public_ip(std::net::IpAddr::V4([a, b, c, d].into()));
+            }
+            // IANA global unicast, excluding IETF protocol assignments, 6to4
+            // and both documentation prefixes.
+            (segments[0] & 0xe000) == 0x2000
+                && !matches!(
+                    (segments[0], segments[1]),
+                    (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
+                )
         }
     }
 }
@@ -1163,6 +1215,37 @@ async fn tool_service_worker() -> Response {
         false,
     )
 }
+// Only a matched bearer may receive this actionable 410. Keep all other
+// client errors generic, including missing or unknown bearer tokens.
+#[derive(Clone, Copy)]
+struct ConfirmedRevocation;
+
+async fn browser_pending(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = bearer_token(&headers)?;
+    match state
+        .store
+        .browser_pending(token.as_bytes(), now())
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+    {
+        Some(db::BrowserInbox::Active(requests)) => Ok(Json(json!({
+            "version": 1, "requests": requests,
+        }))
+        .into_response()),
+        Some(db::BrowserInbox::Revoked(fingerprint)) => Ok((
+            StatusCode::GONE,
+            axum::Extension(ConfirmedRevocation),
+            Json(json!({
+                "version": 1, "error": "enrollment_revoked", "fingerprint": fingerprint,
+            })),
+        )
+            .into_response()),
+        None => Err(ApiError(StatusCode::UNAUTHORIZED)),
+    }
+}
+
 async fn push_config(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "version": 1,
@@ -1781,7 +1864,11 @@ async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         .ready()
         .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE))?;
     let current = now();
-    let consumer_age = current - state.consumer_last_ok.load(Ordering::Relaxed);
+    let consumer_age = if state.transport.direct() {
+        0
+    } else {
+        current - state.consumer_last_ok.load(Ordering::Relaxed)
+    };
     let outbox_age = current - state.outbox_last_ok.load(Ordering::Relaxed);
     let push_worker_age = current - state.push_worker_last_ok.load(Ordering::Relaxed);
     if consumer_age > 30 || outbox_age > 30 {
@@ -1789,6 +1876,7 @@ async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>
     }
     Ok(Json(json!({
         "status":"ok",
+        "transport": if state.transport.direct() { "tailscale" } else { "nats" },
         "consumer_age_seconds":consumer_age,
             "outbox_age_seconds":outbox_age,
             "push_worker_age_seconds":push_worker_age,
@@ -1930,7 +2018,10 @@ fn asset(content_type: &str, body: &[u8], immutable: bool) -> Response {
 async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
     let is_api = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
-    if is_api && response.status().is_client_error() {
+    if is_api
+        && response.status().is_client_error()
+        && response.extensions().get::<ConfirmedRevocation>().is_none()
+    {
         let status = response.status();
         response = (status, Json(json!({"error": "request rejected"}))).into_response();
     }
@@ -1961,9 +2052,7 @@ fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError> {
         .map(ToOwned::to_owned)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED))
 }
-/// Selects the server transport named by `OSHIOKI_TRANSPORT`. Absent or
-/// empty means `nats`, the only backend; anything else fails closed before
-/// the listener binds — an unknown transport must never silently use NATS.
+/// The direct listener is handled separately on Linux. Unknown names always fail closed.
 async fn transport_from_env() -> Result<Arc<dyn ServerTransport>> {
     match std::env::var("OSHIOKI_TRANSPORT").as_deref() {
         Err(_) | Ok("" | "nats") => Ok(Arc::new(NatsTransport::from_env().await?)),
@@ -1984,6 +2073,19 @@ mod tests {
     use sha2::Digest as _;
     use tower::util::ServiceExt as _;
 
+    // Regenerate with OSHIOKI_WRITE_COMPAT_GOLDENS=1 cargo test -p oshioki-server.
+    pub(super) fn assert_http_golden(name: &str, value: &serde_json::Value) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/compat/goldens")
+            .join(name);
+        let pretty = serde_json::to_string_pretty(value).unwrap() + "\n";
+        if std::env::var_os("OSHIOKI_WRITE_COMPAT_GOLDENS").is_some() {
+            std::fs::write(path, pretty).unwrap();
+        } else {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), pretty, "{name}");
+        }
+    }
+
     #[test]
     fn mapped_ipv4_addresses_follow_ipv4_public_address_policy() {
         let cases = [
@@ -2002,6 +2104,40 @@ mod tests {
                 expected,
                 "unexpected public-address classification for {address}"
             );
+        }
+    }
+
+    #[test]
+    fn push_provider_requires_public_routing_for_ipv6_and_nat64() {
+        for address in [
+            "::",
+            "::1",
+            "::192.0.2.1",
+            "::ffff:0:192.0.2.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::100.64.0.1",
+            "64:ff9b::169.254.0.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "100:0:0:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002:c000:201::1",
+            "3fff:fff::1",
+            "5f00::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(!is_public_ip(address.parse().unwrap()), "{address}");
+        }
+        for address in [
+            "64:ff9b::8.8.8.8",
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+        ] {
+            assert!(is_public_ip(address.parse().unwrap()), "{address}");
         }
     }
 
@@ -2055,7 +2191,11 @@ mod tests {
         Arc::new(Semaphore::new(MAX_CONCURRENT_ARTIFACTS))
     }
 
-    fn health_state(name: &str, consumer_age: i64, outbox_age: i64) -> (PathBuf, AppState) {
+    pub(crate) fn health_state(
+        name: &str,
+        consumer_age: i64,
+        outbox_age: i64,
+    ) -> (PathBuf, AppState) {
         let dir =
             std::env::temp_dir().join(format!("oshioki-health-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2161,6 +2301,56 @@ mod tests {
             .unwrap();
         let worker = String::from_utf8(worker.to_vec()).unwrap();
         assert!(worker.contains("\"tool\""));
+    }
+
+    #[tokio::test]
+    async fn browser_pending_only_confirms_known_revocations_through_http() {
+        let (dir, state, headers, fingerprint) = multi_push_api_state("browser-pending");
+        state.store.revoke_device(&fingerprint, None).unwrap();
+        let router = Router::new()
+            .route("/api/v1/browser/pending", get(browser_pending))
+            .layer(middleware::from_fn(security_headers))
+            .with_state(state);
+        for (header, expected_status, expected) in [
+            (
+                HeaderMap::new(),
+                StatusCode::UNAUTHORIZED,
+                json!({"error":"request rejected"}),
+            ),
+            (
+                bearer("unknown-browser-token-012345678901234567890"),
+                StatusCode::UNAUTHORIZED,
+                json!({"error":"request rejected"}),
+            ),
+            (
+                headers[1].clone(),
+                StatusCode::OK,
+                json!({"version":1,"requests":[]}),
+            ),
+            (
+                headers[0].clone(),
+                StatusCode::GONE,
+                json!({"version":1,"error":"enrollment_revoked","fingerprint":fingerprint}),
+            ),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .uri("/api/v1/browser/pending")
+                .body(Body::empty())
+                .unwrap();
+            *request.headers_mut() = header;
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                expected
+            );
+        }
+        drop(router);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn multi_push_api_state(name: &str) -> (PathBuf, AppState, [HeaderMap; 2], String) {
@@ -3171,7 +3361,7 @@ mod tests {
         (dir, state, transport, token)
     }
 
-    fn auth_envelope(id: &str, fingerprint: &str) -> AuthEnvelopeV1 {
+    pub(crate) fn auth_envelope(id: &str, fingerprint: &str) -> AuthEnvelopeV1 {
         let issued_at = now() - 1;
         AuthEnvelopeV1 {
             message_type: AUTH_ENVELOPE_TYPE.into(),
@@ -3189,7 +3379,7 @@ mod tests {
         }
     }
 
-    fn command_envelope(id: &str, fingerprint: &str) -> RequestEnvelopeV1 {
+    pub(crate) fn command_envelope(id: &str, fingerprint: &str) -> RequestEnvelopeV1 {
         let issued_at = now() - 1;
         RequestEnvelopeV1 {
             version: oshioki_protocol::VERSION_V1,
@@ -3324,7 +3514,7 @@ mod tests {
         }
     }
 
-    fn webauthn_assertion(id: &str, fingerprint: &str) -> AuthApproveWebauthnV1 {
+    pub(crate) fn webauthn_assertion(id: &str, fingerprint: &str) -> AuthApproveWebauthnV1 {
         AuthApproveWebauthnV1 {
             version: oshioki_protocol::AUTH_WIRE_VERSION,
             request_id: id.into(),
@@ -3993,7 +4183,7 @@ mod tests {
         assert!(!page.to_lowercase().contains("deny"));
     }
 
-    fn test_device() -> oshioki_protocol::DevicePublicRecordV1 {
+    pub(crate) fn test_device() -> oshioki_protocol::DevicePublicRecordV1 {
         let credential_id = vec![1; 16];
         let signing = p256::ecdsa::SigningKey::from_slice(&[2; 32]).unwrap();
         let point = signing.verifying_key().to_sec1_point(false);

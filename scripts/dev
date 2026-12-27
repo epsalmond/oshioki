@@ -112,6 +112,7 @@ case "$command_name" in
       exit 0
     fi
     if [ "$#" -eq 1 ] && [ "$1" = "--browser" ]; then
+      "$REPO_ROOT/scripts/test-phone-broker"
       "$REPO_ROOT/scripts/test-browser-local"
       exit 0
     fi

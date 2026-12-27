@@ -1,0 +1,69 @@
+# scripts/test-tailscale-direct sets the disposable paths and project name.
+# Only this project's bridge has an interface called tailscale0. No real
+# tailscaled socket, network capability, tailnet key or host trust is used.
+networks:
+  default:
+    # Each test container joins just one network. The bridge assigns
+    # tailscale0 even on engines that predate Compose's interface_name.
+    driver: bridge
+    driver_opts:
+      com.docker.network.container_iface_prefix: tailscale
+
+x-requester: &requester
+  image: python:3.13-trixie
+  user: "${OSHIOKI_FIXTURE_USER}"
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment:
+    OSHIOKI_CONFIG_DIR: /fixture
+    HOME: /tmp
+    USER: alex
+  volumes:
+    - "${OSHIOKI_HOOK}:/usr/local/bin/oshioki:ro"
+    - "${OSHIOKI_FIXTURE_DIR}/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro"
+    - "${OSHIOKI_FIXTURE_DIR}/hook:/fixture"
+    - ./scripts/oshioki-phone-setup:/usr/local/bin/oshioki-phone-setup:ro
+  command: ["sleep", "infinity"]
+services:
+  requester:
+    <<: *requester
+  other:
+    # Deliberately share the enrollment and owner secret. Only the node
+    # returned by WhoIs distinguishes this caller from the original one.
+    <<: *requester
+  # sudo and PAM run only inside this disposable guest. Every host mount
+  # is read-only and the guest never receives a host runtime socket.
+  pam:
+    profiles: [pam]
+    image: ubuntu:24.04
+    environment:
+      OSHIOKI_ORIGIN: "${OSHIOKI_ORIGIN}"
+    volumes:
+      - "${OSHIOKI_HOOK}:/fixture/oshioki:ro"
+      - "${OSHIOKI_PAM_MODULE:-./target/release/liboshioki_pam.so}:/fixture/liboshioki_pam.so:ro"
+      - "${OSHIOKI_FIXTURE_DIR}/ca.pem:/fixture/ca.pem:ro"
+      - ./scripts/oshioki-phone-setup:/fixture/oshioki-phone-setup:ro
+      - ./scripts/install-oshioki-hook:/fixture/install-oshioki-hook:ro
+    command: ["sleep", "infinity"]
+  server:
+    image: python:3.13-slim
+    user: "${OSHIOKI_FIXTURE_USER}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks:
+      default:
+        aliases: [node.example.ts.net]
+    ports:
+      - "127.0.0.1:${OSHIOKI_HTTPS_PORT}:${OSHIOKI_HTTPS_PORT}"
+    tmpfs:
+      - /run/tailscale:mode=1777
+    environment:
+      OSHIOKI_ORIGIN: "${OSHIOKI_ORIGIN}"
+      OSHIOKI_RP_ID: node.example.ts.net
+      OSHIOKI_TRANSPORT: tailscale
+      OSHIOKI_STATE_PATH: /tmp/approvals.sqlite3
+    volumes:
+      - "${OSHIOKI_SERVER}:/usr/local/bin/oshioki-server:ro"
+      - "${OSHIOKI_FIXTURE_DIR}/pair.pem:/pair.pem:ro"
+      - ./scripts/test-tailscale-localapi.py:/localapi.py:ro
+    command: ["python3", "-u", "/localapi.py"]

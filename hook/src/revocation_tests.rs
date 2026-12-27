@@ -92,7 +92,7 @@ async fn revocation_stale_command_and_auth_cannot_restore_or_accept_positive_or_
             }
             let error = apply_decision(
                 revocation_command_decision(&key, &device, &command, &command_raw, counter),
-                DecisionLane::Nats,
+                DecisionLane::Remote,
                 &command,
                 &command_raw,
                 &snapshot.registry.devices,
@@ -153,7 +153,7 @@ async fn revocation_stale_native_both_command_kinds_and_auth_fail_without_write(
             assert!(
                 apply_decision(
                     revocation_native_command(&key, &device, &command, &raw),
-                    DecisionLane::Nats,
+                    DecisionLane::Remote,
                     &command,
                     &raw,
                     &snapshot.registry.devices,
@@ -202,7 +202,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
     // A passed gate before revoke is allowed ordering, not cancellable execution.
     apply_decision(
         revocation_command_decision(&key, &device, &command, &raw, 0),
-        DecisionLane::Nats,
+        DecisionLane::Remote,
         &command,
         &raw,
         &old.registry.devices,
@@ -218,7 +218,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
     assert!(
         apply_decision(
             revocation_command_decision(&key, &device, &command, &raw, 17),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &old.registry.devices,
@@ -245,7 +245,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
     let next_raw = next.raw_json().unwrap();
     apply_decision(
         revocation_command_decision(&key, &device, &next, &next_raw, 18),
-        DecisionLane::Nats,
+        DecisionLane::Remote,
         &next,
         &next_raw,
         &fresh.registry.devices,
@@ -273,6 +273,45 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
 }
 
 #[tokio::test]
+async fn failed_direct_activation_keeps_the_first_browser_working() {
+    let dir = revocation_directory("direct-incomplete");
+    let (first, key) = webauthn_test_device();
+    seed_registry(&dir, vec![first.clone()]);
+    let mut second = first.clone();
+    let id = [91; 32];
+    second.credential_id = oshioki_protocol::encode_base64url(&id);
+    second.api_token_hash = oshioki_protocol::encode_base64url(&[92; 32]);
+    second.fingerprint = oshioki_protocol::device_fingerprint(
+        &id,
+        &oshioki_protocol::decode_base64url(&second.credential_public_key).unwrap(),
+        &oshioki_protocol::decode_base64url(&second.box_public_key).unwrap(),
+    );
+    let failed = enroll_device_with(&dir, &second, true, || async {
+        let during = registry::decision_snapshot(&dir).await.unwrap();
+        assert_eq!(during.registry.devices, vec![first.clone()]);
+        anyhow::bail!("activation interrupted")
+    }).await.unwrap_err();
+    assert!(format!("{failed:#}").contains("activation interrupted"));
+    assert!(failed.to_string().contains("local approval list is unchanged"));
+    assert!(failed.to_string().contains(&second.fingerprint));
+    let snapshot = registry::decision_snapshot(&dir).await.unwrap();
+    assert_eq!(snapshot.registry.devices, vec![first.clone()]);
+    let command = build_synthetic_request();
+    let raw = command.raw_json().unwrap();
+    apply_decision(
+        revocation_command_decision(&key, &first, &command, &raw, 10),
+        DecisionLane::Remote,
+        &command,
+        &raw,
+        &snapshot.registry.devices,
+        snapshot.revocation_epoch,
+        &dir,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_water() {
     let dir = revocation_directory("counter-merge");
     let (device, key) = webauthn_test_device();
@@ -280,7 +319,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
     seed_registry(&dir, vec![device.clone()]);
     let snapshot = registry::snapshot(&dir).unwrap();
     // Production enrollment inserts an unrelated row while old requests wait.
-    enroll_device_with(&dir, &other, || async { Ok(()) })
+    enroll_device_with(&dir, &other, false, || async { Ok(()) })
         .await
         .unwrap();
     let command = build_synthetic_request();
@@ -288,7 +327,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
     for counter in [40, 9, 0] {
         apply_decision(
             revocation_command_decision(&key, &device, &command, &raw, counter),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &snapshot.registry.devices,
@@ -317,7 +356,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
     refreshed.label = "new label".into();
     let mut input = io::Cursor::new(format!("{}\n", device.fingerprint));
     pin_device_record(&dir, &refreshed, &mut input).unwrap();
-    enroll_device_with(&dir, &device, || async { Ok(()) })
+    enroll_device_with(&dir, &device, false, || async { Ok(()) })
         .await
         .unwrap();
     let state = registry::snapshot(&dir).unwrap();
@@ -337,7 +376,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
     // Rotating routing/token metadata cannot reset the same authenticator.
     let mut rotated = device.clone();
     rotated.api_token_hash = URL_SAFE_NO_PAD.encode([77; 32]);
-    enroll_device_with(&dir, &rotated, || async { Ok(()) })
+    enroll_device_with(&dir, &rotated, false, || async { Ok(()) })
         .await
         .unwrap();
     assert_eq!(
@@ -358,7 +397,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
     assert!(
         apply_decision(
             revocation_command_decision(&key, &device, &command, &raw, 70),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &snapshot.registry.devices,
@@ -422,7 +461,7 @@ async fn revocation_exact_identity_gate_rejects_token_kind_and_key_changes_but_a
         seed_registry(&dir, vec![changed]);
         let error = apply_decision(
             revocation_native_command(&key, &device, &command, &raw),
-            DecisionLane::Nats,
+            DecisionLane::Remote,
             &command,
             &raw,
             &snapshot.registry.devices,
@@ -450,7 +489,7 @@ async fn revocation_exact_identity_gate_rejects_token_kind_and_key_changes_but_a
     seed_registry(&dir, vec![metadata]);
     apply_decision(
         revocation_native_command(&key, &device, &command, &raw),
-        DecisionLane::Nats,
+        DecisionLane::Remote,
         &command,
         &raw,
         &snapshot.registry.devices,
@@ -593,7 +632,7 @@ async fn revocation_remote_failure_pending_refuses_pin_and_enroll_restart_retry_
                 .contains("revocation is pending")
         );
         assert!(
-            enroll_device_with(&dir, &device, || async {
+            enroll_device_with(&dir, &device, false, || async {
                 panic!("pending must not activate")
             })
             .await
@@ -692,7 +731,7 @@ async fn revocation_lifecycle_orders_live_activation_revoke_and_reenrollment() {
     let enroll_dir = dir.clone();
     let enroll_device = device.clone();
     let enrollment = tokio::spawn(async move {
-        enroll_device_with(&enroll_dir, &enroll_device, || async {
+        enroll_device_with(&enroll_dir, &enroll_device, false, || async {
             activation_started.send(()).unwrap();
             activation_release.await.unwrap();
             Ok(())
@@ -740,7 +779,7 @@ async fn revocation_lifecycle_orders_live_activation_revoke_and_reenrollment() {
     revoke_ready.await.unwrap();
     assert!(!registry::snapshot(&dir).unwrap().registry.devices[0].active);
     assert!(
-        enroll_device_with(&dir, &device, || async {
+        enroll_device_with(&dir, &device, false, || async {
             panic!("busy enrollment must not activate")
         })
         .await
@@ -760,7 +799,7 @@ async fn revocation_lifecycle_orders_live_activation_revoke_and_reenrollment() {
     );
     release_revoke.send(()).unwrap();
     revocation.await.unwrap().unwrap();
-    enroll_device_with(&dir, &device, || async { Ok(()) })
+    enroll_device_with(&dir, &device, false, || async { Ok(()) })
         .await
         .unwrap();
     let state = registry::snapshot(&dir).unwrap();

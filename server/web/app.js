@@ -369,11 +369,11 @@ function setPushText(id, value) {
 async function updatePushUi(device) {
   const support = pushSupport();
   if (!support.supported) {
-    setPushText("push-support", "Web Push is unavailable in this browser or context. Enrollment still works; use a supported HTTPS browser or Home Screen app for notifications.");
+    setPushText("push-support", "Web Push is unavailable in this browser or context. Enrollment still works. Use a supported HTTPS browser or Home Screen app for notifications.");
     const button = document.getElementById("enable-notifications"); if (button) button.hidden = true;
     return;
   }
-  setPushText("push-support", Notification.permission === "granted" ? "Browser notification permission is granted." : "Notifications are separate from passkey enrollment and require a button tap.");
+  setPushText("push-support", Notification.permission === "granted" ? "This browser allows notifications." : "Tap the button to allow notifications on this device.");
   const button = document.getElementById("enable-notifications"); if (button) button.hidden = false;
   const showError = error => {
     setPushText("push-server", error.message || "Notification registration needs attention.");
@@ -389,7 +389,7 @@ async function updatePushUi(device) {
       button.textContent = "Replace notification subscription";
       button.dataset.pushReplace = "true";
     } else if (button) {
-      button.textContent = "Enable notifications";
+      button.textContent = result?.registered > 0 && result.registered === result.total ? "Refresh registration" : "Enable notifications";
       delete button.dataset.pushReplace;
     }
   };
@@ -404,9 +404,9 @@ async function updatePushUi(device) {
       button.disabled = true;
       try {
         const result = await enablePushForDevice(device, { replace: button.dataset.pushReplace === "true" });
-        setPushText("push-support", "Browser notification permission is granted.");
+        setPushText("push-support", "This browser allows notifications.");
         showResult(result);
-        setPushText("push-help", "Notifications cover saved enrollments in this browser app. Each enrollment keeps its own approval key.");
+        setPushText("push-help", "Each enrollment keeps its own approval key.");
       } catch (error) { showError(error); }
       finally { button.disabled = false; }
     });
@@ -425,8 +425,139 @@ function parseEnrollmentUrl(value, origin = location.origin) {
   if (parsed.search || !parsed.hash.slice(1) || !/^[A-Za-z0-9_-]{1,256}$/.test(parsed.hash.slice(1))) throw new Error("the enrollment URL must include its fragment secret");
   return `${parsed.pathname}${parsed.hash}`;
 }
+const pendingKinds = new Map([
+  ["request", ["Sudo approval", "r"]],
+  ["auth", ["Authenticate sudo", "a"]],
+  ["tool", ["Tool permission request", "t"]],
+]);
+
+function validatePending({ lane, request_id, expires_at }) {
+  if (!pendingKinds.has(lane) || typeof request_id !== "string" || !SAFE_PUSH_ID.test(request_id) ||
+      !Number.isSafeInteger(expires_at) || !Number.isFinite(new Date(expires_at * 1000).getTime())) {
+    throw new Error("invalid pending request");
+  }
+}
+
+function pendingLink({ lane, request_id, expires_at }) {
+  const [title, path] = pendingKinds.get(lane);
+  const item = document.createElement("li");
+  const link = document.createElement("a");
+  link.href = "/" + path + "/" + request_id;
+  const label = document.createElement("strong");
+  label.textContent = title;
+  const expiry = document.createElement("span");
+  expiry.textContent = "Expires " + new Date(expires_at * 1000).toLocaleTimeString();
+  link.append(label, expiry);
+  item.append(link);
+  return item;
+}
+
+function renderInbox(requests, incomplete, removed) {
+  const items = [...requests.values()].sort((a, b) => a.expires_at - b.expires_at);
+  document.getElementById("pending").replaceChildren(...items.map(pendingLink));
+  const status = incomplete ? "Some requests could not be checked. Refresh or use the link on the host."
+    : items.length ? "Open a request to review it on this device." : "No requests waiting.";
+  text("inbox-status", removed ? "Removed a revoked enrollment. " + status : status);
+}
+
+function showInbox(enrolled) {
+  for (const id of ["inbox", "push-panel", "add"]) document.getElementById(id).hidden = !enrolled;
+  const add = document.getElementById("add");
+  document.getElementById("pair").hidden = enrolled && add.getAttribute("aria-expanded") !== "true";
+  document.getElementById("setup-heading").hidden = enrolled;
+}
+
+function bindAddEnrollment() {
+  const add = document.getElementById("add");
+  const pair = document.getElementById("pair");
+  add.addEventListener("click", () => {
+    pair.hidden = !pair.hidden;
+    add.setAttribute("aria-expanded", String(!pair.hidden));
+    add.textContent = pair.hidden ? "Add an enrollment" : "Cancel";
+    if (!pair.hidden) document.getElementById("enrollment-url").focus();
+    else document.getElementById("enrollment-url").value = "";
+  });
+}
+
+// A 401 on a request can mean a different saved enrollment owns it. Remove
+// secrets only after an explicit revocation, in the same transaction that
+// checks a concurrent enrollment has not replaced the credential.
+async function removeRevokedDevice(device) {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(["devices", "settings"], "readwrite");
+      const devices = tx.objectStore("devices");
+      const settings = tx.objectStore("settings");
+      const read = devices.get(device.fingerprint);
+      let removed = false;
+      read.onsuccess = () => {
+        if (read.result?.apiToken !== device.apiToken) return;
+        devices.delete(device.fingerprint);
+        removed = true;
+        const binding = settings.get(PUSH_BINDING_KEY);
+        binding.onsuccess = () => {
+          const value = binding.result?.value;
+          if (!value?.registrations) return;
+          delete value.registrations[device.fingerprint];
+          settings.put({ key: PUSH_BINDING_KEY, value });
+        };
+        const owner = settings.get("pushOwnerFingerprint");
+        owner.onsuccess = () => {
+          if (owner.result?.value !== device.fingerprint) return;
+          settings.delete("pushOwnerFingerprint");
+          settings.delete("pushSubscriptionId");
+        };
+      };
+      tx.oncomplete = () => resolve(removed);
+      tx.onabort = () => reject(tx.error || new Error("could not remove revoked enrollment"));
+    });
+  } finally { db.close(); }
+}
+
+async function loadInbox() {
+  const button = document.getElementById("refresh");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const devices = eligiblePushDevices(await allDevices());
+    showInbox(devices.length > 0);
+    if (!devices.length) return;
+    text("inbox-status", "Checking for requests…");
+    const requests = new Map();
+    let incomplete = false;
+    let removed = false;
+    await Promise.all(devices.map(async device => {
+      try {
+        const response = await fetch("/api/v1/browser/pending", {
+          cache: "no-store", redirect: "error", headers: { authorization: "Bearer " + device.apiToken },
+        });
+        const data = await response.json();
+        if (response.status === 410 && data.version === 1 && data.error === "enrollment_revoked" &&
+            data.fingerprint === device.fingerprint) {
+          if (await removeRevokedDevice(device)) removed = true;
+          return;
+        }
+        if (!response.ok || data.version !== 1 || !Array.isArray(data.requests)) throw new Error();
+        for (const entry of data.requests) {
+          validatePending(entry);
+          requests.set(entry.lane + ":" + entry.request_id, entry);
+        }
+      } catch { incomplete = true; }
+    }));
+    const active = eligiblePushDevices(await allDevices());
+    if (!active.length) {
+      showInbox(false);
+      if (removed) text("status", "This enrollment was revoked. Use a new link from the host to enroll again.");
+      return;
+    }
+    renderInbox(requests, incomplete, removed);
+    void updatePushUi(active[0]).catch(() => setPushText("push-server", "Notification registration needs attention."));
+  } finally { button.disabled = false; }
+}
+
 async function setupPage() {
-  await registerPushWorker().catch(error => console.error(error));
+  void registerPushWorker().catch(error => console.error(error));
   const input = document.getElementById("enrollment-url");
   const button = document.getElementById("continue-enrollment");
   button.addEventListener("click", () => {
@@ -438,6 +569,13 @@ async function setupPage() {
       location.assign(target);
     } catch (error) { text("status", error.message); }
   });
+  bindAddEnrollment();
+  const refresh = () => loadInbox().catch(() => text("status", "Could not read saved enrollments. Check browser storage and try again."));
+  document.getElementById("refresh").addEventListener("click", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void refresh();
+  });
+  await refresh();
 }
 
 function initializePushPage() {
@@ -483,10 +621,10 @@ function review(id, value, escape = escapeReview) {
 }
 // Only the formatter supplies line breaks. Keep each argument or process
 // separate so right-to-left text cannot affect the next value.
-function reviewLines(id, display) {
+function reviewLines(id, display, separator = "\n") {
   const fragment = document.createDocumentFragment();
   for (const line of display.split("\n")) {
-    if (fragment.firstChild) fragment.append("\n");
+    if (fragment.firstChild) fragment.append(separator);
     fragment.append(isolated(line));
   }
   document.getElementById(id).replaceChildren(fragment);
@@ -494,12 +632,12 @@ function reviewLines(id, display) {
 function reviewAccount(id, name, uid) {
   const number = isolated(escapeReview(uid));
   document.getElementById(id).replaceChildren(...(name
-    ? [isolated(escapeReview(name)), " / ", number] : ["uid ", number]));
+    ? [isolated(escapeReview(name)), " (UID ", number, ")"] : ["UID ", number]));
 }
 // The target account is what the approval grants, so it is always shown,
 // including sudo's implicit root default. The number is not resolved to a
 // name here: the account lives on the requesting host, not in this browser.
-function runAsLabel(uid) { return uid === 0 ? "root (uid 0)" : `uid ${uid}`; }
+function runAsLabel(uid) { return uid === 0 ? "UID 0 · root on Unix · SYSTEM on Windows" : `UID ${uid}`; }
 // Quote empty and non-plain arguments after escaping their contents.
 const PLAIN_ARGUMENT = /^[A-Za-z0-9@%+=:,./_-]+$/;
 function quoteArgument(argument) {
@@ -563,7 +701,9 @@ async function enrollment() {
   if (!fragment) throw new Error("missing enrollment secret");
   const secret = unb64(fragment); if (secret.length !== 32) throw new Error("bad enrollment secret");
   const registrationChallenge = await enrollmentMac(secret, REGISTRATION_DOMAIN, []);
-  const button = document.getElementById("enroll"); button.hidden = false; text("status", "Touch ID or Face ID will create a credential for this browser profile.");
+  const homeScreen = document.getElementById("home-screen");
+  if (homeScreen) homeScreen.hidden = navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+  const button = document.getElementById("enroll"); button.hidden = false; text("status", "Create a passkey for this browser. Your device may ask for Face ID, a fingerprint or a PIN.");
   // If the second prompt is cancelled, use the passkey already created on this page.
   let credential;
   button.addEventListener("click", async function continueEnrollment() {
@@ -575,7 +715,7 @@ async function enrollment() {
         challenge: registrationChallenge, rp: { id: location.hostname, name: "Sudo approval" },
         user: { id: crypto.getRandomValues(new Uint8Array(32)), name: `sudo-${enrollmentId}`, displayName: "Sudo approval" },
         pubKeyCredParams: [{ type: "public-key", alg: -7 }], timeout: 120000,
-        authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "required", userVerification: "required" },
+        authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
         attestation: "none",
       }});
       const box = sodium.crypto_box_keypair();
@@ -595,6 +735,7 @@ async function enrollment() {
       const response = await fetch(`/api/v1/enrollments/${enrollmentId}/submission`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(submission) });
       if (!response.ok) throw new Error(`submission failed ${response.status}`);
       button.hidden = true;
+      if (homeScreen) homeScreen.hidden = true;
       text("status", "Check that the host shows webauthn. Type this fingerprint on the host, keeping upper and lower case.");
       text("fingerprint", [fingerprint.slice(0, 4), fingerprint.slice(4, 8), fingerprint.slice(8, 12)].join(" "));
       const full = document.getElementById("full-fingerprint");
@@ -663,6 +804,115 @@ function executionDetails(context) {
   return lines.join("\n");
 }
 
+// Match the native approval window. Only a short, plain host fits safely in
+// the heading. Other names get their own escaped, selectable detail row.
+function reviewTitle(action, host) {
+  const compact = /^[a-zA-Z0-9._-]{1,16}$/.test(host);
+  text("title", compact ? action + " on " + host : action);
+  review("host", host);
+  for (const id of ["host", "host-label"]) document.getElementById(id).hidden = compact;
+}
+
+function showReview(request, acknowledgement, warning = "") {
+  const hidden = value => typeof value === "string" ? escapeHidden(value) !== value :
+    value && typeof value === "object" && Object.values(value).some(hidden);
+  const message = [warning, hidden(request) ? "Hidden characters are shown as escapes." : ""].filter(Boolean).join(" ");
+  if (message) {
+    text("warning", message);
+    document.getElementById("warning").hidden = false;
+  }
+  text("status", "");
+  document.getElementById("request").hidden = false;
+  document.getElementById("actions").hidden = false;
+  const ring = document.getElementById("ring");
+  if (!ring?.setAttribute) return;
+  const timer = document.getElementById("timer");
+  // Count from the server's acknowledgement using elapsed time. Only the
+  // offline preview creates its own requests without an HTTP response.
+  const confirmedAt = acknowledgement ? Date.parse(acknowledgement.headers?.get?.("Date")) : Date.now();
+  if (!Number.isFinite(confirmedAt)) return; // No reliable countdown. The server enforces expiry.
+  const started = performance.now();
+  const duration = Math.max(1, request.expires_at - (request.issued_at ?? Math.floor(confirmedAt / 1000)));
+  function tick() {
+    if (!timer.isConnected || document.getElementById("actions").hidden) {
+      timer.hidden = true;
+      return;
+    }
+    const elapsed = performance.now() - started;
+    const left = Math.max(0, request.expires_at - Math.floor((confirmedAt + elapsed) / 1000));
+    text("remaining", left + "s left");
+    ring.setAttribute("stroke-dashoffset", String(100 * (1 - Math.min(1, left / duration))));
+    timer.hidden = false;
+    if (left > 0) setTimeout(tick, 1000);
+    else {
+      document.getElementById("actions").hidden = true;
+      text("status", "This request has expired. Start a new request on the host.");
+    }
+  }
+  tick();
+}
+
+function presentCommand(request, acknowledgement) {
+  const effective = request.execution?.runas_euid;
+  const title = effective == null && request.runas_uid === 0 ? "Run as administrator" :
+    "Run as UID " + (effective ?? request.runas_uid);
+  reviewTitle(title, request.host);
+  reviewAccount("user", request.user, request.uid);
+  review("runas", effective == null ? runAsLabel(request.runas_uid) :
+    `Real UID ${request.runas_uid} · effective UID ${effective}`);
+  review("session", request.session ?? "—");
+  review("command", request.command, quoteArgument);
+  document.getElementById("executable").hidden = request.command === request.argv[0];
+  reviewLines("argv", request.argv.map(quoteArgument).join("\n"), " ");
+  review("cwd", request.cwd);
+  reviewLines("process-chain", request.pid_chain.map(escapeReview).join("\n") || "Unavailable", "  →  ");
+  if (request.execution) {
+    reviewLines("execution", executionDetails(request.execution));
+    document.getElementById("execution").hidden = false;
+  }
+  const environment = request.env ?? [];
+  text("env-label", "Environment (" + environment.length + ")");
+  reviewLines("env", formatEnvironment(environment));
+  showReview(request, acknowledgement);
+}
+
+function presentAuthentication(request, acknowledgement) {
+  const { trusted, submitted } = request;
+  reviewTitle("Authenticate sudo", trusted.host);
+  reviewAccount("principal", trusted.pam_user, trusted.pam_uid);
+  reviewAccount("invoking-user", trusted.invoking_user, trusted.invoking_uid);
+  review("service", trusted.service);
+  review("tty", trusted.tty || "Unavailable");
+  review("session", submitted.session ?? submitted.agent_label ?? "—");
+  review("cwd", submitted.invocation.cwd ?? "Unavailable");
+  reviewLines("invocation", formatInvocation(submitted.invocation), " ");
+  for (const id of ["invocation-note", "cancel-note"]) document.getElementById(id).hidden = false;
+  const status = submitted.invocation.status;
+  showReview(request, acknowledgement, status === "truncated" ? "Host supplied a partial command."
+    : status === "unavailable" ? "Host command is unavailable." : "");
+}
+
+function presentTool(request, acknowledgement) {
+  const context = request.context || {};
+  review("harness", request.harness);
+  review("tool", request.tool_name);
+  review("cwd", request.cwd);
+  review("permission-mode", context.permission_mode || "not supplied");
+  review("session", context.session_id || "not supplied");
+  // Keep the original JSON's numbers and backslashes. JSON allows no
+  // unescaped \u{ prefix, so inserted escapes are already distinct.
+  review("tool-input", request.native_event_json, escapeHidden);
+  if (request.description) {
+    review("description", request.description);
+    document.getElementById("description").hidden = false;
+    document.getElementById("agent-context").hidden = false;
+  }
+  showReview(request, acknowledgement);
+  for (const element of ["input-heading", "tool-input", "cancel-note"]) {
+    document.getElementById(element).hidden = false;
+  }
+}
+
 async function approval() {
   await sodium.ready; const id = requestId(); let selected;
   for (const device of await allDevices()) {
@@ -678,37 +928,38 @@ async function approval() {
   if (request.version !== commandVersion(request.execution) || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  review("host", request.host); reviewAccount("user", request.user, request.uid);
-  const effective = request.execution?.runas_euid;
-  review("runas", effective == null ? runAsLabel(request.runas_uid) :
-    `${runAsLabel(effective)} (real uid ${request.runas_uid})`);
-  if (request.session) { review("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
-  review("command", request.command);
-  reviewLines("argv", request.argv.map(quoteArgument).join("\n"));
-  review("cwd", request.cwd);
-  reviewLines("process-chain", request.pid_chain.map(escapeReview).join("\n"));
-  if (request.execution) {
-    reviewLines("execution", executionDetails(request.execution));
-    document.getElementById("execution-label").hidden = false;
-    document.getElementById("execution").hidden = false;
-  }
-  reviewLines("env", formatEnvironment(request.env ?? []));
-  text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
+  presentCommand(request, acknowledgement);
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
-  document.getElementById("deny").addEventListener("click", async () => {
-    const body = { version: 1, request_id: id, device_fingerprint: selected.device.fingerprint };
-    const response = await fetch(`/api/v1/requests/${id}/deny`, { method: "POST", headers, body: JSON.stringify(body) });
-    if (!response.ok) throw new Error(`deny failed ${response.status}`); text("status", "Denied."); document.getElementById("actions").hidden = true;
-  }, { once: true });
-  document.getElementById("approve").addEventListener("click", async () => {
-    const challenge = await sha256(APPROVE_DOMAIN, raw);
-    const assertion = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname,
-      allowCredentials: [{ type: "public-key", id: unb64(selected.device.credentialId) }], userVerification: "required", timeout: 90000 } });
-    const body = { version: 1, request_id: id, device_fingerprint: selected.device.fingerprint, credential_id: b64(assertion.rawId),
-      authenticator_data: b64(assertion.response.authenticatorData), client_data_json: b64(assertion.response.clientDataJSON), signature: b64(assertion.response.signature) };
-    const response = await fetch(`/api/v1/requests/${id}/approve`, { method: "POST", headers, body: JSON.stringify(body) });
-    if (!response.ok) throw new Error(`approval failed ${response.status}`); text("status", "Approval sent."); document.getElementById("actions").hidden = true;
-  }, { once: true });
+  const approve = document.getElementById("approve");
+  const deny = document.getElementById("deny");
+  let sending = false;
+  async function submit(action) {
+    if (sending) return;
+    sending = true;
+    approve.disabled = deny.disabled = true;
+    try {
+      const body = { version: 1, request_id: id, device_fingerprint: selected.device.fingerprint };
+      if (action === "approve") {
+        const challenge = await sha256(APPROVE_DOMAIN, raw);
+        const assertion = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname,
+          allowCredentials: [{ type: "public-key", id: unb64(selected.device.credentialId) }], userVerification: "required", timeout: 90000 } });
+        Object.assign(body, { credential_id: b64(assertion.rawId), authenticator_data: b64(assertion.response.authenticatorData),
+          client_data_json: b64(assertion.response.clientDataJSON), signature: b64(assertion.response.signature) });
+      }
+      const response = await fetch(`/api/v1/requests/${id}/${action}`, { method: "POST", headers, body: JSON.stringify(body) });
+      if (!response.ok) throw new Error("decision failed");
+      text("status", action === "approve" ? "Approval sent." : "Denied.");
+      document.getElementById("actions").hidden = true;
+    } catch (error) {
+      text("status", error?.name === "NotAllowedError" || error?.name === "AbortError"
+        ? "Passkey cancelled. No decision was sent. Try again or close this page."
+        : "Could not confirm delivery. Check the terminal before trying again.");
+      sending = false;
+      approve.disabled = deny.disabled = false;
+    }
+  }
+  approve.addEventListener("click", () => submit("approve"));
+  deny.addEventListener("click", () => submit("deny"));
 }
 
 async function toolApproval() {
@@ -764,23 +1015,7 @@ async function toolApproval() {
   });
   if (!acknowledgement.ok) throw new Error(`tool acknowledgement failed ${acknowledgement.status}`);
 
-  const context = request.context || {};
-  review("harness", request.harness);
-  review("tool", request.tool_name);
-  review("cwd", request.cwd);
-  review("permission-mode", context.permission_mode || "not supplied");
-  review("session", context.session_id || "not supplied");
-  // Keep the original JSON's numbers and backslashes. JSON allows no
-  // unescaped \u{ prefix, so inserted escapes are already distinct.
-  review("tool-input", request.native_event_json, escapeHidden);
-  if (request.description) {
-    review("description", request.description);
-    document.getElementById("description").hidden = false;
-  }
-  text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`);
-  for (const element of ["request", "input-heading", "tool-input", "actions", "cancel-note"]) {
-    document.getElementById(element).hidden = false;
-  }
+  presentTool(request, acknowledgement);
 
   let sending = false;
   const submit = async action => {
@@ -821,10 +1056,10 @@ async function toolApproval() {
       document.getElementById("cancel-note").hidden = true;
     } catch (error) {
       if (error?.name === "NotAllowedError" || error?.name === "AbortError") {
-        text("status", "Passkey cancelled. No decision was sent; the native permission prompt remains available.");
+        text("status", "Passkey cancelled. No decision was sent. The original permission prompt remains open.");
       } else {
         console.error(error);
-        text("status", "The decision could not be verified. No decision was sent; the native permission prompt remains available.");
+        text("status", "Could not confirm delivery. Check the original permission prompt before trying again.");
       }
       sending = false;
       approveButton.disabled = false;
@@ -875,14 +1110,7 @@ async function authentication() {
   if (request.version !== 2 || request.type !== "sudo_authentication_request" || request.request_id !== id) throw new Error("authentication request mismatch");
   const acknowledgement = await fetch(`/api/v1/auth/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  const trusted = request.trusted; const submitted = request.submitted ?? {};
-  review("host", trusted.host); reviewAccount("principal", trusted.pam_user, trusted.pam_uid);
-  reviewAccount("invoking-user", trusted.invoking_user, trusted.invoking_uid); review("service", trusted.service);
-  review("tty", typeof trusted.tty === "string" && trusted.tty ? trusted.tty : "unknown");
-  if (submitted.session) { review("session", submitted.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
-  reviewLines("invocation", formatInvocation(submitted.invocation));
-  text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`);
-  for (const shown of ["request", "invocation-note", "actions", "cancel-note"]) document.getElementById(shown).hidden = false;
+  presentAuthentication(request, acknowledgement);
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
   // One action, and it is affirmative. There is no refusal to send: closing
   // the page sends nothing, and the host falls back to a password prompt.
@@ -926,7 +1154,7 @@ if (typeof globalThis !== "undefined") {
 if (typeof document !== "undefined" && document.body) {
   const page = document.body.dataset.page;
   let flow;
-  initializePushPage();
+  if (page !== "setup") initializePushPage();
   if (page === "setup") flow = setupPage();
   else if (page === "enroll") flow = enrollment();
   else if (page === "auth") flow = authentication();

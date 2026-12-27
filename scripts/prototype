@@ -13,6 +13,7 @@ usage: scripts/prototype NAME [OPTION ...]
 
 Opens an interactive design prototype built from this checkout.
 
+  browser FILE      export the offline browser approval prototype to FILE
   ledger-terminal   the Ledger in a terminal (macOS and Linux)
   ledger-mac        the Ledger window (macOS only)
   approval-window   the Touch ID approval window, with a sample request
@@ -61,7 +62,8 @@ shift
 
 case "$name" in
   -h | --help | help) usage ;;
-  list) printf '%s\n' ledger-terminal ledger-mac approval-window ;;
+  list) printf '%s\n' ledger-terminal ledger-mac approval-window browser ;;
+  browser) exec python3 "$SCRIPT_DIR/browser-prototype.py" "$@" ;;
   ledger-terminal) example ledger_terminal "$@" ;;
   ledger-mac)
     require_mac "$name"
