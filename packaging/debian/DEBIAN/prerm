@@ -13,6 +13,21 @@ SUDOERS_FILE="${SUDOERS_FILE:-${SUDOERS_D:-/etc/sudoers.d}/oshioki}"
 PAM_D="${PAM_D:-/etc/pam.d}"
 
 case "$1" in
+  upgrade)
+    if ! dpkg --compare-versions "$2" ge '@FLOOR@'; then
+      echo "oshioki: cannot go directly back to $2. Please install @FLOOR@ first." >&2
+      exit 1
+    fi
+    ;;
+  failed-upgrade)
+    # dpkg retries a failed outgoing prerm with the incoming one. Success
+    # on downgrade would bypass its floor. A newer or identical package
+    # must still be able to repair a broken outgoing script.
+    if dpkg --compare-versions "$3" lt "$2"; then
+      echo "oshioki: the installed package refused replacement. Keeping $2." >&2
+      exit 1
+    fi
+    ;;
   remove|purge)
     # The drift watcher runs this package's installer; stop it before the
     # installer goes away. It only ever removes the passwordless rule, which

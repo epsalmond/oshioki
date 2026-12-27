@@ -184,6 +184,10 @@ cat > "$TEST_ROOT/fake-bin/install-oshioki-hook" <<'SH'
 [ -n "${SEEN_SUDO_USER:-}" ] && printf '%s' "${OSHIOKI_SUDO_USER:-}" > "$SEEN_SUDO_USER"
 [ -n "${SEEN_CHECKSUMS:-}" ] && printf '%s' "${OSHIOKI_CHECKSUMS:-}" > "$SEEN_CHECKSUMS"
 mode="$1"
+if [ "$mode" = --check-upgrade ]; then
+  [ "${REFUSE_UPGRADE:-0}" = 0 ] || { echo "unsupported upgrade" >&2; exit 1; }
+  exit 0
+fi
 config=""
 dry=0
 for arg in "$@"; do
@@ -652,7 +656,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     OSHIOKI_AGENT_NATS_USER="${OSHIOKI_AGENT_NATS_USER-oshioki-agent}" \
     OSHIOKI_AGENT_NATS_PASS="${OSHIOKI_AGENT_NATS_PASS-agent-secret}" \
     DEVICES_ACTIVE="${DEVICES_ACTIVE:-0}" PRELAUNCH_REFUSED="${PRELAUNCH_REFUSED:-0}" \
-    SEEN_CHECKSUMS="${SEEN_CHECKSUMS:-}" \
+    REFUSE_UPGRADE="${REFUSE_UPGRADE:-0}" SEEN_CHECKSUMS="${SEEN_CHECKSUMS:-}" \
     ENROLL_MODE="${ENROLL_MODE:-url}" \
     OSHIOKI_ENROLL_URL_TIMEOUT="${OSHIOKI_ENROLL_URL_TIMEOUT:-60}" \
     AGENT_SIGNER="${AGENT_SIGNER:-}" \
@@ -695,6 +699,11 @@ run_setup_local() {
 mkdir -p "$AGENT_STATE"
 echo original > "$AGENT_STATE/agent.json"
 for mode in --local --reconfigure; do
+  if FAKE_UNAME=Darwin REFUSE_UPGRADE=1 run_setup --yes "$mode" >"$TEST_ROOT/refusal.log" 2>&1; then
+    fail "setup ignored the installer upgrade guard ($mode)"
+  fi
+  grep -Fq 'unsupported upgrade' "$TEST_ROOT/refusal.log" || fail "missing upgrade refusal"
+  [ ! -s "$TEST_ROOT/sudo-calls.log" ] || fail "elevated before checking upgrade"
   if FAKE_UNAME=Darwin AGENT_SIGNER=software run_setup --yes "$mode" >"$TEST_ROOT/software.log" 2>&1; then
     fail "Mac setup accepted a software identity ($mode)"
   fi

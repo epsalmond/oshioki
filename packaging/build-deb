@@ -48,6 +48,9 @@ trap 'rm -rf "$WORK"' EXIT
 TREE="$WORK/oshioki_$VERSION"
 
 cp -r "$ROOT/packaging/debian" "$TREE"
+floor="$(cat "$ROOT/packaging/oldest-direct-upgrade")"
+[[ "$floor" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid upgrade floor" >&2; exit 1; }
+sed -i "s/@FLOOR@/$floor/g" "$TREE/DEBIAN/preinst" "$TREE/DEBIAN/prerm"
 sed -i "s/@VERSION@/$VERSION/g; s/^Architecture: .*/Architecture: $ARCH/" "$TREE/DEBIAN/control"
 
 install -d "$TREE/usr/share/oshioki" "$TREE/usr/sbin" "$TREE/usr/bin"
@@ -60,6 +63,7 @@ install -m 0644 "$STAGE_DIR/liboshioki_plugin.so" "$STAGE_DIR/liboshioki_pam.so"
 install -m 0755 "$STAGE_DIR/oshioki-server" "$TREE/usr/sbin/oshioki-server"
 install -m 0755 "$ROOT/scripts/oshioki-phone-setup" "$TREE/usr/sbin/oshioki-phone-setup"
 install -m 0755 "$ROOT/scripts/install-oshioki-hook" "$TREE/usr/share/oshioki/install-oshioki-hook"
+sed -i "s/@UPGRADE_RANGE@/$floor $VERSION/" "$TREE/usr/share/oshioki/install-oshioki-hook"
 install -d -m 0700 "$TREE/etc/oshioki"
 
 # The multiarch triplet this package was built for. The installer refuses to
@@ -102,7 +106,7 @@ sed -i "s/^Depends: \(.*\)/Depends: \1, $shlib_depends/" "$TREE/DEBIAN/control"
 # So dpkg -V and debsums can verify the installed files.
 (cd "$TREE" && find . -type f ! -path './DEBIAN/*' -exec md5sum {} + | sed 's| \./| |' > DEBIAN/md5sums)
 
-chmod 0755 "$TREE/DEBIAN/postinst" "$TREE/DEBIAN/prerm" "$TREE/DEBIAN/postrm"
+chmod 0755 "$TREE/DEBIAN/preinst" "$TREE/DEBIAN/postinst" "$TREE/DEBIAN/prerm" "$TREE/DEBIAN/postrm"
 
 dpkg-deb --build --root-owner-group "$TREE" "$OUTPUT_DEB"
 echo "built $OUTPUT_DEB"

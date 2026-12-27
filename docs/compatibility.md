@@ -1,8 +1,16 @@
 # Upgrade compatibility
 
-An upgrade succeeds only when an already-enrolled user can still
-authenticate, and a failed upgrade has a tested restore path that gives that
-ability back to the previous release. Starting the new binary is not success.
+You can upgrade directly from **0.5.1** or any later published stable
+release and go straight back to it. This always includes the previous
+release. Within a major version the oldest supported release stays covered.
+Before 1.0 the same rule applies within a minor version. At a new boundary
+the [oldest direct upgrade](../packaging/oldest-direct-upgrade) can advance
+only to the last release of the previous line. Use that release as the
+stepping stone in either direction.
+
+An enrolled user must still be able to authenticate during replacement
+and after restoring the previous release. Compatibility does not extend
+[security support](../SECURITY.md) for older releases.
 
 For operator steps, see [update and restore](update.md).
 This page is the release contract. Protocol, persistence, and CI changes
@@ -11,17 +19,17 @@ existing test vectors do not change.
 
 ## Compatibility sets
 
-A supported upgrade is the previous tagged release → the candidate, with
-enrolled devices and at least one in-flight request. Components of one
-release are a set when they share a private or control protocol that is not
-additive:
+Test the previous release and the oldest direct upgrade with enrolled
+devices and a request in flight. Update these components together when
+they share a private or control protocol:
 
 - hook + sudo plugin + PAM module (private plugin/hook protocol; currently 2)
 - hook + agent (socket `AliveV1` / decision frames)
 - server + browser bundle + hook (NATS `DeliveryV1` / ack subjects)
 - server + SQLite file + NATS stream/consumer config
 
-Private protocol changes can require coordinated updates within a set.
+Both orders of replacing the hook and its plugin or PAM module must work
+throughout the supported range, including a pause between replacements.
 The supported previous-release requester must still work with the candidate
 approver and server as specified below. Other rolling combinations are
 allowed only where the matrix says so.
@@ -231,17 +239,30 @@ permanent outage. The required checks are:
 4. Rollback via the SQLite snapshot and `agent.json.prev` lets the previous
    release authenticate again.
 5. Stale NATS filters are repaired on start.
-6. Unsupported mixes fail closed with a diagnostic or unavailable-with-fallback;
+6. For every published release in range, `scripts/test-upgrade-packages`
+   checks real sudo in both Linux setups before and after unpack, configure,
+   rollback and a second upgrade without `install.env`. It tests both crossed
+   binary pairs and verifies that refused replacements preserve access.
+   A separate account relies solely on the managed rule. Tests require
+   signed decisions for that account, exercise the 0.4.2 helper left
+   behind by older packages and recover an interrupted refresh.
+   A disposable signer simulates a successful biometric match. Cancelling a
+   PAM request must leave password authentication available. A signed command
+   denial must stop execution.
+7. Unsupported mixes fail closed with a diagnostic or unavailable-with-fallback;
    they do not hang or silently allow.
 
-Both CI upgrade jobs use `scripts/select-compat-previous-release` to set
-`OSHIOKI_COMPAT_PREV_TAG` to the highest version among published, non-draft,
-non-prerelease GitHub releases whose existing `vMAJOR.MINOR.PATCH` tag is a
-strict ancestor of the checked-out candidate. The selector reads every release
-page and requires full Git history and tags. It excludes the candidate itself,
-future or divergent commits, and unpublished tags (such as the failed `v0.5.0`
-release), so post-publication and historical reruns keep a valid predecessor.
-It fails with a diagnostic when none exists.
+Both CI upgrade jobs run `scripts/select-compat-previous-release --window`.
+The selector reads every release page, checks the floor and prints all
+published stable versions from the floor up to but excluding the candidate
+version in `Cargo.toml`. This includes maintenance releases from other
+branches. Drafts, prereleases and unpublished tags are excluded. Fetch full
+Git history and tags so the selector can verify the predecessor's floor.
+
+CI sets `OSHIOKI_COMPAT_PREV_TAG` to the highest version in that range.
+The server, agent and browser test also runs from the floor when it differs
+from the predecessor. The selector without `--window` retains its local
+ancestor-based behavior.
 
 For local runs, set `OSHIOKI_COMPAT_PREV_TAG` explicitly to select a baseline
 when unpublished tags exist. This operator override requires an existing
@@ -249,7 +270,7 @@ version tag pointing to a different commit; it does not enforce GitHub
 publication or ancestry. Without an override, the upgrade script selects the
 newest local tag pointing to a different commit. To use CI's published-release
 policy locally, export `GITHUB_REPOSITORY=epsalmond/oshioki` and run
-`tag="$(scripts/select-compat-previous-release)" && OSHIOKI_COMPAT_PREV_TAG="$tag" scripts/test-compat-upgrade`.
+`tags="$(scripts/select-compat-previous-release --window)" && OSHIOKI_COMPAT_PREV_TAG="$(head -n1 <<< "$tags")" scripts/test-compat-upgrade`.
 
 `scripts/test-compat-upgrade` keeps the previous-release hook waiting while
 the server restarts. The candidate native agent subscribes before that

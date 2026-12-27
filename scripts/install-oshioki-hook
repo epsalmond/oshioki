@@ -5,12 +5,14 @@ set -euo pipefail
 MODE=""
 DRY_RUN=0
 REFRESH_ONLY=0
+KEEP_CONFIG=0
+RESTORE_REFRESH=0
 SUPERVISED=0
 CONFIG_FILE=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --prelaunch|--disable-prelaunch|--remove-sudoers-dropin|--prelaunch-status|--standalone-e2e|\
-    --reconcile-plugin-rule|\
+    --restore-refresh|--check-upgrade|--reconcile-plugin-rule|\
     --contextual-pam|--disable-contextual-pam|--contextual-pam-status)
       [ -z "$MODE" ] || { echo "install-oshioki-hook: choose exactly one mode" >&2; exit 2; }
       MODE="${1#--}"
@@ -22,6 +24,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --dry-run) DRY_RUN=1 ;;
     --refresh-only) REFRESH_ONLY=1 ;;
+    --keep-config) KEEP_CONFIG=1 ;;
     # Only --contextual-pam step 7 uses this: a live `sudo true` as the named
     # account, with an administrator present to approve the device prompt.
     --supervised) SUPERVISED=1 ;;
@@ -30,8 +33,18 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 [ -n "$MODE" ] || { echo "install-oshioki-hook: choose exactly one mode" >&2; exit 2; }
-if [ "$REFRESH_ONLY" -eq 1 ] && [ "$MODE" != prelaunch ]; then
-  echo "install-oshioki-hook: --refresh-only requires --prelaunch" >&2
+if [ "$MODE" = restore-refresh ]; then
+  MODE=prelaunch
+  RESTORE_REFRESH=1
+  REFRESH_ONLY=1
+  KEEP_CONFIG=1
+fi
+if [ "$KEEP_CONFIG" = 1 ] && [ "$MODE:$REFRESH_ONLY:$CONFIG_FILE" != prelaunch:1: ]; then
+  echo "install-oshioki-hook: --keep-config requires --prelaunch --refresh-only without --config-file" >&2
+  exit 2
+fi
+if [ "$REFRESH_ONLY" -eq 1 ] && [ "$MODE" != prelaunch ] && [ "$MODE" != contextual-pam ]; then
+  echo "install-oshioki-hook: --refresh-only requires --prelaunch or --contextual-pam" >&2
   exit 2
 fi
 
@@ -211,7 +224,11 @@ PLUGIN_BANNER='Oshioki approval plugin version '
 # warning rather than failing the package configuration.
 EXIT_PLUGIN_REFUSED=3
 plugin_refused=0
-sudo_version_text() { sudo -V 2>&1; }
+EXIT_KEPT_OLD=5
+# Rollback ignores INT and TERM, so a sudo -V that hangs must end by itself.
+sudo_version_text() {
+  if command -v timeout >/dev/null 2>&1; then timeout -k 1 10 sudo -V 2>&1; else sudo -V 2>&1; fi
+}
 # The first line of `sudo -V`: "Sudo version 1.9.15p5" for classic sudo,
 # "sudo-rs 0.2.8" for sudo-rs. sudo-rs prints it on stderr.
 sudo_is_sudo_rs() {
@@ -237,6 +254,33 @@ sudo_lacks_plugin() {
   text="$(sudo_version_text)" || return 1
   ! grep -Fq "$PLUGIN_BANNER" <<<"$text"
 }
+validate_refresh_block() {
+  [ -f "$SUDO_CONF" ] || return 0
+  awk -v begin="$BEGIN_MARK" -v end="$END_MARK" -v plugin="Plugin approval_exec $PLUGIN_DEST" '
+    $0 == begin && !seen { seen=1; inside=1; next }
+    inside == 1 && $0 == plugin { inside=2; next }
+    inside == 2 && $0 == end { inside=0; next }
+    inside || index($0,begin) || index($0,end) ||
+      (tolower($1) == "plugin" && (tolower($2) == "approval_exec" || $3 ~ /oshioki[.](so|dylib)$/)) { bad=1 }
+    END { exit bad || inside }
+  ' "$SUDO_CONF" || die "ambiguous approval plugin configuration in $SUDO_CONF; inspect the managed block before refreshing"
+}
+# show_version first shipped in 0.4.3, so sudo -V says nothing about an older
+# plugin. True only when that is the likely reason: the installed plugin file
+# has no banner to print, and nothing would make sudo skip it. sudo ignores a
+# sudo.conf that others can write to and then loads no plugin at all.
+plugin_predates_banner() {
+  local text status=0
+  text="$(sudo_version_text)" || return 1
+  grep -q '^Sudo version 1[.]9[.]' <<<"$text" || return 1
+  [ -f "$PLUGIN_DEST" ] && [ ! -L "$PLUGIN_DEST" ] && path_is_root_owned_and_tight "$PLUGIN_DEST" || return 1
+  [ -f "$SUDO_CONF" ] && path_is_root_owned_and_tight "$SUDO_CONF" || return 1
+  # An edit inside our block, such as a line ending in a backslash, can hide
+  # the plugin line from sudo.
+  (validate_refresh_block) 2>/dev/null || return 1
+  LC_ALL=C grep -aFq "$PLUGIN_BANNER" "$PLUGIN_DEST" || status=$?
+  [ "$status" = 1 ]
+}
 # The proof above is about the `sudo` on PATH. Any other setuid sudo-rs on
 # the host also reads sudoers.d, honours the NOPASSWD rule, and never runs
 # the plugin: Ubuntu 25.10 keeps /usr/lib/cargo/bin/sudo setuid (and
@@ -254,7 +298,8 @@ SUDO_RS_PATHS="${OSHIOKI_SUDO_RS_PATHS:-/usr/bin/sudo-rs /usr/lib/cargo/bin/sudo
 SETUID_SCAN_DIRS="${OSHIOKI_SETUID_SCAN_DIRS:-/usr/bin /usr/sbin /bin /sbin /usr/local/bin /usr/local/sbin /usr/lib/cargo/bin}"
 probe_version_banner() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout 5 "$1" -V </dev/null 2>&1
+    # -k: rollback ignores TERM, and children inherit that.
+    timeout -k 1 5 "$1" -V </dev/null 2>&1
   else
     "$1" -V </dev/null 2>&1
   fi
@@ -310,7 +355,7 @@ sudo_rs_refusal() {
 no_plugin_proof_refusal() {
   echo "install-oshioki-hook: refusing passwordless sudo: $nopasswd_refusal; $SUDOERS_FILE is not written and sudo keeps asking for passwords" >&2
 }
-write_sudoers_dropin() {
+stage_sudoers_dropin() {
   local user="$1" tmp checker
   safe_directory "$SUDOERS_D"
   regular_or_absent "$SUDOERS_FILE"
@@ -322,7 +367,13 @@ write_sudoers_dropin() {
   sudoers_line "$user" > "$tmp"
   checker="$(find_visudo)" || { rm -f "$tmp"; die "visudo not found; refusing to write $SUDOERS_FILE unchecked"; }
   if ! "$checker" -c -f "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; die "visudo rejected the sudoers drop-in; $SUDO_CONF unchanged"; fi
-  chmod 0440 "$tmp"; chown "root:$ROOT_GROUP" "$tmp"; mv -f "$tmp" "$SUDOERS_FILE"
+  chmod 0440 "$tmp"; chown "root:$ROOT_GROUP" "$tmp"
+  rule_staged="$tmp"
+}
+write_sudoers_dropin() {
+  stage_sudoers_dropin "$1"
+  mv -f "$rule_staged" "$SUDOERS_FILE"
+  rule_staged=""
 }
 # Install the drop-in in prelaunch only (standalone-e2e owns no sudoers
 # state). Warns and keeps password authentication when the caller never
@@ -857,6 +908,7 @@ helper_path_secure() {
   [ "$((8#$mode & 8#111))" -ne 0 ] || return 1
   directory="$(dirname "$helper")"
   while :; do
+    [ ! -L "$directory" ] || return 1
     path_is_root_owned_and_tight "$directory" || return 1
     [ "$directory" != / ] || break
     directory="$(dirname "$directory")"
@@ -906,6 +958,91 @@ validate_plugin_paths() {
   fi
   if [ "$refused" = 1 ]; then exit "${1:-1}"; fi
 }
+
+# Compare numeric components (macOS has neither dpkg nor sort -V).
+version_before() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "[.]"); split(b, y, "[.]")
+    for (i = 1; i <= 3; i++) if (x[i]+0 != y[i]+0) exit !(x[i]+0 < y[i]+0)
+    exit 1
+  }'
+}
+
+version_pattern='^[0-9]+[.][0-9]+[.][0-9]+$'
+installer_range() {
+  local range='@UPGRADE_RANGE@'
+  if [[ "$range" = @* ]]; then
+    # Direct invocation from a source checkout.
+    floor="$(cat "$SERVICE_DIR/packaging/oldest-direct-upgrade")"
+    incoming="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$SERVICE_DIR/Cargo.toml")"
+  else
+    floor="${range% *}"
+    incoming="${range#* }"
+  fi
+  [[ "$floor" =~ $version_pattern && "$incoming" =~ $version_pattern ]] || die "invalid installer version range"
+}
+
+# Old .debs without install.env could advance the package alone. A working
+# plugin from before the supported range may be this account's only route to
+# sudo, so leave it alone. A plugin sudo does not run is never kept here.
+check_kept_helper() {
+  local banner installed floor incoming limit loaded=0
+  if sudo_plugin_loaded; then loaded=1; elif ! plugin_predates_banner; then return 0; fi
+  installer_range
+  banner="$("$SBIN_DIR/oshioki" --version 2>/dev/null)" || banner=""
+  installed="${banner#oshioki }"
+  if [ "$loaded" = 0 ]; then
+    : # sudo cannot vouch for this plugin, whatever the helper says.
+  elif [ "$installed" = "$banner" ] || ! [[ "$installed" =~ $version_pattern ]]; then
+    return 0 # A loaded plugin with a broken helper. The refresh repairs it.
+  elif ! version_before "$installed" "$floor"; then
+    if ! version_before "$incoming" "$installed"; then return 0; fi
+    limit="$("$SBIN_DIR/oshioki" upgrade-floor 2>/dev/null)" || limit=""
+    if [[ "$limit" =~ $version_pattern ]] && ! version_before "$incoming" "$limit"; then return 0; fi
+  fi
+  echo "install-oshioki-hook: warning: installed helper version ${installed:-unknown} is outside the verified range. Keeping the existing hook, plugin and rule." >&2
+  echo "Keep a root shell. Check the helper version against your backup." >&2
+  if [ ! -f "$STATE_DIR/install.env" ]; then
+    echo "If older than $floor, install the verified $floor package with install.env still absent. Then restore the matching /etc/oshioki/install.env from backup (root, 0600)." >&2
+  fi
+  echo "Unset SUDO_USER and OSHIOKI_SUDO_USER. For a managed rule only, export OSHIOKI_SUDO_USER for its existing account." >&2
+  echo "Run the matching installer as root: /usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env" >&2
+  echo "Verify $SBIN_DIR/oshioki --version and sudo as that user before reinstalling this package. See docs/update.md." >&2
+  # Not success: the package must not go on to move sudo to PAM with this helper.
+  exit "$EXIT_KEPT_OLD"
+}
+
+check_mac_upgrade() {
+  local helper="$SBIN_DIR/oshioki" floor incoming installed banner
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ -e "$helper" ] || [ -L "$helper" ] || return 0
+  case "$SBIN_DIR" in /*) ;; *) die "expected an absolute helper directory" ;; esac
+  validate_plugin_paths
+  installer_range
+  banner="$("$helper" --version 2>/dev/null)" || banner=""
+  installed="${banner#oshioki }"
+  if [ "$banner" = "$installed" ] || ! [[ "$installed" =~ $version_pattern ]]; then
+    # A helper that can't run is already broken, and installing is how it gets
+    # repaired. Refusing here would keep sudo approval broken.
+    echo "install-oshioki-hook: warning: cannot read the version of $helper; continuing, since this may repair it" >&2
+    return 0
+  fi
+  if version_before "$installed" "$floor"; then
+    die "cannot upgrade directly from $installed. Please install $floor first."
+  fi
+  if version_before "$incoming" "$installed"; then
+    floor="$("$helper" upgrade-floor)" || die "cannot determine the rollback limit of $installed"
+    [[ "$floor" =~ $version_pattern ]] || die "invalid rollback limit of $installed"
+    if version_before "$incoming" "$floor"; then
+      die "cannot go directly back to $incoming. Please install $floor first."
+    fi
+  fi
+}
+
+if [ "$MODE" = check-upgrade ]; then
+  check_mac_upgrade
+  exit 0
+fi
 
 # A Darwin PAM directory may be absent on a fresh host. It is safe to create
 # only the final leaf when every existing component is a root-owned directory
@@ -1443,12 +1580,12 @@ default_checksums() {
   return 1
 }
 
-pam_module_checksum_ok() {
-  local module="$1" manifest="$2" name expected
-  name="$(basename "$module")"
+artifact_checksum_ok() {
+  local artifact="$1" manifest="$2" name expected
+  name="$(basename "$artifact")"
   expected="$(awk -v name="$name" '$2 == name {print $1}' "$manifest")"
   [ "${#expected}" -eq 64 ] || return 1
-  [ "$(hash_file "$module")" = "$expected" ]
+  [ "$(hash_file "$artifact")" = "$expected" ]
 }
 
 # `common-auth` is shared by every service on the host. If our module ever
@@ -1628,6 +1765,10 @@ if [ "$MODE" = reconcile-plugin-rule ]; then
       fi
     fi
     if ! grep -Fq "$PLUGIN_BANNER" <<<"$reconcile_text"; then
+      if plugin_predates_banner; then
+        echo "install-oshioki-hook: the installed plugin is too old for sudo -V to list; keeping $SUDOERS_FILE. Check the installed helper and sudo before updating." >&2
+        exit 0
+      fi
       reconcile_reason="root's sudo -V does not list the Oshioki approval plugin, so this sudo is not running it"
     fi
   fi
@@ -1637,6 +1778,7 @@ if [ "$MODE" = reconcile-plugin-rule ]; then
   fi
   echo "install-oshioki-hook: removing $SUDOERS_FILE: $reconcile_reason; sudo keeps asking for passwords" >&2
   remove_sudoers_dropin
+  echo "install-oshioki-hook: the removed rule was for account $dropin_user. To restore it after fixing the cause, run the installer with --prelaunch and OSHIOKI_SUDO_USER set to that account." >&2
   exit 0
 fi
 
@@ -1674,14 +1816,27 @@ regular_or_absent "$STATE_DIR/config.env"; regular_or_absent "$STATE_DIR/hook.js
 
 hook_staged=""
 plugin_staged=""
+rule_staged=""
+config_staged=""
+json_staged=""
+refresh_armed=0
+refresh_backups=()
 if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != contextual-pam-status ]; then
-  mkdir "$LOCK_DIR" 2>/dev/null || die "another installer holds $LOCK_DIR"
+  mkdir "$LOCK_DIR" 2>/dev/null || die "another installer holds $LOCK_DIR. After a crash, first confirm that no package manager, setup helper or installer is running. Then run rmdir $LOCK_DIR and try again"
   cleanup_install() {
-    # Do not allow a signal during rollback to re-enter this cleanup.
-    trap - HUP INT TERM
+    # Finish the rollback even if Ctrl-C is pressed again. Children inherit
+    # this, so a terminal signal cannot stop a restoring mv either.
+    trap '' HUP INT TERM
     # PAM entries and the module first, then sudo.conf and the sudoers rule:
     # the module must stop being referenced before the legacy privilege
     # artifacts come back.
+    if [ "$refresh_armed" = 1 ]; then
+      rollback_refresh || echo "install-oshioki-hook: could not fully restore active policy. Inspect $pending before retrying." >&2
+    fi
+    local staged
+    for staged in "$rule_staged" "$config_staged" "$json_staged" "${refresh_backups[@]:-}"; do
+      [ -z "$staged" ] || rm -f "$staged"
+    done
     restore_pam_backups || true
     restore_sudo_backups || true
     [ -z "${hook_staged:-}" ] || rm -f "$hook_staged"
@@ -1703,7 +1858,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != contextual-pam-status ]; then
     local status="$1"
     # Exit invokes cleanup_install through EXIT and cannot resume the forward
     # migration at the point where the signal arrived.
-    trap - HUP INT TERM
+    trap '' HUP INT TERM
     exit "$status"
   }
   trap cleanup_install EXIT
@@ -1711,6 +1866,9 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != contextual-pam-status ]; then
   trap 'handle_signal 130' INT
   trap 'handle_signal 143' TERM
 fi
+
+# Recheck under the installer lock, before changing any policy or files.
+case "$MODE" in prelaunch|standalone-e2e|contextual-pam) check_mac_upgrade ;; esac
 
 rewrite_block() {
   local action="$1" source="$2" destination="$3" tmp
@@ -1757,7 +1915,7 @@ has_our_plugin() {
 validate_sudo() {
   if [ "${SKIP_NODEVER:-0}" = 1 ]; then return 0; fi
   if [ "$DRY_RUN" -eq 1 ]; then printf 'DRY: sudo -V  # validate %s\n' "$SUDO_CONF"; return 0; fi
-  sudo -V >/dev/null 2>&1
+  sudo_version_text >/dev/null
 }
 
 
@@ -1817,7 +1975,7 @@ if [ "$MODE" = contextual-pam-status ]; then
       # would mean `--contextual-pam-status` exits 0 on a host where the file
       # in the PAM search path was never checked against anything.
       pam_status_bad "module: $status_module present but no SHA256SUMS manifest was found to verify it against"
-    elif pam_module_checksum_ok "$status_module" "$status_manifest"; then
+    elif artifact_checksum_ok "$status_module" "$status_manifest"; then
       pam_status_ok "module: $status_module (sha256 matches $status_manifest)"
     else
       pam_status_bad "module: $status_module does not match $status_manifest"
@@ -1943,36 +2101,61 @@ if [ "$MODE" = contextual-pam ]; then
   PAM_CHECKSUMS="$(canonicalize "$PAM_CHECKSUMS")"
   { [ -f "$PAM_CHECKSUMS" ] && [ ! -L "$PAM_CHECKSUMS" ]; } ||
     die "missing artifact checksum manifest: $PAM_CHECKSUMS"
-  pam_module_checksum_ok "$PAM_MODULE_BIN" "$PAM_CHECKSUMS" ||
+  artifact_checksum_ok "$PAM_MODULE_BIN" "$PAM_CHECKSUMS" ||
     die "checksum mismatch for $(basename "$PAM_MODULE_BIN")"
   security_dir="$(discover_security_dir)"
   module_dest="$(pam_module_dest "$security_dir")"
   safe_directory "$PAM_D"
   classify_pam_services "$security_dir"
-  helper_path_secure ||
-    die "helper $SBIN_DIR/oshioki is missing, not executable, or on an unsafe path; install the hook (root-owned, mode 0755, on a root-owned path) before migrating"
+  if [ "$REFRESH_ONLY" = 1 ]; then
+    # The verified staged helper runs the self-test. An absent or broken
+    # destination must never be executed or prevent its own repair.
+    pam_security_dir_secure "$SBIN_DIR" || die "unsafe helper directory: $SBIN_DIR"
+  else
+    helper_path_secure ||
+      die "helper $SBIN_DIR/oshioki is missing, not executable, or on an unsafe path; install the hook (root-owned, mode 0755, on a root-owned path) before migrating"
+  fi
   assert_common_auth_clean ||
     die "$PAM_D/common-auth already references liboshioki_pam; refusing to touch this host"
   pam_trace "pam:prereq-ok"
+
+  # Without install.env, refresh the installed pair under this same lock.
+  # Never fall through to migration, which would edit policy.
+  if [ "$REFRESH_ONLY" = 1 ]; then
+    regular_or_absent "$module_dest"
+    for service in $pam_services_to_edit; do
+      pam_file="$PAM_D/$service"
+      validate_marker_pair "$pam_file" "$PAM_BEGIN_MARK" "$PAM_END_MARK"
+      grep -FxA2 "$PAM_BEGIN_MARK" "$pam_file" |
+        cmp -s - <(printf '%s\n' "$PAM_BEGIN_MARK" "$(pam_auth_line "$security_dir")" "$PAM_END_MARK") ||
+        die "expected an intact managed PAM block in $pam_file"
+    done
+    if has_our_plugin || [ -e "$SUDOERS_FILE" ] || [ -L "$SUDOERS_FILE" ] ||
+       [ -e "$STATE_DIR/prelaunch-refresh.pending" ]; then
+      die "inspect the legacy plugin and sudoers policy before refreshing PAM"
+    fi
+    [ -f "$HOOK_BIN" ] && [ ! -L "$HOOK_BIN" ] && artifact_checksum_ok "$HOOK_BIN" "$PAM_CHECKSUMS" ||
+      die "missing hook or checksum mismatch for $HOOK_BIN"
+  fi
 
   # Every contextual-only path (including already-current refreshes and
   # deferred enrollment) must leave state private before the helper can run.
   # This only tightens trusted directory permissions; registry/locks remain.
   prepare_state_directory
 
-  # --- Upgrade path: the lane is already live and only the module file is
-  # out of date. A package upgrade must refresh it, and must do so without
-  # going through the migration again: the PAM block stays exactly as it is,
-  # the replacement is proven to load before anything references it, and the
-  # swap is a single rename. A host with the block but no module falls
-  # through to the full migration below, which reinstalls and re-edits.
-  if pam_lane_active && [ -f "$module_dest" ]; then
-    if pam_module_checksum_ok "$module_dest" "$PAM_CHECKSUMS"; then
+  # Keep the existing PAM block. Prove the staged module loads before
+  # renaming it into place. Refresh also repairs a missing module without
+  # falling through to the PAM editor.
+  if [ "$REFRESH_ONLY" = 1 ] || { pam_lane_active && [ -f "$module_dest" ]; }; then
+    if [ "$REFRESH_ONLY" = 0 ] && artifact_checksum_ok "$module_dest" "$PAM_CHECKSUMS"; then
       pam_trace "pam:refresh:current"
       echo "install-oshioki-hook: contextual PAM already current at $module_dest"
       exit 0
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
+      if [ "$REFRESH_ONLY" = 1 ]; then
+        printf 'DRY: stage %s beside %s/oshioki and replace the helper after module validation\n' "$HOOK_BIN" "$SBIN_DIR"
+      fi
       printf 'DRY: stage %s beside %s, self-test it, then rename it into place\n' \
         "$PAM_MODULE_BIN" "$module_dest"
       printf 'DRY: %s pam-selftest --module %s.oshioki-new\n' "$SBIN_DIR/oshioki" "$module_dest"
@@ -1987,25 +2170,49 @@ if [ "$MODE" = contextual-pam ]; then
       rm -f "$pam_staged"
       die "could not stage the replacement PAM module at $pam_staged; $module_dest is unchanged"
     fi
+    tester="$SBIN_DIR/oshioki"
+    if [ "$REFRESH_ONLY" = 1 ]; then
+      hook_staged="$(mktemp "$SBIN_DIR/oshioki.XXXXXX")"
+      install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$hook_staged"
+      tester="$hook_staged"
+    fi
     if [ "$FAIL_PAM_SELFTEST" = 1 ] ||
-       ! "$SBIN_DIR/oshioki" pam-selftest --module "$pam_staged"; then
+       ! "$tester" pam-selftest --module "$pam_staged"; then
       rm -f "$pam_staged"
       die "PAM module self-test failed for $pam_staged; $module_dest is unchanged"
     fi
     pam_trace "pam:refresh:selftest-ok"
-    cp -p "$module_dest" "$pam_previous" || {
+    if [ -f "$module_dest" ] && ! cp -p "$module_dest" "$pam_previous"; then
       rm -f "$pam_staged" "$pam_previous"
       die "could not back up $module_dest; nothing was changed"
-    }
+    fi
     mv -f "$pam_staged" "$module_dest" || {
       rm -f "$pam_staged" "$pam_previous"
       die "could not replace $module_dest; the previous module is still in place"
     }
     pam_trace "pam:refresh:module-swapped:$module_dest"
+    # If there was no module, restore that exact password-fallback
+    # state on failure. Never erase the only backup if rollback fails.
+    undo_pam_refresh() {
+      if [ -f "$pam_previous" ]; then
+        if ! mv -f "$pam_previous" "$module_dest"; then
+          pam_previous=""
+          die "restore $module_dest from $module_dest.oshioki-previous"
+        fi
+      else
+        rm -f "$module_dest"
+      fi
+    }
     if ! validate_sudo; then
-      mv -f "$pam_previous" "$module_dest" ||
-        die "sudo -V failed after refreshing the module, and the previous module could not be restored from $pam_previous; restore it by hand or run --disable-contextual-pam"
-      die "sudo -V failed after refreshing the module; restored the previous one"
+      undo_pam_refresh
+      die "sudo -V failed after refreshing the module; restored the previous state"
+    fi
+    if [ -n "$hook_staged" ]; then
+      if ! mv -f "$hook_staged" "$SBIN_DIR/oshioki"; then
+        undo_pam_refresh
+        die "could not replace the hook; restored the previous state"
+      fi
+      hook_staged=""
     fi
     rm -f "$pam_previous"
     pam_previous=""
@@ -2098,6 +2305,8 @@ if [ "$MODE" = contextual-pam ]; then
   # --- Step 2: the blanket rule goes first, while the legacy plugin is still
   # there to guard it. The reverse order would leave passwordless sudo with
   # nothing approving it, even momentarily.
+  migrating_user=""
+  if [ -e "$SUDOERS_FILE" ]; then migrating_user="$(owned_sudoers_dropin_user)"; fi
   remove_sudoers_dropin
   pam_trace "pam:dropin-removed"
 
@@ -2110,6 +2319,14 @@ if [ "$MODE" = contextual-pam ]; then
   if ! validate_sudo; then
     pam_rollback_all
     die "sudo -V failed after removing the legacy plugin; restored the prior configuration"
+  fi
+  # PAM only decides how an account proves itself. It still needs a sudoers
+  # entry of its own once our rule is gone.
+  migrating_grants=""
+  if [ -n "$migrating_user" ]; then migrating_grants="$(LC_ALL=C sudo -n -l -U "$migrating_user" 2>&1)" || true; fi
+  if grep -Fq "User $migrating_user is not allowed to run sudo" <<<"$migrating_grants"; then
+    pam_rollback_all
+    die "$migrating_user has no sudo access apart from $SUDOERS_FILE, so moving to PAM would lock it out. Restored the prior configuration. Give the account its own sudo access (on Ubuntu or Debian: usermod -aG sudo $migrating_user), then try again"
   fi
   pam_trace "pam:plugin-removed"
 
@@ -2290,19 +2507,9 @@ registry_has_active_devices() {
 # Accept only the exact three lines this installer writes. A substring,
 # edited block, second directive or unmarked plugin is ambiguous. Do not
 # erase administrator content or infer permission from a plugin path.
-validate_refresh_block() {
-  [ -f "$SUDO_CONF" ] || return 0
-  awk -v begin="$BEGIN_MARK" -v end="$END_MARK" -v plugin="Plugin approval_exec $PLUGIN_DEST" '
-    $0 == begin && !seen { seen=1; inside=1; next }
-    inside == 1 && $0 == plugin { inside=2; next }
-    inside == 2 && $0 == end { inside=0; next }
-    inside || index($0,begin) || index($0,end) ||
-      (tolower($1) == "plugin" && (tolower($2) == "approval_exec" || $3 ~ /oshioki[.](so|dylib)$/)) { bad=1 }
-    END { exit bad || inside }
-  ' "$SUDO_CONF" || die "ambiguous approval plugin configuration in $SUDO_CONF; inspect the managed block before refreshing"
-}
 
-# The record is advisory only. Never source it or use it to grant a rule.
+# Only an explicit restore may reuse this account after validating the
+# entire root-only record and repeating the live grant checks.
 # Publish under the installer lock before removing active authorization.
 # Flush the filesystem before cleanup and again before forgetting recovery.
 pending="$STATE_DIR/prelaunch-refresh.pending"
@@ -2312,6 +2519,10 @@ sync_policy() {
 }
 begin_refresh() {
   local tmp
+  if [ "$RESTORE_REFRESH" = 1 ]; then
+    remove_sudoers_dropin
+    return
+  fi
   prepare_state_directory
   tmp="$(mktemp "$pending.XXXXXX")"
   printf 'plugin=active\nmanaged_user=%s\n' "$prelaunch_user" > "$tmp"
@@ -2330,6 +2541,67 @@ finish_refresh() {
   # The live files and recovery record may be on different filesystems.
   sync
   rm -- "$pending"
+}
+
+read_refresh_user() {
+  regular_or_absent "$pending"
+  [ -f "$pending" ] && [ "$(stat_owner "$pending")" = 0 ] && [ "$(stat_mode "$pending")" = 600 ] ||
+    die "missing or unsafe recovery record: $pending"
+  local user
+  user="$(sed -n '2s/^managed_user=//p' "$pending")"
+  [ -z "$user" ] || require_sudoers_account "$user"
+  printf 'plugin=active\nmanaged_user=%s\n' "$user" | cmp -s - "$pending" ||
+    die "malformed recovery record: $pending"
+  printf '%s' "$user"
+}
+
+# Save the live inodes beside their replacements before withdrawing access.
+# This also checks we can create files on each destination filesystem.
+save_refresh_files() {
+  local target previous
+  refresh_targets=("$SBIN_DIR/oshioki" "$PLUGIN_DEST")
+  if [ "$KEEP_CONFIG" = 0 ]; then refresh_targets+=("$STATE_DIR/config.env" "$STATE_DIR/hook.json"); fi
+  for target in "${refresh_targets[@]}"; do
+    previous="$target.previous.${hook_staged##*.}"
+    if [ -f "$target" ]; then
+      ln "$target" "$previous"
+      refresh_backups+=("$previous")
+    else
+      refresh_backups+=("")
+    fi
+  done
+  refresh_armed=1
+}
+
+rollback_refresh() {
+  local i target previous
+  # The rule is only present before anything was replaced or after the
+  # replacement was verified. Neither needs an undo or a recovery record.
+  if [ -e "$SUDOERS_FILE" ]; then
+    dropin_ok "$prelaunch_user" || return 1
+    finish_refresh
+    return
+  fi
+  for i in "${!refresh_targets[@]}"; do
+    target="${refresh_targets[i]}"
+    previous="${refresh_backups[i]}"
+    if [ -z "$previous" ]; then
+      rm -f "$target" || return 1
+    elif [ ! "$previous" -ef "$target" ]; then
+      if ! mv -f "$previous" "$target"; then
+        echo "install-oshioki-hook: restore $target from $previous" >&2
+        refresh_backups=()
+        return 1
+      fi
+    fi
+  done
+  if [ -n "$prelaunch_user" ]; then
+    [ -n "$rule_staged" ] && has_our_plugin && registry_has_active_passwordless_devices &&
+      sudoers_included && nopasswd_proven || return 1
+    mv -f "$rule_staged" "$SUDOERS_FILE" || return 1
+    rule_staged=""
+  fi
+  finish_refresh
 }
 
 if refresh_pending && [ "$REFRESH_ONLY" -eq 0 ]; then
@@ -2383,28 +2655,40 @@ if [ "$MODE" = disable-prelaunch ]; then
   echo "install-oshioki-hook: prelaunch disabled and sudo validated"; exit 0
 fi
 
-[ -n "$ORIGIN" ] || die "OSHIOKI_ORIGIN is required"
-[ -n "$RP_ID" ] || die "OSHIOKI_RP_ID is required"
-# Transports are explicit: an empty NATS_URL means socket-only (no NATS
-# keys are written at all, never placeholders), and an empty socket with an
-# empty URL means nothing could approve, which fails here rather than at
-# the first sudo. Credentials are both-or-neither on both sides of the
-# URL's presence: creds without a server, or a user without a password,
-# describe a NATS that cannot exist.
-if [ -z "$NATS_URL" ]; then
-  if [ -n "$NATS_USER" ] || [ -n "$NATS_PASS" ]; then
-    die "NATS_USER/NATS_PASS are set but NATS_URL is not; set all three or none"
+if [ "$KEEP_CONFIG" = 1 ]; then
+  # Direct retries do not pass through postinst's drift check.
+  if ! has_our_plugin; then
+    if [ ! -f "$SUDO_CONF" ] || ! grep -Fq "$PLUGIN_DEST" "$SUDO_CONF"; then
+      remove_sudoers_dropin
+    fi
+    die "expected an active approval plugin in $SUDO_CONF"
   fi
-  [ -n "$AGENT_SOCKET" ] || die "no approval transports: NATS_URL is empty and OSHIOKI_AGENT_SOCKET is not set"
+  [ -f "$STATE_DIR/config.env" ] && [ -f "$STATE_DIR/hook.json" ] ||
+    die "expected existing config.env and hook.json"
 else
-  if [ -n "$NATS_PASS" ]; then
-    [ -n "$NATS_USER" ] || NATS_USER="oshioki"
-  elif [ -n "$NATS_USER" ]; then
-    die "NATS_USER is set but NATS_PASS is not; set both or neither"
+  [ -n "$ORIGIN" ] || die "OSHIOKI_ORIGIN is required"
+  [ -n "$RP_ID" ] || die "OSHIOKI_RP_ID is required"
+  # Transports are explicit: an empty NATS_URL means socket-only (no NATS
+  # keys are written at all, never placeholders), and an empty socket with an
+  # empty URL means nothing could approve, which fails here rather than at
+  # the first sudo. Credentials are both-or-neither on both sides of the
+  # URL's presence: creds without a server, or a user without a password,
+  # describe a NATS that cannot exist.
+  if [ -z "$NATS_URL" ]; then
+    if [ -n "$NATS_USER" ] || [ -n "$NATS_PASS" ]; then
+      die "NATS_USER/NATS_PASS are set but NATS_URL is not; set all three or none"
+    fi
+    [ -n "$AGENT_SOCKET" ] || die "no approval transports: NATS_URL is empty and OSHIOKI_AGENT_SOCKET is not set"
+  else
+    if [ -n "$NATS_PASS" ]; then
+      [ -n "$NATS_USER" ] || NATS_USER="oshioki"
+    elif [ -n "$NATS_USER" ]; then
+      die "NATS_USER is set but NATS_PASS is not; set both or neither"
+    fi
   fi
-fi
-if needs_tls_warning; then
-  echo "install-oshioki-hook: warning: NATS_URL is plaintext to a non-loopback host, and the hook will refuse it: use tls://, or set OSHIOKI_ALLOW_PLAINTEXT_NATS=1 (testing only; see README.md)" >&2
+  if needs_tls_warning; then
+    echo "install-oshioki-hook: warning: NATS_URL is plaintext to a non-loopback host, and the hook will refuse it: use tls://, or set OSHIOKI_ALLOW_PLAINTEXT_NATS=1 (testing only; see README.md)" >&2
+  fi
 fi
 
 for artifact in "$HOOK_BIN" "$PLUGIN_BIN"; do
@@ -2443,6 +2727,20 @@ if [ "$MODE" = prelaunch ] && [ -e "$SUDOERS_FILE" ] && [ "$(registry_device_sta
   echo "install-oshioki-hook: only software devices remain. Removing $SUDOERS_FILE before replacing the hook so sudo requires a password." >&2
 fi
 
+stage_configuration() {
+  config_staged="$(mktemp "$STATE_DIR/config.env.XXXXXX")"
+  [ -z "$NATS_URL" ] || printf 'NATS_URL=%s\n' "$NATS_URL" > "$config_staged"
+  [ -z "$NATS_URL" ] || [ -z "$NATS_PASS" ] || printf 'NATS_USER=%s\nNATS_PASS=%s\n' "$NATS_USER" "$NATS_PASS" >> "$config_staged"
+  [ -z "$ALLOW_PLAINTEXT" ] || printf 'OSHIOKI_ALLOW_PLAINTEXT_NATS=%s\n' "$ALLOW_PLAINTEXT" >> "$config_staged"
+  [ -z "$AGENT_SOCKET" ] || printf 'OSHIOKI_AGENT_SOCKET=%s\n' "$AGENT_SOCKET" >> "$config_staged"
+  chmod 0600 "$config_staged"
+  chown "root:$ROOT_GROUP" "$config_staged"
+  json_staged="$(mktemp "$STATE_DIR/hook.json.XXXXXX")"
+  printf '{"version":1,"origin":"%s","rp_id":"%s","server_base_url":"%s"}\n' "$ORIGIN" "$RP_ID" "$ORIGIN" > "$json_staged"
+  chmod 0600 "$json_staged"
+  chown "root:$ROOT_GROUP" "$json_staged"
+}
+
 # Package maintenance refreshes an installed pair. Unlike an explicit
 # mode change, it never rewrites sudo.conf. Stage on the destination
 # filesystems, withdraw the blanket grant before either rename and leave
@@ -2451,7 +2749,9 @@ fi
 refresh_active=0
 prelaunch_user="$(sudoers_user)"
 if [ "$REFRESH_ONLY" -eq 1 ]; then
-  refresh_pending && die "interrupted sudo refresh: inspect $pending and explicitly run --disable-prelaunch or --prelaunch before retrying"
+  if [ "$RESTORE_REFRESH" = 0 ]; then
+    refresh_pending && die "interrupted sudo refresh: inspect $pending and explicitly run --restore-refresh or --disable-prelaunch before retrying"
+  fi
   validate_refresh_block
   prelaunch_user=""
   if has_our_plugin; then
@@ -2460,15 +2760,35 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
       prelaunch_user="$(owned_sudoers_dropin_user)" ||
         die "refusing to modify unverified sudoers drop-in: $SUDOERS_FILE"
     fi
-    if [ -n "$prelaunch_user" ]; then
-      # Never leave an unguarded grant behind just because staging fails.
-      # This check protects the old pair. Re-prove the replacement below.
-      if [ "$DRY_RUN" -eq 0 ] && ! nopasswd_proven; then
+    if [ "$RESTORE_REFRESH" = 1 ]; then
+      recorded_user="$(read_refresh_user)"
+      [ -z "$prelaunch_user" ] || [ "$prelaunch_user" = "$recorded_user" ] ||
+        die "existing rule disagrees with $pending"
+      prelaunch_user="$recorded_user"
+    fi
+    if [ "$DRY_RUN" = 0 ]; then
+      if [ -n "$prelaunch_user" ] && { sudo_is_sudo_rs || sudo_rs_installed >/dev/null; }; then
         begin_refresh
-        no_plugin_proof_refusal
-        die "cannot verify the existing passwordless rule; resolve $pending"
+        sudo_rs_refusal
+        die "resolve $pending before retrying"
       fi
-      require_sudoers_account "$prelaunch_user"
+      if [ "$RESTORE_REFRESH" = 0 ]; then check_kept_helper; fi
+      if ! sudo_plugin_loaded; then
+        # A failed probe alone proves nothing. A supported plugin always
+        # prints its banner if it is loaded.
+        if [ -n "$prelaunch_user" ] && sudo_lacks_plugin; then begin_refresh; fi
+        die "cannot confirm the existing approval plugin; check sudo -V and $SUDO_CONF"
+      fi
+      registry_has_active_devices || die "no active approval devices; restore enrollment or explicitly run --disable-prelaunch"
+      if [ -n "$prelaunch_user" ]; then
+        require_sudoers_account "$prelaunch_user"
+        sudoers_included || die "$MAIN_SUDOERS does not include $SUDOERS_D"
+        if registry_has_active_passwordless_devices; then
+          stage_sudoers_dropin "$prelaunch_user"
+        elif [ "$RESTORE_REFRESH" = 1 ]; then
+          die "restore hardware-backed enrollment before restoring $pending"
+        fi
+      fi
     fi
     pam_lane_active && die "both PAM and the approval plugin are configured; inspect sudo policy before refreshing"
   else
@@ -2482,9 +2802,9 @@ if [ "$refresh_active" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
   plugin_staged="$(mktemp "$PLUGIN_DEST.XXXXXX")"
   install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$hook_staged"
   install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$plugin_staged"
+  if [ "$KEEP_CONFIG" = 0 ]; then stage_configuration; fi
+  if [ "$RESTORE_REFRESH" = 0 ]; then save_refresh_files; fi
   begin_refresh
-  sudo_plugin_loaded || die "cannot confirm the existing approval plugin; verify sudo policy and resolve $pending"
-  registry_has_active_devices || die "no active approval devices; restore enrollment or explicitly run --disable-prelaunch"
   check_upgrade_rule
   mv -f "$hook_staged" "$SBIN_DIR/oshioki"
   hook_staged=""
@@ -2503,16 +2823,21 @@ else
   run install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$SBIN_DIR/oshioki"
   run install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$PLUGIN_DEST"
 fi
-prepare_state_directory
+if [ "$refresh_active" = 0 ]; then prepare_state_directory; fi
 
-if [ "$DRY_RUN" -eq 1 ]; then
+if [ "$KEEP_CONFIG" = 1 ]; then
+  echo "install-oshioki-hook: keeping existing configuration"
+elif [ "$DRY_RUN" -eq 1 ]; then
   if [ -n "$NATS_URL" ]; then printf 'DRY: write %s/config.env with NATS_PASS=<redacted>\n' "$STATE_DIR"; else printf 'DRY: write %s/config.env without NATS (socket-only)\n' "$STATE_DIR"; fi
   [ -z "$ALLOW_PLAINTEXT" ] || printf 'DRY: write OSHIOKI_ALLOW_PLAINTEXT_NATS=%s to config.env\n' "$ALLOW_PLAINTEXT"
   [ -z "$AGENT_SOCKET" ] || printf 'DRY: write OSHIOKI_AGENT_SOCKET=%s to config.env\n' "$AGENT_SOCKET"
   printf 'DRY: write %s/hook.json for origin %s and RP ID %s\n' "$STATE_DIR" "$ORIGIN" "$RP_ID"
 else
-  tmp="$(mktemp "$STATE_DIR/config.env.XXXXXX")"; [ -z "$NATS_URL" ] || printf 'NATS_URL=%s\n' "$NATS_URL" > "$tmp"; [ -z "$NATS_URL" ] || [ -z "$NATS_PASS" ] || printf 'NATS_USER=%s\nNATS_PASS=%s\n' "$NATS_USER" "$NATS_PASS" >> "$tmp"; [ -z "$ALLOW_PLAINTEXT" ] || printf 'OSHIOKI_ALLOW_PLAINTEXT_NATS=%s\n' "$ALLOW_PLAINTEXT" >> "$tmp"; [ -z "$AGENT_SOCKET" ] || printf 'OSHIOKI_AGENT_SOCKET=%s\n' "$AGENT_SOCKET" >> "$tmp"; chmod 0600 "$tmp"; chown "root:$ROOT_GROUP" "$tmp"; mv -f "$tmp" "$STATE_DIR/config.env"
-  tmp="$(mktemp "$STATE_DIR/hook.json.XXXXXX")"; printf '{"version":1,"origin":"%s","rp_id":"%s","server_base_url":"%s"}\n' "$ORIGIN" "$RP_ID" "$ORIGIN" > "$tmp"; chmod 0600 "$tmp"; chown "root:$ROOT_GROUP" "$tmp"; mv -f "$tmp" "$STATE_DIR/hook.json"
+  if [ "$refresh_active" = 0 ]; then stage_configuration; fi
+  mv -f "$config_staged" "$STATE_DIR/config.env"
+  config_staged=""
+  mv -f "$json_staged" "$STATE_DIR/hook.json"
+  json_staged=""
   if [ ! -e "$STATE_DIR/devices.json" ]; then printf '{"version":1,"devices":[]}\n' > "$STATE_DIR/devices.json"; chmod 0600 "$STATE_DIR/devices.json"; chown "root:$ROOT_GROUP" "$STATE_DIR/devices.json"; fi
 fi
 
@@ -2532,13 +2857,15 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
   fi
   # Flush the replacement pair before making a passwordless rule durable.
   sync_policy "$SBIN_DIR" "$PLUGIN_DIR" "$STATE_DIR"
-  if [ -n "$prelaunch_user" ]; then
-    install_sudoers_dropin "$prelaunch_user"
-    if registry_has_active_passwordless_devices && ! dropin_ok "$prelaunch_user"; then
+  if [ -n "$rule_staged" ]; then
+    registry_has_active_passwordless_devices && sudoers_included && nopasswd_proven ||
       die "managed rule not restored; review $pending before retrying"
-    fi
+    mv -f "$rule_staged" "$SUDOERS_FILE"
+    rule_staged=""
+    dropin_ok "$prelaunch_user" || die "check $SUDOERS_FILE and $pending"
   fi
   finish_refresh
+  refresh_armed=0
   echo "install-oshioki-hook: refreshed the active approval plugin"
   exit 0
 fi

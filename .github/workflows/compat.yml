@@ -27,6 +27,7 @@ jobs:
           python-version: "3.11"
       - run: python3 scripts/test-google-login-setup
       - run: python3 scripts/test-browser-service
+      - run: scripts/test-upgrade-guards
 
   goldens:
     runs-on: ubuntu-24.04
@@ -79,7 +80,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           scripts/test-compat-release-selection
-          tag="$(scripts/select-compat-previous-release)"
+          scripts/test-upgrade-guards
+          tags="$(scripts/select-compat-previous-release --window)"
+          tag="$(head -n1 <<< "$tags")"
           echo "OSHIOKI_COMPAT_PREV_TAG=$tag" >> "$GITHUB_ENV"
       - name: NATS lane repair
         run: scripts/test-nats-lane-upgrade
@@ -89,5 +92,28 @@ jobs:
           # there is no managed sudo rule, or it refuses software devices.
           sudo chmod o+x /etc/sudoers.d
           scripts/test-compat-upgrade
+          floor="v$(cat packaging/oldest-direct-upgrade)"
+          if [ "$floor" != "$OSHIOKI_COMPAT_PREV_TAG" ]; then
+            OSHIOKI_COMPAT_PREV_TAG="$floor" scripts/test-compat-upgrade
+          fi
         env:
           OSHIOKI_COMPAT_PREV_TARGET: ${{ runner.temp }}/compat-prev-target
+
+  upgrade-packages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: compat-packages
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libpam0g-dev
+      - run: scripts/test-debian-package-scripts
+      - run: packaging/build-release-deb
+      - run: scripts/test-upgrade-packages oshioki_*_amd64.deb
+        env:
+          GH_TOKEN: ${{ github.token }}

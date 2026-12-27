@@ -85,16 +85,7 @@ jobs:
           save-if: false
       # The oshioki-pam workspace member links libpam.
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libpam0g-dev
-      - run: cargo build --locked --release -p oshioki-hook -p oshioki-server -p oshioki-plugin -p oshioki-pam -p oshioki-browser-relay
-      - run: |
-          mkdir -p stage
-          install -m 0755 target/release/oshioki target/release/oshioki-server target/release/oshioki-browser-relay stage/
-          install -m 0755 scripts/oshioki-google-login-setup scripts/oshioki-browser-service stage/
-          install -m 0644 target/release/liboshioki_plugin.so stage/
-          install -m 0644 target/release/liboshioki_pam.so stage/
-          (cd stage && sha256sum oshioki liboshioki_plugin.so liboshioki_pam.so oshioki-browser-relay oshioki-google-login-setup oshioki-browser-service > SHA256SUMS)
-          ./packaging/build-deb stage "${{ needs.gate.outputs.version }}" \
-            "oshioki_${{ needs.gate.outputs.version }}_amd64.deb"
+      - run: packaging/build-release-deb "${{ needs.gate.outputs.version }}"
       - name: Verify the packaged browser helper
         run: |
           verify="$(mktemp -d)"
@@ -177,7 +168,7 @@ jobs:
             build-mac-source.json
 
   compat:
-    needs: gate
+    needs: [gate, build-deb]
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_apt_repository }}
     runs-on: ubuntu-24.04
     steps:
@@ -216,7 +207,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           scripts/test-compat-release-selection
-          tag="$(scripts/select-compat-previous-release)"
+          scripts/test-upgrade-guards
+          tags="$(scripts/select-compat-previous-release --window)"
+          tag="$(head -n1 <<< "$tags")"
           echo "OSHIOKI_COMPAT_PREV_TAG=$tag" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
       - run: scripts/test-nats-lane-upgrade
@@ -224,8 +217,19 @@ jobs:
           # As in compat.yml, let the test see that there is no managed sudo rule.
           sudo chmod o+x /etc/sudoers.d
           scripts/test-compat-upgrade
+          floor="v$(cat packaging/oldest-direct-upgrade)"
+          if [ "$floor" != "$OSHIOKI_COMPAT_PREV_TAG" ]; then
+            OSHIOKI_COMPAT_PREV_TAG="$floor" scripts/test-compat-upgrade
+          fi
         env:
           OSHIOKI_COMPAT_PREV_TARGET: ${{ runner.temp }}/compat-prev-target
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: candidate
+      - run: scripts/test-upgrade-packages "candidate/oshioki_${{ needs.gate.outputs.version }}_amd64.deb"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   release:
     needs: [gate, build-deb, build-mac, compat]

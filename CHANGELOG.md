@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Refuse an upgrade or rollback that skips too many releases, before anything
+  changes, and name the release to install first. This release moves directly
+  to and from 0.5.1 or later.
+- Test every supported upgrade and rollback with real packages and real sudo,
+  including interrupted upgrades.
+
+### Fixed
+
+- Update the hook together with the PAM module or plugin on Debian when
+  `/etc/oshioki/install.env` is missing. The package used to report the new
+  version while sudo kept using the old hook.
+- Refuse to move an account to the PAM setup when Oshioki's passwordless rule
+  is its only sudo access. The move removes that rule.
+- Check everything that can fail before touching the passwordless rule during
+  a Debian upgrade, and put the previous hook, plugin and rule back if a later
+  step fails. `install-oshioki-hook --restore-refresh` finishes an update that
+  was cut off.
+
 ## [0.6.1] - 2026-12-26
 
 ### Security

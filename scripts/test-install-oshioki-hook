@@ -31,15 +31,18 @@ sha256_stream() {
   fi
 }
 mkdir -p "$TEST_ROOT/fake-bin" "$TEST_ROOT/service/scripts" "$TEST_ROOT/service/target/release"
-cp "$SCRIPT_DIR/install-oshioki-hook" "$TEST_ROOT/service/scripts/"
+"$SCRIPT_DIR/../packaging/render-darwin-installer" > "$TEST_ROOT/service/scripts/install-oshioki-hook"
 case "$(uname -s)" in
   Darwin) BUILD_PLUGIN=liboshioki_plugin.dylib ;;
   Linux) BUILD_PLUGIN=liboshioki_plugin.so ;;
   *) fail "unsupported test operating system" ;;
 esac
 PLUGIN_NAME="oshioki.${BUILD_PLUGIN##*.}"
-cp /usr/bin/true "$TEST_ROOT/service/target/release/oshioki"
+printf '#!/bin/sh\necho "oshioki %s"\n' "$(cat "$SCRIPT_DIR/../packaging/oldest-direct-upgrade")" > "$TEST_ROOT/service/target/release/oshioki"
+chmod +x "$TEST_ROOT/service/target/release/oshioki"
 cp /usr/bin/true "$TEST_ROOT/service/target/release/$BUILD_PLUGIN"
+# Real plugins carry the text they print in sudo -V. Those before 0.4.3 do not.
+printf 'Oshioki approval plugin version ' >> "$TEST_ROOT/service/target/release/$BUILD_PLUGIN"
 # The contextual-PAM modes only ever hash and copy this artifact; nothing in
 # the fake-root harness loads it, and the self-test is the fake helper.
 PAM_MODULE_ARTIFACT="liboshioki_pam.${BUILD_PLUGIN##*.}"
@@ -85,6 +88,14 @@ cat > "$TEST_ROOT/fake-bin/sudo" <<'SH'
 # FAIL_SUDO fails every validate_sudo call. FAIL_SUDO_ON_CALL fails exactly
 # the nth one, which is how the contextual migration's post-edit check is
 # failed without also failing the step-3 check that precedes it.
+# The installer asks whether an account keeps other sudo access.
+if [ "$*" = '-n -l -U testuser' ]; then
+  if [ "${FAKE_SUDO_NO_OTHER_GRANT:-0}" = 1 ]; then
+    echo 'User testuser is not allowed to run sudo on host.'
+    exit 1
+  fi
+  exit 0
+fi
 [ "${FAIL_SUDO:-0}" = 1 ] && exit 1
 if [ -n "${FAIL_SUDO_ON_CALL:-}" ] && [ -n "${SUDO_CALL_COUNTER:-}" ]; then
   printf 'x' >> "$SUDO_CALL_COUNTER"
@@ -180,7 +191,8 @@ if [ "${destination}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; th
   echo "replacing hook before managed grant removal" >&2
   exit 1
 fi
-if [ -n "${FAIL_REFRESH_RENAME:-}" ] && [ "${destination##*/}" = "$FAIL_REFRESH_RENAME" ]; then exit 1; fi
+if [ -n "${FAIL_REFRESH_RENAME:-}" ] && [ "${destination##*/}" = "$FAIL_REFRESH_RENAME" ] &&
+   [ "$destination" != "$SUDOERS_D/oshioki" ]; then exit 1; fi
 if [ "${FAIL_SUDO_CONF_MOVE:-0}" = 1 ] &&
    [ "$destination" = "${FAIL_SUDO_CONF_MOVE_DEST:-}" ] &&
    [ ! -e "${FAIL_SUDO_CONF_MOVE_MARKER:-}" ]; then
@@ -678,8 +690,137 @@ for maintenance_user in admin ''; do
   grep -Fxq "Plugin approval_exec $REFRESH/plugin/$PLUGIN_NAME" "$REFRESH/sudo.conf" || fail "lost active plugin"
   grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$REFRESH/sudoers.d/oshioki" || fail "changed the managed account"
 done
+# A missing install.env must not make the installer regenerate config from
+# the maintenance user's environment or grant that account access.
+cp "$REFRESH/state/config.env" "$REFRESH/config.before"
+cp "$REFRESH/state/hook.json" "$REFRESH/hook.before"
+printf 'old plugin\n' > "$REFRESH/plugin/$PLUGIN_NAME"
+INSTALL_ORIGIN='' INSTALL_NATS_URL='' refresh_hook admin --keep-config
+cmp "$REFRESH/state/config.env" "$REFRESH/config.before"
+cmp "$REFRESH/state/hook.json" "$REFRESH/hook.before"
+cmp "$REFRESH/plugin/$PLUGIN_NAME" "$TEST_ROOT/service/target/release/$BUILD_PLUGIN"
+grep -Fq 'testuser ALL=' "$REFRESH/sudoers.d/oshioki" || fail "changed the managed account"
 pending="$REFRESH/state/prelaunch-refresh.pending"
 [ ! -e "$pending" ] || fail "successful refresh left recovery pending"
+# Debian can report a current package while the real plugin predates
+# the sudo -V banner. Never infer missing approval from that banner alone.
+if [ "$(uname -s)" = Linux ]; then
+  cp "$REFRESH/sbin/oshioki" "$REFRESH/current"
+  cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/grant"
+  cp "$REFRESH/plugin/$PLUGIN_NAME" "$REFRESH/current-plugin"
+  cp /usr/bin/true "$REFRESH/plugin/$PLUGIN_NAME"
+  kept_refresh() {
+    local rc=0
+    FAKE_SUDO_PLUGIN_UNLOADED=1 run_installer --sudo-user admin "$REFRESH" --prelaunch --refresh-only "$@" >"$REFRESH/log" 2>&1 || rc=$?
+    [ "$rc" = 5 ] || { cat "$REFRESH/log" >&2; fail "kept helper must exit 5, got $rc"; }
+  }
+  for version in 0.4.2 unknown; do
+    printf '#!/bin/sh\necho "oshioki %s"\n' "$version" > "$REFRESH/sbin/oshioki"
+    kept_refresh --keep-config
+    grep -Fq 'install.env' "$REFRESH/log" || fail "no recovery instructions for stale helper"
+    cmp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki"
+    grep -Fq "$version" "$REFRESH/sbin/oshioki" || fail "changed stale helper"
+    [ ! -e "$pending" ] || fail "stale helper started a transition"
+    FAKE_SUDO_PLUGIN_UNLOADED=1 run_installer "$REFRESH" --reconcile-plugin-rule >"$REFRESH/log" 2>&1
+    cmp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki" || fail "watcher withdrew legacy grant"
+    # The same install with install.env restored takes the other refresh path.
+    kept_refresh
+    grep -Fq -- '--prelaunch --config-file' "$REFRESH/log" || fail "no command for stale helper with install.env"
+    cmp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki" || fail "install.env refresh withdrew legacy grant"
+    grep -Fq "$version" "$REFRESH/sbin/oshioki" || fail "install.env refresh changed stale helper"
+    [ ! -e "$pending" ] || fail "install.env refresh started a transition"
+  done
+  # sudo ignores a sudo.conf others can write to, and a plugin that has a
+  # banner but does not print it was not loaded. Neither may keep the rule.
+  for bad in 0:664 0:666 1000:644; do
+    FAKE_SUDO_PLUGIN_UNLOADED=1 FAKE_STAT_SPECIAL_PATH="$REFRESH/sudo.conf" \
+      FAKE_STAT_SPECIAL_OWNER="${bad%:*}" FAKE_STAT_SPECIAL_MODE="${bad#*:}" \
+      run_installer "$REFRESH" --reconcile-plugin-rule >"$REFRESH/log" 2>&1 || fail "reconcile failed for sudo.conf $bad"
+    [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "kept grant with ignored sudo.conf $bad"
+    grep -Fq 'account testuser' "$REFRESH/log" || fail "removed rule's account not named"
+    cp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki"; chmod 0440 "$REFRESH/sudoers.d/oshioki"
+  done
+  # A trailing backslash inside our block hides the plugin line from sudo.
+  cp "$REFRESH/sudo.conf" "$REFRESH/conf.exact"
+  awk '{ print } $0 == "# BEGIN oshioki" { print "# note \\" }' "$REFRESH/conf.exact" > "$REFRESH/sudo.conf"
+  grep -Fq 'note \' "$REFRESH/sudo.conf" || fail "did not edit the block"
+  FAKE_SUDO_PLUGIN_UNLOADED=1 run_installer "$REFRESH" --reconcile-plugin-rule >"$REFRESH/log" 2>&1
+  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "kept grant with an edited plugin block"
+  cp "$REFRESH/conf.exact" "$REFRESH/sudo.conf"
+  cp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki"; chmod 0440 "$REFRESH/sudoers.d/oshioki"
+  cp "$REFRESH/current-plugin" "$REFRESH/plugin/$PLUGIN_NAME"
+  FAKE_SUDO_PLUGIN_UNLOADED=1 run_installer "$REFRESH" --reconcile-plugin-rule >"$REFRESH/log" 2>&1
+  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "kept grant for a plugin sudo did not load"
+  cp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki"; chmod 0440 "$REFRESH/sudoers.d/oshioki"
+  # A loaded plugin with a broken helper is repaired, not kept.
+  refresh_hook admin --keep-config
+  cmp "$REFRESH/current" "$REFRESH/sbin/oshioki" || fail "did not repair unreadable helper"
+  cmp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki" || fail "repair changed the rule"
+  printf '#!/bin/sh\necho "oshioki 0.4.2"\n' > "$REFRESH/sbin/oshioki"
+  mv "$REFRESH/sudo.conf" "$REFRESH/conf.off"
+  run_installer "$REFRESH" --prelaunch --refresh-only --keep-config >"$REFRESH/log" 2>&1 || :
+  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "kept grant after plugin line disappeared"
+  mv "$REFRESH/conf.off" "$REFRESH/sudo.conf"
+  cp "$REFRESH/grant" "$REFRESH/sudoers.d/oshioki"
+  FAKE_SUDO_FLAVOR=sudo-rs run_installer "$REFRESH" --prelaunch --refresh-only --keep-config >"$REFRESH/log" 2>&1 || :
+  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "kept unsafe sudo-rs grant"
+  cp "$REFRESH/current" "$REFRESH/sbin/oshioki"
+  run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
+fi
+
+# A failure detectable before withdrawal must cost no access.
+if FAIL_VISUDO=1 run_installer "$REFRESH" --prelaunch --refresh-only --keep-config >"$REFRESH/log" 2>&1; then
+  fail "ignored visudo refusal"
+fi
+[ ! -e "$pending" ] && [ -f "$REFRESH/sudoers.d/oshioki" ] || fail "withdrew rule before visudo"
+
+# Simulate a process killed after rule withdrawal. An explicit restore
+# must use the protected record, never the package operator's account.
+printf 'plugin=active\nmanaged_user=testuser\n' > "$pending"
+chmod 0600 "$pending"
+rm -f "$REFRESH/sudoers.d/oshioki"
+if FAKE_SUDO_PLUGIN_UNLOADED=1 run_installer "$REFRESH" --restore-refresh >"$REFRESH/log" 2>&1; then
+  fail "restored without plugin proof"
+fi
+[ -f "$pending" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "unproven restore changed rule"
+if FAKE_STAT_SPECIAL_PATH="$pending" FAKE_STAT_SPECIAL_OWNER=501 run_installer "$REFRESH" --restore-refresh >"$REFRESH/log" 2>&1; then
+  fail "trusted unowned pending file"
+fi
+run_installer --sudo-user admin "$REFRESH" --restore-refresh >"$REFRESH/log" 2>&1 ||
+  { cat "$REFRESH/log" >&2; fail "restore without install.env failed"; }
+[ ! -e "$pending" ] && grep -Fq 'testuser ALL=' "$REFRESH/sudoers.d/oshioki" || fail "restore changed account"
+cmp "$REFRESH/state/config.env" "$REFRESH/config.before"
+cmp "$REFRESH/state/hook.json" "$REFRESH/hook.before"
+
+# Interrupt the refresh right after each rename that matters, and again when
+# the rollback repeats that rename. Access and a clean retry must survive.
+mkdir "$REFRESH/interrupt"
+cat > "$REFRESH/interrupt/mv" <<SH
+#!/usr/bin/env bash
+"$TEST_ROOT/fake-bin/mv" "\$@" || exit
+if [ "\${!#}" = "\${INTERRUPT_AT:-}" ]; then echo x >> "$REFRESH/interrupts"; kill -TERM "\$PPID"; fi
+SH
+chmod 0755 "$REFRESH/interrupt/mv"
+[ -x "$TEST_ROOT/fake-bin/mv" ] || cp /bin/mv "$TEST_ROOT/fake-bin/mv"
+cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/grant-before"
+cp "$REFRESH/sbin/oshioki" "$REFRESH/new-helper"
+printf '#!/bin/sh\necho old\n' > "$REFRESH/old-helper"
+for stop in "$pending" "$REFRESH/sbin/oshioki" "$REFRESH/sudoers.d/oshioki"; do
+  cp "$REFRESH/old-helper" "$REFRESH/sbin/oshioki"
+  : > "$REFRESH/interrupts"
+  if INTERRUPT_AT="$stop" EXTRA_PATH="$REFRESH/interrupt" \
+     run_installer "$REFRESH" --prelaunch --refresh-only --keep-config >"$REFRESH/log" 2>&1; then
+    fail "ignored TERM at $stop"
+  fi
+  [ -s "$REFRESH/interrupts" ] || fail "never reached $stop"
+  cmp "$REFRESH/grant-before" "$REFRESH/sudoers.d/oshioki" || fail "TERM at $stop lost the rule"
+  [ ! -e "$pending" ] && [ ! -e "$REFRESH/state.install.lock" ] || fail "TERM at $stop blocks the next update"
+  expected="$REFRESH/old-helper"
+  if [ "$stop" = "$REFRESH/sudoers.d/oshioki" ]; then expected="$REFRESH/new-helper"; fi
+  cmp "$expected" "$REFRESH/sbin/oshioki" || fail "TERM at $stop left the wrong helper"
+done
+cp "$REFRESH/new-helper" "$REFRESH/sbin/oshioki"
+
 # An edited or unmarked directive is not evidence of operator intent.
 # Reject it before modifying the hook, grant, config or recovery record.
 cp "$REFRESH/sudo.conf" "$REFRESH/original"
@@ -741,26 +882,14 @@ for alias_name in ALL OPS_TEAM; do
   [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "could not remove old rule for $alias_name"
 done
 run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
-for broken in oshioki "$PLUGIN_NAME"; do
-  if FAIL_REFRESH_RENAME="$broken" run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
+for broken in oshioki "$PLUGIN_NAME" config.env hook.json; do
+  if FAIL_REFRESH_RENAME="$broken" INSTALL_NATS_URL=nats://localhost:4222 run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
     fail "refresh succeeded with failed $broken install"
   fi
-  grep -Fxq 'managed_user=testuser' "$pending" || fail "lost prior account"
-  [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "failed refresh left passwordless rule"
-  grep -Fq '# BEGIN oshioki' "$REFRESH/sudo.conf" || fail "failed refresh removed plugin"
-  if run_installer --sudo-user admin "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
-    fail "retry lost active policy silently"
-  fi
-  grep -Fq 'interrupted sudo refresh' "$REFRESH/log" || fail "missing recovery instructions"
-  run_installer "$REFRESH" --disable-prelaunch --dry-run
-  [ -f "$pending" ] || fail "dry run acknowledged recovery"
-  if FAIL_VISUDO=1 run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1; then
-    fail "recovery ignored visudo refusal"
-  fi
-  [ -f "$pending" ] || fail "failed recovery acknowledged"
-  run_installer --sudo-user testuser "$REFRESH" --prelaunch >"$REFRESH/log" 2>&1
-  [ ! -e "$pending" ] || fail "activation did not resolve pending refresh"
-  grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$REFRESH/sudoers.d/oshioki" || fail "lost restored account"
+  [ ! -e "$pending" ] || { cat "$REFRESH/log" >&2; fail "did not roll back failed $broken rename"; }
+  cmp "$REFRESH/rule" "$REFRESH/sudoers.d/oshioki" || fail "failed refresh lost access"
+  cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "failed refresh removed plugin"
+  cmp "$REFRESH/config.before" "$REFRESH/state/config.env" || fail "failed refresh changed config"
 done
 # An active policy whose prerequisites disappear needs a decision. A
 # warning that permits a later package retry to forget the grant is unsafe.
@@ -773,7 +902,11 @@ for missing in proof devices include; do
   if run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
     fail "accepted loss of $missing"
   fi
-  [ -f "$pending" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "lost $missing without safety cleanup"
+  if [ "$missing" = proof ]; then
+    [ -f "$pending" ] && [ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "lost proof without safety cleanup"
+  else
+    [ ! -e "$pending" ] && [ -e "$REFRESH/sudoers.d/oshioki" ] || fail "withdrew rule before checking $missing"
+  fi
   cmp "$REFRESH/original" "$REFRESH/sudo.conf" || fail "lost plugin on missing $missing"
   case "$missing" in
     proof) unset FAKE_SUDO_PLUGIN_UNLOADED ;;
@@ -789,7 +922,12 @@ grep -Fq '# BEGIN oshioki' "$REFRESH/sudo.conf" || fail "lost plugin without dro
 if FAIL_REFRESH_RENAME=oshioki run_installer "$REFRESH" --prelaunch --refresh-only >"$REFRESH/log" 2>&1; then
   fail "ignored failed plugin-only refresh"
 fi
-grep -Fxq 'managed_user=' "$pending" || fail "invented a recovery account"
+[ ! -e "$pending" ] || fail "failed rollback without a grant"
+printf 'plugin=active\nmanaged_user=\n' > "$pending"
+chmod 0600 "$pending"
+run_installer --sudo-user admin "$REFRESH" --restore-refresh >"$REFRESH/log" 2>&1
+[ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "invented a recovery account"
+printf 'plugin=active\nmanaged_user=\n' > "$pending"
 run_installer "$REFRESH" --disable-prelaunch
 [ ! -e "$pending" ] || fail "disable did not resolve pending refresh"
 cp "$REFRESH/sudo.conf" "$REFRESH/disabled"
@@ -1575,6 +1713,15 @@ grep -Fq '# BEGIN oshioki' "$FAULT_NOPROOF/sudo.conf" || fail "unloaded plugin: 
 [ ! -e "$FAULT_NOPROOF/sudoers.d/oshioki" ] || fail "unloaded plugin: rollback restored the passwordless rule"
 grep -Fq 'rollback is not restoring' "$FAULT_NOPROOF/log" || fail "unloaded plugin: rollback did not explain the missing rule"
 
+# An account whose only sudo access is our rule would be locked out by PAM.
+ONLY_GRANT="$TEST_ROOT/pam-only-grant"
+setup_legacy_host "$ONLY_GRANT" ubuntu-24.04
+if FAKE_SUDO_NO_OTHER_GRANT=1 run_installer --sudo-user testuser "$ONLY_GRANT" --contextual-pam >"$ONLY_GRANT/log" 2>&1; then
+  fail "moved an account without other sudo access to PAM"
+fi
+grep -Fq 'would lock it out' "$ONLY_GRANT/log" || fail "refused PAM move unexplained"
+assert_legacy_restored "$ONLY_GRANT" 'no other sudo access'
+
 # A signal between the two PAM edits runs the same chain through the EXIT
 # trap rather than resuming a half-applied migration.
 FAULT_SIGNAL="$TEST_ROOT/pam-fault-signal"
@@ -1888,6 +2035,44 @@ cmp -s "$REFRESH/v2/$PAM_MODULE_ARTIFACT" "$refresh_module" || fail "the failed 
 [ ! -e "$refresh_module.oshioki-new" ] || fail "the failed refresh left its staged module behind"
 for service in sudo sudo-i; do
   cmp -s "$REFRESH/migrated/$service" "$REFRESH/pam.d/$service" || fail "the failed refresh changed $service"
+done
+
+# Simulate a stale pair without install.env. A failed second rename must
+# roll back the first and leave both configuration and enrollment intact.
+printf '#!/bin/sh\necho "oshioki %s" # stale\n' "$(cat "$SCRIPT_DIR/../packaging/oldest-direct-upgrade")" > "$REFRESH/sbin/oshioki"
+cp "$REFRESH/state/config.env" "$REFRESH/config.before"
+cp "$REFRESH/sudo.conf" "$REFRESH/sudo.before"
+if FAIL_REFRESH_RENAME=oshioki run_installer "$REFRESH" --contextual-pam --refresh-only >"$REFRESH/log" 2>&1; then
+  fail "ignored failed hook rename"
+fi
+cmp "$REFRESH/v2/$PAM_MODULE_ARTIFACT" "$refresh_module"
+grep -q stale "$REFRESH/sbin/oshioki" || fail "failed refresh changed the helper"
+run_installer "$REFRESH" --contextual-pam --refresh-only >"$REFRESH/log" 2>&1 ||
+  { cat "$REFRESH/log" >&2; fail "failed to refresh PAM pair"; }
+cmp "$TEST_ROOT/service/target/release/oshioki" "$REFRESH/sbin/oshioki"
+cmp "$TEST_ROOT/service/target/release/$PAM_MODULE_ARTIFACT" "$refresh_module"
+# A stale helper must also be refreshed if the module already matches.
+printf '# stale\n' >> "$REFRESH/sbin/oshioki"
+run_installer "$REFRESH" --contextual-pam --refresh-only >"$REFRESH/log" 2>&1 ||
+  { cat "$REFRESH/log" >&2; fail "did not refresh a stale hook with a current module"; }
+cmp "$TEST_ROOT/service/target/release/oshioki" "$REFRESH/sbin/oshioki"
+cmp "$REFRESH/config.before" "$REFRESH/state/config.env"
+cmp "$REFRESH/sudo.before" "$REFRESH/sudo.conf"
+cmp "$REFRESH/migrated/sudo" "$REFRESH/pam.d/sudo"
+[ ! -e "$REFRESH/sudoers.d/oshioki" ] || fail "PAM refresh reactivated the rule"
+
+for damage in helper mode module; do
+  case "$damage" in
+    helper) rm -f "$REFRESH/sbin/oshioki" ;;
+    mode) chmod 0644 "$REFRESH/sbin/oshioki" ;;
+    module) rm -f "$refresh_module" ;;
+  esac
+  FAKE_STAT_SPECIAL_PATH="$REFRESH/sbin/oshioki" FAKE_STAT_SPECIAL_MODE=644 \
+    run_installer "$REFRESH" --contextual-pam --refresh-only >"$REFRESH/log" 2>&1 ||
+    { cat "$REFRESH/log" >&2; fail "did not repair $damage"; }
+  [ -x "$REFRESH/sbin/oshioki" ] || fail "helper remains unusable"
+  cmp "$TEST_ROOT/service/target/release/$PAM_MODULE_ARTIFACT" "$refresh_module"
+  for service in sudo sudo-i; do cmp "$REFRESH/migrated/$service" "$REFRESH/pam.d/$service"; done
 done
 
 # Disable sweeps the refresh staging names too: nothing ever references
@@ -2241,7 +2426,7 @@ setup_darwin_host() {
   printf '{"version":1,"devices":[{"version":1,"kind":"secure-enclave","fingerprint":"x","active":true}]}\n' \
     > "$root/state/devices.json"
   printf '#includedir %s\n' "$root/sudoers.d" > "$root/sudoers"
-  cp /usr/bin/true "$root/sbin/oshioki"
+  cp "$TEST_ROOT/service/target/release/oshioki" "$root/sbin/oshioki"
   # The legacy lane, written directly: --prelaunch on this host would build a
   # Linux one, and what matters here is only that both artifacts exist for
   # the migration to retire.

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+# "install" includes an old version when configuration survived removal.
+case "$1" in
+  upgrade|install)
+    if [ -n "${2:-}" ] && ! dpkg --compare-versions "$2" ge '@FLOOR@'; then
+      echo "oshioki: cannot upgrade directly from $2. Please install @FLOOR@ first." >&2
+      exit 1
+    fi
+    ;;
+esac
+exit 0

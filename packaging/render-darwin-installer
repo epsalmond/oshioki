@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The verified private copy used by laptop setup has no source tree.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+floor="$(cat packaging/oldest-direct-upgrade)"
+version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+for value in "$floor" "$version"; do
+  [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+done
+sed "s/@UPGRADE_RANGE@/$floor $version/" scripts/install-oshioki-hook
