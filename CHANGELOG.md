@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Request a noninteractive SYSTEM command from Windows 11 x64 with `osudo`
+  and approve it with Touch ID on a paired Mac. The MSI preserves settings
+  and device pins during installation, rollback and removal.
+- Check for a newer stable release with `osudo --check-update` on Windows
+  or `oshioki check-update` on Linux, including a standalone `.deb` install.
+
 - Refuse an upgrade or rollback that skips too many releases, before anything
   changes, and name the release to install first. This release moves directly
   to and from 0.5.1 or later.

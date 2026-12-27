@@ -5,11 +5,13 @@
 Oshioki (お仕置き) means punishment.
 
 Adds Touch ID, WebAuthn, or native device approval to `sudo`.
+Windows users can request a SYSTEM command with `osudo` and approve it
+with Touch ID on a Mac.
 
 WebAuthn runs in a WebAuthn-compatible browser. Native approvals use
 `oshioki-agent`.
 
-The command and environment are entcrypted. Approvals are signed. 
+The command and environment are encrypted. Approvals are signed.
 A local Unix socket is available for native approvals. 
 NATS with JetStream connects your servers, VMs, etc to your
 phone or laptop.
@@ -31,6 +33,10 @@ For a one-time install without configuring the repository, download the amd64
 `.deb` from the [latest release](https://github.com/epsalmond/oshioki/releases)
 and run `sudo apt install ./oshioki_X.Y.Z_amd64.deb`.
 
+On Windows 11 x64, use the [MSI and Mac pairing guide](docs/windows.md).
+To check for a newer release, run `osudo --check-update` on Windows or
+`oshioki check-update` on Linux. The check contacts GitHub only on request.
+
 The Mac setup creates a Touch ID identity and starts the agent; no server is
 needed. On Linux, install the package, then choose an approval device below.
 See [installation](docs/install.md) for source builds and host activation.
@@ -41,6 +47,7 @@ See [installation](docs/install.md) for source builds and host activation.
 | --- | --- |
 | Approve sudo on this Mac | [Local sudo](docs/local-sudo.md) |
 | Approve a server or VM's sudo from my Mac | [Remote sudo](docs/remote-sudo.md) |
+| Approve a Windows command from my Mac | [Windows](docs/windows.md) |
 | Approve sudo from my phone | [Phone enrollment](docs/phone-enrollment.md) |
 | Approve Codex or Claude Code permission prompts from a browser | [Harness approvals](docs/harness-approvals.md) |
 | Approve a Google CLI login with Touch ID, locally or remotely | [Browser ceremonies](docs/browser-ceremony-relay.md) |

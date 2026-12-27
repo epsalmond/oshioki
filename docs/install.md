@@ -3,6 +3,13 @@
 Install on each machine that runs sudo and each Mac that approves requests.
 The browser login helper can be used on its own; it does not require sudo setup.
 
+## Windows 11 x64
+
+Follow the [Windows MSI and pairing guide](windows.md) to verify the signed
+release, install the service, allow a Windows account and pair a Mac. Keep
+administrator access independent of Oshioki. The service runs as SYSTEM and
+refuses commands when the Mac cannot approve them.
+
 ## macOS
 
 Apple Silicon packages are available through Homebrew:

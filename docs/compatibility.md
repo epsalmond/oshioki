@@ -17,6 +17,46 @@ This page is the release contract. Protocol, persistence, and CI changes
 must keep it true. The v1 cryptographic domain strings (`oshioki/...`) and
 existing test vectors do not change.
 
+## Windows
+
+The supported unit is the Windows x64 MSI, including `osudo.exe` and the
+LocalSystem service. Only versions with a published MSI are installation
+targets. The experimental 0.5.2 branch requires
+[one-time migration](windows.md#prototype-migration). No release through
+0.6.1 included Windows.
+
+Both ends of a version change must allow the move. Each package takes its
+floor from `packaging/oldest-direct-upgrade`. The installed version and its
+floor remain under `HKLM\SOFTWARE\Oshioki` across removal. If a forward jump
+is refused, update to the incoming package's floor first. On rollback, use
+the installed version's floor as the next step. Recheck the contract at
+each step. Neither install nor removal rewrites the private enrollment,
+owner secret or settings under `%ProgramData%\Oshioki`.
+
+Windows Installer removes the previous package inside the rollback
+transaction. The replacement must load the local state, create its
+restricted pipe and report a running service before the transaction commits.
+Broker and Mac availability are per-request checks. A service stop cancels
+active requests and jobs. An earlier approval never carries over to a new
+process. Retry after the service returns. Keep administrator access for
+recovery throughout replacement.
+
+| Requester and approver | Required result |
+| --- | --- |
+| Previous Windows requester and updated Mac | The native agent opens the sealed v1 request. The previous requester verifies the signature over its original bytes. |
+| Updated Windows requester and previous v1 Mac | Ordinary v1 command bodies omit `execution`. The target UID stays zero, representing SYSTEM. |
+| Missing Mac, expired request, disconnected caller, revoked pin or invalid signature | No new command may run. Windows has no password fallback. |
+
+The Windows job tests an installed development service with a disposable
+signer. It checks forced startup failure, settings preservation, upgrade,
+downgrade, refused jumps in both directions, removal and reinstall. The
+hosted runner also verifies and installs the release MSI and each published
+Windows package in range. `scripts/test-compat-upgrade` builds the previous
+Windows request and verification code against the current native agent.
+For tags before Windows, it exercises the candidate pair and retains a
+fixed prototype request in `tests/compat/goldens`. Real Touch ID remains a
+separate hardware check.
+
 ## Compatibility sets
 
 Test the previous release and the oldest direct upgrade with enrolled
@@ -252,7 +292,7 @@ permanent outage. The required checks are:
 7. Unsupported mixes fail closed with a diagnostic or unavailable-with-fallback;
    they do not hang or silently allow.
 
-Both CI upgrade jobs run `scripts/select-compat-previous-release --window`.
+The package and mixed-version CI jobs run `scripts/select-compat-previous-release --window`.
 The selector reads every release page, checks the floor and prints all
 published stable versions from the floor up to but excluding the candidate
 version in `Cargo.toml`. This includes maintenance releases from other
