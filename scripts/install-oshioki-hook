@@ -224,7 +224,11 @@ PLUGIN_BANNER='Oshioki approval plugin version '
 # warning rather than failing the package configuration.
 EXIT_PLUGIN_REFUSED=3
 plugin_refused=0
-sudo_version_text() { sudo -V 2>&1; }
+EXIT_KEPT_OLD=5
+# Rollback ignores INT and TERM, so a sudo -V that hangs must end by itself.
+sudo_version_text() {
+  if command -v timeout >/dev/null 2>&1; then timeout -k 1 10 sudo -V 2>&1; else sudo -V 2>&1; fi
+}
 # The first line of `sudo -V`: "Sudo version 1.9.15p5" for classic sudo,
 # "sudo-rs 0.2.8" for sudo-rs. sudo-rs prints it on stderr.
 sudo_is_sudo_rs() {
@@ -250,6 +254,17 @@ sudo_lacks_plugin() {
   text="$(sudo_version_text)" || return 1
   ! grep -Fq "$PLUGIN_BANNER" <<<"$text"
 }
+validate_refresh_block() {
+  [ -f "$SUDO_CONF" ] || return 0
+  awk -v begin="$BEGIN_MARK" -v end="$END_MARK" -v plugin="Plugin approval_exec $PLUGIN_DEST" '
+    $0 == begin && !seen { seen=1; inside=1; next }
+    inside == 1 && $0 == plugin { inside=2; next }
+    inside == 2 && $0 == end { inside=0; next }
+    inside || index($0,begin) || index($0,end) ||
+      (tolower($1) == "plugin" && (tolower($2) == "approval_exec" || $3 ~ /oshioki[.](so|dylib)$/)) { bad=1 }
+    END { exit bad || inside }
+  ' "$SUDO_CONF" || die "ambiguous approval plugin configuration in $SUDO_CONF; inspect the managed block before refreshing"
+}
 # show_version first shipped in 0.4.3, so sudo -V says nothing about an older
 # plugin. True only when that is the likely reason: the installed plugin file
 # has no banner to print, and nothing would make sudo skip it. sudo ignores a
@@ -260,6 +275,9 @@ plugin_predates_banner() {
   grep -q '^Sudo version 1[.]9[.]' <<<"$text" || return 1
   [ -f "$PLUGIN_DEST" ] && [ ! -L "$PLUGIN_DEST" ] && path_is_root_owned_and_tight "$PLUGIN_DEST" || return 1
   [ -f "$SUDO_CONF" ] && path_is_root_owned_and_tight "$SUDO_CONF" || return 1
+  # An edit inside our block, such as a line ending in a backslash, can hide
+  # the plugin line from sudo.
+  (validate_refresh_block) 2>/dev/null || return 1
   LC_ALL=C grep -aFq "$PLUGIN_BANNER" "$PLUGIN_DEST" || status=$?
   [ "$status" = 1 ]
 }
@@ -990,7 +1008,8 @@ check_kept_helper() {
   echo "Unset SUDO_USER and OSHIOKI_SUDO_USER. For a managed rule only, export OSHIOKI_SUDO_USER for its existing account." >&2
   echo "Run the matching installer as root: /usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env" >&2
   echo "Verify $SBIN_DIR/oshioki --version and sudo as that user before reinstalling this package. See docs/update.md." >&2
-  exit 0
+  # Not success: the package must not go on to move sudo to PAM with this helper.
+  exit "$EXIT_KEPT_OLD"
 }
 
 check_mac_upgrade() {
@@ -1896,7 +1915,7 @@ has_our_plugin() {
 validate_sudo() {
   if [ "${SKIP_NODEVER:-0}" = 1 ]; then return 0; fi
   if [ "$DRY_RUN" -eq 1 ]; then printf 'DRY: sudo -V  # validate %s\n' "$SUDO_CONF"; return 0; fi
-  sudo -V >/dev/null 2>&1
+  sudo_version_text >/dev/null
 }
 
 
@@ -2286,6 +2305,8 @@ if [ "$MODE" = contextual-pam ]; then
   # --- Step 2: the blanket rule goes first, while the legacy plugin is still
   # there to guard it. The reverse order would leave passwordless sudo with
   # nothing approving it, even momentarily.
+  migrating_user=""
+  if [ -e "$SUDOERS_FILE" ]; then migrating_user="$(owned_sudoers_dropin_user)"; fi
   remove_sudoers_dropin
   pam_trace "pam:dropin-removed"
 
@@ -2298,6 +2319,14 @@ if [ "$MODE" = contextual-pam ]; then
   if ! validate_sudo; then
     pam_rollback_all
     die "sudo -V failed after removing the legacy plugin; restored the prior configuration"
+  fi
+  # PAM only decides how an account proves itself. It still needs a sudoers
+  # entry of its own once our rule is gone.
+  migrating_grants=""
+  if [ -n "$migrating_user" ]; then migrating_grants="$(LC_ALL=C sudo -n -l -U "$migrating_user" 2>&1)" || true; fi
+  if grep -Fq "User $migrating_user is not allowed to run sudo" <<<"$migrating_grants"; then
+    pam_rollback_all
+    die "$migrating_user has no sudo access apart from $SUDOERS_FILE, so moving to PAM would lock it out. Restored the prior configuration. Give the account its own sudo access (on Ubuntu or Debian: usermod -aG sudo $migrating_user), then try again"
   fi
   pam_trace "pam:plugin-removed"
 
@@ -2478,17 +2507,6 @@ registry_has_active_devices() {
 # Accept only the exact three lines this installer writes. A substring,
 # edited block, second directive or unmarked plugin is ambiguous. Do not
 # erase administrator content or infer permission from a plugin path.
-validate_refresh_block() {
-  [ -f "$SUDO_CONF" ] || return 0
-  awk -v begin="$BEGIN_MARK" -v end="$END_MARK" -v plugin="Plugin approval_exec $PLUGIN_DEST" '
-    $0 == begin && !seen { seen=1; inside=1; next }
-    inside == 1 && $0 == plugin { inside=2; next }
-    inside == 2 && $0 == end { inside=0; next }
-    inside || index($0,begin) || index($0,end) ||
-      (tolower($1) == "plugin" && (tolower($2) == "approval_exec" || $3 ~ /oshioki[.](so|dylib)$/)) { bad=1 }
-    END { exit bad || inside }
-  ' "$SUDO_CONF" || die "ambiguous approval plugin configuration in $SUDO_CONF; inspect the managed block before refreshing"
-}
 
 # Only an explicit restore may reuse this account after validating the
 # entire root-only record and repeating the live grant checks.
@@ -2846,8 +2864,8 @@ if [ "$REFRESH_ONLY" -eq 1 ]; then
     rule_staged=""
     dropin_ok "$prelaunch_user" || die "check $SUDOERS_FILE and $pending"
   fi
-  refresh_armed=0
   finish_refresh
+  refresh_armed=0
   echo "install-oshioki-hook: refreshed the active approval plugin"
   exit 0
 fi

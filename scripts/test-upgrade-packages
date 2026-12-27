@@ -329,6 +329,8 @@ def exercise(tag, lane):
             check("preserved pre-banner plugin", new, old_pair)
             # Restoring only the settings file must not cost access either.
             hidden.rename(settings)
+            with settings.open("a") as file:
+                file.write("OSHIOKI_CONTEXTUAL_PAM=1\n")
             output("dpkg", "-i", new)
             check("preserved pre-banner plugin with install.env", new, old_pair)
             if PENDING.exists():
@@ -352,6 +354,16 @@ def exercise(tag, lane):
         new_pair = (digest(SHARE / "oshioki"), digest(source))
         output("dpkg", "--configure", "oshioki")
         check("upgraded", new, new_pair)
+        if lane == "managed" and tag == "v" + floor:
+            # The rule is this account's only sudo access. PAM needs another.
+            result = subprocess.run([SHARE / "install-oshioki-hook", "--contextual-pam", "--config-file",
+                                     CONFIG / "install.env"], capture_output=True, text=True,
+                                    env={**os.environ, "HOOK_BIN": str(SHARE / "oshioki"),
+                                         "PAM_MODULE_BIN": str(SHARE / "liboshioki_pam.so"),
+                                         "OSHIOKI_CHECKSUMS": str(SHARE / "SHA256SUMS")})
+            if result.returncode == 0 or "would lock it out" not in result.stderr:
+                raise RuntimeError(f"expected PAM refusal: {result.stderr}")
+            check("refused PAM without other access", new, new_pair)
         # Early packages re-activate for the caller on downgrade.
         output("dpkg", "-i", old, env={**os.environ, "SUDO_USER": "fixture" if lane == "managed" else ""})
         check("reverted", old, old_pair)

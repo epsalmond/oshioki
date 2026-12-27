@@ -122,6 +122,7 @@ case "$1" in
           echo "oshioki: warning: unsafe installation paths. The hook and plugin were left unchanged. If already enabled, sudo still works with the previous version." >&2
           echo "oshioki: after reviewing and repairing the paths above, run as root: $INSTALLER --prelaunch --refresh-only --config-file $INSTALL_ENV" >&2
           ;;
+        5) ;; # The installer kept an older hook and printed how to update it.
         *)
           echo "oshioki: the hook and plugin were not refreshed. Keep root access and fix the problem above. Unset SUDO_USER and OSHIOKI_SUDO_USER, then run one of these as root:" >&2
           echo "  $INSTALLER --prelaunch --config-file $INSTALL_ENV (set OSHIOKI_SUDO_USER only to restore a passwordless rule for that account)" >&2
@@ -142,6 +143,7 @@ case "$1" in
         4)
           echo "oshioki: unsafe paths. The hook and plugin were left unchanged. After repair run as root: $INSTALLER --prelaunch --refresh-only --keep-config" >&2
           ;;
+        5) ;; # The installer kept an older hook and printed how to update it.
         *)
           # A setup made by hand may not qualify for a refresh. An interrupted
           # one already stopped in check_refresh, so sudo works as before.
@@ -186,7 +188,7 @@ case "$1" in
     #
     # $INSTALL_ENV was validated by --prelaunch above before this reads it.
     # Don't migrate or refresh a module against a helper we couldn't update.
-    if [ "${prelaunch_status:-0}" = 4 ]; then exit 0; fi
+    case "${prelaunch_status:-0}" in 4|5) exit 0 ;; esac
     contextual_pam=0
     if [ -f "$INSTALL_ENV" ] &&
        [ "$(sed -n 's/^OSHIOKI_CONTEXTUAL_PAM=//p' "$INSTALL_ENV" | tail -n 1)" = 1 ]; then

@@ -419,6 +419,15 @@ INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" STUB_FAIL_MODE=--prelaunch STUB_F
 grep -Fq 'passwordless sudo was not enabled' "$CASE_ROOT/log" || fail "a refused plugin lane was silent"
 grep -q -- '--contextual-pam' "$CASE_ROOT/installer.log" || fail "a refused plugin lane skipped the PAM step"
 
+# A kept older hook must not be carried into PAM.
+new_case postinst-kept-helper
+new_pam_fixture without-block
+make_stub_installer
+printf 'OSHIOKI_ORIGIN=https://sudo.test\nOSHIOKI_CONTEXTUAL_PAM=1\n' > "$CASE_ROOT/install.env"
+INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" STUB_FAIL_MODE=--prelaunch STUB_FAIL_STATUS=5 \
+  run_postinst >"$CASE_ROOT/log" 2>&1 || { cat "$CASE_ROOT/log" >&2; fail "a kept hook failed the whole configure"; }
+if grep -q -- '--contextual-pam' "$CASE_ROOT/installer.log"; then fail "moved a kept hook to PAM"; fi
+
 # Any other --prelaunch failure still fails the configure, as before.
 new_case postinst-prelaunch-fails
 new_pam_fixture without-block
