@@ -106,7 +106,7 @@ async function waitForMatch(processHandle, pattern, timeoutMs = 15_000) {
   throw new Error(`timed out waiting for hook output ${pattern}: ${processHandle.output()}`);
 }
 
-async function virtualProfile(browser, consoleErrors, { consoleLocations = false } = {}) {
+async function virtualProfile(browser, consoleErrors, { consoleLocations = false, transport = "internal" } = {}) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
   page.on("console", (message) => {
@@ -120,7 +120,7 @@ async function virtualProfile(browser, consoleErrors, { consoleLocations = false
     options: {
       protocol: "ctap2",
       ctap2Version: "ctap2_1",
-      transport: "internal",
+      transport,
       hasResidentKey: true,
       hasUserVerification: true,
       isUserVerified: true,
@@ -492,7 +492,11 @@ async function exerciseToolDecision(profile, device, action) {
   }
   expect(request.native_event_json).toContain('"large_value":9007199254740993');
   expect(requestJson).toContain('"large_value":9007199254740993');
-  expect(await profile.page.locator("img").count()).toBe(0);
+  // The header deliberately has an application icon. Tool-provided markup
+  // must remain literal text everywhere else, including the description.
+  await expect(profile.page.locator("img:not(header .brand > img)")).toHaveCount(0);
+  await expect(profile.page.locator("header .brand > img")).toHaveAttribute("src", /^\/assets\/icon-192\.png/);
+  await expect(profile.page.locator("#agent-context")).toBeVisible();
   const acknowledged = JSON.parse(Buffer.from(await acknowledgement.message).toString("utf8"));
   expect(acknowledged).toEqual({ type: "tool_approval_ack", version: 3, request_id: requestId });
 
@@ -647,6 +651,120 @@ if (process.env.OSHIOKI_COMPAT_CONTINUITY === "1") {
     });
   }
 }
+
+test("a push opens a sealed request and a verified passkey completes it", async ({ browser }) => {
+  const profile = await virtualProfile(browser, []);
+  const { context, page } = profile;
+  await context.grantPermissions(["notifications"], { origin });
+  const device = await enroll(profile);
+  await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  await navigate(page, `${origin}/setup`);
+  const worker = context.serviceWorkers().find(item => item.url().endsWith("/service-worker-tool-v1.js"));
+  expect(worker).toBeTruthy();
+  const { envelope, processHandle } = await pendingRequest();
+  await waitForMatch(processHandle, /Request delivered; waiting for approver/, 5_000);
+  await waitForRouted(page, envelope.request_id, device.apiToken);
+  const notification = await worker.evaluate(async id => {
+    // Chromium won't synthesize a trusted OS tap. Capture the notification
+    // and replace only the focus step. The installed worker navigates the
+    // real client and the normal page still has to unlock a WebAuthn key.
+    let shown;
+    self.registration.showNotification = async (title, options) => { shown = { title, ...options }; };
+    const dispatch = async event => {
+      const work = [];
+      event.waitUntil = promise => work.push(promise);
+      self.dispatchEvent(event);
+      await Promise.all(work);
+    };
+    await dispatch(new PushEvent("push", {
+      data: JSON.stringify({ version: 1, lane: "request", request_id: id }),
+    }));
+    const click = new ExtendableEvent("notificationclick");
+    click.notification = { ...shown, close() {} };
+    const match = self.clients.matchAll.bind(self.clients);
+    self.clients.matchAll = async options => (await match(options)).map(client => ({
+      url: client.url,
+      navigate: async url => await client.navigate(url) ? { focus: async () => {} } : null,
+    }));
+    await dispatch(click);
+    return shown;
+  }, envelope.request_id);
+  expect(notification.title).toBe("Oshioki");
+  expect(notification.body).toBe("A sudo approval needs your attention.");
+  expect(notification.data).toEqual({ version: 1, lane: "request", request_id: envelope.request_id });
+  await expect(page).toHaveURL(`${origin}/r/${envelope.request_id}`);
+  await expect(page.locator("#argv")).toHaveText("/usr/bin/true");
+  await page.locator("#approve").click();
+  await expect(page.locator("#status")).toContainText("Approval sent");
+  const result = await processHandle.exited;
+  expect(result.code, result.stderr).toBe(0);
+  await context.close();
+});
+
+test("inbox works without push and a roaming passkey can retry a cancelled approval", async ({ browser }) => {
+  const profile = await virtualProfile(browser, [], { transport: "usb" });
+  const { context, page } = profile;
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "PushManager", { value: undefined });
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    let cancel = location.pathname.startsWith("/r/");
+    navigator.credentials.get = options => {
+      if (!cancel) return get(options);
+      cancel = false;
+      return Promise.reject(new DOMException("cancelled", "NotAllowedError"));
+    };
+  });
+  await enroll(profile);
+  const { envelope, processHandle } = await pendingRequest();
+  await waitForMatch(processHandle, /Request delivered; waiting for approver/, 5_000);
+  await navigate(page, `${origin}/setup`);
+  const link = page.locator("#pending a");
+  await expect(link).toHaveCount(1);
+  await expect(link).toHaveAttribute("href", `/r/${envelope.request_id}`);
+  await expect(link).not.toContainText("/usr/bin/true");
+  let approvals = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().endsWith("/approve")) approvals++;
+  });
+  await link.click();
+  await page.locator("#approve").click();
+  await expect(page.locator("#status")).toContainText("Passkey cancelled");
+  expect(approvals).toBe(0);
+  expect(processHandle.child.exitCode).toBeNull();
+  await page.locator("#approve").click();
+  await expect(page.locator("#status")).toContainText("Approval sent");
+  expect(approvals).toBe(1);
+  const result = await processHandle.exited;
+  expect(result.code, result.stderr).toBe(0);
+  await navigate(page, `${origin}/setup`);
+  await expect(page.locator("#inbox-status")).toHaveText("No requests waiting.");
+  await context.close();
+});
+
+test("inbox removes only a confirmed revoked enrollment and keeps keys on a generic rejection", async ({ browser }) => {
+  const profile = await virtualProfile(browser, []);
+  const { context, page } = profile;
+  const [first, second] = [await enroll(profile), await enroll(profile)];
+  const endpoint = `${origin}/api/v1/browser/pending`;
+  await page.route(endpoint, route => route.fulfill({
+    status: 401, contentType: "application/json", body: JSON.stringify({ error: "request rejected" }),
+  }));
+  await navigate(page, `${origin}/setup`);
+  await expect(page.locator("#inbox-status")).toContainText("could not be checked");
+  for (const saved of [first, second]) {
+    expect((await enrolledDevice(page, saved.fingerprint)).boxSecret).toBe(saved.boxSecret);
+  }
+  await page.unroute(endpoint);
+  const removal = await hook(["revoke", first.fingerprint]).exited;
+  expect(removal.code, removal.stderr).toBe(0);
+  enrolledFingerprints.delete(first.fingerprint);
+  await page.locator("#refresh").click();
+  await expect(page.locator("#inbox-status")).toContainText("Removed a revoked enrollment");
+  expect(await enrolledDevice(page, first.fingerprint)).toBeUndefined();
+  expect((await enrolledDevice(page, second.fingerprint)).boxSecret).toBe(second.boxSecret);
+  await requestWith(profile, second, "approve");
+  await context.close();
+});
 
 if (direct) {
   test("direct Tailscale enrollment, node isolation, approve, deny, timeout and revoke", async ({ browser }) => {

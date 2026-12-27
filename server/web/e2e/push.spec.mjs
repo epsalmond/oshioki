@@ -80,6 +80,9 @@ async function mockedPushBrowser(page, { fresh = false } = {}) {
     const originalFetch = window.fetch.bind(window);
     window.fetch = async (input, init = {}) => {
       const url = String(input);
+      if (url.endsWith("/api/v1/browser/pending")) {
+        return Response.json({ version: 1, requests: [] });
+      }
       if (url.endsWith("/api/v1/push/config")) return new Response(JSON.stringify({
         version: 1, enabled: true, multi_enrollment: true, vapid_public_key: "B".repeat(87),
       }), { status: 200 });
@@ -103,6 +106,10 @@ async function mockedPushBrowser(page, { fresh = false } = {}) {
     };
   }, { fresh });
   await navigate(page, `${origin}/setup`);
+  // Let the initial inbox finish while the permission is still "default".
+  // Otherwise its automatic reconciliation races the explicit operation
+  // under test and can claim a subscription before the test injects a fault.
+  await expect(page.locator("#enable-notifications")).toHaveAttribute("data-push-bound", "true");
   await page.evaluate(async () => { await window.__pushDatabaseReady; Notification.permission = "granted"; });
 }
 
