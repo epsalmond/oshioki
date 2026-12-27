@@ -7,7 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.2] - 2026-12-27
+## [0.6.3] - 2026-12-27
+
+Version 0.6.2 was never published. Its tag was signed with the wrong key, so
+the release checks refused it. This is the same code.
 
 ### Added
 
