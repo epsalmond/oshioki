@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { connect } from "@nats-io/transport-node";
 import sodium from "libsodium-wrappers";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import https from "node:https";
@@ -53,8 +53,14 @@ test.afterEach(async () => {
   expect(failures).toEqual([]);
 });
 
+// Since 0.6.1 enrollment asks for the device's fingerprint. Ask the binary, so
+// that a previous release is enrolled the way that release expects.
+function confirmsFingerprint(binary) {
+  return spawnSync(binary, ["enroll", "--help"], { encoding: "utf8" }).stdout.includes("--expect-fingerprint");
+}
+
 function hook(args, binary = hookBinary) {
-  const confirm = binary === hookBinary && args[0] === "enroll";
+  const confirm = args[0] === "enroll" && confirmsFingerprint(binary);
   const child = spawn(binary, confirm ? [...args, "--expect-fingerprint", "-"] : args, {
     env: hookConfigDir
       ? { ...process.env, OSHIOKI_CONFIG_DIR: hookConfigDir }
