@@ -906,6 +906,26 @@ if (direct) {
   });
 }
 
+test("a fast or slow browser clock does not shorten or extend the approval countdown", async ({ browser }) => {
+  for (const offset of [3600, -3600]) {
+    const profile = await virtualProfile(browser, []);
+    const device = await enroll(profile);
+    await profile.page.addInitScript(seconds => {
+      if (location.pathname.startsWith("/r/")) Date.now = () => new Date().getTime() + seconds * 1000;
+    }, offset);
+    await requestWith(profile, device, offset > 0 ? "approve" : "deny", {
+      beforeApprove: async envelope => {
+        const remaining = await profile.page.locator("#remaining").innerText();
+        expect(remaining).toMatch(/^\d+s left$/);
+        const seconds = Number.parseInt(remaining, 10);
+        expect(seconds).toBeGreaterThan(0);
+        expect(seconds).toBeLessThanOrEqual(envelope.expires_at - envelope.issued_at);
+      },
+    });
+    await profile.context.close();
+  }
+});
+
 test("two browser profiles enroll independently and own their approvals", async ({ browser }) => {
   const consoleErrors = [];
   const first = await virtualProfile(browser, consoleErrors);
