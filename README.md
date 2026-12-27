@@ -4,17 +4,33 @@
 
 Oshioki (お仕置き) means punishment.
 
-Adds Touch ID, WebAuthn, or native device approval to `sudo`.
-Windows users can request a SYSTEM command with `osudo` and approve it
-with Touch ID on a Mac.
+Approve a `sudo` command from a phone, a desktop browser or a Mac.
+Oshioki encrypts the command and environment for your enrolled devices.
+The requesting host verifies your signature before it runs the command.
 
-WebAuthn runs in a WebAuthn-compatible browser. Native approvals use
-`oshioki-agent`.
+<p align="center">
+  <img src="docs/images/browser-requests.png" width="29%" alt="Phone inbox with three pending requests and notification status">
+  <img src="docs/images/browser-sudo.png" width="59%" alt="Browser approval for restarting Caddy, with the caller, target account, working folder and environment disclosure">
+</p>
 
-The command and environment are encrypted. Approvals are signed.
-A local Unix socket is available for native approvals. 
-NATS with JetStream connects your servers, VMs, etc to your
-phone or laptop.
+## Approve in a browser
+
+[Enroll a browser](docs/phone-enrollment.md), open a notification or
+choose a request from the inbox, then review the details and use your
+passkey. On a compatible iPhone you can use Face ID. Your device chooses
+the verification method. Web Push is optional. If you miss a notification,
+open `/setup` and tap **Refresh** before the request expires.
+
+- **One host on Tailscale** — [Start a private approval server](docs/phone-enrollment.md#1-make-the-server-reachable)
+  with Tailscale Serve and a local broker.
+- **Several hosts on a tailnet** — [Connect directly over HTTPS](docs/tailscale.md)
+  to a separate Linux server. Assign each requester a sudo or tool grant.
+- **Codex or Claude Code** — [Approve one tool invocation](docs/harness-approvals.md)
+  from your browser without changing sudo.
+
+Native Mac approvals use Touch ID and work locally through a Unix socket
+or remotely over NATS with JetStream. Windows `osudo` requests for SYSTEM
+commands require a paired Mac.
 
 ## Install
 
@@ -49,7 +65,8 @@ See [installation](docs/install.md) for source builds and host activation.
 | Approve sudo on this Mac | [Local sudo](docs/local-sudo.md) |
 | Approve a server or VM's sudo from my Mac | [Remote sudo](docs/remote-sudo.md) |
 | Approve a Windows command from my Mac | [Windows](docs/windows.md) |
-| Approve sudo from my phone | [Phone enrollment](docs/phone-enrollment.md) |
+| Approve sudo from a phone or desktop browser | [Browser enrollment](docs/phone-enrollment.md) |
+| Connect my machines over Tailscale | [Tailscale setup](docs/tailscale.md) |
 | Approve Codex or Claude Code permission prompts from a browser | [Harness approvals](docs/harness-approvals.md) |
 | Approve a Google CLI login with Touch ID, locally or remotely | [Browser ceremonies](docs/browser-ceremony-relay.md) |
 | Update an existing installation | [Update and restore](docs/update.md) |
