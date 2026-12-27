@@ -543,14 +543,14 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   }
   await vm.runInContext("approval()", h.sandbox);
   assert.equal(elements.get("host").textContent, "second-host");
-  assert.equal(elements.get("command").textContent, "/usr/\\u{202e}bin");
-  assert.equal(elements.get("argv").textContent, "true\n'a\\u{200b}b'\n'שלום'");
-  assert.equal(elements.get("process-chain").textContent, "a\\u{000a}b\nc");
+  assert.equal(elements.get("command").textContent, "'/usr/\\u{202e}bin'");
+  assert.equal(elements.get("argv").textContent, "true 'a\\u{200b}b' 'שלום'");
+  assert.equal(elements.get("process-chain").textContent, "a\\u{000a}b  →  c");
   assert.equal(elements.get("session").textContent, "\\u\\u{007b}202e}");
   assert.equal(elements.get("cwd").textContent, "/tmp\\u{2029}\\u{3164}\\u{115f}\\u{034f}");
   assert.equal(elements.get("argv").children.length, 3);
   if (execution?.runas_euid === 0) {
-    assert.equal(elements.get("runas").textContent, "root (uid 0) (real uid 501)");
+    assert.equal(elements.get("runas").textContent, "Real UID 501 · effective UID 0");
   }
   if (execution) {
     assert.equal(elements.get("execution").hidden, false);
@@ -574,17 +574,17 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   })));
   await vm.runInContext("authentication()", h.sandbox);
   assert.equal(elements.get("host").textContent, "host\\u{2066}");
-  assert.equal(elements.get("principal").textContent, "אב גד / 42");
+  assert.equal(elements.get("principal").textContent, "אב גד (UID 42)");
   assert.equal(elements.get("principal").children.length, 2);
   assert.ok(elements.get("principal").children.every(child => child.tag === "bdi" && child.dir === "ltr"));
   const words = elements.get("principal").children[0].children;
   assert.deepEqual(words.map(word => word.textContent), ["אב", "גד"]);
   assert.ok(words.every(word => word.tag === "bdi" && word.dir === "ltr"));
-  assert.equal(elements.get("invoking-user").textContent, "uid 7");
+  assert.equal(elements.get("invoking-user").textContent, "UID 7");
   assert.equal(elements.get("service").textContent, "sudo\\u{200f}");
   assert.equal(elements.get("tty").textContent, "tty\\u{2028}");
   assert.equal(elements.get("session").textContent, "a\\u{202e}b");
-  assert.equal(elements.get("invocation").textContent, "sudo\n'x\\u{200d}y'");
+  assert.equal(elements.get("invocation").textContent, "sudo 'x\\u{200d}y'");
   h.sandbox.location.pathname = "/t/second-request";
   const native = '{"hook_event_name":"PermissionRequest","tool_name":"Bash","cwd":"/tmp",' +
     '"tool_input":{"line":"one\\ntwo\\\\u{202e}\u202e","id":9007199254740993}}';

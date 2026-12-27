@@ -47,48 +47,38 @@ function demo(page) {
     text("status", "Create a passkey for this browser. Your device may ask for Face ID, a fingerprint or a PIN.");
     element("enroll").onclick = () => {
       element("enroll").hidden = true;
+      element("home-screen").hidden = true;
       text("status", "Enrolled as D8K4qpMFLb3eXGBZybXhiw. Passkey enrollment is complete.");
       text("fingerprint", "D8K4 qpMF Lb3e");
       previewPush(false);
     };
     return;
   }
-  reveal("request", "actions");
   const lane = page === "tool-approval" ? "tool" : page;
-  const expires = pending.get(lane)?.expires_at ?? at(1);
-  text("status", "Expires " + new Date(expires * 1000).toLocaleTimeString());
-  if (page !== "tool-approval") review("host", "build.example");
-  const command = ["/usr/bin/systemctl", "restart", "demo.service"];
+  const time = { issued_at: at(-0.2), expires_at: at(0.8) };
+  const command = ["/usr/bin/systemctl", "restart", "caddy"];
   if (page === "request") {
-    reviewAccount("user", "alex", 1000);
-    review("runas", runAsLabel(0));
-    review("command", command[0]);
-    reviewLines("argv", command.map(quoteArgument).join("\n"));
-    review("cwd", "/srv/demo");
-    reviewLines("process-chain", "bash\nsudo");
-    reviewLines("env", formatEnvironment([]));
+    presentCommand({ ...time, host: "build", user: "alex", uid: 501, runas_uid: 0,
+      command: command[0], argv: command, cwd: "/etc/caddy",
+      pid_chain: ["sudo (2406)", "bash (2383)"], session: "Restart web proxy",
+      env: [{ name: "LANG", value: "C.UTF-8" }, { name: "TERM", value: "xterm-256color" }] });
   } else if (page === "auth") {
-    reviewAccount("principal", "alex", 1000);
-    reviewAccount("invoking-user", "alex", 1000);
-    review("service", "sudo");
-    review("tty", "/dev/pts/1");
-    reviewLines("invocation", formatInvocation({ status: "available", argv: ["sudo", ...command] }));
-    reveal("invocation-note", "cancel-note");
+    presentAuthentication({ ...time,
+      trusted: { host: "build", pam_user: "alex", pam_uid: 501, invoking_user: "alex",
+        invoking_uid: 501, tty: "/dev/ttys003", service: "sudo" },
+      submitted: { session: "Build review", invocation: { status: "truncated",
+        argv: ["sudo", "/usr/bin/install", "-m", "0755"], omitted_args: 2, cwd: "/var/tmp" } } });
   } else {
-    review("harness", "Claude Code");
-    review("tool", "Bash");
-    review("cwd", "/srv/demo");
-    review("permission-mode", "default");
-    review("session", "demo-session");
-    review("tool-input", JSON.stringify({ hook_event_name: "PermissionRequest", tool_name: "Bash",
-      tool_input: { command: "npm test" } }), escapeHidden);
-    review("description", "Run the project tests");
-    reveal("input-heading", "tool-input", "description", "agent-context", "cancel-note");
+    presentTool({ ...time, harness: "Claude Code", tool_name: "Bash", cwd: "/srv/demo",
+      context: { permission_mode: "default", session_id: "demo-session" },
+      native_event_json: JSON.stringify({ hook_event_name: "PermissionRequest", tool_name: "Bash",
+        cwd: "/srv/demo", tool_input: { command: "npm test" } }), description: "Run the project tests" });
   }
   for (const button of element("actions").querySelectorAll("button")) {
     button.onclick = () => {
       pending.delete(lane);
       element("actions").hidden = true;
+      element("timer").hidden = true;
       if (element("cancel-note") && page === "tool-approval") element("cancel-note").hidden = true;
       text("status", button.id === "deny" ? "Denied." : page === "auth" ? "Authentication sent."
         : page === "tool-approval" ? "Approved once." : "Approval sent.");

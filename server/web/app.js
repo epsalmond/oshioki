@@ -621,10 +621,10 @@ function review(id, value, escape = escapeReview) {
 }
 // Only the formatter supplies line breaks. Keep each argument or process
 // separate so right-to-left text cannot affect the next value.
-function reviewLines(id, display) {
+function reviewLines(id, display, separator = "\n") {
   const fragment = document.createDocumentFragment();
   for (const line of display.split("\n")) {
-    if (fragment.firstChild) fragment.append("\n");
+    if (fragment.firstChild) fragment.append(separator);
     fragment.append(isolated(line));
   }
   document.getElementById(id).replaceChildren(fragment);
@@ -632,12 +632,12 @@ function reviewLines(id, display) {
 function reviewAccount(id, name, uid) {
   const number = isolated(escapeReview(uid));
   document.getElementById(id).replaceChildren(...(name
-    ? [isolated(escapeReview(name)), " / ", number] : ["uid ", number]));
+    ? [isolated(escapeReview(name)), " (UID ", number, ")"] : ["UID ", number]));
 }
 // The target account is what the approval grants, so it is always shown,
 // including sudo's implicit root default. The number is not resolved to a
 // name here: the account lives on the requesting host, not in this browser.
-function runAsLabel(uid) { return uid === 0 ? "root (uid 0)" : `uid ${uid}`; }
+function runAsLabel(uid) { return uid === 0 ? "UID 0 · root on Unix · SYSTEM on Windows" : `UID ${uid}`; }
 // Quote empty and non-plain arguments after escaping their contents.
 const PLAIN_ARGUMENT = /^[A-Za-z0-9@%+=:,./_-]+$/;
 function quoteArgument(argument) {
@@ -701,6 +701,8 @@ async function enrollment() {
   if (!fragment) throw new Error("missing enrollment secret");
   const secret = unb64(fragment); if (secret.length !== 32) throw new Error("bad enrollment secret");
   const registrationChallenge = await enrollmentMac(secret, REGISTRATION_DOMAIN, []);
+  const homeScreen = document.getElementById("home-screen");
+  if (homeScreen) homeScreen.hidden = navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
   const button = document.getElementById("enroll"); button.hidden = false; text("status", "Create a passkey for this browser. Your device may ask for Face ID, a fingerprint or a PIN.");
   // If the second prompt is cancelled, use the passkey already created on this page.
   let credential;
@@ -733,6 +735,7 @@ async function enrollment() {
       const response = await fetch(`/api/v1/enrollments/${enrollmentId}/submission`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(submission) });
       if (!response.ok) throw new Error(`submission failed ${response.status}`);
       button.hidden = true;
+      if (homeScreen) homeScreen.hidden = true;
       text("status", "Check that the host shows webauthn. Type this fingerprint on the host, keeping upper and lower case.");
       text("fingerprint", [fingerprint.slice(0, 4), fingerprint.slice(4, 8), fingerprint.slice(8, 12)].join(" "));
       const full = document.getElementById("full-fingerprint");
@@ -801,6 +804,109 @@ function executionDetails(context) {
   return lines.join("\n");
 }
 
+// Match the native approval window. Only a short, plain host fits safely in
+// the heading. Other names get their own escaped, selectable detail row.
+function reviewTitle(action, host) {
+  const compact = /^[a-zA-Z0-9._-]{1,16}$/.test(host);
+  text("title", compact ? action + " on " + host : action);
+  review("host", host);
+  for (const id of ["host", "host-label"]) document.getElementById(id).hidden = compact;
+}
+
+function showReview(request, warning = "") {
+  const hidden = value => typeof value === "string" ? escapeHidden(value) !== value :
+    value && typeof value === "object" && Object.values(value).some(hidden);
+  const message = [warning, hidden(request) ? "Hidden characters are shown as escapes." : ""].filter(Boolean).join(" ");
+  if (message) {
+    text("warning", message);
+    document.getElementById("warning").hidden = false;
+  }
+  text("status", "");
+  document.getElementById("request").hidden = false;
+  document.getElementById("actions").hidden = false;
+  const ring = document.getElementById("ring");
+  if (!ring?.setAttribute) return;
+  const timer = document.getElementById("timer");
+  const duration = Math.max(1, request.expires_at - (request.issued_at ?? Math.floor(Date.now() / 1000)));
+  function tick() {
+    if (!timer.isConnected || document.getElementById("actions").hidden) {
+      timer.hidden = true;
+      return;
+    }
+    const left = Math.max(0, request.expires_at - Math.floor(Date.now() / 1000));
+    text("remaining", left + "s left");
+    ring.setAttribute("stroke-dashoffset", String(100 * (1 - Math.min(1, left / duration))));
+    timer.hidden = false;
+    if (left > 0) setTimeout(tick, 1000);
+    else {
+      document.getElementById("actions").hidden = true;
+      text("status", "This request has expired. Start a new request on the host.");
+    }
+  }
+  tick();
+}
+
+function presentCommand(request) {
+  const effective = request.execution?.runas_euid;
+  const title = effective == null && request.runas_uid === 0 ? "Run as administrator" :
+    "Run as UID " + (effective ?? request.runas_uid);
+  reviewTitle(title, request.host);
+  reviewAccount("user", request.user, request.uid);
+  review("runas", effective == null ? runAsLabel(request.runas_uid) :
+    `Real UID ${request.runas_uid} · effective UID ${effective}`);
+  review("session", request.session ?? "—");
+  review("command", request.command, quoteArgument);
+  document.getElementById("executable").hidden = request.command === request.argv[0];
+  reviewLines("argv", request.argv.map(quoteArgument).join("\n"), " ");
+  review("cwd", request.cwd);
+  reviewLines("process-chain", request.pid_chain.map(escapeReview).join("\n") || "Unavailable", "  →  ");
+  if (request.execution) {
+    reviewLines("execution", executionDetails(request.execution));
+    document.getElementById("execution").hidden = false;
+  }
+  const environment = request.env ?? [];
+  text("env-label", "Environment (" + environment.length + ")");
+  reviewLines("env", formatEnvironment(environment));
+  showReview(request);
+}
+
+function presentAuthentication(request) {
+  const { trusted, submitted } = request;
+  reviewTitle("Authenticate sudo", trusted.host);
+  reviewAccount("principal", trusted.pam_user, trusted.pam_uid);
+  reviewAccount("invoking-user", trusted.invoking_user, trusted.invoking_uid);
+  review("service", trusted.service);
+  review("tty", trusted.tty || "Unavailable");
+  review("session", submitted.session ?? submitted.agent_label ?? "—");
+  review("cwd", submitted.invocation.cwd ?? "Unavailable");
+  reviewLines("invocation", formatInvocation(submitted.invocation), " ");
+  for (const id of ["invocation-note", "cancel-note"]) document.getElementById(id).hidden = false;
+  const status = submitted.invocation.status;
+  showReview(request, status === "truncated" ? "Host supplied a partial command."
+    : status === "unavailable" ? "Host command is unavailable." : "");
+}
+
+function presentTool(request) {
+  const context = request.context || {};
+  review("harness", request.harness);
+  review("tool", request.tool_name);
+  review("cwd", request.cwd);
+  review("permission-mode", context.permission_mode || "not supplied");
+  review("session", context.session_id || "not supplied");
+  // Keep the original JSON's numbers and backslashes. JSON allows no
+  // unescaped \u{ prefix, so inserted escapes are already distinct.
+  review("tool-input", request.native_event_json, escapeHidden);
+  if (request.description) {
+    review("description", request.description);
+    document.getElementById("description").hidden = false;
+    document.getElementById("agent-context").hidden = false;
+  }
+  showReview(request);
+  for (const element of ["request", "input-heading", "tool-input", "actions", "cancel-note"]) {
+    document.getElementById(element).hidden = false;
+  }
+}
+
 async function approval() {
   await sodium.ready; const id = requestId(); let selected;
   for (const device of await allDevices()) {
@@ -816,22 +922,7 @@ async function approval() {
   if (request.version !== commandVersion(request.execution) || request.request_id !== id) throw new Error("request mismatch");
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  review("host", request.host); reviewAccount("user", request.user, request.uid);
-  const effective = request.execution?.runas_euid;
-  review("runas", effective == null ? runAsLabel(request.runas_uid) :
-    `${runAsLabel(effective)} (real uid ${request.runas_uid})`);
-  if (request.session) { review("session", request.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
-  review("command", request.command);
-  reviewLines("argv", request.argv.map(quoteArgument).join("\n"));
-  review("cwd", request.cwd);
-  reviewLines("process-chain", request.pid_chain.map(escapeReview).join("\n"));
-  if (request.execution) {
-    reviewLines("execution", executionDetails(request.execution));
-    document.getElementById("execution-label").hidden = false;
-    document.getElementById("execution").hidden = false;
-  }
-  reviewLines("env", formatEnvironment(request.env ?? []));
-  text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`); document.getElementById("request").hidden = false; document.getElementById("actions").hidden = false;
+  presentCommand(request);
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
   const approve = document.getElementById("approve");
   const deny = document.getElementById("deny");
@@ -918,24 +1009,7 @@ async function toolApproval() {
   });
   if (!acknowledgement.ok) throw new Error(`tool acknowledgement failed ${acknowledgement.status}`);
 
-  const context = request.context || {};
-  review("harness", request.harness);
-  review("tool", request.tool_name);
-  review("cwd", request.cwd);
-  review("permission-mode", context.permission_mode || "not supplied");
-  review("session", context.session_id || "not supplied");
-  // Keep the original JSON's numbers and backslashes. JSON allows no
-  // unescaped \u{ prefix, so inserted escapes are already distinct.
-  review("tool-input", request.native_event_json, escapeHidden);
-  if (request.description) {
-    review("description", request.description);
-    document.getElementById("description").hidden = false;
-    document.getElementById("agent-context").hidden = false;
-  }
-  text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`);
-  for (const element of ["request", "input-heading", "tool-input", "actions", "cancel-note"]) {
-    document.getElementById(element).hidden = false;
-  }
+  presentTool(request);
 
   let sending = false;
   const submit = async action => {
@@ -1030,14 +1104,7 @@ async function authentication() {
   if (request.version !== 2 || request.type !== "sudo_authentication_request" || request.request_id !== id) throw new Error("authentication request mismatch");
   const acknowledgement = await fetch(`/api/v1/auth/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
-  const trusted = request.trusted; const submitted = request.submitted ?? {};
-  review("host", trusted.host); reviewAccount("principal", trusted.pam_user, trusted.pam_uid);
-  reviewAccount("invoking-user", trusted.invoking_user, trusted.invoking_uid); review("service", trusted.service);
-  review("tty", typeof trusted.tty === "string" && trusted.tty ? trusted.tty : "unknown");
-  if (submitted.session) { review("session", submitted.session); document.getElementById("session-label").hidden = false; document.getElementById("session").hidden = false; }
-  reviewLines("invocation", formatInvocation(submitted.invocation));
-  text("status", `Expires ${new Date(request.expires_at * 1000).toLocaleTimeString()}`);
-  for (const shown of ["request", "invocation-note", "actions", "cancel-note"]) document.getElementById(shown).hidden = false;
+  presentAuthentication(request);
   const headers = { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" };
   // One action, and it is affirmative. There is no refusal to send: closing
   // the page sends nothing, and the host falls back to a password prompt.

@@ -310,7 +310,7 @@ async function requestWith(profile, device, action, { binary = hookBinary, befor
   await expect(profile.page.locator("#actions")).toBeVisible();
   // `oshioki test` builds a request that targets root, and the page names the
   // target rather than leaving sudo's default implicit.
-  await expect(profile.page.locator("#runas")).toHaveText("root (uid 0)");
+  await expect(profile.page.locator("#runas")).toHaveText("UID 0 · root on Unix · SYSTEM on Windows");
   await expect(profile.page.locator("#command")).toHaveText("/usr/bin/true");
   await expect(profile.page.locator("#argv")).toHaveText("/usr/bin/true");
 

@@ -3,41 +3,61 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#08783e">
+  <meta name="theme-color" content="#1e2128">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Oshioki">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?seal=1">
   <title>Tool permission request</title>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body data-page="tool">
   <main>
     <header>
-      <a class="brand" href="/setup"><img src="/assets/icon-192.png" width="32" height="32" alt="">Oshioki</a>
-      <a class="home" href="/setup">All requests</a>
+      <a class="brand" href="/setup" aria-label="Oshioki, all requests"><img src="/assets/icon-192.png?seal=1" width="42" height="42" alt="">Oshioki</a>
+      <span id="timer" hidden>
+        <svg aria-hidden="true" viewBox="0 0 20 20">
+          <circle cx="10" cy="10" r="8"/>
+          <circle id="ring" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="100" transform="rotate(-90 10 10)"/>
+        </svg>
+        <span id="remaining"></span>
+      </span>
     </header>
-    <h1>Tool permission request</h1>
+    <section id="request" hidden>
+      <h1 id="title">Tool permission request</h1>
+      <p id="warning" hidden></p>
+      <p id="input-heading" hidden>Exact native permission request (signed JSON)</p>
+      <pre class="command" id="tool-input" hidden></pre>
+      <dl>
+        <dt id="harness-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 3h20v14H2zM8 21h8m-4-4v4"/></svg>Harness</dt><dd id="harness"></dd>
+        <dt id="tool-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5q0-2 2-2h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2zM6 8l3 3-3 3m6 0h4"/></svg>Tool</dt><dd id="tool"></dd>
+        <dt id="cwd-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7V5Q2 3 4 3h5l3 3h8q2 0 2 2v11q0 2-2 2H4q-2 0-2-2V7zM2 9h20"/></svg>Working folder</dt><dd id="cwd"></dd>
+        <dt id="permission-mode-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h11m4 0h1M4 12h2m4 0h10M4 19h8m4 0h4M17 7a2 2 0 1 0 0-4 2 2 0 1 0 0 4M8 14a2 2 0 1 0 0-4 2 2 0 1 0 0 4M14 21a2 2 0 1 0 0-4 2 2 0 1 0 0 4"/></svg>Permission mode</dt><dd id="permission-mode"></dd>
+        <dt id="session-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12l9-9h8q1 0 1 1v8l-9 9a2 2 0 0 1-3 0l-6-6a2 2 0 0 1 0-3ZM16 8h.5"/></svg>Session</dt><dd id="session"></dd>
+        <dt id="scope-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 1 0 0 20M5 19a8 6 0 0 1 14 0M12 12a3 3 0 1 0 0-6 3 3 0 1 0 0 6"/></svg>Invocation scope</dt><dd id="scope">One tool invocation</dd>
+      </dl>
+      <aside id="agent-context" hidden>
+        <h2>Agent description</h2>
+        <p id="description" hidden></p>
+      </aside>
+      <p id="cancel-note" hidden>Cancelling the passkey prompt leaves the original permission prompt open.</p>
+    </section>
     <p id="status" role="status">Loading encrypted request…</p>
-    <dl id="request" hidden>
-      <dt>Harness</dt><dd id="harness"></dd>
-      <dt>Tool</dt><dd id="tool"></dd>
-      <dt>Working directory</dt><dd id="cwd"></dd>
-      <dt>Permission mode</dt><dd id="permission-mode"></dd>
-      <dt>Session</dt><dd id="session"></dd>
-      <dt>Invocation scope</dt><dd>One tool invocation</dd>
-    </dl>
-    <h2 id="input-heading" hidden>Exact native permission request (signed JSON)</h2>
-    <pre id="tool-input" hidden></pre>
-    <aside id="agent-context" hidden>
-      <h2>Agent description</h2>
-      <p id="description" hidden></p>
-    </aside>
     <div id="actions" hidden>
-      <button id="approve" type="button">Approve once</button>
       <button id="deny" type="button">Deny</button>
+      <button id="approve" class="confirm" type="button" aria-label="Approve once">
+        <span><strong>Use passkey to approve once</strong><small>Signs only this tool invocation.</small></span>
+        <span class="seal" aria-hidden="true">
+          <svg class="traces" viewBox="0 0 120 104">
+            <path d="M56 0v104M2 20h22l32 32 38-22h26M2 84h22l32-32 38 22h26"/>
+            <circle cx="2" cy="20" r="2"/><circle cx="2" cy="84" r="2"/>
+          </svg>
+          <svg class="print" viewBox="0 0 36 36">
+            <path d="M4 18A14 14 0 0 1 25 6M29 9q4 4 4 11M4 22v2M8 25q2-2 1-7a9 9 0 0 1 18 0q0 8 3 10M11 29q3-3 2-11a5 5 0 1 1 10 0q0 9 3 13M18 17q1 10-3 15m4 1 2-5"/>
+          </svg>
+        </span>
+      </button>
     </div>
-    <p id="cancel-note" hidden>Cancelling the passkey prompt leaves the original permission prompt open.</p>
   </main>
   <script src="/assets/libsodium.js"></script>
   <script src="/assets/tool-approval-v1.js"></script>

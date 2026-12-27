@@ -15,7 +15,7 @@ def export() -> str:
     for page in ("setup", "enroll", "request", "auth", "tool-approval"):
         html = (WEB / f"{page}.html").read_text()
         main = html[html.index("<main>") : html.index("</main>") + len("</main>")]
-        main = main.replace("/assets/icon-192.png", f"data:image/png;base64,{icon}")
+        main = main.replace("/assets/icon-192.png?seal=1", f"data:image/png;base64,{icon}")
         templates.append(f'<template id="page-{page}">{main}</template>')
     code, marker, _ = (WEB / "app.js").read_text().partition(
         'if (typeof document !== "undefined" && document.body)'

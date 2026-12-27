@@ -3,32 +3,60 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#08783e">
+  <meta name="theme-color" content="#1e2128">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Oshioki">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?seal=1">
   <title>Sudo approval</title>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body data-page="request">
   <main>
     <header>
-      <a class="brand" href="/setup"><img src="/assets/icon-192.png" width="32" height="32" alt="">Oshioki</a>
-      <a class="home" href="/setup">All requests</a>
+      <a class="brand" href="/setup" aria-label="Oshioki, all requests"><img src="/assets/icon-192.png?seal=1" width="42" height="42" alt="">Oshioki</a>
+      <span id="timer" hidden>
+        <svg aria-hidden="true" viewBox="0 0 20 20">
+          <circle cx="10" cy="10" r="8"/>
+          <circle id="ring" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="100" transform="rotate(-90 10 10)"/>
+        </svg>
+        <span id="remaining"></span>
+      </span>
     </header>
-    <h1>Sudo approval</h1>
+    <section id="request" hidden>
+      <h1 id="title">Sudo approval</h1>
+      <p id="warning" hidden></p>
+      <div class="command"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5l7 7-7 7m10 0h8"/></svg><pre><span id="executable">Executable  <span id="command"></span>
+Arguments  </span><span id="argv"></span><span id="execution" hidden></span></pre></div>
+      <dl>
+        <dt id="host-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 3h20v14H2zM8 21h8m-4-4v4"/></svg>Host</dt><dd id="host"></dd>
+        <dt id="user-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21a7 6 0 0 1 14 0zM12 12a4 4 0 1 0 0-8 4 4 0 1 0 0 8"/></svg>Requested by</dt><dd id="user"></dd>
+        <dt id="runas-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 1 0 0 20M5 19a8 6 0 0 1 14 0M12 12a3 3 0 1 0 0-6 3 3 0 1 0 0 6"/></svg>Target account</dt><dd id="runas"></dd>
+        <dt id="cwd-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7V5Q2 3 4 3h5l3 3h8q2 0 2 2v11q0 2-2 2H4q-2 0-2-2V7zM2 9h20"/></svg>Working folder</dt><dd id="cwd"></dd>
+        <dt id="process-chain-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15l6-6M8 9l-4 4a5 5 0 0 0 7 7l4-4m1-1 4-4a5 5 0 0 0-7-7L9 8"/></svg>Caller chain</dt><dd id="process-chain"></dd>
+        <dt id="session-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12l9-9h8q1 0 1 1v8l-9 9a2 2 0 0 1-3 0l-6-6a2 2 0 0 1 0-3ZM16 8h.5"/></svg>Requester’s label</dt><dd id="session"></dd>
+      </dl>
+      <details>
+        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h11m4 0h1M4 12h2m4 0h10M4 19h8m4 0h4M17 7a2 2 0 1 0 0-4 2 2 0 1 0 0 4M8 14a2 2 0 1 0 0-4 2 2 0 1 0 0 4M14 21a2 2 0 1 0 0-4 2 2 0 1 0 0 4"/></svg><span id="env-label">Environment</span></summary>
+        <pre id="env"></pre>
+      </details>
+    </section>
     <p id="status" role="status">Loading encrypted request…</p>
-    <dl id="request" hidden>
-      <dt>Host</dt><dd id="host"></dd><dt>User / UID</dt><dd id="user"></dd>
-      <dt>Run as</dt><dd id="runas"></dd>
-      <dt id="session-label" hidden>Session</dt><dd id="session" hidden></dd>
-      <dt>Command</dt><dd id="command"></dd><dt>Arguments</dt><dd id="argv"></dd>
-      <dt>Working directory</dt><dd id="cwd"></dd><dt>Process chain</dt><dd id="process-chain"></dd>
-      <dt id="execution-label" hidden>Execution details</dt><dd id="execution" hidden></dd>
-      <dt>Signed environment</dt><dd id="env"></dd>
-    </dl>
-    <div id="actions" hidden><button id="approve" type="button">Approve</button><button id="deny" type="button">Deny</button></div>
+    <div id="actions" hidden>
+      <button id="deny" type="button">Deny</button>
+      <button id="approve" class="confirm" type="button" aria-label="Approve">
+        <span><strong>Use passkey to approve</strong><small>Signs only this command.</small></span>
+        <span class="seal" aria-hidden="true">
+          <svg class="traces" viewBox="0 0 120 104">
+            <path d="M56 0v104M2 20h22l32 32 38-22h26M2 84h22l32-32 38 22h26"/>
+            <circle cx="2" cy="20" r="2"/><circle cx="2" cy="84" r="2"/>
+          </svg>
+          <svg class="print" viewBox="0 0 36 36">
+            <path d="M4 18A14 14 0 0 1 25 6M29 9q4 4 4 11M4 22v2M8 25q2-2 1-7a9 9 0 0 1 18 0q0 8 3 10M11 29q3-3 2-11a5 5 0 1 1 10 0q0 9 3 13M18 17q1 10-3 15m4 1 2-5"/>
+          </svg>
+        </span>
+      </button>
+    </div>
   </main>
   <script src="/assets/libsodium.js"></script><script src="/assets/app.js"></script>
 </body>

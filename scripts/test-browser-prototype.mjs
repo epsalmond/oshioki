@@ -31,9 +31,15 @@ try {
     for (const [name, button] of [["request", "approve"], ["auth", "authenticate"], ["tool", "deny"]]) {
       await page.locator("#pending a").first().click();
       await shot(name);
+      if (name === "request") {
+        await page.locator("summary").click();
+        assert.match(await page.locator("#env").innerText(), /C.UTF-8/);
+        assert.match(await page.locator("#title").innerText(), /Run as administrator on build/);
+      }
+      if (name === "auth") assert.match(await page.locator("#warning").innerText(), /partial command/);
       await page.locator("#" + button).click();
       assert(await page.locator("#actions").isHidden());
-      await page.locator(".home").click();
+      await page.locator(".brand").click();
     }
     assert.equal(await page.locator("#pending a").count(), 0);
     await page.locator("#refresh").click();
@@ -43,6 +49,7 @@ try {
     await scenario.selectOption("setup");
     await shot("setup");
     await page.locator("#continue-enrollment").click();
+    await shot("enroll");
     await page.locator("#enroll").click();
     await page.locator("#enable-notifications").click();
     assert.match(await page.locator("#push-server").innerText(), /2 of 2/);
