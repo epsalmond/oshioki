@@ -111,10 +111,10 @@ On Linux, the command plugin also starts the system sudo PAM service on
 an interactive terminal. PAM can authenticate without a prompt, for example
 with a fingerprint reader. When a module asks for a secret, the plugin
 displays its prompt with terminal controls escaped. Only a verified denial,
-a genuine verdict that arrives after the request expired, a revocation found at final authorization,
-or a hook killed by a signal or panic defeats that fallback. Invalid decisions,
+a genuine verdict that arrives after the request expired, or a revocation found at final authorization
+defeats that fallback. Invalid decisions,
 transport outages, host faults (configuration, registry, no active device),
-and a hook that cannot be executed leave it open. `sudo -n` never opens this
+a hook that cannot be executed, and a hook killed by a signal or panic leave it open. `sudo -n` never opens this
 plugin password prompt. On macOS the plugin waits for the hook first.
 If the hook is unavailable or fails locally, it checks that Apple's
 `login` service requires Open Directory for authentication and account

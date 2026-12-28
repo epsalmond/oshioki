@@ -1292,11 +1292,11 @@ fn set_nonblocking(fd: RawFd) {
 const HOOK_EXEC_FAILED: i32 = 127;
 
 /// Maps the hook's exit to the password race. Only an explicit denial (1)
-/// beats a password. A hook that never ran because it could not be executed
-/// (127) reached no device, so it is unavailable like exit 2 and leaves the
-/// password lane alive; the PAM module treats a spawn failure the same way.
-/// A signal or any other status means the hook started and died for a reason
-/// this side cannot see, and stays a failure.
+/// or an unexpected exit code beats a password. A hook that never ran because
+/// it could not be executed (127), or that was terminated by a signal or
+/// abort, reached no verified denial, so it is unavailable like exit 2 and
+/// leaves the password lane alive; the PAM module treats spawn failure and
+/// signal death the same way.
 fn hook_result(status: nix::sys::wait::WaitStatus) -> HookResult {
     match status {
         nix::sys::wait::WaitStatus::Exited(_, 0) => HookResult::Approved,
@@ -1304,7 +1304,8 @@ fn hook_result(status: nix::sys::wait::WaitStatus) -> HookResult {
         #[cfg(target_os = "macos")]
         nix::sys::wait::WaitStatus::Signaled(_, nix::sys::signal::Signal::SIGINT, _)
         | nix::sys::wait::WaitStatus::Exited(_, 130) => HookResult::Denied,
-        nix::sys::wait::WaitStatus::Exited(_, 2 | HOOK_EXEC_FAILED) => HookResult::Unavailable,
+        nix::sys::wait::WaitStatus::Exited(_, 2 | HOOK_EXEC_FAILED)
+        | nix::sys::wait::WaitStatus::Signaled(_, _, _) => HookResult::Unavailable,
         _ => HookResult::Failed,
     }
 }
@@ -2544,11 +2545,9 @@ mod tests {
     }
 
     /// The hook's exit contract: 0 approves, 1 is an explicit denial that
-    /// beats a password, 2 is unavailable. A hook that could not be executed
-    /// at all (`execvp` failed, so the forked child exits 127) never reached
-    /// a device and is unavailable too: a missing or non-executable hook must
-    /// not take the password lane away. Anything else -- a signal, another
-    /// status -- stays a failure.
+    /// beats a password, and an unexpected exit code fails closed. Exit 2,
+    /// exec failure (127), and termination by signal or abort count as
+    /// unavailable so the password lane stays open.
     #[test]
     fn hook_exit_statuses_map_to_the_password_race_contract() {
         use nix::sys::signal::Signal;
@@ -2570,7 +2569,15 @@ mod tests {
         assert_eq!(hook_result(WaitStatus::Exited(pid, 3)), HookResult::Failed);
         assert_eq!(
             hook_result(WaitStatus::Signaled(pid, Signal::SIGKILL, false)),
-            HookResult::Failed
+            HookResult::Unavailable
+        );
+        assert_eq!(
+            hook_result(WaitStatus::Signaled(pid, Signal::SIGABRT, false)),
+            HookResult::Unavailable
+        );
+        assert_eq!(
+            hook_result(WaitStatus::Signaled(pid, Signal::SIGSEGV, false)),
+            HookResult::Unavailable
         );
     }
 
