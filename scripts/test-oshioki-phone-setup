@@ -17,6 +17,9 @@ import os
 from pathlib import Path
 import plistlib
 import shlex
+import shutil
+import sqlite3
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -35,8 +38,10 @@ SPEC.loader.exec_module(phone)
 
 class PhoneSetupTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.old_umask = os.umask(0o022)
         self.temp = tempfile.TemporaryDirectory(prefix="oshioki-phone-setup-test-")
         self.root = Path(self.temp.name)
+        self.root.chmod(0o755)
         self.home_patcher = mock.patch.object(phone.Path, "home", return_value=self.root / "home")
         self.home_patcher.start()
         self.state = self.root / "state"
@@ -48,6 +53,7 @@ class PhoneSetupTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.home_patcher.stop()
         self.temp.cleanup()
+        os.umask(self.old_umask)
 
     def assert_setup_error(self, function, *args, **kwargs) -> None:
         with self.assertRaises(phone.SetupError):
@@ -159,22 +165,48 @@ class PhoneSetupTests(unittest.TestCase):
         self.assertNotIn("OSHIOKI_TRANSPORT", (self.config / "install.env").read_text())
 
     def test_managed_broker_reloads_old_permissions_only_when_needed(self) -> None:
-        self.state.mkdir(mode=0o700)
-        phone._nats_config(self.state, phone._credentials(self.state), 14222)
+        layout = phone._system_layout("Linux", root=self.root)
+        layout.unit_dir.mkdir(parents=True, mode=0o755)
         calls: list[list[str]] = []
         completed = subprocess.CompletedProcess([], 0, b"", b"")
-        runtime = {"nats_port": 14222}
-        with mock.patch.dict(os.environ, {phone.PLATFORM_ENV: "Linux"}), \
-             mock.patch.object(phone, "_run", side_effect=lambda argv, **kwargs: calls.append(argv) or completed), \
-             mock.patch.object(phone, "_nats_probe", side_effect=[phone.SetupError("old permissions"), None]):
-            phone._ensure_services(self.state, runtime, roles=("nats",))
+        with mock.patch.object(phone, "_run", side_effect=lambda argv, **kwargs: calls.append(argv) or completed):
+            phone._ensure_system_services(
+                layout,
+                nats_bin=Path("/usr/bin/nats-server"),
+                server_bin=Path("/usr/sbin/oshioki-server"),
+                roles=("nats",),
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+                service_uid=999,
+                service_gid=999,
+                nats_config_changed=False,
+            )
             calls.clear()
-            phone._ensure_services(self.state, runtime, roles=("nats",))
-            phone._ensure_services(self.state, runtime, roles=("nats",))
-        signals = [command for command in calls if "kill" in command]
-        self.assertEqual(len(signals), 1)
-        self.assertIn("--signal=HUP", signals[0])
-        self.assertEqual(signals[0][-1], "oshioki-phone-server-nats.service")
+            phone._ensure_system_services(
+                layout,
+                nats_bin=Path("/usr/bin/nats-server"),
+                server_bin=Path("/usr/sbin/oshioki-server"),
+                roles=("nats",),
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+                service_uid=999,
+                service_gid=999,
+                nats_config_changed=True,
+            )
+            phone._ensure_system_services(
+                layout,
+                nats_bin=Path("/usr/bin/nats-server"),
+                server_bin=Path("/usr/sbin/oshioki-server"),
+                roles=("nats",),
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+                service_uid=999,
+                service_gid=999,
+                nats_config_changed=False,
+            )
+        reloads = [command for command in calls if "reload" in command]
+        self.assertEqual(len(reloads), 1)
+        self.assertEqual(reloads[0][-1], "oshioki-phone-server-nats.service")
         self.assertFalse(any("restart" in command for command in calls))
 
     def test_external_mode_never_queries_tailscale_and_stages_real_values(self) -> None:
@@ -300,7 +332,8 @@ class PhoneSetupTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
 
     def test_local_mode_reuses_secret_state_and_preserves_route_check(self) -> None:
-        self.state.mkdir(mode=0o700)
+        layout = phone._system_layout("Linux", root=self.root)
+        layout.etc_dir.mkdir(parents=True, mode=0o750)
         creds = {
             "version": 1,
             "hook_user": "oshioki-hook",
@@ -308,31 +341,56 @@ class PhoneSetupTests(unittest.TestCase):
             "server_user": "oshioki-server",
             "server_pass": "server-secret",
         }
-        (self.state / "credentials.json").write_text(json.dumps(creds), encoding="utf-8")
-        (self.state / "credentials.json").chmod(0o600)
+        (layout.etc_dir / "credentials.json").write_text(json.dumps(creds), encoding="utf-8")
+        (layout.etc_dir / "credentials.json").chmod(0o600)
         fake_binary = self.root / "fake"
-        fake_binary.write_text("", encoding="utf-8")
+        fake_binary.write_bytes(b"#!/bin/sh\n")
         fake_binary.chmod(0o755)
-        captured: dict[str, object] = {}
-
-        def fake_nats_config(state, credentials, port):
-            captured["credentials"] = credentials.copy()
-            return state / "nats.conf"
-
-        def fake_runtime(state, **kwargs):
-            captured["runtime"] = kwargs
-            return {"version": 1}
-
-        args = phone._parser().parse_args(["--state-dir", str(self.state), "--config-dir", str(self.config)])
-        completed = __import__("subprocess").CompletedProcess([], 0, b"", b"")
+        fake_sha = hashlib.sha256(fake_binary.read_bytes()).hexdigest()
+        staging, staging_sha = phone._staging_file(self.state, {
+            "origin": "https://phone.example:18444",
+            "rp_id": "phone.example",
+            "nats_port": 14222,
+            "server_port": 18443,
+            "https_port": 18444,
+            "https_port_explicit": False,
+            "tailscale_bin": str(fake_binary),
+            "tailscale_sha256": fake_sha,
+            "nats_bin": str(fake_binary),
+            "server_bin": str(fake_binary),
+            "nats_sha256": fake_sha,
+            "server_sha256": fake_sha,
+            "requester_user": "oshioki-tools",
+            "requester_pass": "tools-secret",
+            "server_only": False,
+            "legacy_state_dir": None,
+        }, filename=".setup-staging.json")
         expected = phone._expected_serve("phone.example", 18444, 18443)
-        with mock.patch.object(phone, "_binary", return_value=fake_binary), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.1"})), mock.patch.object(phone, "_serve_config", side_effect=[{}, expected]), mock.patch.object(phone, "_check_https_listener"), mock.patch.object(phone, "_run", return_value=completed), mock.patch.object(phone, "_nats_config", side_effect=fake_nats_config), mock.patch.object(phone, "_runtime", side_effect=fake_runtime), mock.patch.object(phone, "_ensure_services"), mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health"), mock.patch.object(phone, "_staging_file", return_value=(self.state / "stage", "digest")), mock.patch.object(phone, "_sudo_install"):
-            # The final staging file is mocked because this test focuses on
-            # idempotent secret reuse and the local service path.
-            phone._local_mode(args, self.config)
-        self.assertEqual(captured["credentials"]["hook_pass"], "hook-secret")
-        self.assertEqual(captured["credentials"]["server_pass"], "server-secret")
-        self.assertEqual(captured["runtime"]["origin"], "https://phone.example:18444")
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.1"})), \
+             mock.patch.object(phone, "_serve_config", side_effect=[{}, {}, expected]), \
+             mock.patch.object(phone, "_check_https_listener"), \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+             mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+             mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+             mock.patch.object(phone, "_run", return_value=completed), \
+             mock.patch.object(phone, "_wait_nats"), \
+             mock.patch.object(phone, "_wait_health", return_value={"status": "ok", "origin": "https://phone.example:18444", "rp_id": "phone.example"}), \
+             redirect_stdout(io.StringIO()):
+            result = phone._apply_managed_setup(
+                staging,
+                self.config,
+                staging_sha,
+                fake_sha,
+                fake_sha,
+                layout=layout,
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+            )
+        self.assertEqual(result["origin"], "https://phone.example:18444")
+        self.assertIn("hook-secret", (self.config / "config.env").read_text(encoding="utf-8"))
+        self.assertIn("server-secret", (layout.etc_dir / "server.env").read_text(encoding="utf-8"))
 
     def test_install_config_preserves_socket_local_and_registry(self) -> None:
         self.config.mkdir(mode=0o750, parents=True)
@@ -415,20 +473,31 @@ class PhoneSetupTests(unittest.TestCase):
         self.assertEqual(config, conf.read_text())
         self.assertEqual(phone._parse_nats_env(requester), fields)
 
-    def test_server_only_never_calls_sudo_or_writes_hook_config(self) -> None:
+    def test_server_only_runs_managed_setup_without_writing_hook_config(self) -> None:
         args = phone._parser().parse_args(["--tailscale", "--server-only", "--state-dir", str(self.state)])
         fake = self.root / "fake"
+        fake.write_bytes(b"#!/bin/sh\n")
+        fake.chmod(0o755)
         route = phone._expected_serve("phone.example", 18444, 18443)
+        staged_capture: dict[str, object] = {}
+
+        def fake_sudo_managed(staging, config_dir, _args, staging_sha, nats_sha, server_sha):
+            staged_capture["payload"] = json.loads(staging.read_text(encoding="utf-8"))
+            staged_capture["staging_sha"] = staging_sha
+            staged_capture["nats_sha"] = nats_sha
+            staged_capture["server_sha"] = server_sha
+            return b""
+
         with mock.patch.object(phone, "_binary", return_value=fake), \
              mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
              mock.patch.object(phone, "_serve_config", return_value=route), \
-             mock.patch.object(phone, "_check_https_listener"), mock.patch.object(phone, "_ensure_services"), \
-             mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health", return_value={}), \
-             mock.patch.object(phone, "_sudo_install", side_effect=AssertionError("must not change sudo")):
+             mock.patch.object(phone, "_sudo_managed_setup", side_effect=fake_sudo_managed), \
+             redirect_stdout(io.StringIO()):
             phone._local_mode(args, self.config)
         self.assertTrue((self.state / "requester.env").exists())
+        self.assertEqual(staged_capture["payload"]["server_only"], True)
         self.assertFalse(self.config.exists())
-        self.assertFalse((self.state / ".config-staging.json").exists())
+        self.assertFalse((self.state / ".setup-staging.json").exists())
 
     def test_cleanup_checks_status_and_verifies_route_disappeared(self) -> None:
         route = phone._expected_serve("phone.example", 18444, 18443)
@@ -491,8 +560,8 @@ class PhoneSetupTests(unittest.TestCase):
         self.assertEqual(hook.read_bytes(), hook_before)
         self.assertFalse((self.config / "config.env").exists())
 
-    def test_launchagent_reload_retries_bootstrap_without_kickstarting_old_definition(self) -> None:
-        self.state.mkdir(mode=0o700)
+    def test_launchdaemon_reload_retries_bootstrap_without_kickstarting_old_definition(self) -> None:
+        layout = phone._system_layout("Darwin", root=self.root)
         calls = []
         attempts = 0
 
@@ -504,10 +573,21 @@ class PhoneSetupTests(unittest.TestCase):
                 return phone.subprocess.CompletedProcess(argv, 37 if attempts == 1 else 0, b"", b"")
             return phone.subprocess.CompletedProcess(argv, 0, b"", b"")
 
-        with mock.patch.object(phone, "_platform", return_value="Darwin"), mock.patch.object(phone, "_run", side_effect=launchctl), mock.patch.object(phone.time, "sleep"):
-            phone._ensure_services(self.state, {}, roles=("nats",))
+        with mock.patch.object(phone, "_run", side_effect=launchctl), mock.patch.object(phone.time, "sleep"):
+            phone._ensure_system_services(
+                layout,
+                nats_bin=layout.bin_dir / "nats-server",
+                server_bin=layout.bin_dir / "oshioki-server",
+                roles=("nats",),
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+                service_uid=350,
+                service_gid=350,
+            )
         self.assertEqual(attempts, 2)
         self.assertEqual([call[1] for call in calls], ["bootout", "bootstrap", "bootstrap"])
+        self.assertEqual(calls[0][2], "system/com.oshioki.phone-server.nats")
+        self.assertEqual(calls[1][2], "system")
 
     def test_service_arguments_are_parseable_and_do_not_contain_credentials(self) -> None:
         args = phone._service_args("server", self.state)
@@ -626,86 +706,111 @@ class PhoneSetupTests(unittest.TestCase):
         with mock.patch.object(phone, "__file__", str(script_link)):
             self.assertEqual(phone._script_path(), Path(os.path.abspath(script_link)))
 
-    def test_launchagent_upgrade_updates_only_a_proven_owned_plist(self) -> None:
-        log = self.root / "logs" / "nats.log"
-        plist = self.root / "LaunchAgents" / "nats.plist"
-        state = self.root / "state"
-        log.parent.mkdir(parents=True)
-        plist.parent.mkdir(parents=True)
-        changed = phone._plist(plist, "com.oshioki.phone-server.nats", "nats", state, log)
+    def test_launchdaemon_upgrade_updates_only_a_proven_owned_plist(self) -> None:
+        layout = phone._system_layout("Darwin", root=self.root)
+        layout.unit_dir.mkdir(parents=True, mode=0o755)
+        changed = phone._write_system_launchdaemon(
+            layout, "nats", layout.bin_dir / "nats-server",
+            root_uid=os.getuid(), root_gid=os.getgid(),
+        )
         self.assertTrue(changed)
+        plist = layout.nats_unit_path
+        self.assertEqual(stat.S_IMODE(plist.stat().st_mode), 0o644)
         old = plistlib.loads(plist.read_bytes())
-        marker = old["ProgramArguments"].index("--run-service")
-        old["ProgramArguments"] = ["/old/homebrew/python3", "/old/Cellar/oshioki-phone-setup"] + old["ProgramArguments"][marker:]
+        old["ProgramArguments"] = ["/old/bin/nats-server", "-c", str(layout.etc_dir / "nats.conf")]
         plist.write_bytes(plistlib.dumps(old, fmt=plistlib.FMT_XML))
-        plist.chmod(0o600)
-        self.assertTrue(phone._plist(plist, "com.oshioki.phone-server.nats", "nats", state, log))
+        self.assertTrue(phone._write_system_launchdaemon(
+            layout, "nats", layout.bin_dir / "nats-server",
+            root_uid=os.getuid(), root_gid=os.getgid(),
+        ))
         updated = plistlib.loads(plist.read_bytes())
-        self.assertEqual(updated["ProgramArguments"], phone._service_args("nats", state))
+        self.assertEqual(updated["ProgramArguments"], [str(layout.bin_dir / "nats-server"), "-c", str(layout.etc_dir / "nats.conf")])
+        self.assertNotIn("EnvironmentVariables", updated)
 
         collision = dict(updated)
-        collision["ProgramArguments"] = phone._service_args("server", state)
+        collision["ProgramArguments"] = [str(layout.bin_dir / "oshioki-server"), "--env-file", str(layout.etc_dir / "server.env")]
         plist.write_bytes(plistlib.dumps(collision, fmt=plistlib.FMT_XML))
-        plist.chmod(0o600)
-        self.assert_setup_error(phone._plist, plist, "com.oshioki.phone-server.nats", "nats", state, log)
+        self.assert_setup_error(
+            phone._write_system_launchdaemon,
+            layout, "nats", layout.bin_dir / "nats-server",
+            root_uid=os.getuid(), root_gid=os.getgid(),
+        )
 
     def test_systemd_upgrade_reloads_owned_unit_and_refuses_role_collision(self) -> None:
-        log = self.root / "logs" / "server.log"
-        unit = self.root / "systemd" / "server.service"
-        state = self.root / "state"
-        log.parent.mkdir(parents=True)
-        unit.parent.mkdir(parents=True)
-        self.assertTrue(phone._systemd_unit(unit, "Oshioki phone setup server", "server", state, log))
-        old_lines = unit.read_text(encoding="utf-8").splitlines()
-        old_lines = [
-            "ExecStart=/old/homebrew/python3 /old/Cellar/oshioki-phone-setup --run-service --role server --state-dir " + shlex.quote(str(state))
-            if line.startswith("ExecStart=") else line
-            for line in old_lines
-        ]
-        unit.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
-        unit.chmod(0o600)
-        self.assertTrue(phone._systemd_unit(unit, "Oshioki phone setup server", "server", state, log))
-        self.assertIn("/usr/bin/env python3", unit.read_text(encoding="utf-8"))
+        layout = phone._system_layout("Linux", root=self.root)
+        layout.unit_dir.mkdir(parents=True, mode=0o755)
+        self.assertTrue(phone._write_system_systemd_unit(
+            layout, "server", Path("/usr/sbin/oshioki-server"),
+            root_uid=os.getuid(), root_gid=os.getgid(),
+        ))
+        unit = layout.server_unit_path
+        self.assertEqual(stat.S_IMODE(unit.stat().st_mode), 0o644)
+        unit.write_text(unit.read_text(encoding="utf-8").replace("/usr/sbin/oshioki-server", "/opt/old/oshioki-server"), encoding="utf-8")
+        self.assertTrue(phone._write_system_systemd_unit(
+            layout, "server", Path("/usr/sbin/oshioki-server"),
+            root_uid=os.getuid(), root_gid=os.getgid(),
+        ))
+        self.assertIn(f"ExecStart=/usr/sbin/oshioki-server --env-file {layout.etc_dir}/server.env", unit.read_text(encoding="utf-8"))
 
-        collision_lines = unit.read_text(encoding="utf-8").replace("--role server", "--role nats")
-        unit.write_text(collision_lines, encoding="utf-8")
-        unit.chmod(0o600)
-        self.assert_setup_error(phone._systemd_unit, unit, "Oshioki phone setup server", "server", state, log)
+        collision = unit.read_text(encoding="utf-8").replace("--env-file", "-c")
+        unit.write_text(collision, encoding="utf-8")
+        self.assert_setup_error(
+            phone._write_system_systemd_unit,
+            layout, "server", Path("/usr/sbin/oshioki-server"),
+            root_uid=os.getuid(), root_gid=os.getgid(),
+        )
 
     def test_linux_updated_unit_is_restarted_after_reload(self) -> None:
-        state = self.root / "state"
-        runtime = {"version": 1}
+        layout = phone._system_layout("Linux", root=self.root)
         calls: list[list[str]] = []
         completed = subprocess.CompletedProcess([], 0, b"", b"")
-        with mock.patch.dict(os.environ, {phone.PLATFORM_ENV: "Linux"}), mock.patch.object(phone, "_run", side_effect=lambda argv, **kwargs: calls.append(argv) or completed):
-            phone._ensure_services(state, runtime, roles=("server",))
+        with mock.patch.object(phone, "_run", side_effect=lambda argv, **kwargs: calls.append(argv) or completed):
+            phone._ensure_system_services(
+                layout,
+                nats_bin=Path("/usr/bin/nats-server"),
+                server_bin=Path("/usr/sbin/oshioki-server"),
+                roles=("server",),
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+                service_uid=999,
+                service_gid=999,
+            )
         self.assertTrue(any(command[-2:] == ["--now", "oshioki-phone-server.service"] for command in calls))
         self.assertTrue(any(command[-2:] == ["restart", "oshioki-phone-server.service"] for command in calls))
 
     def test_nats_then_server_phases_preserve_and_then_reload_old_server_unit(self) -> None:
-        state = self.root / "state"
-        server_unit = self.root / "home" / ".config" / "systemd" / "user" / "oshioki-phone-server.service"
-        log = state / "logs" / "server.log"
-        state.mkdir(mode=0o700)
-        log.parent.mkdir(parents=True)
-        server_unit.parent.mkdir(parents=True)
-        self.assertTrue(phone._systemd_unit(server_unit, "Oshioki phone setup server", "server", state, log))
-        old_lines = server_unit.read_text(encoding="utf-8").splitlines()
-        old_lines = [
-            "ExecStart=/old/python3 /old/oshioki-phone-setup --run-service --role server --state-dir " + shlex.quote(str(state))
-            if line.startswith("ExecStart=") else line
-            for line in old_lines
-        ]
-        server_unit.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
-        server_unit.chmod(0o600)
-        before = server_unit.read_bytes()
+        layout = phone._system_layout("Linux", root=self.root)
+        layout.unit_dir.mkdir(parents=True, mode=0o755)
+        self.assertTrue(phone._write_system_systemd_unit(
+            layout, "server", Path("/opt/old/oshioki-server"),
+            root_uid=os.getuid(), root_gid=os.getgid(),
+        ))
+        before = layout.server_unit_path.read_bytes()
         calls: list[list[str]] = []
         completed = subprocess.CompletedProcess([], 0, b"", b"")
-        with mock.patch.dict(os.environ, {phone.PLATFORM_ENV: "Linux"}), mock.patch.object(phone, "_run", side_effect=lambda argv, **kwargs: calls.append(argv) or completed):
-            phone._ensure_services(state, {"version": 1}, roles=("nats",))
-            self.assertEqual(before, server_unit.read_bytes())
-            phone._ensure_services(state, {"version": 1}, roles=("server",))
-        self.assertIn("/usr/bin/env python3", server_unit.read_text(encoding="utf-8"))
+        with mock.patch.object(phone, "_run", side_effect=lambda argv, **kwargs: calls.append(argv) or completed):
+            phone._ensure_system_services(
+                layout,
+                nats_bin=Path("/usr/bin/nats-server"),
+                server_bin=Path("/usr/sbin/oshioki-server"),
+                roles=("nats",),
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+                service_uid=999,
+                service_gid=999,
+            )
+            self.assertEqual(before, layout.server_unit_path.read_bytes())
+            phone._ensure_system_services(
+                layout,
+                nats_bin=Path("/usr/bin/nats-server"),
+                server_bin=Path("/usr/sbin/oshioki-server"),
+                roles=("server",),
+                root_uid=os.getuid(),
+                root_gid=os.getgid(),
+                service_uid=999,
+                service_gid=999,
+            )
+        self.assertIn("/usr/sbin/oshioki-server", layout.server_unit_path.read_text(encoding="utf-8"))
         self.assertTrue(any(command[-2:] == ["restart", "oshioki-phone-server.service"] for command in calls))
 
     def test_serve_collision_is_refused_before_local_state_or_service_start(self) -> None:
@@ -740,11 +845,14 @@ LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*
             with self.subTest(scope=scope):
                 self.assert_setup_error(phone._parse_ss_listeners, output.replace(b"%tailscale0", scope), 18444)
 
-    def test_repeated_server_only_with_hidden_linux_owners_is_strictly_read_only(self) -> None:
+    def test_check_with_hidden_linux_owners_is_strictly_read_only_and_notes_root_check(self) -> None:
         origin = "https://phone.example:18444"
         self._write_runtime(origin)
         phone._requester_credentials(self.state, 14222)
-        args = phone._parser().parse_args(["--server-only", "--state-dir", str(self.state)])
+        fake = self.root / "fake"
+        fake.write_bytes(b"#!/bin/sh\n")
+        fake.chmod(0o755)
+        args = phone._parser().parse_args(["--check", "--server-only", "--state-dir", str(self.state)])
         route = phone._expected_serve("phone.example", 18444, 18443)
         listeners = (
             b"LISTEN 0 4096 100.64.0.7%tailscale0:18444 0.0.0.0:*\n"
@@ -753,32 +861,17 @@ LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*
         inventory = subprocess.CompletedProcess([], 0, listeners, b"")
         addresses = {"100.64.0.7", "fd7a:115c:a1e0::7"}
         before = {p.name: p.read_bytes() for p in self.state.iterdir()}
-        health = {"transport": "nats"}
+        out = io.StringIO()
         with mock.patch.object(phone, "_platform", return_value="Linux"), \
-             mock.patch.object(phone, "_binary", side_effect=lambda *a: Path("/usr/bin") / a[-1]), \
-             mock.patch.object(phone, "_script_path", return_value=Path("/usr/bin/oshioki-phone-setup")), \
+             mock.patch.object(phone, "_binary", return_value=fake), \
              mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", origin, addresses)), \
              mock.patch.object(phone, "_serve_config", return_value=route) as config, \
              mock.patch.object(phone.shutil, "which", return_value="/usr/bin/ss"), \
-             mock.patch.object(phone, "_run", return_value=inventory) as run, \
-             mock.patch.object(phone, "_health_request", return_value=health) as query, \
-             mock.patch.object(phone, "_ensure_services", side_effect=AssertionError("must not touch services")), \
-             mock.patch.object(phone, "_nats_probe", side_effect=AssertionError("must not send credentials")), \
-             mock.patch.object(phone, "_sudo_install", side_effect=AssertionError("must not change sudo")):
-            for check in (True, False):
-                args.check = check
-                query.reset_mock()
-                phone._local_mode(args, self.config)
-                self.assertEqual([call.args[0] for call in query.call_args_list], ["http://127.0.0.1:18443", origin])
-            with mock.patch.object(phone, "_parse_nats_env", return_value={
-                "NATS_URL": "nats://127.0.0.1:14222", "NATS_USER": "oshioki-hook",
-            }) as read:
-                args.check = True
-                phone._local_mode(args, self.config)
-                read.assert_not_called()
-                args.check = False
-                self.assert_setup_error(phone._local_mode, args, self.config)
-            self.assertTrue(all(call.args[0][0] == "/usr/bin/ss" for call in run.call_args_list))
+             mock.patch.object(phone, "_run", return_value=inventory), \
+             mock.patch.object(phone, "_sudo_managed_setup", side_effect=AssertionError("must not call sudo")), \
+             redirect_stdout(out):
+            phone._local_mode(args, self.config)
+            self.assertIn("unprivileged ss hid listener ownership", out.getvalue())
             for bad in (
                 listeners.replace(b"%tailscale0", b""),
                 listeners.replace(b"100.64.0.7", b"0.0.0.0"),
@@ -790,14 +883,6 @@ LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*
                 self.assert_setup_error(phone._local_mode, args, self.config)
             inventory.stdout = listeners
             config.return_value = {}
-            self.assert_setup_error(phone._local_mode, args, self.config)
-            config.return_value = route
-            args.server_only = False
-            self.assert_setup_error(phone._local_mode, args, self.config)
-            args.server_only = True
-            query.return_value = {"transport": "tailscale"}
-            self.assert_setup_error(phone._local_mode, args, self.config)
-            query.side_effect = phone.SetupError("unhealthy")
             self.assert_setup_error(phone._local_mode, args, self.config)
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.state.iterdir()})
         self.assertFalse(self.config.exists())
@@ -992,14 +1077,13 @@ tcp4       0      0  *.443                  *.*                    LISTEN      1
         fake.write_text("", encoding="utf-8")
         fake.chmod(0o755)
         stderr = io.StringIO()
-        with mock.patch.object(phone.os, "geteuid", return_value=501), mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_serve_config", return_value={}), mock.patch.object(phone, "_port_listeners", return_value=[("0.0.0.0", 18444, {"traefik"})]), mock.patch.object(phone, "_owned_directory") as owned_directory, mock.patch.object(phone, "_credentials") as credentials, mock.patch.object(phone, "_ensure_services") as ensure_services, mock.patch.object(phone, "_sudo_install") as sudo_install, redirect_stderr(stderr):
+        with mock.patch.object(phone.os, "geteuid", return_value=501), mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_serve_config", return_value={}), mock.patch.object(phone, "_port_listeners", return_value=[("0.0.0.0", 18444, {"traefik"})]), mock.patch.object(phone, "_owned_directory") as owned_directory, mock.patch.object(phone, "_credentials") as credentials, mock.patch.object(phone, "_sudo_managed_setup") as sudo_managed, redirect_stderr(stderr):
             result = phone.main(["--check", "--state-dir", str(self.state), "--config-dir", str(self.config)])
         self.assertEqual(result, 1)
         self.assertIn("Tailscale Serve takes this port for all tailnet traffic", stderr.getvalue())
         owned_directory.assert_not_called()
         credentials.assert_not_called()
-        ensure_services.assert_not_called()
-        sudo_install.assert_not_called()
+        sudo_managed.assert_not_called()
         self.assertFalse(self.state.exists())
         self.assertFalse(self.config.exists())
 
@@ -1050,52 +1134,146 @@ tcp4       0      0  *.443                  *.*                    LISTEN      1
         fake.write_text("", encoding="utf-8")
         fake.chmod(0o755)
         args = phone._parser().parse_args(["--https-port", "18444", "--state-dir", str(self.state), "--config-dir", str(self.config)])
-        with mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_check_https_listener") as check_listener, mock.patch.object(phone, "_credentials") as credentials, mock.patch.object(phone, "_ensure_services") as ensure_services:
+        with mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_check_https_listener") as check_listener, mock.patch.object(phone, "_credentials") as credentials, mock.patch.object(phone, "_sudo_managed_setup") as sudo_managed:
             self.assert_setup_error(phone._local_mode, args, self.config)
         check_listener.assert_not_called()
         credentials.assert_not_called()
-        ensure_services.assert_not_called()
+        sudo_managed.assert_not_called()
         self.assertEqual((self.state / "runtime.json").read_bytes(), before)
         self.assertFalse(self.config.exists())
 
     def test_second_listener_check_blocks_serve_mutation(self) -> None:
+        layout = phone._system_layout("Linux", root=self.root)
         fake = self.root / "fake"
-        fake.write_text("", encoding="utf-8")
+        fake.write_bytes(b"#!/bin/sh\n")
         fake.chmod(0o755)
-        args = phone._parser().parse_args(["--state-dir", str(self.state)])
+        fake_sha = hashlib.sha256(fake.read_bytes()).hexdigest()
+        staging, staging_sha = phone._staging_file(self.state, {
+            "origin": "https://phone.example:18444",
+            "rp_id": "phone.example",
+            "nats_port": 14222,
+            "server_port": 18443,
+            "https_port": 18444,
+            "https_port_explicit": False,
+            "tailscale_bin": str(fake),
+            "tailscale_sha256": fake_sha,
+            "nats_bin": str(fake),
+            "server_bin": str(fake),
+            "nats_sha256": fake_sha,
+            "server_sha256": fake_sha,
+            "requester_user": "oshioki-tools",
+            "requester_pass": "tools-secret",
+            "server_only": False,
+            "legacy_state_dir": None,
+        }, filename=".setup-staging.json")
         completed = subprocess.CompletedProcess([], 0, b"", b"")
-        with mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_serve_config", side_effect=[{}, {}]), mock.patch.object(phone, "_check_https_listener", side_effect=[None, phone.SetupError("port became busy")]) as check_listener, mock.patch.object(phone, "_run", return_value=completed) as run, mock.patch.object(phone, "_nats_config", return_value=self.state / "nats.conf"), mock.patch.object(phone, "_runtime", return_value={"version": 1}), mock.patch.object(phone, "_ensure_services"), mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health", return_value={"origin": "https://phone.example:18444", "rp_id": "phone.example"}), mock.patch.object(phone, "_sudo_install"):
-            self.assert_setup_error(phone._local_mode, args, self.config)
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", side_effect=[{}, {}]), \
+             mock.patch.object(phone, "_check_https_listener", side_effect=[None, phone.SetupError("port became busy")]) as check_listener, \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+             mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+             mock.patch.object(phone, "_ensure_system_services"), \
+             mock.patch.object(phone, "_run", return_value=completed) as run, \
+             mock.patch.object(phone, "_wait_nats"), \
+             mock.patch.object(phone, "_wait_health", return_value={"origin": "https://phone.example:18444", "rp_id": "phone.example"}):
+            self.assert_setup_error(
+                phone._apply_managed_setup,
+                staging, self.config, staging_sha, fake_sha, fake_sha,
+                layout=layout, root_uid=os.getuid(), root_gid=os.getgid(),
+            )
         self.assertEqual(check_listener.call_count, 2)
         run.assert_not_called()
 
     def test_failure_removes_only_the_newly_added_port_route(self) -> None:
+        layout = phone._system_layout("Linux", root=self.root)
         fake = self.root / "fake"
-        fake.write_text("", encoding="utf-8")
+        fake.write_bytes(b"#!/bin/sh\n")
         fake.chmod(0o755)
-        args = phone._parser().parse_args(["--state-dir", str(self.state)])
+        fake_sha = hashlib.sha256(fake.read_bytes()).hexdigest()
+        staging, staging_sha = phone._staging_file(self.state, {
+            "origin": "https://phone.example:18444",
+            "rp_id": "phone.example",
+            "nats_port": 14222,
+            "server_port": 18443,
+            "https_port": 18444,
+            "https_port_explicit": False,
+            "tailscale_bin": str(fake),
+            "tailscale_sha256": fake_sha,
+            "nats_bin": str(fake),
+            "server_bin": str(fake),
+            "nats_sha256": fake_sha,
+            "server_sha256": fake_sha,
+            "requester_user": "oshioki-tools",
+            "requester_pass": "tools-secret",
+            "server_only": False,
+            "legacy_state_dir": None,
+        }, filename=".setup-staging.json")
         expected = phone._expected_serve("phone.example", 18444, 18443)
         completed = subprocess.CompletedProcess([], 0, b"", b"")
         run = mock.Mock(return_value=completed)
-        with mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), mock.patch.object(phone, "_serve_config", side_effect=[{}, {}, expected, expected, {}]), mock.patch.object(phone, "_check_https_listener"), mock.patch.object(phone, "_run", side_effect=run), mock.patch.object(phone, "_nats_config", return_value=self.state / "nats.conf"), mock.patch.object(phone, "_runtime", return_value={"version": 1}), mock.patch.object(phone, "_ensure_services"), mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health", side_effect=[{"origin": "https://phone.example:18444", "rp_id": "phone.example"}, phone.SetupError("TLS readiness failure")]), mock.patch.object(phone, "_sudo_install") as sudo_install:
-            self.assert_setup_error(phone._local_mode, args, self.config)
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", side_effect=[{}, {}, expected, expected, {}]), \
+             mock.patch.object(phone, "_check_https_listener"), \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+             mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+             mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+             mock.patch.object(phone, "_ensure_system_services"), \
+             mock.patch.object(phone, "_run", side_effect=run), \
+             mock.patch.object(phone, "_wait_nats"), \
+             mock.patch.object(phone, "_wait_health", side_effect=[{"origin": "https://phone.example:18444", "rp_id": "phone.example"}, phone.SetupError("TLS readiness failure")]):
+            self.assert_setup_error(
+                phone._apply_managed_setup,
+                staging, self.config, staging_sha, fake_sha, fake_sha,
+                layout=layout, root_uid=os.getuid(), root_gid=os.getgid(),
+            )
         commands = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(commands, [
-            [str(fake), "serve", "--bg", "--https=18444", "http://127.0.0.1:18443"],
-            [str(fake), "serve", "--bg", "--https=18444", "off"],
+        self.assertEqual([cmd[1:] for cmd in commands], [
+            ["serve", "--bg", "--https=18444", "http://127.0.0.1:18443"],
+            ["serve", "--bg", "--https=18444", "off"],
         ])
         self.assertFalse(any("reset" in command for command in commands))
-        sudo_install.assert_not_called()
+        self.assertFalse(self.config.exists())
 
     def test_local_readiness_failure_never_invokes_root_config_update(self) -> None:
+        layout = phone._system_layout("Linux", root=self.root)
         fake = self.root / "fake"
-        fake.write_text("", encoding="utf-8")
+        fake.write_bytes(b"#!/bin/sh\n")
         fake.chmod(0o755)
-        args = phone._parser().parse_args(["--state-dir", str(self.state), "--config-dir", str(self.config)])
-        completed = __import__("subprocess").CompletedProcess([], 0, b"", b"")
-        with mock.patch.object(phone, "_binary", return_value=fake), mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.1"})), mock.patch.object(phone, "_serve_config", return_value={}), mock.patch.object(phone, "_check_https_listener"), mock.patch.object(phone, "_run", return_value=completed), mock.patch.object(phone, "_nats_config", return_value=self.state / "nats.conf"), mock.patch.object(phone, "_runtime", return_value={"version": 1}), mock.patch.object(phone, "_ensure_services"), mock.patch.object(phone, "_wait_nats"), mock.patch.object(phone, "_wait_health", side_effect=phone.SetupError("synthetic readiness failure")), mock.patch.object(phone, "_sudo_install") as sudo_install:
-            self.assert_setup_error(phone._local_mode, args, self.config)
-        sudo_install.assert_not_called()
+        fake_sha = hashlib.sha256(fake.read_bytes()).hexdigest()
+        staging, staging_sha = phone._staging_file(self.state, {
+            "origin": "https://phone.example:18444",
+            "rp_id": "phone.example",
+            "nats_port": 14222,
+            "server_port": 18443,
+            "https_port": 18444,
+            "https_port_explicit": False,
+            "tailscale_bin": str(fake),
+            "tailscale_sha256": fake_sha,
+            "nats_bin": str(fake),
+            "server_bin": str(fake),
+            "nats_sha256": fake_sha,
+            "server_sha256": fake_sha,
+            "requester_user": "oshioki-tools",
+            "requester_pass": "tools-secret",
+            "server_only": False,
+            "legacy_state_dir": None,
+        }, filename=".setup-staging.json")
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.1"})), \
+             mock.patch.object(phone, "_serve_config", return_value={}), \
+             mock.patch.object(phone, "_check_https_listener"), \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+             mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+             mock.patch.object(phone, "_ensure_system_services"), \
+             mock.patch.object(phone, "_wait_nats"), \
+             mock.patch.object(phone, "_wait_health", side_effect=phone.SetupError("synthetic readiness failure")):
+            self.assert_setup_error(
+                phone._apply_managed_setup,
+                staging, self.config, staging_sha, fake_sha, fake_sha,
+                layout=layout, root_uid=os.getuid(), root_gid=os.getgid(),
+            )
         self.assertFalse(self.config.exists())
 
     def test_nats_tls_requires_upgrade_after_clear_info(self) -> None:
@@ -1109,6 +1287,784 @@ tcp4       0      0  *.443                  *.*                    LISTEN      1
 
             with mock.patch.object(phone.socket, "create_connection", return_value=FakeSocket()), mock.patch.object(phone, "_nats_read_line", return_value=b'INFO {"tls_required":true}'):
                 self.assert_setup_error(phone._nats_connect, "nats://nats.example:4222", "u", "p")
+
+
+class RootManagedPhoneSetupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.old_umask = os.umask(0o022)
+        self.temp = tempfile.TemporaryDirectory(prefix="oshioki-phone-managed-test-")
+        self.root = Path(self.temp.name)
+        self.root.chmod(0o755)
+        self.home = self.root / "home"
+        self.home.mkdir(mode=0o700)
+        self.home_patcher = mock.patch.object(phone.Path, "home", return_value=self.home)
+        self.home_patcher.start()
+        self.user_state = self.home / ".local" / "share" / "oshioki" / "phone-server"
+        self.config = self.root / "etc" / "oshioki"
+        self.sys_root = self.root / "sysroot"
+        self.sys_root.mkdir(mode=0o755)
+        self.uid = os.getuid()
+        self.gid = os.getgid()
+
+    def tearDown(self) -> None:
+        self.home_patcher.stop()
+        self.temp.cleanup()
+        os.umask(self.old_umask)
+
+    def _make_fake_binary(self, rel: str, content: bytes = b"#!/bin/sh\necho ok\n") -> tuple[Path, str]:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(0o755)
+        return path, hashlib.sha256(content).hexdigest()
+
+    def _stage_managed(self, *, nats_bin: Path, server_bin: Path, tailscale_bin: Path, server_only: bool = False, legacy_state_dir: Path | None = None, https_port: int = 18444, https_port_explicit: bool = False) -> tuple[Path, str, str, str]:
+        nats_sha = hashlib.sha256(nats_bin.read_bytes()).hexdigest()
+        server_sha = hashlib.sha256(server_bin.read_bytes()).hexdigest()
+        ts_sha = hashlib.sha256(tailscale_bin.read_bytes()).hexdigest()
+        origin = f"https://phone.example:{https_port}" if https_port != 443 else "https://phone.example"
+        staging, staging_sha = phone._staging_file(self.user_state, {
+            "origin": origin,
+            "rp_id": "phone.example",
+            "nats_port": 14222,
+            "server_port": 18443,
+            "https_port": https_port,
+            "https_port_explicit": https_port_explicit,
+            "tailscale_bin": str(tailscale_bin),
+            "tailscale_sha256": ts_sha,
+            "nats_bin": str(nats_bin),
+            "server_bin": str(server_bin),
+            "nats_sha256": nats_sha,
+            "server_sha256": server_sha,
+            "requester_user": "oshioki-tools",
+            "requester_pass": "tools-pass-123",
+            "server_only": server_only,
+            "legacy_state_dir": str(legacy_state_dir) if legacy_state_dir is not None else None,
+        }, filename=".setup-staging.json")
+        return staging, staging_sha, nats_sha, server_sha
+
+    def test_linux_root_managed_layout_modes_and_hardened_systemd_units(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        # Put binaries in a non-trusted (group-writable) dir so Linux copies them into bin_dir.
+        untrusted = self.root / "user-build"
+        untrusted.mkdir(mode=0o775)
+        nats_bin, _ = self._make_fake_binary("user-build/nats-server", b"#!/bin/sh\n# nats\n")
+        server_bin, _ = self._make_fake_binary("user-build/oshioki-server", b"#!/bin/sh\n# server\n")
+        ts_bin, _ = self._make_fake_binary("user-build/tailscale", b"#!/bin/sh\n# ts\n")
+        staging, staging_sha, nats_sha, server_sha = self._stage_managed(
+            nats_bin=nats_bin, server_bin=server_bin, tailscale_bin=ts_bin,
+        )
+        chown_calls: list[tuple[int, int]] = []
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        expected = phone._expected_serve("phone.example", 18444, 18443)
+
+        with mock.patch.object(phone, "_chown_fd", side_effect=lambda fd, u, g: chown_calls.append((u, g))), \
+             mock.patch.object(phone, "_ensure_service_account", return_value=(999, 998)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", side_effect=[{}, {}, expected]), \
+             mock.patch.object(phone, "_check_https_listener") as check_https, \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid") as check_free, \
+             mock.patch.object(phone, "_wait_loopback_listener_uid") as wait_uid, \
+             mock.patch.object(phone, "_verify_tailscale_https_listener") as verify_ts, \
+             mock.patch.object(phone, "_run", return_value=completed), \
+             mock.patch.object(phone, "_wait_nats"), \
+             mock.patch.object(phone, "_wait_health", return_value={"status": "ok", "origin": "https://phone.example:18444", "rp_id": "phone.example"}), \
+             redirect_stdout(io.StringIO()):
+            result = phone._apply_managed_setup(
+                staging, self.config, staging_sha, nats_sha, server_sha,
+                layout=layout, root_uid=self.uid, root_gid=self.gid,
+            )
+
+        self.assertEqual(result["nats_bin"], str(layout.bin_dir / "nats-server"))
+        self.assertEqual(result["server_bin"], str(layout.bin_dir / "oshioki-server"))
+        self.assertEqual(stat.S_IMODE(layout.etc_dir.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE((layout.etc_dir / "credentials.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((layout.etc_dir / "runtime.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((layout.etc_dir / "nats.conf").stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE((layout.etc_dir / "server.env").stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(layout.state_parent.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE(layout.state_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((layout.state_dir / "server").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((layout.state_dir / "nats" / "store").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((layout.bin_dir / "nats-server").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((layout.bin_dir / "oshioki-server").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(layout.nats_unit_path.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(layout.server_unit_path.stat().st_mode), 0o644)
+        self.assertIn((self.uid, 998), chown_calls)
+        self.assertIn((999, 998), chown_calls)
+
+        nats_unit = layout.nats_unit_path.read_text(encoding="utf-8")
+        server_unit = layout.server_unit_path.read_text(encoding="utf-8")
+        for directive in (
+            "User=oshioki",
+            "Group=oshioki",
+            "ExecReload=/bin/kill -HUP $MAINPID",
+            "NoNewPrivileges=true",
+            "ProtectSystem=strict",
+            "ProtectHome=true",
+            "PrivateTmp=true",
+            "PrivateDevices=true",
+            "ProtectKernelTunables=true",
+            "ProtectControlGroups=true",
+            "RestrictSUIDSGID=true",
+            "CapabilityBoundingSet=",
+            "UMask=0077",
+            f"ReadWritePaths={layout.state_dir / 'nats' / 'store'}",
+            f"ReadOnlyPaths={layout.etc_dir / 'nats.conf'}",
+            "WantedBy=multi-user.target",
+        ):
+            self.assertIn(directive, nats_unit)
+        for directive in (
+            "After=network-online.target oshioki-phone-server-nats.service tailscaled.service",
+            "Wants=network-online.target oshioki-phone-server-nats.service",
+            "User=oshioki",
+            "Group=oshioki",
+            f"ExecStart={layout.bin_dir / 'oshioki-server'} --env-file {layout.etc_dir / 'server.env'}",
+            "NoNewPrivileges=true",
+            "ProtectSystem=strict",
+            "ProtectHome=true",
+            "PrivateTmp=true",
+            "PrivateDevices=true",
+            "ProtectKernelTunables=true",
+            "ProtectControlGroups=true",
+            "RestrictSUIDSGID=true",
+            "CapabilityBoundingSet=",
+            "UMask=0077",
+            f"ReadWritePaths={layout.state_dir / 'server'}",
+            f"ReadOnlyPaths={layout.etc_dir / 'server.env'}",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+            "WantedBy=multi-user.target",
+        ):
+            self.assertIn(directive, server_unit)
+        # Zero secrets in unit files.
+        creds = json.loads((layout.etc_dir / "credentials.json").read_text(encoding="utf-8"))
+        for secret in (creds["hook_pass"], creds["server_pass"], "tools-pass-123"):
+            self.assertNotIn(secret, nats_unit)
+            self.assertNotIn(secret, server_unit)
+        # Root listener UID checks were all invoked.
+        self.assertEqual(check_https.call_args_list[0].kwargs["require_uid"], 0)
+        self.assertEqual(check_free.call_count, 2)
+        self.assertEqual(wait_uid.call_count, 2)
+        verify_ts.assert_called_once()
+
+    def test_darwin_launchdaemon_has_zero_secrets_and_copies_binaries(self) -> None:
+        layout = phone._system_layout("Darwin", root=self.sys_root)
+        nats_bin, _ = self._make_fake_binary("homebrew/nats-server", b"#!/bin/sh\n# mac nats\n")
+        server_bin, _ = self._make_fake_binary("homebrew/oshioki-server", b"#!/bin/sh\n# mac server\n")
+        ts_bin, _ = self._make_fake_binary("homebrew/tailscale", b"#!/bin/sh\n# mac ts\n")
+        staging, staging_sha, nats_sha, server_sha = self._stage_managed(
+            nats_bin=nats_bin, server_bin=server_bin, tailscale_bin=ts_bin,
+        )
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        expected = phone._expected_serve("phone.example", 18444, 18443)
+        calls: list[list[str]] = []
+
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(350, 350)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", side_effect=[{}, {}, expected]), \
+             mock.patch.object(phone, "_check_https_listener"), \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+             mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+             mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+             mock.patch.object(phone, "_run", side_effect=lambda argv, **kw: calls.append(argv) or completed), \
+             mock.patch.object(phone, "_wait_nats"), \
+             mock.patch.object(phone, "_wait_health", return_value={"status": "ok", "origin": "https://phone.example:18444", "rp_id": "phone.example"}), \
+             redirect_stdout(io.StringIO()):
+            result = phone._apply_managed_setup(
+                staging, self.config, staging_sha, nats_sha, server_sha,
+                layout=layout, root_uid=self.uid, root_gid=self.gid,
+            )
+
+        self.assertEqual(result["nats_bin"], str(layout.bin_dir / "nats-server"))
+        self.assertEqual(result["server_bin"], str(layout.bin_dir / "oshioki-server"))
+        nats_plist = plistlib.loads(layout.nats_unit_path.read_bytes())
+        server_plist = plistlib.loads(layout.server_unit_path.read_bytes())
+        self.assertEqual(nats_plist["Label"], "com.oshioki.phone-server.nats")
+        self.assertEqual(nats_plist["UserName"], "_oshioki")
+        self.assertEqual(nats_plist["GroupName"], "_oshioki")
+        self.assertEqual(nats_plist["Umask"], 0o077)
+        self.assertNotIn("EnvironmentVariables", nats_plist)
+        self.assertEqual(server_plist["Label"], "com.oshioki.phone-server.server")
+        self.assertEqual(server_plist["UserName"], "_oshioki")
+        self.assertEqual(server_plist["GroupName"], "_oshioki")
+        self.assertEqual(server_plist["Umask"], 0o077)
+        self.assertEqual(server_plist["ProgramArguments"], [str(layout.bin_dir / "oshioki-server"), "--env-file", str(layout.etc_dir / "server.env")])
+        self.assertNotIn("EnvironmentVariables", server_plist)
+        creds = json.loads((layout.etc_dir / "credentials.json").read_text(encoding="utf-8"))
+        raw_plists = layout.nats_unit_path.read_text(encoding="utf-8") + layout.server_unit_path.read_text(encoding="utf-8")
+        for secret in (creds["hook_pass"], creds["server_pass"], "tools-pass-123"):
+            self.assertNotIn(secret, raw_plists)
+        self.assertEqual(stat.S_IMODE(layout.log_dir.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE((layout.log_dir / "server.log").stat().st_mode), 0o640)
+        self.assertTrue(any(cmd[1:3] == ["bootstrap", "system"] for cmd in calls))
+
+    def test_darwin_service_account_creation_via_dscl(self) -> None:
+        layout = phone._system_layout("Darwin", root=self.sys_root)
+        dscl_calls: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            dscl_calls.append(argv)
+            if argv[-2:] == ["/Users", "UniqueID"]:
+                return subprocess.CompletedProcess(argv, 0, b"root 0\n_daemon 300\n_other 301\n", b"")
+            if argv[-2:] == ["/Groups", "PrimaryGroupID"]:
+                return subprocess.CompletedProcess(argv, 0, b"wheel 0\n_g 300\n", b"")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        fake_pw = mock.Mock(pw_uid=302)
+        fake_gr = mock.Mock(gr_gid=302)
+        with mock.patch.object(phone.pwd, "getpwnam", side_effect=[KeyError("_oshioki"), fake_pw]), \
+             mock.patch.object(phone.grp, "getgrnam", side_effect=[KeyError("_oshioki"), fake_gr]), \
+             mock.patch.object(phone, "_run", side_effect=fake_run):
+            uid, gid = phone._ensure_service_account(layout)
+        self.assertEqual((uid, gid), (302, 302))
+        joined = [" ".join(cmd[2:]) for cmd in dscl_calls]
+        self.assertIn("-create /Users/_oshioki UniqueID 302", joined)
+        self.assertIn("-create /Users/_oshioki PrimaryGroupID 302", joined)
+        self.assertIn("-create /Users/_oshioki NFSHomeDirectory /var/empty", joined)
+        self.assertIn("-create /Users/_oshioki UserShell /usr/bin/false", joined)
+        self.assertIn("-create /Users/_oshioki Password *", joined)
+        self.assertIn("-create /Users/_oshioki IsHidden 1", joined)
+
+    def test_ancestor_validation_rejects_writable_user_paths_and_symlinks(self) -> None:
+        # Group-writable /usr/local style parent cannot be trusted for direct execution.
+        usr_local = self.sys_root / "usr" / "local"
+        (usr_local / "bin").mkdir(parents=True)
+        usr_local.chmod(0o775)
+        candidate = usr_local / "bin" / "nats-server"
+        candidate.write_bytes(b"#!/bin/sh\n")
+        candidate.chmod(0o755)
+        self.assertFalse(phone._is_root_trusted_binary(candidate, root_uid=self.uid, stop_at=self.sys_root))
+        self.assertTrue(phone._should_copy_binary("Linux", candidate, root_uid=self.uid, stop_at=self.sys_root))
+
+        # Tight root-owned path IS trusted on Linux, still copied on Darwin.
+        usr_sbin = self.sys_root / "usr" / "sbin"
+        usr_sbin.mkdir(parents=True, mode=0o755)
+        trusted = usr_sbin / "oshioki-server"
+        trusted.write_bytes(b"#!/bin/sh\n")
+        trusted.chmod(0o755)
+        self.assertTrue(phone._is_root_trusted_binary(trusted, root_uid=self.uid, stop_at=self.sys_root))
+        self.assertFalse(phone._should_copy_binary("Linux", trusted, root_uid=self.uid, stop_at=self.sys_root))
+        self.assertTrue(phone._should_copy_binary("Darwin", trusted, root_uid=self.uid, stop_at=self.sys_root))
+
+        # Non-root owner fails trusted check (e.g. /opt/homebrew owned by user).
+        self.assertFalse(phone._is_root_trusted_binary(trusted, root_uid=self.uid + 1, stop_at=self.sys_root))
+
+        # Symlink ancestor in destination bin_dir is refused.
+        real_opt = self.sys_root / "real-opt"
+        real_opt.mkdir(mode=0o755)
+        (self.sys_root / "opt").symlink_to(real_opt)
+        with self.assertRaisesRegex(phone.SetupError, "symlink"):
+            phone._validate_trusted_ancestors(
+                self.sys_root / "opt" / "oshioki" / "phone-server" / "bin",
+                "bin dir",
+                root_uid=self.uid,
+                stop_at=self.sys_root,
+            )
+
+        # SHA256SUMS verification accepts match and rejects mismatch.
+        digest = hashlib.sha256(trusted.read_bytes()).hexdigest()
+        manifest = usr_sbin / "SHA256SUMS"
+        manifest.write_text(f"{digest}  oshioki-server\n", encoding="utf-8")
+        self.assertEqual(phone._verify_checksums_if_present(trusted, digest), manifest)
+        manifest.write_text(f"{'0' * 64}  oshioki-server\n", encoding="utf-8")
+        with self.assertRaisesRegex(phone.SetupError, "checksum does not match"):
+            phone._verify_checksums_if_present(trusted, digest)
+
+    def test_owned_directory_rejects_foreign_owner(self) -> None:
+        target = self.root / "owned-dir"
+        target.mkdir(mode=0o700)
+        phone._owned_directory(target, "test dir", 0o700, expected_uid=self.uid)
+        with self.assertRaisesRegex(phone.SetupError, "must be owned by UID"):
+            phone._owned_directory(target, "test dir", 0o700, expected_uid=self.uid + 1)
+
+    def test_listener_uid_verification_rejects_squatters_on_nats_server_and_https(self) -> None:
+        # Linux ss -H -ltnpe parsing: explicit uid:<n> and /proc/<pid>/status for omitted uid:0.
+        ss_out = (
+            b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:(("nats-server",pid=555,fd=7)) uid:999 ino:1 sk:2 <->\n'
+            b'LISTEN 0 4096 100.64.0.7%tailscale0:18444 0.0.0.0:* users:(("tailscaled",pid=222,fd=3)) ino:3 sk:4 <->\n'
+        )
+        with mock.patch.object(phone, "_proc_pid_uids", side_effect=lambda pid: {0} if pid == 222 else {999}):
+            self.assertEqual(phone._parse_ss_listeners_with_uids(ss_out, 14222), [("127.0.0.1", 14222, {"nats-server"}, {999})])
+            self.assertEqual(phone._parse_ss_listeners_with_uids(ss_out, 18444), [("100.64.0.7", 18444, {"tailscaled"}, {0})])
+
+        # macOS lsof -Fpcnu parsing with numeric u<uid>.
+        lsof_out = b"p123\nnats-server\n"  # malformed
+        with self.assertRaises(phone.SetupError):
+            phone._parse_lsof_listeners_with_uids(lsof_out)
+        valid_lsof = b"p123\ncnats-server\nu350\nf7\nn127.0.0.1:14222\n"
+        self.assertEqual(phone._parse_lsof_listeners_with_uids(valid_lsof), [("127.0.0.1", 14222, {"nats-server"}, {350})])
+
+        # Foreign-UID squatter on NATS port fails BEFORE _wait_nats sends server_pass.
+        with mock.patch.object(phone, "_port_listeners_with_uids", return_value=[("127.0.0.1", 14222, {"evil"}, {1000})]):
+            with self.assertRaisesRegex(phone.SetupError, "unexpected listener"):
+                phone._wait_loopback_listener_uid(14222, 999, "NATS broker", attempts=1, delay=0)
+        # Non-loopback bind (0.0.0.0) is refused even with matching UID.
+        with mock.patch.object(phone, "_port_listeners_with_uids", return_value=[("0.0.0.0", 18443, {"oshioki-server"}, {999})]):
+            with self.assertRaisesRegex(phone.SetupError, "unexpected listener"):
+                phone._wait_loopback_listener_uid(18443, 999, "Oshioki server", attempts=1, delay=0)
+        # Sole owner on 127.0.0.1 passes.
+        with mock.patch.object(phone, "_port_listeners_with_uids", return_value=[("127.0.0.1", 18443, {"oshioki-server"}, {999})]):
+            phone._wait_loopback_listener_uid(18443, 999, "Oshioki server", attempts=1, delay=0)
+
+        # HTTPS listener root check requires tailscaled UID 0; rejects spoofed UID 1000 or empty UID.
+        with mock.patch.object(phone, "_port_listeners_with_uids", return_value=[("100.64.0.7", 18444, {"tailscaled"}, {0})]):
+            phone._check_https_listener(18444, {"100.64.0.7"}, existing_owned_route=True, require_uid=0)
+            phone._verify_tailscale_https_listener(18444, {"100.64.0.7"}, attempts=1, delay=0)
+        for bad in (
+            [("100.64.0.7", 18444, {"tailscaled"}, {1000})],
+            [("100.64.0.7", 18444, {"tailscaled"}, set())],
+            [("100.64.0.7", 18444, {"fake"}, {0})],
+        ):
+            with self.subTest(bad=bad), mock.patch.object(phone, "_port_listeners_with_uids", return_value=bad):
+                with self.assertRaises(phone.SetupError):
+                    phone._check_https_listener(18444, {"100.64.0.7"}, existing_owned_route=True, require_uid=0)
+                with self.assertRaises(phone.SetupError):
+                    phone._verify_tailscale_https_listener(18444, {"100.64.0.7"}, attempts=1, delay=0)
+
+    def test_root_setup_aborts_before_sending_nats_credentials_or_healthz_to_squatter(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        nats_bin, _ = self._make_fake_binary("bin/nats-server")
+        server_bin, _ = self._make_fake_binary("bin/oshioki-server")
+        ts_bin, _ = self._make_fake_binary("bin/tailscale")
+        staging, staging_sha, nats_sha, server_sha = self._stage_managed(
+            nats_bin=nats_bin, server_bin=server_bin, tailscale_bin=ts_bin,
+        )
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        # Scenario 1: foreign-UID squatter on NATS port after NATS start -> _wait_nats NEVER called!
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", return_value={}), \
+             mock.patch.object(phone, "_check_https_listener"), \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+             mock.patch.object(phone, "_port_listeners_with_uids", return_value=[("127.0.0.1", 14222, {"squatter"}, {1000})]), \
+             mock.patch.object(phone, "_run", return_value=completed), \
+             mock.patch.object(phone, "_wait_nats", side_effect=AssertionError("must not send credentials to squatter")):
+            with self.assertRaisesRegex(phone.SetupError, "unexpected listener"):
+                phone._apply_managed_setup(
+                    staging, self.config, staging_sha, nats_sha, server_sha,
+                    layout=layout, root_uid=self.uid, root_gid=self.gid,
+                )
+
+        # Scenario 2: NATS verified as UID 999, but fake /healthz squatter (UID 1000) holds server_port -> _wait_health NEVER called!
+        def port_map(port, **kwargs):
+            if port == 14222:
+                return [("127.0.0.1", 14222, {"nats-server"}, {999})]
+            if port == 18443:
+                return [("127.0.0.1", 18443, {"fake-healthz"}, {1000})]
+            return []
+
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", return_value={}), \
+             mock.patch.object(phone, "_check_https_listener"), \
+             mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+             mock.patch.object(phone, "_port_listeners_with_uids", side_effect=port_map), \
+             mock.patch.object(phone, "_run", return_value=completed), \
+             mock.patch.object(phone, "_wait_nats"), \
+             mock.patch.object(phone, "_wait_health", side_effect=AssertionError("must not trust squatter /healthz")):
+            with self.assertRaisesRegex(phone.SetupError, "unexpected listener"):
+                phone._apply_managed_setup(
+                    staging, self.config, staging_sha, nats_sha, server_sha,
+                    layout=layout, root_uid=self.uid, root_gid=self.gid,
+                )
+
+    def _populate_legacy_080_state(self, *, user_version: int = 5, corrupt_db: bool = False) -> tuple[str, str]:
+        self.user_state.mkdir(parents=True, mode=0o700)
+        (self.user_state / "server").mkdir(mode=0o700)
+        (self.user_state / "nats" / "store" / "jetstream").mkdir(parents=True, mode=0o700)
+        hook_pass = "legacy-hook-pass-keep-me"
+        server_pass = "legacy-server-pass-rotate-me"
+        creds = {
+            "version": 1,
+            "hook_user": "oshioki-hook",
+            "hook_pass": hook_pass,
+            "server_user": "oshioki-server",
+            "server_pass": server_pass,
+        }
+        (self.user_state / "credentials.json").write_text(json.dumps(creds), encoding="utf-8")
+        (self.user_state / "credentials.json").chmod(0o600)
+        runtime = {
+            "version": 1,
+            "nats_bin": "/usr/bin/nats-server",
+            "server_bin": "/usr/sbin/oshioki-server",
+            "nats_port": 14222,
+            "server_port": 18443,
+            "origin": "https://phone.example:18444",
+            "rp_id": "phone.example",
+            "script": "/usr/sbin/oshioki-phone-setup",
+        }
+        (self.user_state / "runtime.json").write_text(json.dumps(runtime), encoding="utf-8")
+        (self.user_state / "runtime.json").chmod(0o600)
+        db = self.user_state / "server" / "state.sqlite3"
+        if corrupt_db:
+            db.write_bytes(b"not a valid sqlite database at all")
+        else:
+            conn = sqlite3.connect(str(db))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(f"PRAGMA user_version={user_version}")
+            conn.execute("CREATE TABLE devices (id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO devices (id) VALUES ('dev-1')")
+            conn.commit()
+            conn.close()
+        (self.user_state / "server" / "state.pre-v4.sqlite3").write_bytes(b"pre-v4-snapshot-bytes")
+        (self.user_state / "server" / "vapid-private.pem").write_text("-----BEGIN PRIVATE KEY-----\nDEMO\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+        (self.user_state / "nats" / "store" / "jetstream" / "stream.dat").write_bytes(b"js-bytes")
+        phone._requester_credentials(self.user_state, 14222)
+        return hook_pass, server_pass
+
+    def test_migration_from_080_preserves_hook_pass_rotates_server_pass_and_copies_state(self) -> None:
+        hook_pass, old_server_pass = self._populate_legacy_080_state(user_version=5)
+        # Seed existing paired /etc/oshioki hook config so _preserve_paired_broker is exercised!
+        self.config.mkdir(parents=True, mode=0o700)
+        (self.config / "devices.json").write_text('{"version":1,"devices":[{"kind":"webauthn","active":true}]}', encoding="utf-8")
+        (self.config / "hook.json").write_text(json.dumps({
+            "version": 1, "origin": "https://phone.example:18444", "rp_id": "phone.example", "server_base_url": "https://phone.example:18444",
+        }), encoding="utf-8")
+        paired_env = f"OSHIOKI_ORIGIN=https://phone.example:18444\nOSHIOKI_RP_ID=phone.example\nNATS_URL=nats://127.0.0.1:14222\nNATS_USER=oshioki-hook\nNATS_PASS={hook_pass}\n"
+        (self.config / "config.env").write_text(paired_env, encoding="utf-8")
+        (self.config / "install.env").write_text(paired_env, encoding="utf-8")
+
+        # Create legacy systemd user units to verify disable + rename aside.
+        legacy_unit_dir = self.home / ".config" / "systemd" / "user"
+        legacy_unit_dir.mkdir(parents=True, mode=0o700)
+        (legacy_unit_dir / "oshioki-phone-server-nats.service").write_text("[Unit]\n", encoding="utf-8")
+        (legacy_unit_dir / "oshioki-phone-server.service").write_text("[Unit]\n", encoding="utf-8")
+
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        nats_bin, _ = self._make_fake_binary("bin/nats-server")
+        server_bin, _ = self._make_fake_binary("bin/oshioki-server")
+        ts_bin, _ = self._make_fake_binary("bin/tailscale")
+        expected_serve = phone._expected_serve("phone.example", 18444, 18443)
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        user_cmds: list[list[str]] = []
+
+        def fake_sudo_managed(staging, config_dir, _args, staging_sha, nats_sha, server_sha):
+            # Execute the REAL root-phase migration logic against layout!
+            with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+                 mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+                 mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
+                 mock.patch.object(phone, "_check_https_listener"), \
+                 mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+                 mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+                 mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+                 mock.patch.object(phone, "_run", return_value=completed), \
+                 mock.patch.object(phone, "_wait_nats"), \
+                 mock.patch.object(phone, "_wait_health", return_value={"status": "ok", "origin": "https://phone.example:18444", "rp_id": "phone.example"}):
+                phone._apply_managed_setup(
+                    staging, config_dir, staging_sha, nats_sha, server_sha,
+                    layout=layout, root_uid=self.uid, root_gid=self.gid,
+                )
+            return b""
+
+        args = phone._parser().parse_args([
+            "--state-dir", str(self.user_state), "--config-dir", str(self.config),
+            "--nats-bin", str(nats_bin), "--server-bin", str(server_bin), "--tailscale-bin", str(ts_bin),
+        ])
+        out = io.StringIO()
+        with mock.patch.object(phone, "_platform", return_value="Linux"), \
+             mock.patch.object(phone, "_system_layout", return_value=layout), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
+             mock.patch.object(phone, "_run", side_effect=lambda argv, **kw: user_cmds.append(argv) or completed), \
+             mock.patch.object(phone, "_sudo_managed_setup", side_effect=fake_sudo_managed), \
+             redirect_stdout(out):
+            phone._local_mode(args, self.config)
+
+        # Legacy units disabled & renamed aside; Serve untouched; marker written in user phase.
+        self.assertFalse((legacy_unit_dir / "oshioki-phone-server.service").exists())
+        self.assertFalse((legacy_unit_dir / "oshioki-phone-server-nats.service").exists())
+        migrated_files = list(legacy_unit_dir.glob("*.migrated-*"))
+        self.assertEqual(len(migrated_files), 2)
+        self.assertTrue((self.user_state / phone.MIGRATED_MARKER).is_file())
+        # Legacy DB kept intact as rollback backup.
+        self.assertTrue((self.user_state / "server" / "state.sqlite3").is_file())
+
+        # Migrated state copied and verified.
+        migrated_db = layout.state_dir / "server" / "state.sqlite3"
+        conn = sqlite3.connect(str(migrated_db))
+        self.assertEqual(conn.execute("SELECT id FROM devices").fetchall(), [("dev-1",)])
+        conn.close()
+        self.assertEqual((layout.state_dir / "server" / "state.pre-v4.sqlite3").read_bytes(), b"pre-v4-snapshot-bytes")
+        self.assertIn("DEMO", (layout.state_dir / "server" / "vapid-private.pem").read_text(encoding="utf-8"))
+        self.assertEqual((layout.state_dir / "nats" / "store" / "jetstream" / "stream.dat").read_bytes(), b"js-bytes")
+
+        # hook_pass preserved, server_pass rotated, rotation notice printed!
+        new_creds = json.loads((layout.etc_dir / "credentials.json").read_text(encoding="utf-8"))
+        self.assertEqual(new_creds["hook_pass"], hook_pass)
+        self.assertNotEqual(new_creds["server_pass"], old_server_pass)
+        self.assertIn("hook_pass was preserved", out.getvalue())
+        self.assertIn("docs/phone-enrollment.md", out.getvalue())
+
+    def test_migration_rejects_corrupt_sqlite_bad_user_version_and_symlinks(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        (layout.state_dir / "server").mkdir(parents=True, mode=0o700)
+        (layout.state_dir / "nats" / "store").mkdir(parents=True, mode=0o700)
+
+        # Corrupt SQLite fails PRAGMA integrity_check.
+        self._populate_legacy_080_state(corrupt_db=True)
+        with self.assertRaisesRegex(phone.SetupError, "SQLite"):
+            phone._migrate_legacy_state(
+                self.user_state, layout, invoking_uid=self.uid, service_uid=999, service_gid=999,
+            )
+
+        # user_version > 5 fails closed.
+        shutil.rmtree(self.user_state)
+        self._populate_legacy_080_state(user_version=6)
+        with self.assertRaisesRegex(phone.SetupError, "user_version"):
+            phone._migrate_legacy_state(
+                self.user_state, layout, invoking_uid=self.uid, service_uid=999, service_gid=999,
+            )
+
+        # Symlink in legacy nats/store fails closed.
+        shutil.rmtree(self.user_state)
+        self._populate_legacy_080_state(user_version=5)
+        secret_file = self.root / "outside-secret"
+        secret_file.write_text("secret", encoding="utf-8")
+        (self.user_state / "nats" / "store" / "evil-link").symlink_to(secret_file)
+        with self.assertRaisesRegex(phone.SetupError, "symlink"):
+            phone._migrate_legacy_state(
+                self.user_state, layout, invoking_uid=self.uid, service_uid=999, service_gid=999,
+            )
+
+    def test_migration_failure_stops_new_services_and_prints_legacy_restore_commands(self) -> None:
+        self._populate_legacy_080_state(user_version=5)
+        legacy_unit_dir = self.home / ".config" / "systemd" / "user"
+        legacy_unit_dir.mkdir(parents=True, mode=0o700)
+        (legacy_unit_dir / "oshioki-phone-server-nats.service").write_text("[Unit]\n", encoding="utf-8")
+        (legacy_unit_dir / "oshioki-phone-server.service").write_text("[Unit]\n", encoding="utf-8")
+
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        nats_bin, _ = self._make_fake_binary("bin/nats-server")
+        server_bin, _ = self._make_fake_binary("bin/oshioki-server")
+        ts_bin, _ = self._make_fake_binary("bin/tailscale")
+        expected_serve = phone._expected_serve("phone.example", 18444, 18443)
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        root_cmds: list[list[str]] = []
+
+        def failing_sudo_managed(staging, config_dir, _args, staging_sha, nats_sha, server_sha):
+            with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+                 mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+                 mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
+                 mock.patch.object(phone, "_check_https_listener"), \
+                 mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+                 mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+                 mock.patch.object(phone, "_run", side_effect=lambda argv, **kw: root_cmds.append(argv) or completed), \
+                 mock.patch.object(phone, "_wait_nats", side_effect=phone.SetupError("synthetic broker startup failure")):
+                phone._apply_managed_setup(
+                    staging, config_dir, staging_sha, nats_sha, server_sha,
+                    layout=layout, root_uid=self.uid, root_gid=self.gid,
+                )
+            return b""
+
+        args = phone._parser().parse_args([
+            "--state-dir", str(self.user_state), "--config-dir", str(self.config),
+            "--nats-bin", str(nats_bin), "--server-bin", str(server_bin), "--tailscale-bin", str(ts_bin),
+        ])
+        with mock.patch.object(phone, "_platform", return_value="Linux"), \
+             mock.patch.object(phone, "_system_layout", return_value=layout), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
+             mock.patch.object(phone, "_run", return_value=completed), \
+             mock.patch.object(phone, "_sudo_managed_setup", side_effect=failing_sudo_managed):
+            with self.assertRaises(phone.SetupError) as ctx:
+                phone._local_mode(args, self.config)
+
+        msg = str(ctx.exception)
+        self.assertIn("To restore your previous user-level phone services:", msg)
+        self.assertIn("systemctl --user enable --now oshioki-phone-server-nats.service oshioki-phone-server.service", msg)
+        self.assertFalse((self.user_state / phone.MIGRATED_MARKER).exists())
+        self.assertFalse((layout.etc_dir / "runtime.json").exists())
+        self.assertTrue(any(cmd[-3:] == ["disable", "--now", "oshioki-phone-server-nats.service"] for cmd in root_cmds))
+
+    def test_status_mode_is_read_only_for_non_root_and_root(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        layout.unit_dir.mkdir(parents=True, mode=0o755)
+        phone._write_system_systemd_unit(layout, "nats", Path("/usr/bin/nats-server"), root_uid=self.uid, root_gid=self.gid)
+        phone._write_system_systemd_unit(layout, "server", Path("/usr/sbin/oshioki-server"), root_uid=self.uid, root_gid=self.gid)
+        args = phone._parser().parse_args(["--status", "--state-dir", str(self.user_state)])
+        out = io.StringIO()
+        with mock.patch.object(phone.os, "geteuid", return_value=1000), \
+             mock.patch.object(phone, "_run", return_value=subprocess.CompletedProcess([], 0, b"active\n", b"")), \
+             mock.patch.object(phone, "_get_json", return_value={"status": "ok", "origin": "https://phone.example:18444", "transport": "nats"}), \
+             redirect_stdout(out):
+            phone._status_mode(args, layout=layout, root_uid=self.uid)
+        text = out.getvalue()
+        self.assertIn("oshioki-phone-server-nats.service", text)
+        self.assertIn("binary=/usr/sbin/oshioki-server", text)
+        self.assertIn("Listener UID verification: skipped as non-root", text)
+        self.assertFalse(self.user_state.exists())
+
+    def test_uninstall_preserves_state_and_unrelated_serve_and_purge_cleans_managed_dirs(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        layout.etc_dir.mkdir(parents=True, mode=0o750)
+        (layout.state_dir / "server").mkdir(parents=True, mode=0o700)
+        layout.bin_dir.mkdir(parents=True, mode=0o755)
+        layout.unit_dir.mkdir(parents=True, mode=0o755)
+        (layout.state_dir / "server" / "state.sqlite3").write_bytes(b"db")
+        (layout.bin_dir / "oshioki-server").write_bytes(b"bin")
+        phone._write_system_systemd_unit(layout, "nats", Path("/usr/bin/nats-server"), root_uid=self.uid, root_gid=self.gid)
+        phone._write_system_systemd_unit(layout, "server", Path("/usr/sbin/oshioki-server"), root_uid=self.uid, root_gid=self.gid)
+        runtime = {
+            "version": 1,
+            "nats_bin": "/usr/bin/nats-server",
+            "server_bin": "/usr/sbin/oshioki-server",
+            "nats_port": 14222,
+            "server_port": 18443,
+            "origin": "https://phone.example:18444",
+            "rp_id": "phone.example",
+            "script": "/usr/sbin/oshioki-phone-setup",
+        }
+        (layout.etc_dir / "runtime.json").write_text(json.dumps(runtime), encoding="utf-8")
+        (layout.etc_dir / "runtime.json").chmod(0o600)
+        # Seed /etc/oshioki hook config — uninstall & purge must NEVER touch it!
+        self.config.mkdir(parents=True, mode=0o700)
+        (self.config / "hook.json").write_text('{"keep":true}\n', encoding="utf-8")
+
+        ts_bin, ts_sha = self._make_fake_binary("bin/tailscale")
+        # 1. Plain --uninstall with UNRELATED Serve route: removes units, preserves state & unrelated Serve!
+        staging, staging_sha = phone._staging_file(self.user_state, {
+            "purge": False, "tailscale_bin": str(ts_bin), "tailscale_sha256": ts_sha,
+        }, filename=".uninstall-staging.json")
+        unrelated_serve = {"TCP": {"443": {"HTTPS": True}}, "Web": {"other.example:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9000"}}}}}
+        cmds: list[list[str]] = []
+        with mock.patch.object(phone, "_serve_config", return_value=unrelated_serve), \
+             mock.patch.object(phone, "_run", side_effect=lambda argv, **kw: cmds.append(argv) or subprocess.CompletedProcess(argv, 0, b"", b"")), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            phone._apply_uninstall(staging, staging_sha, layout=layout, root_uid=self.uid)
+        self.assertFalse(layout.nats_unit_path.exists())
+        self.assertFalse(layout.server_unit_path.exists())
+        self.assertTrue((layout.state_dir / "server" / "state.sqlite3").exists())
+        self.assertTrue((layout.etc_dir / "runtime.json").exists())
+        self.assertFalse(any("serve" in cmd for cmd in cmds))
+        self.assertEqual((self.config / "hook.json").read_text(encoding="utf-8"), '{"keep":true}\n')
+
+        # 2. --uninstall --purge with OUR verified Serve route: removes Serve route + etc/state/bin, still preserves /etc/oshioki!
+        phone._write_system_systemd_unit(layout, "nats", Path("/usr/bin/nats-server"), root_uid=self.uid, root_gid=self.gid)
+        phone._write_system_systemd_unit(layout, "server", Path("/usr/sbin/oshioki-server"), root_uid=self.uid, root_gid=self.gid)
+        staging2, staging_sha2 = phone._staging_file(self.user_state, {
+            "purge": True, "tailscale_bin": str(ts_bin), "tailscale_sha256": ts_sha,
+        }, filename=".uninstall-staging.json")
+        owned_serve = phone._expected_serve("phone.example", 18444, 18443)
+        cmds.clear()
+        with mock.patch.object(phone, "_serve_config", side_effect=[owned_serve, owned_serve, {}]), \
+             mock.patch.object(phone, "_run", side_effect=lambda argv, **kw: cmds.append(argv) or subprocess.CompletedProcess(argv, 0, b"", b"")), \
+             redirect_stdout(io.StringIO()):
+            phone._apply_uninstall(staging2, staging_sha2, layout=layout, root_uid=self.uid)
+        self.assertFalse(layout.etc_dir.exists())
+        self.assertFalse(layout.state_dir.exists())
+        self.assertFalse(layout.bin_dir.exists())
+        self.assertTrue(any(cmd[1:] == ["serve", "--bg", "--https=18444", "off"] for cmd in cmds))
+        self.assertEqual((self.config / "hook.json").read_text(encoding="utf-8"), '{"keep":true}\n')
+
+    def test_managed_sudo_bootstrap_pins_script_staging_and_binary_digests(self) -> None:
+        script = self.root / "oshioki-phone-setup"
+        script.write_bytes(SOURCE.read_bytes())
+        script.chmod(0o755)
+        nats_bin, nats_sha = self._make_fake_binary("bin/nats-server", b"nats-bytes")
+        server_bin, server_sha = self._make_fake_binary("bin/oshioki-server", b"server-bytes")
+        ts_bin, _ = self._make_fake_binary("bin/tailscale", b"ts-bytes")
+        staging, staging_sha, _, _ = self._stage_managed(
+            nats_bin=nats_bin, server_bin=server_bin, tailscale_bin=ts_bin,
+        )
+        args = phone._parser().parse_args(["--sudo-bin", "fake-sudo"])
+        with mock.patch.object(phone, "_script_path", return_value=script):
+            phone._prepare_install(args)
+        captured: list[list[str]] = []
+
+        def fake_sudo(argv, **kwargs):
+            captured.append(argv)
+            self.assertEqual(argv[0], "fake-sudo")
+            self.assertNotRegex("".join(argv), r"[\r\n]")
+            joined = " ".join(argv)
+            self.assertIn("oshioki-phone-setup: configure managed phone server", joined[:120])
+            self.assertLess(len(joined.encode()), 4096)
+            self.assertIn(args.setup_digest, joined)
+            self.assertIn(staging_sha, joined)
+            self.assertIn(nats_sha, joined)
+            self.assertIn(server_sha, joined)
+            self.assertNotIn("tools-pass-123", joined)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.object(phone, "_run", side_effect=fake_sudo):
+            phone._sudo_managed_setup(staging, self.config, args, staging_sha, nats_sha, server_sha)
+        self.assertEqual(len(captured), 1)
+
+    def test_darwin_migration_and_rollback_instructions(self) -> None:
+        self._populate_legacy_080_state(user_version=5)
+        agent_dir = self.home / "Library" / "LaunchAgents"
+        agent_dir.mkdir(parents=True, mode=0o700)
+        (agent_dir / "com.oshioki.phone-server.nats.plist").write_bytes(b"plist")
+        (agent_dir / "com.oshioki.phone-server.server.plist").write_bytes(b"plist")
+        layout = phone._system_layout("Darwin", root=self.sys_root)
+        nats_bin, _ = self._make_fake_binary("bin/nats-server")
+        server_bin, _ = self._make_fake_binary("bin/oshioki-server")
+        ts_bin, _ = self._make_fake_binary("bin/tailscale")
+        expected_serve = phone._expected_serve("phone.example", 18444, 18443)
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        args = phone._parser().parse_args([
+            "--state-dir", str(self.user_state), "--config-dir", str(self.config),
+            "--nats-bin", str(nats_bin), "--server-bin", str(server_bin), "--tailscale-bin", str(ts_bin),
+        ])
+        with mock.patch.object(phone, "_platform", return_value="Darwin"), \
+             mock.patch.object(phone, "_system_layout", return_value=layout), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
+             mock.patch.object(phone, "_run", return_value=completed), \
+             mock.patch.object(phone, "_sudo_managed_setup", side_effect=phone.SetupError("darwin migration boom")):
+            with self.assertRaises(phone.SetupError) as ctx:
+                phone._local_mode(args, self.config)
+        msg = str(ctx.exception)
+        self.assertIn(f"launchctl bootstrap gui/{os.getuid()}", msg)
+        self.assertIn("com.oshioki.phone-server.nats.plist", msg)
+        self.assertEqual(len(list(agent_dir.glob("*.migrated-*"))), 2)
+
+    def test_status_root_checks_listener_uids_and_uninstall_cli_validates_flags(self) -> None:
+        # --purge without --uninstall is refused.
+        with mock.patch.object(phone.os, "geteuid", return_value=1000), redirect_stderr(io.StringIO()):
+            self.assertEqual(phone.main(["--purge"]), 1)
+
+        # Root --status verifies listener UIDs.
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        layout.etc_dir.mkdir(parents=True, mode=0o750)
+        layout.unit_dir.mkdir(parents=True, mode=0o755)
+        (layout.etc_dir / "runtime.json").write_text(json.dumps({
+            "version": 1, "nats_bin": "/usr/bin/nats-server", "server_bin": "/usr/sbin/oshioki-server",
+            "nats_port": 14222, "server_port": 18443, "origin": "https://phone.example:18444",
+            "rp_id": "phone.example", "script": "/usr/sbin/oshioki-phone-setup",
+        }), encoding="utf-8")
+        (layout.etc_dir / "runtime.json").chmod(0o600)
+        args = phone._parser().parse_args(["--status", "--state-dir", str(self.user_state)])
+        fake_pw = mock.Mock(pw_uid=999)
+        fake_gr = mock.Mock(gr_gid=999)
+        out = io.StringIO()
+        with mock.patch.object(phone.os, "geteuid", return_value=0), \
+             mock.patch.object(phone.pwd, "getpwnam", return_value=fake_pw), \
+             mock.patch.object(phone.grp, "getgrnam", return_value=fake_gr), \
+             mock.patch.object(phone, "_run", return_value=subprocess.CompletedProcess([], 0, b"active\n", b"")), \
+             mock.patch.object(phone, "_get_json", return_value={"status": "ok", "origin": "https://phone.example:18444", "transport": "nats"}), \
+             mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+             mock.patch.object(phone, "_binary", return_value=Path("/usr/bin/tailscale")), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+             redirect_stdout(out):
+            phone._status_mode(args, layout=layout, root_uid=self.uid)
+        self.assertIn("Listener check (NATS 127.0.0.1:14222): OK (sole owner uid=999)", out.getvalue())
+        self.assertIn("Listener check (HTTPS port 18444): OK (sole owner tailscaled uid=0)", out.getvalue())
+
+    def test_managed_bootstrap_rejects_script_tampering_under_isolated_python(self) -> None:
+        script = self.root / "oshioki-phone-setup"
+        script.write_bytes(SOURCE.read_bytes())
+        script.chmod(0o755)
+        expected = hashlib.sha256(script.read_bytes()).hexdigest()
+        # Tamper with script after computing digest.
+        script.write_bytes(script.read_bytes() + b"\n# tampered\n")
+        res = subprocess.run([
+            "/usr/bin/python3", "-I", "-S", "-c", phone._MANAGED_BOOTSTRAP,
+            expected, "0" * 64, "1" * 64, "2" * 64, str(script),
+            "--staging", str(self.root / "missing"), "--config-dir", str(self.config),
+        ], capture_output=True, timeout=5)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(b"setup script checksum mismatch", res.stderr)
 
 
 if __name__ == "__main__":
