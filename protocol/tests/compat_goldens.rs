@@ -190,6 +190,136 @@ fn execution_requires_a_reader_that_displays_it() {
     assert_eq!(current.raw_json().unwrap(), raw);
 }
 
+fn sudoedit_request() -> RequestV1 {
+    use oshioki_protocol::v1::{EDIT_VERSION, EditContext, ExecutionContext};
+    let mut edit_request = request();
+    edit_request.version = EDIT_VERSION;
+    edit_request.command = "/usr/bin/less".into();
+    edit_request.argv = vec!["/usr/bin/less".into(), "--".into(), "/etc/sudoers".into()];
+    edit_request.execution = Some(ExecutionContext {
+        edit: Some(EditContext {
+            files: vec!["/etc/sudoers".into()],
+            editor_argv: vec!["/usr/bin/less".into()],
+            follow_symlinks: false,
+        }),
+        ..ExecutionContext::default()
+    });
+    edit_request
+}
+
+#[test]
+fn sudoedit_requires_v5_and_matches_golden() {
+    use oshioki_protocol::v1::{EDIT_VERSION, EXECUTION_VERSION};
+    let mut edit_request = sudoedit_request();
+    // Version downgrade to v1 or v4 is rejected.
+    edit_request.version = VERSION_V1;
+    assert!(edit_request.validate().is_err());
+    edit_request.version = EXECUTION_VERSION;
+    assert!(edit_request.validate().is_err());
+
+    // Version 5 without edit context is rejected.
+    let mut plain_v5 = request();
+    plain_v5.version = EDIT_VERSION;
+    assert!(plain_v5.validate().is_err());
+
+    // Valid v5 round-trips and matches golden.
+    edit_request.version = EDIT_VERSION;
+    let raw = edit_request.raw_json().unwrap();
+    write_or_compare(
+        "request-v5-sudoedit.json",
+        &serde_json::from_slice(&raw).unwrap(),
+    );
+    let previous: PreSessionRequest = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(previous.version, EDIT_VERSION);
+    let current: RequestV1 = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(current, edit_request);
+    assert_eq!(current.raw_json().unwrap(), raw);
+
+    // Combining v4 fields with edit still uses v5.
+    let mut combined = edit_request;
+    combined.execution.as_mut().unwrap().runas_gid = Some(33);
+    combined
+        .execution
+        .as_mut()
+        .unwrap()
+        .edit
+        .as_mut()
+        .unwrap()
+        .follow_symlinks = true;
+    combined.validate().unwrap();
+    combined.version = EXECUTION_VERSION;
+    assert!(combined.validate().is_err());
+}
+
+#[test]
+fn sudoedit_rejects_invalid_edit_invariants() {
+    let edit_request = sudoedit_request();
+    let mut bad_argv = edit_request.clone();
+    bad_argv.argv = vec!["/usr/bin/less".into(), "/etc/sudoers".into()];
+    assert!(bad_argv.validate().is_err());
+
+    let mut bad_command = edit_request.clone();
+    bad_command.command = "/usr/bin/vim".into();
+    assert!(bad_command.validate().is_err());
+
+    let mut empty_files = edit_request.clone();
+    empty_files
+        .execution
+        .as_mut()
+        .unwrap()
+        .edit
+        .as_mut()
+        .unwrap()
+        .files
+        .clear();
+    empty_files.argv = vec!["/usr/bin/less".into(), "--".into()];
+    assert!(empty_files.validate().is_err());
+
+    let mut empty_editor = edit_request.clone();
+    empty_editor
+        .execution
+        .as_mut()
+        .unwrap()
+        .edit
+        .as_mut()
+        .unwrap()
+        .editor_argv
+        .clear();
+    empty_editor.argv = vec!["--".into(), "/etc/sudoers".into()];
+    assert!(empty_editor.validate().is_err());
+
+    for bad in ["", "/etc/\0sudoers", "/etc/\rsudoers", "/etc/\nsudoers"] {
+        let mut bad_file = edit_request.clone();
+        bad_file
+            .execution
+            .as_mut()
+            .unwrap()
+            .edit
+            .as_mut()
+            .unwrap()
+            .files = vec![bad.into()];
+        bad_file.argv = vec!["/usr/bin/less".into(), "--".into(), bad.into()];
+        assert!(bad_file.validate().is_err(), "{bad:?}");
+
+        let mut bad_arg = edit_request.clone();
+        bad_arg
+            .execution
+            .as_mut()
+            .unwrap()
+            .edit
+            .as_mut()
+            .unwrap()
+            .editor_argv = vec!["/usr/bin/less".into(), bad.into()];
+        bad_arg.argv = vec![
+            "/usr/bin/less".into(),
+            bad.into(),
+            "--".into(),
+            "/etc/sudoers".into(),
+        ];
+        assert!(bad_arg.validate().is_err(), "{bad:?}");
+    }
+}
+
 #[test]
 fn request_and_control_goldens_round_trip() {
     let request = request();
@@ -341,6 +471,14 @@ fn stored_goldens_decode_as_current_types() {
         return;
     }
     serde_json::from_str::<RequestV1>(&read_golden("request-v1.json"))
+        .unwrap()
+        .validate()
+        .unwrap();
+    serde_json::from_str::<RequestV1>(&read_golden("request-execution.json"))
+        .unwrap()
+        .validate()
+        .unwrap();
+    serde_json::from_str::<RequestV1>(&read_golden("request-v5-sudoedit.json"))
         .unwrap()
         .validate()
         .unwrap();

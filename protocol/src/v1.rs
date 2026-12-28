@@ -89,6 +89,7 @@ pub fn is_approval_env(name: &str) -> bool {
             | "SHELLOPTS"
             | "SSL_CERT_DIR"
             | "SSL_CERT_FILE"
+            | "SUDO_EDITOR"
             | "SYSTEMD_EDITOR"
             | "SYSTEMD_PAGER"
             | "VISUAL"
@@ -99,6 +100,23 @@ pub fn is_approval_env(name: &str) -> bool {
 /// Only the sealed command body changes version. Earlier approvers must
 /// decline a purpose they cannot display, even though they ignore new keys.
 pub const EXECUTION_VERSION: u8 = 4;
+
+/// Sealed command body version for `sudoedit` requests. Earlier approvers must
+/// decline edit requests they cannot distinguish from running a program as the
+/// target account.
+pub const EDIT_VERSION: u8 = 5;
+
+/// Target files and unprivileged editor details for a `sudoedit` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditContext {
+    /// Target paths sudo will copy back as the target account.
+    pub files: Vec<String>,
+    /// Editor executable and arguments run as the invoking user.
+    pub editor_argv: Vec<String>,
+    /// True when sudoers sets `sudoedit_follow=true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_symlinks: bool,
+}
 
 /// Differences from the target account's usual execution context. An empty
 /// supplementary vector explicitly clears groups, unlike an absent vector.
@@ -126,6 +144,8 @@ pub struct ExecutionContext {
     pub selinux_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apparmor_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<EditContext>,
 }
 
 impl ExecutionContext {
@@ -156,16 +176,21 @@ impl ExecutionContext {
         if self.apparmor_profile.is_some() {
             parts.push("AppArmor".into());
         }
+        if self.edit.as_ref().is_some_and(|edit| edit.follow_symlinks) {
+            parts.push("follow symlinks".into());
+        }
         parts.join(", ")
     }
 
     /// Previous readers already show the intended working folder. Credentials
-    /// and isolation settings require a reader that displays those fields.
+    /// and isolation settings require version 4; `sudoedit` requires version 5.
     pub fn request_version(context: Option<&Self>) -> u8 {
         let Some(context) = context else {
             return VERSION_V1;
         };
-        if context.runas_euid.is_some()
+        if context.edit.is_some() {
+            EDIT_VERSION
+        } else if context.runas_euid.is_some()
             || context.runas_gid.is_some()
             || context.runas_egid.is_some()
             || context.runas_groups.is_some()
@@ -238,8 +263,8 @@ impl RequestV1 {
         if decode_base64url(&self.nonce)?.len() != 16 || self.expires_at <= self.issued_at {
             return Err(Error::InvalidRequest("invalid nonce or expiry".into()));
         }
-        if let Some(context) = &self.execution
-            && ((context.preserve_groups && context.runas_groups.is_some())
+        if let Some(context) = &self.execution {
+            if (context.preserve_groups && context.runas_groups.is_some())
                 || [
                     &context.caller_cwd,
                     &context.chroot,
@@ -249,9 +274,34 @@ impl RequestV1 {
                 ]
                 .into_iter()
                 .flatten()
-                .any(|s| s.is_empty() || s.len() > 64 * 1024 || s.contains('\0')))
-        {
-            return Err(Error::InvalidRequest("invalid execution context".into()));
+                .any(|s| s.is_empty() || s.len() > 64 * 1024 || s.contains('\0'))
+            {
+                return Err(Error::InvalidRequest("invalid execution context".into()));
+            }
+            if let Some(edit) = &context.edit {
+                let valid_entry = |value: &String| {
+                    !value.is_empty()
+                        && value.len() <= 64 * 1024
+                        && !value.contains(['\0', '\r', '\n'])
+                };
+                let expected_len = edit
+                    .editor_argv
+                    .len()
+                    .checked_add(1)
+                    .and_then(|len| len.checked_add(edit.files.len()));
+                if edit.files.is_empty()
+                    || edit.editor_argv.is_empty()
+                    || !edit.files.iter().all(valid_entry)
+                    || !edit.editor_argv.iter().all(valid_entry)
+                    || self.command != edit.editor_argv[0]
+                    || expected_len != Some(self.argv.len())
+                    || self.argv[..edit.editor_argv.len()] != edit.editor_argv[..]
+                    || self.argv[edit.editor_argv.len()] != "--"
+                    || self.argv[edit.editor_argv.len() + 1..] != edit.files[..]
+                {
+                    return Err(Error::InvalidRequest("invalid edit context".into()));
+                }
+            }
         }
         if self.host.is_empty()
             || self.host.len() > 255
@@ -1095,6 +1145,7 @@ mod tests {
             "BASH_ENV",
             "PAGER",
             "SSL_CERT_FILE",
+            "SUDO_EDITOR",
         ] {
             assert!(is_approval_env(name), "{name}");
         }

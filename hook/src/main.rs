@@ -37,7 +37,9 @@ use oshioki_protocol::auth_v1::{
     AuthInvocationV1, AuthRequestV1, SubmittedAuthContextV1, TrustedAuthContextV1,
     hardware_auth_recipients, verify_native_authentication_v1, verify_webauthn_authentication_v1,
 };
-use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext, request_digest};
+use oshioki_protocol::v1::{
+    EDIT_VERSION, EXECUTION_VERSION, EditContext, ExecutionContext, request_digest,
+};
 use oshioki_protocol::{
     ActivationV1, DecisionV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1,
     EnrollmentIntentV1, EnrollmentSubmissionV1, EnvEntryV1, HookConfigV1,
@@ -970,6 +972,32 @@ fn command_recipients(directory: &Path, registry: &DeviceRegistryV1) -> Vec<Devi
 fn command_announcement(request: &RequestV1, raw: &[u8]) -> String {
     let command = escape_for_terminal(&request.command);
     let code = request_digest(raw);
+    if let Some(context) = &request.execution
+        && let Some(edit) = &context.edit
+        && request.version == EDIT_VERSION
+    {
+        let target = match context.runas_euid {
+            Some(euid) => format!("uid {euid}"),
+            None if request.runas_uid == 0 => "root".into(),
+            None => format!("uid {}", request.runas_uid),
+        };
+        let files = edit
+            .files
+            .iter()
+            .map(|file| escape_for_terminal(file))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = context.summary();
+        let details = if summary.is_empty() {
+            format!("editor: {command}")
+        } else {
+            format!("editor: {command}; {summary}")
+        };
+        return format!(
+            "Oshioki is trying to edit as {target}: {files} ({details}) [#{code}]\n\
+             This request needs an approver that supports sudoedit (Oshioki 0.9.0 or later)."
+        );
+    }
     if let Some(context) = &request.execution
         && request.version == EXECUTION_VERSION
     {
@@ -4111,6 +4139,8 @@ fn working_folders(values: &[(String, String)], jailed: bool) -> (&str, Option<&
 
 fn execution_context<'a>(
     values: &[(String, String)],
+    command: &str,
+    argv: &[String],
     get: impl Fn(&str) -> Option<&'a str>,
 ) -> Result<(u32, String, Option<ExecutionContext>)> {
     let id = |key: &str| {
@@ -4139,6 +4169,43 @@ fn execution_context<'a>(
                 .map_err(|_| approval_unavailable("invalid sudo supplementary groups"))?,
         ),
     };
+    let edit = if flag("info.sudoedit")? {
+        let nfiles = get("info.sudoedit_nfiles")
+            .ok_or_else(|| approval_unavailable("sudo did not supply sudoedit_nfiles"))?
+            .parse::<usize>()
+            .map_err(|_| approval_unavailable("invalid sudo info.sudoedit_nfiles"))?;
+        if nfiles == 0 {
+            return Err(approval_unavailable("invalid sudo info.sudoedit_nfiles"));
+        }
+        let min_argv = nfiles
+            .checked_add(2)
+            .ok_or_else(|| approval_unavailable("invalid sudo info.sudoedit_nfiles"))?;
+        if argv.len() < min_argv {
+            return Err(approval_unavailable("malformed sudoedit argv"));
+        }
+        let sep_idx = argv.len() - nfiles - 1;
+        if argv[sep_idx] != "--" {
+            return Err(approval_unavailable("sudoedit argv missing -- separator"));
+        }
+        let editor_argv = argv[..sep_idx].to_vec();
+        let files = argv[sep_idx + 1..].to_vec();
+        if editor_argv[0] != command
+            || editor_argv
+                .iter()
+                .chain(&files)
+                .any(|entry| entry.is_empty() || entry.contains(['\0', '\r', '\n']))
+        {
+            return Err(approval_unavailable("malformed sudoedit context"));
+        }
+        let follow_symlinks = flag("info.sudoedit_follow")?;
+        Some(EditContext {
+            files,
+            editor_argv,
+            follow_symlinks,
+        })
+    } else {
+        None
+    };
     let mut context = ExecutionContext {
         caller_cwd: caller_cwd.map(str::to_owned),
         cwd_optional: flag("info.cwd_optional")?,
@@ -4151,6 +4218,7 @@ fn execution_context<'a>(
         selinux_role: get("info.selinux_role").map(str::to_owned),
         selinux_type: get("info.selinux_type").map(str::to_owned),
         apparmor_profile: get("info.apparmor_profile").map(str::to_owned),
+        edit,
     };
     // With separate real and effective users, neither one's groups are
     // implicit to the reviewer. Keep the complete supplied group context.
@@ -4189,7 +4257,7 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
     let command = last_value("info.command")
         .map(str::to_owned)
         .context("missing info.command")?;
-    let argv = values
+    let argv: Vec<String> = values
         .iter()
         .filter_map(|(key, _)| key.strip_prefix("argv.")?.parse::<u32>().ok())
         .collect::<std::collections::BTreeSet<_>>()
@@ -4215,7 +4283,7 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
             env.len()
         );
     }
-    let (runas_uid, cwd, execution) = execution_context(values, last_value)?;
+    let (runas_uid, cwd, execution) = execution_context(values, &command, &argv, last_value)?;
     let caller = |key: &str| {
         if last_value("caller.uid").is_some() {
             last_value(&format!("caller.{key}"))
@@ -5410,6 +5478,157 @@ mod tests {
                 CHECK_RC_UNAVAILABLE
             );
         }
+    }
+
+    #[test]
+    fn build_request_distinguishes_sudoedit_from_ordinary_command() {
+        let edit_req = build_request(&command_context(&[
+            ("info.command", "/usr/bin/less"),
+            ("info.cwd", "/home/caller"),
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]))
+        .unwrap();
+        assert_eq!(edit_req.version, EDIT_VERSION);
+        let edit = edit_req.execution.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(edit.files, vec!["/etc/sudoers"]);
+        assert_eq!(edit.editor_argv, vec!["/usr/bin/less"]);
+        assert!(!edit.follow_symlinks);
+        assert_eq!(edit_req.argv, vec!["/usr/bin/less", "--", "/etc/sudoers"]);
+
+        // Identical argv without info.sudoedit stays an ordinary v1 command.
+        let ordinary_req = build_request(&command_context(&[
+            ("info.command", "/usr/bin/less"),
+            ("info.cwd", "/home/caller"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]))
+        .unwrap();
+        assert_eq!(ordinary_req.version, VERSION_V1);
+        assert!(ordinary_req.execution.is_none());
+
+        let notice = command_announcement(&edit_req, &edit_req.raw_json().unwrap());
+        assert!(
+            notice.contains(
+                "Oshioki is trying to edit as root: /etc/sudoers (editor: /usr/bin/less)"
+            ),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(
+                "This request needs an approver that supports sudoedit (Oshioki 0.9.0 or later)."
+            ),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn build_request_splits_sudoedit_from_tail_when_editor_contains_separator() {
+        let request = build_request(&command_context(&[
+            ("info.command", "/usr/bin/vim"),
+            ("info.cwd", "/etc"),
+            ("info.runas_uid", "33"),
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "2"),
+            ("info.sudoedit_follow", "true"),
+            ("argv.1", "/usr/bin/vim"),
+            ("argv.2", "--"),
+            ("argv.3", "-u"),
+            ("argv.4", "NONE"),
+            ("argv.5", "--"),
+            ("argv.6", "/etc/sudoers"),
+            ("argv.7", "/etc/hosts"),
+        ]))
+        .unwrap();
+        assert_eq!(request.version, EDIT_VERSION);
+        let edit = request.execution.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(edit.editor_argv, vec!["/usr/bin/vim", "--", "-u", "NONE"]);
+        assert_eq!(edit.files, vec!["/etc/sudoers", "/etc/hosts"]);
+        assert!(edit.follow_symlinks);
+
+        let notice = command_announcement(&request, &request.raw_json().unwrap());
+        assert!(
+            notice.contains("Oshioki is trying to edit as uid 33: /etc/sudoers, /etc/hosts (editor: /usr/bin/vim; follow symlinks)"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn malformed_sudoedit_metadata_leaves_password_available() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut items = vec![
+                ("info.command", "/usr/bin/less"),
+                ("info.cwd", "/home/caller"),
+            ];
+            items.extend_from_slice(extra);
+            let result = build_request(&command_context(&items));
+            assert_eq!(
+                check_error_exit_code(&result.unwrap_err()),
+                CHECK_RC_UNAVAILABLE,
+                "expected unavailable for {extra:?}"
+            );
+        };
+        // Unrecognized boolean value for info.sudoedit.
+        base(&[("info.sudoedit", "maybe")]);
+        // Missing sudoedit_nfiles.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // sudoedit_nfiles == 0.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "0"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+        ]);
+        // Non-numeric sudoedit_nfiles.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "one"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // Missing -- separator at sep_idx.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "/etc/sudoers"),
+            ("argv.3", "/etc/hosts"),
+        ]);
+        // Too few argv elements for nfiles.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "2"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // info.command mismatches editor_argv[0].
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "/usr/bin/vim"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // Unrecognized sudoedit_follow.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("info.sudoedit_follow", "always"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
     }
 
     /// The complete effective environment reaches the signed request in its

@@ -199,6 +199,29 @@ open and restore the plugin and hook together. An older hook lacks the
 additional execution checks. Retry any pending version 4 request with
 an updated approver. No device needs re-enrollment.
 
+### `sudoedit` file edits
+
+| Writer and reader | Result |
+| --- | --- |
+| Previous hook → updated agent or browser | Ordinary v1 and v4 requests, including pending requests, still work. |
+| Updated hook → previous agent or browser | Ordinary v1 and v4 commands still work. Older readers reject version 5 `sudoedit` requests before display or approval; sudo falls back to a local password prompt where available. |
+| Updated hook → updated agent or browser | `sudoedit` requests use version 5 (`request-v5-sudoedit.json`) with signed `execution.edit` (`files`, `editor_argv`, optional `follow_symlinks`). |
+
+`sudoedit` requests require version 5 of the sealed command body even when
+version 4 execution fields are also present. Both writers and readers
+require `version == 5` if and only if `execution.edit` is present, and verify
+that `argv` equals `[...editor_argv, "--", ...files]` with
+`command == editor_argv[0]`. The envelope, decision, signature domain, device
+keys and server database stay at their existing versions.
+
+When the hook sends a version 5 request, the terminal lists the target files
+and editor and says that the approver needs Oshioki 0.9.0 or later. If sudo
+supplies missing or malformed `sudoedit` metadata, the hook reports
+unavailable so sudo can fall back to local password authentication.
+
+Update the approver first (or reload the phone page after upgrading the
+server), then upgrade the hook. No device needs re-enrollment.
+
 ## Wire rule
 
 Additive fields stay on the current numeric version. A semantic or
