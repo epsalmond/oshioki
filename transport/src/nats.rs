@@ -324,10 +324,8 @@ impl NatsTransport {
             allow_plaintext_nats(env.get(ALLOW_PLAINTEXT_NATS_ENV).map(String::as_str)),
         )
         .context("invalid NATS_URL")?;
-        // A tls:// URL must stay TLS past the first server: the cluster
-        // advertises more addresses on reconnect as bare host:port, which
-        // parse as plaintext, so the options flag carries the requirement
-        // with them.
+        // Require TLS on tls:// URLs and ignore server-advertised connect_urls
+        // so a broker or MITM cannot redirect or downgrade the connection.
         // Credentials are both-or-neither: a user without a password (or the
         // reverse) is a misconfiguration, while neither means the server
         // takes none. Empty values count as unset.
@@ -347,7 +345,8 @@ impl NatsTransport {
             _ => anyhow::bail!(
                 "config.env sets exactly one of NATS_USER and NATS_PASS; set both or neither"
             ),
-        };
+        }
+        .ignore_discovered_servers();
         if nats_url_is_tls(&url) {
             options = options.require_tls(true);
         }
@@ -379,7 +378,8 @@ impl NatsTransport {
             }
             (None, None) => async_nats::ConnectOptions::new(),
             _ => anyhow::bail!("set NATS_USER and NATS_PASS together or neither"),
-        };
+        }
+        .ignore_discovered_servers();
         if nats_url_is_tls(&url) {
             options = options.require_tls(true);
         }
@@ -1126,5 +1126,90 @@ mod tests {
             ],
         );
         assert!(filters_match(&both, &REQUEST_CONSUMER_FILTERS));
+    }
+
+    #[tokio::test]
+    async fn ignores_server_advertised_connect_urls_on_reconnect() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = primary.local_addr().unwrap().port();
+        let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_port = decoy.local_addr().unwrap().port();
+
+        let decoy_contacted = Arc::new(AtomicBool::new(false));
+        let decoy_flag = Arc::clone(&decoy_contacted);
+        let decoy_task = tokio::spawn(async move {
+            if decoy.accept().await.is_ok() {
+                decoy_flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let (reconnected_tx, reconnected_rx) = tokio::sync::oneshot::channel();
+        let primary_task = tokio::spawn(async move {
+            let mut reconnected_tx = Some(reconnected_tx);
+            let info = format!(
+                "INFO {{\"server_id\":\"S1\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":{primary_port},\"max_payload\":1048576,\"connect_urls\":[\"127.0.0.1:{decoy_port}\"]}}\r\n"
+            );
+            for attempt in 0..2 {
+                let Ok((stream, _)) = primary.accept().await else {
+                    return;
+                };
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                if write_half.write_all(info.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                    if line.starts_with("PING") {
+                        let _ = write_half.write_all(b"PONG\r\n").await;
+                        let _ = write_half.flush().await;
+                        break;
+                    }
+                    line.clear();
+                }
+                if attempt == 0 {
+                    // Drop the first connection so the client must reconnect.
+                    drop(write_half);
+                    drop(reader);
+                } else {
+                    if let Some(tx) = reconnected_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    // Hold the second connection open until the test completes.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "oshioki-nats-ignore-discovered-{}-{primary_port}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.env"),
+            format!("NATS_URL=nats://127.0.0.1:{primary_port}\n"),
+        )
+        .unwrap();
+
+        let transport = NatsTransport::from_config_dir(&dir).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reconnected_rx)
+            .await
+            .expect("client reconnected to the configured server")
+            .unwrap();
+        assert!(
+            !decoy_contacted.load(Ordering::SeqCst),
+            "client must not connect to server-advertised connect_urls"
+        );
+
+        drop(transport);
+        primary_task.abort();
+        decoy_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

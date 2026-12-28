@@ -77,10 +77,9 @@ pub fn check_nats_url(url: &str, allow_plaintext: bool) -> Result<(), Error> {
 }
 
 /// Whether the URL selects TLS. Callers pass this to
-/// `ConnectOptions::require_tls` so servers the cluster discovers later
-/// cannot downgrade a `tls://` deployment: discovered addresses arrive as
-/// bare `host:port`, which parse as plaintext, and the options flag is the
-/// only thing forcing TLS on them.
+/// `ConnectOptions::require_tls` alongside `ignore_discovered_servers` so a
+/// `tls://` deployment refuses plaintext servers and never follows
+/// server-advertised `connect_urls`.
 pub fn nats_url_is_tls(url: &str) -> bool {
     url.split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("tls"))

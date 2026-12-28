@@ -31,7 +31,7 @@ async fn a_legacy_stream_and_consumer_gain_authentication_and_tool_lanes() -> Re
     };
     let user = std::env::var("NATS_USER").ok();
     let pass = std::env::var("NATS_PASS").ok();
-    let mut options = async_nats::ConnectOptions::new();
+    let mut options = async_nats::ConnectOptions::new().ignore_discovered_servers();
     if let (Some(user), Some(pass)) = (user, pass) {
         options = options.user_and_password(user, pass);
     }
@@ -135,7 +135,7 @@ async fn a_covering_wildcard_stream_is_left_alone() -> Result<()> {
     };
     let user = std::env::var("NATS_USER").ok();
     let pass = std::env::var("NATS_PASS").ok();
-    let mut options = async_nats::ConnectOptions::new();
+    let mut options = async_nats::ConnectOptions::new().ignore_discovered_servers();
     if let (Some(user), Some(pass)) = (user, pass) {
         options = options.user_and_password(user, pass);
     }

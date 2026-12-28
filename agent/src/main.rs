@@ -2438,7 +2438,7 @@ fn env_nonempty(name: &str) -> Option<String> {
 /// misconfiguration fails fast even when the connect itself is retried.
 fn nats_connect_options() -> Result<async_nats::ConnectOptions> {
     let url = env_nonempty("NATS_URL").context("NATS_URL is not set")?;
-    let mut options = async_nats::ConnectOptions::new();
+    let mut options = async_nats::ConnectOptions::new().ignore_discovered_servers();
     // Half a credential is a misconfiguration, not a request for an anonymous
     // connection; the hook and the server both require the pair.
     match (env_nonempty("NATS_USER"), env_nonempty("NATS_PASS")) {
@@ -2451,9 +2451,8 @@ fn nats_connect_options() -> Result<async_nats::ConnectOptions> {
         allow_plaintext_nats(std::env::var(ALLOW_PLAINTEXT_NATS_ENV).ok().as_deref()),
     )
     .context("invalid NATS_URL")?;
-    // A tls:// URL must stay TLS past the first server: the cluster
-    // advertises more addresses on reconnect as bare host:port, which parse
-    // as plaintext, so the options flag carries the requirement with them.
+    // Require TLS on tls:// URLs alongside ignore_discovered_servers so a
+    // server cannot downgrade or redirect the connection.
     if nats_url_is_tls(&url) {
         options = options.require_tls(true);
     }
@@ -4503,6 +4502,7 @@ mod tests {
         let url = format!("nats://127.0.0.1:{port}");
         let started = std::time::Instant::now();
         let client = async_nats::ConnectOptions::new()
+            .ignore_discovered_servers()
             .retry_on_initial_connect()
             .max_reconnects(None)
             .reconnect_delay_callback(super::reconnect_delay)
