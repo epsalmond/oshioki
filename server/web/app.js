@@ -792,8 +792,14 @@ function commandVersion(context) {
   return context.preserve_groups || fields.some(key => context[key] != null) ? 4 : 1;
 }
 
+const MAX_EDIT_ENTRY_BYTES = 65536;
+const MAX_EDIT_ARGV_ITEMS = 4096;
+
 function validEditEntry(value) {
-  return typeof value === "string" && value.length > 0 && value.length <= 65536 && !/[\0\r\n]/.test(value);
+  return typeof value === "string"
+    && value.length > 0
+    && new TextEncoder().encode(value).length <= MAX_EDIT_ENTRY_BYTES
+    && !/[\0\r\n]/.test(value);
 }
 
 function validateCommandRequest(request, expectedId) {
@@ -814,7 +820,7 @@ function validateCommandRequest(request, expectedId) {
     }
     if (request.command !== edit.editor_argv[0]) throw new Error("request mismatch");
     const expectedLen = edit.editor_argv.length + 1 + edit.files.length;
-    if (!Array.isArray(request.argv) || request.argv.length !== expectedLen) {
+    if (!Array.isArray(request.argv) || request.argv.length !== expectedLen || expectedLen > MAX_EDIT_ARGV_ITEMS) {
       throw new Error("request mismatch");
     }
     if (!edit.editor_argv.every((arg, index) => request.argv[index] === arg)) {

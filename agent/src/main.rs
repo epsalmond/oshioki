@@ -2140,7 +2140,8 @@ fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1, raw: &[u8]) ->
         || !request.pid_chain.is_empty()
         || request.tty.is_some()
         || request.execution.as_ref().is_some_and(|context| {
-            (compact && context.caller_cwd.is_some())
+            (compact
+                && (context.caller_cwd.is_some() || context.summary().encode_utf16().count() > 42))
                 || context.runas_groups.is_some()
                 || context.chroot.is_some()
                 || context.selinux_role.is_some()

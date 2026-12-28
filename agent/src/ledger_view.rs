@@ -893,7 +893,10 @@ fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
             .captured
             .as_ref()
             .and_then(|captured| {
-                let sep = captured.argv.len().checked_sub(edit.file_count + 1)?;
+                let sep = edit
+                    .file_count
+                    .checked_add(1)
+                    .and_then(|tail| captured.argv.len().checked_sub(tail))?;
                 (sep > 0 && captured.argv.get(sep).is_some_and(|arg| arg == "--"))
                     .then(|| escape_for_terminal(&quote_argv(&captured.argv[..sep])))
             })

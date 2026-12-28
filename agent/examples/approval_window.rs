@@ -98,6 +98,15 @@ mod demo {
     }
 
     fn samples(now: i64) -> Result<Vec<Sample>> {
+        let nonce = encode_base64url(&[7; 16]);
+        let mut samples = command_samples(now, &nonce)?;
+        samples.push(sudo_sample(now, nonce.clone())?);
+        samples.push(sudoedit_sample(now, nonce.clone())?);
+        samples.push(sudoedit_long_sample(now, nonce)?);
+        Ok(samples)
+    }
+
+    fn command_samples(now: i64, nonce: &str) -> Result<Vec<Sample>> {
         let long_arguments = [
             "-a",
             "--numeric-ids",
@@ -141,7 +150,6 @@ mod demo {
                 vec![r"%s\n".into(), "build\u{200b}ready\u{202e}\x1b".into()],
             ),
         ];
-        let nonce = encode_base64url(&[7; 16]);
         let mut samples = Vec::new();
         for (name, command, arguments) in invocation {
             let (host, cwd, label) = match name {
@@ -153,7 +161,7 @@ mod demo {
             let mut request = RequestV1 {
                 version: VERSION_V1,
                 request_id: format!("sample-{name}"),
-                nonce: nonce.clone(),
+                nonce: nonce.to_owned(),
                 host: host.into(),
                 user: "codex".into(),
                 uid: 501,
@@ -195,9 +203,6 @@ mod demo {
                 raw: serde_json::to_vec(&request)?,
             });
         }
-        samples.push(sudo_sample(now, nonce.clone())?);
-        samples.push(sudoedit_sample(now, nonce.clone())?);
-        samples.push(sudoedit_long_sample(now, nonce)?);
         Ok(samples)
     }
 
