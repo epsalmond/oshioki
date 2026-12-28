@@ -166,6 +166,7 @@ run_postinst() {
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" OSHIOKI_APT_DIR="$CASE_ROOT/apt" \
     STUB_LOG="$CASE_ROOT/installer.log" STUB_FAIL_MODE="${STUB_FAIL_MODE:-}" \
     STUB_FAIL_STATUS="${STUB_FAIL_STATUS:-1}" UNIT_LOG="${UNIT_LOG:-}" \
+    OSHIOKI_SYSTEMD_DIR="${SYSTEMD_DIR_OVERRIDE:-/etc/systemd/system}" \
     ACTIVE_UNITS="${ACTIVE_UNITS:-}" FAIL_UNITS="${FAIL_UNITS:-}" \
     bash "${POSTINST_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst}" configure "$@"
 }
@@ -183,6 +184,18 @@ run_prerm() {
     ACTIVE_UNITS="${ACTIVE_UNITS:-}" FAIL_UNITS="${FAIL_UNITS:-}" \
     OSHIOKI_SUDO_RS_PATHS="$CASE_ROOT/absent-sudo-rs" OSHIOKI_SETUID_SCAN_DIRS="$CASE_ROOT/absent-bin" \
     bash "${PRERM_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/prerm}" remove
+}
+run_postrm_remove() {
+  PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin" \
+    OSHIOKI_INSTALLER="$TEST_ROOT/installer" \
+    SUDOERS_D="$CASE_ROOT/sudoers.d" \
+    PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
+    PAM_MODULE_GLOBS="${PAM_MODULE_GLOBS_OVERRIDE:-$CASE_ROOT/security/liboshioki_pam.so}" \
+    OSHIOKI_PHONE_ETC_DIR="${PHONE_ETC_OVERRIDE:-/etc/oshioki-phone-server}" \
+    OSHIOKI_PHONE_OPT_DIR="${PHONE_OPT_OVERRIDE:-/opt/oshioki/phone-server}" \
+    OSHIOKI_SYSTEMD_DIR="${SYSTEMD_DIR_OVERRIDE:-/etc/systemd/system}" \
+    UNIT_LOG="${UNIT_LOG:-}" \
+    bash "${POSTRM_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/postrm}" remove
 }
 run_postrm_purge() {
   PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin" \
@@ -624,24 +637,45 @@ control="$SCRIPT_DIR/../packaging/debian/DEBIAN/control"
 grep -Eq '^Depends:.*\biproute2\b' "$control" || fail "control Depends missing iproute2"
 grep -Eq '^Recommends:.*\bnats-server\b' "$control" || fail "control Recommends missing nats-server"
 
-# postinst restarts active managed phone server units on upgrade (NATS before
-# server) without failing standalone oshioki-server or sudo if a phone unit warns.
+# postinst restarts active oshioki-phone-server.service on upgrade ONLY when it
+# executes /usr/sbin/oshioki-server, and never restarts oshioki-phone-server-nats.service.
 new_case postinst-phone-units
 make_stub_installer
+mkdir -p "$CASE_ROOT/systemd"
+printf '[Service]\nExecStart=/usr/sbin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
 sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
   "$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst" > "$CASE_ROOT/postinst"
 POSTINST_FIXTURE="$CASE_ROOT/postinst" INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" \
+  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
   UNIT_LOG="$CASE_ROOT/units.log" \
   ACTIVE_UNITS="oshioki-phone-server-nats.service oshioki-phone-server.service" \
   run_postinst 0.8.0 >"$CASE_ROOT/log" 2>&1 || { cat "$CASE_ROOT/log" >&2; fail "postinst failed with active phone units"; }
-nats_line="$(grep -nx 'systemctl try-restart oshioki-phone-server-nats.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
-server_line="$(grep -nx 'systemctl try-restart oshioki-phone-server.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
-[ -n "$nats_line" ] && [ -n "$server_line" ] || fail "postinst did not try-restart both active phone units"
-[ "$nats_line" -lt "$server_line" ] || fail "postinst restarted phone server before NATS"
+grep -Fxq 'systemctl try-restart oshioki-phone-server.service' "$CASE_ROOT/units.log" ||
+  fail "postinst did not try-restart active phone server executing /usr/sbin/oshioki-server"
+if grep -Fxq 'systemctl try-restart oshioki-phone-server-nats.service' "$CASE_ROOT/units.log"; then
+  fail "postinst must never restart oshioki-phone-server-nats.service"
+fi
 
-# A warning restarting an active phone unit must not break configure.
+# When oshioki-phone-server.service executes a copied binary under /opt, postinst leaves it alone.
+printf '[Service]\nExecStart=/opt/oshioki/phone-server/bin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
 : > "$CASE_ROOT/units.log"
 POSTINST_FIXTURE="$CASE_ROOT/postinst" INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" \
+  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
+  UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server.service" \
+  run_postinst 0.8.0 >"$CASE_ROOT/log" 2>&1 || fail "postinst failed with copied phone server binary"
+if grep -Fxq 'systemctl try-restart oshioki-phone-server.service' "$CASE_ROOT/units.log"; then
+  fail "postinst restarted phone server that does not execute /usr/sbin/oshioki-server"
+fi
+
+# A warning restarting an active phone unit must not break configure.
+printf '[Service]\nExecStart=/usr/sbin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+: > "$CASE_ROOT/units.log"
+POSTINST_FIXTURE="$CASE_ROOT/postinst" INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" \
+  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
   UNIT_LOG="$CASE_ROOT/units.log" \
   ACTIVE_UNITS="oshioki-phone-server.service" FAIL_UNITS="oshioki-phone-server.service" \
   run_postinst 0.8.0 >"$CASE_ROOT/log" 2>&1 || fail "phone unit restart warning broke configure"
@@ -664,6 +698,43 @@ if PRERM_FIXTURE="$CASE_ROOT/prerm" ACTIVE_UNITS="oshioki-phone-server.service" 
    FAIL_UNITS="oshioki-phone-server.service" run_prerm >"$CASE_ROOT/log" 2>&1; then
   fail "prerm ignored failure stopping active phone server"
 fi
+
+# postrm remove disables oshioki-phone-server.service when it executes
+# /usr/sbin/oshioki-server (preserving the unit file and state) and leaves
+# copied-binary units enabled.
+new_case postrm-phone-remove
+mkdir -p "$CASE_ROOT/phone-etc" "$CASE_ROOT/systemd/multi-user.target.wants"
+: > "$CASE_ROOT/phone-etc/runtime.json"
+printf '[Service]\nExecStart=/usr/sbin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+ln -s ../oshioki-phone-server.service "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service"
+sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
+  "$SCRIPT_DIR/../packaging/debian/DEBIAN/postrm" > "$CASE_ROOT/postrm"
+POSTRM_FIXTURE="$CASE_ROOT/postrm" PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" \
+  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" UNIT_LOG="$CASE_ROOT/units.log" \
+  run_postrm_remove
+grep -Fxq 'systemctl disable oshioki-phone-server.service' "$CASE_ROOT/units.log" ||
+  fail "postrm remove did not disable phone server executing /usr/sbin/oshioki-server"
+[ ! -L "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service" ] ||
+  fail "postrm remove left phone server wants symlink behind"
+[ -f "$CASE_ROOT/systemd/oshioki-phone-server.service" ] ||
+  fail "postrm remove deleted phone server unit file (must wait for purge)"
+[ -f "$CASE_ROOT/phone-etc/runtime.json" ] ||
+  fail "postrm remove deleted phone-etc state (must wait for purge)"
+
+# Copied-binary phone unit stays enabled across apt remove.
+printf '[Service]\nExecStart=/opt/oshioki/phone-server/bin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+ln -s ../oshioki-phone-server.service "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service"
+: > "$CASE_ROOT/units.log"
+POSTRM_FIXTURE="$CASE_ROOT/postrm" PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" \
+  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" UNIT_LOG="$CASE_ROOT/units.log" \
+  run_postrm_remove
+if grep -Fxq 'systemctl disable oshioki-phone-server.service' "$CASE_ROOT/units.log"; then
+  fail "postrm remove disabled phone server that does not execute /usr/sbin/oshioki-server"
+fi
+[ -L "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service" ] ||
+  fail "postrm remove removed wants symlink for copied-binary phone unit"
 
 # postrm purge cleans up managed phone server units, config, and copied binaries.
 new_case postrm-phone-purge

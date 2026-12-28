@@ -101,6 +101,12 @@ remove_verified_sudoers_dropin() {
   rm -f "$SUDOERS_FILE"
 }
 
+phone_server_uses_packaged_binary() {
+  phone_unit_file="$SYSTEMD_DIR/oshioki-phone-server.service"
+  [ -f "$phone_unit_file" ] && [ ! -L "$phone_unit_file" ] || return 1
+  grep -Eq '^[[:space:]]*ExecStart=(")?/usr/sbin/oshioki-server(")?([[:space:]]|$)' "$phone_unit_file" 2>/dev/null
+}
+
 case "$1" in
   abort-install|abort-upgrade) exit 0 ;;
   remove)
@@ -109,6 +115,15 @@ case "$1" in
     # the dangling wants/ symlink. Reinstall unmasks and re-enables.
     deb-systemd-helper mask oshioki-server.service >/dev/null || true
     deb-systemd-helper mask oshioki-sudo-reconcile.path >/dev/null || true
+    # Disable the managed phone server unit when it executes the removed
+    # packaged binary so a reboot does not try to start a deleted executable,
+    # while leaving the unit file and state intact until purge.
+    if phone_server_uses_packaged_binary; then
+      if [ -d /run/systemd/system ]; then
+        systemctl disable oshioki-phone-server.service >/dev/null 2>&1 || true
+      fi
+      rm -f "$SYSTEMD_DIR/multi-user.target.wants/oshioki-phone-server.service"
+    fi
     ;;
   purge)
     deb-systemd-helper purge oshioki-server.service >/dev/null || true

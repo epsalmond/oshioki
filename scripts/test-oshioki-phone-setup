@@ -40,7 +40,7 @@ class PhoneSetupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.old_umask = os.umask(0o022)
         self.temp = tempfile.TemporaryDirectory(prefix="oshioki-phone-setup-test-")
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.root.chmod(0o755)
         self.home_patcher = mock.patch.object(phone.Path, "home", return_value=self.root / "home")
         self.home_patcher.start()
@@ -1293,7 +1293,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.old_umask = os.umask(0o022)
         self.temp = tempfile.TemporaryDirectory(prefix="oshioki-phone-managed-test-")
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.root.chmod(0o755)
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
@@ -1548,6 +1548,28 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
 
         # Non-root owner fails trusted check (e.g. /opt/homebrew owned by user).
         self.assertFalse(phone._is_root_trusted_binary(trusted, root_uid=self.uid + 1, stop_at=self.sys_root))
+
+        # Symlinked parent directory pointing to a root-owned dir MUST NOT be trusted.
+        link_sbin = self.sys_root / "link-sbin"
+        link_sbin.symlink_to(usr_sbin)
+        self.assertFalse(phone._is_root_trusted_binary(link_sbin / "oshioki-server", root_uid=self.uid, stop_at=self.sys_root))
+        self.assertTrue(phone._should_copy_binary("Linux", link_sbin / "oshioki-server", root_uid=self.uid, stop_at=self.sys_root))
+
+        # Symlink binary inside a root-owned dir is also copied instead of trusted in place.
+        link_bin = usr_sbin / "oshioki-server-link"
+        link_bin.symlink_to(trusted)
+        self.assertFalse(phone._is_root_trusted_binary(link_bin, root_uid=self.uid, stop_at=self.sys_root))
+
+        # Symlink above stop_at (macOS /var -> /private/var) must not escape stop_at.
+        private_var = self.root / "private-var"
+        (private_var / "sys" / "usr" / "sbin").mkdir(parents=True, mode=0o755)
+        mac_bin = private_var / "sys" / "usr" / "sbin" / "oshioki-server"
+        mac_bin.write_bytes(b"#!/bin/sh\n")
+        mac_bin.chmod(0o755)
+        var_alias = self.root / "var-alias"
+        var_alias.symlink_to(private_var)
+        alias_stop = var_alias / "sys"
+        self.assertTrue(phone._is_root_trusted_binary(alias_stop / "usr" / "sbin" / "oshioki-server", root_uid=self.uid, stop_at=alias_stop))
 
         # Symlink ancestor in destination bin_dir is refused.
         real_opt = self.sys_root / "real-opt"
@@ -2050,6 +2072,214 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
             phone._status_mode(args, layout=layout, root_uid=self.uid)
         self.assertIn("Listener check (NATS 127.0.0.1:14222): OK (sole owner uid=999)", out.getvalue())
         self.assertIn("Listener check (HTTPS port 18444): OK (sole owner tailscaled uid=0)", out.getvalue())
+
+    def test_ss_parser_rejects_spoofed_comm_uid_and_fails_closed_on_missing_proc(self) -> None:
+        # Malicious process comm names attempting to inject uid:999 or close users:((...)).
+        for payload in (
+            b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:(("x" uid:999 ",pid=1234,fd=5)) uid:1000 ino:1 sk:2 <->\n',
+            b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:(("a, uid:999 ",pid=1234,fd=5)) uid:1000 ino:1 sk:2 <->\n',
+            b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:((")) uid:999 ",pid=1234,fd=5)) uid:1000 ino:1 sk:2 <->\n',
+            b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:(("uid:999 ino:1",pid=1234,fd=5)) uid:1000 ino:99 sk:2 <->\n',
+        ):
+            with self.subTest(payload=payload):
+                with mock.patch.object(phone, "_proc_pid_uids", return_value={1000}):
+                    parsed = phone._parse_ss_listeners_with_uids(payload, 14222)
+                    self.assertEqual(len(parsed), 1)
+                    self.assertEqual(parsed[0][0], "127.0.0.1")
+                    self.assertEqual(parsed[0][1], 14222)
+                    self.assertEqual(parsed[0][3], {1000})
+                    self.assertNotIn(999, parsed[0][3])
+                with mock.patch.object(phone, "_platform", return_value="Linux"), \
+                     mock.patch.object(phone, "_linux_listener_inventory", return_value=payload), \
+                     mock.patch.object(phone, "_proc_pid_uids", return_value={1000}):
+                    with self.assertRaisesRegex(phone.SetupError, "unexpected listener"):
+                        phone._wait_loopback_listener_uid(14222, 999, "NATS broker", attempts=1, delay=0)
+
+        # Unreadable /proc/<pid>/status for a listed PID must fail closed even when uid:<n> is present.
+        valid_line = b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:(("nats-server",pid=1234,fd=5)) uid:999 ino:1 sk:2 <->\n'
+        with mock.patch.object(phone, "_proc_pid_uids", return_value=None):
+            with self.assertRaises(phone.SetupError):
+                phone._parse_ss_listeners_with_uids(valid_line, 14222)
+
+        # Malformed users:(...) with no parseable PIDs must fail closed.
+        for bad in (
+            b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:() uid:999 ino:1 sk:2 <->\n',
+            b'LISTEN 0 128 127.0.0.1:14222 0.0.0.0:* users:(("x" uid:999 ")) uid:999 ino:1 sk:2 <->\n',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(phone.SetupError):
+                    phone._parse_ss_listeners_with_uids(bad, 14222)
+
+    def test_ensure_system_directory_and_copy_tree_refuse_non_leaf_symlinks(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        outside = self.root / "outside-target"
+        outside.mkdir(mode=0o755)
+        layout.state_dir.mkdir(parents=True, mode=0o700)
+        # Replace intermediate component inside service-owned state_dir with a symlink.
+        (layout.state_dir / "nats").symlink_to(outside)
+
+        chowned_inodes: list[tuple[int, int]] = []
+        with mock.patch.object(
+            phone,
+            "_chown_fd",
+            side_effect=lambda fd, u, g: chowned_inodes.append((os.fstat(fd).st_dev, os.fstat(fd).st_ino)),
+        ):
+            with self.assertRaisesRegex(phone.SetupError, "symlink"):
+                phone._ensure_system_directory(
+                    layout.state_dir / "nats" / "store",
+                    "phone server NATS JetStream store",
+                    0o700,
+                    999,
+                    999,
+                    root_uid=self.uid,
+                    root_gid=self.gid,
+                    stop_at=layout.root_dir,
+                )
+        outside_stat = outside.lstat()
+        self.assertNotIn((outside_stat.st_dev, outside_stat.st_ino), chowned_inodes)
+        self.assertEqual(stat.S_IMODE(outside_stat.st_mode), 0o755)
+        self.assertFalse((outside / "store").exists())
+
+        # _copy_tree_nofollow must also refuse symlinked destination subdirectories.
+        src_tree = self.root / "src-tree"
+        (src_tree / "sub").mkdir(parents=True, mode=0o700)
+        (src_tree / "sub" / "stream.dat").write_bytes(b"data")
+        dst_tree = self.sys_root / "dst-tree"
+        dst_tree.mkdir(parents=True, mode=0o700)
+        (dst_tree / "sub").symlink_to(outside)
+        with self.assertRaisesRegex(phone.SetupError, "symlink"):
+            phone._copy_tree_nofollow(
+                src_tree,
+                dst_tree,
+                expected_src_uid=self.uid,
+                dir_mode=0o700,
+                file_mode=0o600,
+                dst_uid=999,
+                dst_gid=999,
+                description="legacy NATS store",
+                stop_at=self.sys_root,
+            )
+        self.assertFalse((outside / "stream.dat").exists())
+
+    def test_binary_replacement_triggers_service_restart_on_linux_and_darwin(self) -> None:
+        # Linux: replacing copied binary at same path triggers systemctl restart (not just reload / enable --now).
+        linux_layout = phone._system_layout("Linux", root=self.sys_root / "linux")
+        linux_layout.root_dir.mkdir(mode=0o755)
+        untrusted = self.root / "upgrade-bin"
+        untrusted.mkdir(mode=0o775)
+        nats_bin, _ = self._make_fake_binary("upgrade-bin/nats-server", b"#!/bin/sh\n# nats v1\n")
+        server_bin, _ = self._make_fake_binary("upgrade-bin/oshioki-server", b"#!/bin/sh\n# server v1\n")
+        ts_bin, _ = self._make_fake_binary("upgrade-bin/tailscale", b"#!/bin/sh\n# ts\n")
+        expected = phone._expected_serve("phone.example", 18444, 18443)
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+
+        def run_linux_setup(requester_pass: str = "tools-pass-123") -> list[list[str]]:
+            nats_sha = hashlib.sha256(nats_bin.read_bytes()).hexdigest()
+            server_sha = hashlib.sha256(server_bin.read_bytes()).hexdigest()
+            ts_sha = hashlib.sha256(ts_bin.read_bytes()).hexdigest()
+            staging, staging_sha = phone._staging_file(self.user_state, {
+                "origin": "https://phone.example:18444",
+                "rp_id": "phone.example",
+                "nats_port": 14222,
+                "server_port": 18443,
+                "https_port": 18444,
+                "https_port_explicit": False,
+                "tailscale_bin": str(ts_bin),
+                "tailscale_sha256": ts_sha,
+                "nats_bin": str(nats_bin),
+                "server_bin": str(server_bin),
+                "nats_sha256": nats_sha,
+                "server_sha256": server_sha,
+                "requester_user": "oshioki-tools",
+                "requester_pass": requester_pass,
+                "server_only": True,
+                "legacy_state_dir": None,
+            }, filename=".setup-staging.json")
+            cmds: list[list[str]] = []
+            with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+                 mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+                 mock.patch.object(phone, "_serve_config", return_value=expected), \
+                 mock.patch.object(phone, "_check_https_listener"), \
+                 mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+                 mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+                 mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+                 mock.patch.object(phone, "_run", side_effect=lambda argv, **kw: cmds.append(argv) or completed), \
+                 mock.patch.object(phone, "_wait_nats"), \
+                 mock.patch.object(phone, "_wait_health", return_value={"status": "ok", "origin": "https://phone.example:18444", "rp_id": "phone.example"}), \
+                 redirect_stdout(io.StringIO()):
+                phone._apply_managed_setup(
+                    staging, self.config, staging_sha, nats_sha, server_sha,
+                    layout=linux_layout, root_uid=self.uid, root_gid=self.gid,
+                )
+            return cmds
+
+        run_linux_setup()
+        # No-op rerun with identical binaries/config does not restart.
+        noop_cmds = run_linux_setup()
+        self.assertFalse(any(cmd[1:] == ["restart", "oshioki-phone-server-nats.service"] for cmd in noop_cmds))
+        self.assertFalse(any(cmd[1:] == ["restart", "oshioki-phone-server.service"] for cmd in noop_cmds))
+
+        # Replace binary bytes at same paths (and also change nats.conf): must restart BOTH units!
+        nats_bin.write_bytes(b"#!/bin/sh\n# nats v2\n")
+        server_bin.write_bytes(b"#!/bin/sh\n# server v2\n")
+        upgrade_cmds = run_linux_setup(requester_pass="tools-pass-456")
+        self.assertTrue(any(cmd[1:] == ["restart", "oshioki-phone-server-nats.service"] for cmd in upgrade_cmds))
+        self.assertTrue(any(cmd[1:] == ["restart", "oshioki-phone-server.service"] for cmd in upgrade_cmds))
+        self.assertFalse(any(cmd[1:] == ["reload", "oshioki-phone-server-nats.service"] for cmd in upgrade_cmds))
+
+        # macOS: replacing binary bytes (even when nats.conf ALSO changes) must bootout+bootstrap, not just SIGHUP!
+        mac_layout = phone._system_layout("Darwin", root=self.sys_root / "darwin")
+        mac_layout.root_dir.mkdir(mode=0o755)
+        nats_bin.write_bytes(b"#!/bin/sh\n# mac nats v1\n")
+        server_bin.write_bytes(b"#!/bin/sh\n# mac server v1\n")
+
+        def run_darwin_setup(requester_pass: str = "tools-pass-123") -> list[list[str]]:
+            nats_sha = hashlib.sha256(nats_bin.read_bytes()).hexdigest()
+            server_sha = hashlib.sha256(server_bin.read_bytes()).hexdigest()
+            ts_sha = hashlib.sha256(ts_bin.read_bytes()).hexdigest()
+            staging, staging_sha = phone._staging_file(self.user_state, {
+                "origin": "https://phone.example:18444",
+                "rp_id": "phone.example",
+                "nats_port": 14222,
+                "server_port": 18443,
+                "https_port": 18444,
+                "https_port_explicit": False,
+                "tailscale_bin": str(ts_bin),
+                "tailscale_sha256": ts_sha,
+                "nats_bin": str(nats_bin),
+                "server_bin": str(server_bin),
+                "nats_sha256": nats_sha,
+                "server_sha256": server_sha,
+                "requester_user": "oshioki-tools",
+                "requester_pass": requester_pass,
+                "server_only": True,
+                "legacy_state_dir": None,
+            }, filename=".setup-staging.json")
+            cmds: list[list[str]] = []
+            with mock.patch.object(phone, "_ensure_service_account", return_value=(350, 350)), \
+                 mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+                 mock.patch.object(phone, "_serve_config", return_value=expected), \
+                 mock.patch.object(phone, "_check_https_listener"), \
+                 mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+                 mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+                 mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+                 mock.patch.object(phone, "_run", side_effect=lambda argv, **kw: cmds.append(argv) or completed), \
+                 mock.patch.object(phone, "_wait_nats"), \
+                 mock.patch.object(phone, "_wait_health", return_value={"status": "ok", "origin": "https://phone.example:18444", "rp_id": "phone.example"}), \
+                 redirect_stdout(io.StringIO()):
+                phone._apply_managed_setup(
+                    staging, self.config, staging_sha, nats_sha, server_sha,
+                    layout=mac_layout, root_uid=self.uid, root_gid=self.gid,
+                )
+            return cmds
+
+        run_darwin_setup()
+        nats_bin.write_bytes(b"#!/bin/sh\n# mac nats v2\n")
+        server_bin.write_bytes(b"#!/bin/sh\n# mac server v2\n")
+        mac_upgrade_cmds = run_darwin_setup(requester_pass="tools-pass-789")
+        self.assertTrue(any(cmd[1:] == ["bootout", f"system/{phone.DARWIN_NATS_LABEL}"] for cmd in mac_upgrade_cmds))
+        self.assertTrue(any(cmd[1:] == ["bootout", f"system/{phone.DARWIN_SERVER_LABEL}"] for cmd in mac_upgrade_cmds))
+        self.assertFalse(any(cmd[1:3] == ["kill", "SIGHUP"] for cmd in mac_upgrade_cmds))
 
     def test_managed_bootstrap_rejects_script_tampering_under_isolated_python(self) -> None:
         script = self.root / "oshioki-phone-setup"

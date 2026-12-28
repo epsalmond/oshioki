@@ -327,10 +327,12 @@ To roll back a migrated managed phone setup to `0.8.0` user-level services:
 
 1. Run `oshioki-phone-setup --uninstall` (without `--purge`) to stop and remove
    the system units/LaunchDaemons while preserving state and `/etc/oshioki`.
-2. Copy the checkpointed `state.sqlite3` and `vapid-private.pem` from the
-   system state directory back into `~/.local/share/oshioki/phone-server/server/`
-   (`0600`, user-owned) if new enrollments were created after migration, and
-   remove `~/.local/share/oshioki/phone-server/MIGRATED-TO-SYSTEM`.
+2. If new enrollments were created after migration, first remove any stale
+   `state.sqlite3-wal` and `state.sqlite3-shm` sidecar files in
+   `~/.local/share/oshioki/phone-server/server/`, then copy the checkpointed
+   `state.sqlite3` and `vapid-private.pem` from the system state directory back
+   into `~/.local/share/oshioki/phone-server/server/` (`0600`, user-owned).
+   Remove `~/.local/share/oshioki/phone-server/MIGRATED-TO-SYSTEM`.
 3. Move the archived `*.migrated-<timestamp>` user units or LaunchAgents back
    to their original names and re-enable them (`systemctl --user daemon-reload && systemctl --user enable --now oshioki-phone-server-nats.service oshioki-phone-server.service`
    on Linux, or `launchctl bootstrap "gui/$(id -u)" ...` on macOS). Because
