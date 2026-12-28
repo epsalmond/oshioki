@@ -11,6 +11,9 @@ set -e
 SUDOERS_D="${SUDOERS_D:-/etc/sudoers.d}"
 SUDOERS_FILE="${SUDOERS_FILE:-$SUDOERS_D/oshioki}"
 PAM_D="${PAM_D:-/etc/pam.d}"
+PHONE_ETC_DIR="${OSHIOKI_PHONE_ETC_DIR:-/etc/oshioki-phone-server}"
+PHONE_OPT_DIR="${OSHIOKI_PHONE_OPT_DIR:-/opt/oshioki/phone-server}"
+SYSTEMD_DIR="${OSHIOKI_SYSTEMD_DIR:-/etc/systemd/system}"
 # Overridable only so the package-script tests can point the sweep at a
 # fixture tree; on a real host these are the two multiarch-shaped locations
 # the installer will ever have written the module to.
@@ -112,6 +115,16 @@ case "$1" in
     deb-systemd-helper unmask oshioki-server.service >/dev/null || true
     deb-systemd-helper purge oshioki-sudo-reconcile.path >/dev/null || true
     deb-systemd-helper unmask oshioki-sudo-reconcile.path >/dev/null || true
+    for phone_unit in oshioki-phone-server.service oshioki-phone-server-nats.service; do
+      if [ -d /run/systemd/system ]; then
+        systemctl disable "$phone_unit" >/dev/null 2>&1 || true
+      fi
+      rm -f "$SYSTEMD_DIR/multi-user.target.wants/$phone_unit"
+      if [ -f "$SYSTEMD_DIR/$phone_unit" ] && [ ! -L "$SYSTEMD_DIR/$phone_unit" ]; then
+        rm -f "$SYSTEMD_DIR/$phone_unit"
+      fi
+    done
+    rm -rf "$PHONE_ETC_DIR" "$PHONE_OPT_DIR"
     # prerm normally removes this first, but purge is the last opportunity
     # after a partial or interrupted removal. This verifier is self-contained
     # because the packaged installer may already have been deleted.

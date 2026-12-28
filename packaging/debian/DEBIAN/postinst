@@ -175,6 +175,12 @@ case "$1" in
           echo "oshioki: upgraded but failed to restart oshioki-server; inspect systemctl status oshioki-server.service" >&2
           exit 1
         }
+        for phone_unit in oshioki-phone-server-nats.service oshioki-phone-server.service; do
+          if systemctl is-active -q "$phone_unit" 2>/dev/null; then
+            systemctl try-restart "$phone_unit" ||
+              echo "oshioki: warning: upgraded but failed to restart $phone_unit; inspect systemctl status $phone_unit" >&2
+          fi
+        done
       fi
     fi
 

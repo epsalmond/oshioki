@@ -41,6 +41,16 @@ case "$1" in
         exit 1
       }
     fi
+    if [ -d /run/systemd/system ]; then
+      for phone_unit in oshioki-phone-server.service oshioki-phone-server-nats.service; do
+        if systemctl is-active -q "$phone_unit" 2>/dev/null; then
+          systemctl stop "$phone_unit" || {
+            echo "oshioki: cannot stop $phone_unit; refusing to remove a running phone server" >&2
+            exit 1
+          }
+        fi
+      done
+    fi
     cleanup_failed=0
     # PAM first, and independently of the two blocks below: the module must
     # stop being referenced by any sudo service before the legacy privilege

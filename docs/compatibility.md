@@ -106,6 +106,39 @@ original configuration and its matching state together when rolling back.
 Native Mac agents and Windows SYSTEM requests continue to use their
 existing transports.
 
+## Managed phone server migration
+
+Managed Tailscale phone setup runs `nats-server` and `oshioki-server` as
+root-managed system services under a dedicated unprivileged account
+(`oshioki` on Linux, `_oshioki` on macOS), with configuration under
+`/etc/oshioki-phone-server` (Linux) or
+`/Library/Application Support/Oshioki/phone-server/etc` (macOS) and runtime
+state under `/var/lib/oshioki/phone-server` (Linux) or
+`/Library/Application Support/Oshioki/phone-server/state` (macOS). The SQLite
+schema (`user_version` 5), wire formats, cryptographic domains, browser origin,
+RP ID, and ports do not change.
+
+Re-running `oshioki-phone-setup` on a host with a `0.8.0` user-level setup
+under `~/.local/share/oshioki/phone-server` migrates in place:
+
+- Legacy user units/LaunchAgents are stopped, disabled, and renamed aside
+  (`*.migrated-<timestamp>`) while the Tailscale Serve route stays intact.
+- `state.sqlite3` (plus WAL/SHM and `state.pre-v*.sqlite3` snapshots),
+  `vapid-private.pem`, and the JetStream store are copied into the system state
+  directory via `O_NOFOLLOW`, verified with `PRAGMA integrity_check` and
+  `PRAGMA user_version <= 5`, and chowned to the service account.
+- Internal `server_pass` is rotated; `hook_pass` and the user's `0600`
+  `requester.env` (`oshioki-tools`) are preserved so paired hooks and rollback
+  remain intact. Operators should rotate `hook_pass` afterward per
+  [phone enrollment](phone-enrollment.md#rotate-an-existing-hosts-nats-credentials).
+- The legacy user directory stays intact as a rollback backup with a
+  `MIGRATED-TO-SYSTEM` marker. Package upgrades keep `--run-service` working
+  for unmigrated `0.8.0` user units until the operator runs
+  `oshioki-phone-setup`.
+- Rollback stops/removes the system services (`oshioki-phone-setup --uninstall`),
+  restores any post-migration SQLite/VAPID updates to the user directory, and
+  re-enables the archived user units.
+
 ## Server record ownership
 
 | Hook | Server | Enrollment and revocation |

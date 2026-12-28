@@ -85,7 +85,20 @@ cat > "$TEST_ROOT/fake-bin/systemctl" <<'SH'
 #!/usr/bin/env bash
 [ -z "${UNIT_LOG:-}" ] || printf 'systemctl %s\n' "$*" >> "$UNIT_LOG"
 case "${1:-}" in
-  is-active) exit 1 ;;
+  is-active)
+    unit="${3:-${2:-}}"
+    case " ${ACTIVE_UNITS:-} " in
+      *" $unit "*) exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  stop|try-restart)
+    unit="${2:-}"
+    case " ${FAIL_UNITS:-} " in
+      *" $unit "*) exit 1 ;;
+      *) exit 0 ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 SH
@@ -93,7 +106,7 @@ cat > "$TEST_ROOT/fake-bin/rm" <<'SH'
 #!/usr/bin/env bash
 for arg in "$@"; do
   case "$arg" in
-    /etc/oshioki|/var/lib/oshioki|/usr/local/sbin/oshioki|/usr/local/libexec/sudo/oshioki.so) exit 0 ;;
+    /etc/oshioki|/etc/oshioki-phone-server|/opt/oshioki/phone-server|/var/lib/oshioki|/usr/local/sbin/oshioki|/usr/local/libexec/sudo/oshioki.so|/etc/systemd/system/*) exit 0 ;;
   esac
 done
 exec /bin/rm "$@"
@@ -153,6 +166,7 @@ run_postinst() {
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" OSHIOKI_APT_DIR="$CASE_ROOT/apt" \
     STUB_LOG="$CASE_ROOT/installer.log" STUB_FAIL_MODE="${STUB_FAIL_MODE:-}" \
     STUB_FAIL_STATUS="${STUB_FAIL_STATUS:-1}" UNIT_LOG="${UNIT_LOG:-}" \
+    ACTIVE_UNITS="${ACTIVE_UNITS:-}" FAIL_UNITS="${FAIL_UNITS:-}" \
     bash "${POSTINST_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst}" configure "$@"
 }
 run_prerm() {
@@ -166,8 +180,9 @@ run_prerm() {
     PAM_SECURITY_DIR="${PAM_SECURITY_DIR_OVERRIDE:-$CASE_ROOT/security}" \
     OSHIOKI_PAM_MULTIARCH="$CASE_ROOT/pam-multiarch" \
     INSTALL_TRACE="${INSTALL_TRACE:-}" UNIT_LOG="${UNIT_LOG:-}" \
+    ACTIVE_UNITS="${ACTIVE_UNITS:-}" FAIL_UNITS="${FAIL_UNITS:-}" \
     OSHIOKI_SUDO_RS_PATHS="$CASE_ROOT/absent-sudo-rs" OSHIOKI_SETUID_SCAN_DIRS="$CASE_ROOT/absent-bin" \
-    bash "$SCRIPT_DIR/../packaging/debian/DEBIAN/prerm" remove
+    bash "${PRERM_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/prerm}" remove
 }
 run_postrm_purge() {
   PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin" \
@@ -175,6 +190,10 @@ run_postrm_purge() {
     SUDOERS_D="$CASE_ROOT/sudoers.d" \
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
     PAM_MODULE_GLOBS="${PAM_MODULE_GLOBS_OVERRIDE:-$CASE_ROOT/security/liboshioki_pam.so}" \
+    OSHIOKI_PHONE_ETC_DIR="${PHONE_ETC_OVERRIDE:-/etc/oshioki-phone-server}" \
+    OSHIOKI_PHONE_OPT_DIR="${PHONE_OPT_OVERRIDE:-/opt/oshioki/phone-server}" \
+    OSHIOKI_SYSTEMD_DIR="${SYSTEMD_DIR_OVERRIDE:-/etc/systemd/system}" \
+    UNIT_LOG="${UNIT_LOG:-}" \
     bash "$SCRIPT_DIR/../packaging/debian/DEBIAN/postrm" purge
 }
 
@@ -599,5 +618,69 @@ grep -Fq "leaving $CASE_ROOT/security/liboshioki_pam.so in place" "$CASE_ROOT/lo
 # or /etc/pam.d names a module with nothing to run.
 grep -Fq "leaving /usr/local/sbin/oshioki and /etc/oshioki in place" "$CASE_ROOT/log" ||
   fail "postrm purge did not keep the helper a referenced module still execs"
+
+# Control file declares iproute2 (ss) and recommends nats-server for phone setup.
+control="$SCRIPT_DIR/../packaging/debian/DEBIAN/control"
+grep -Eq '^Depends:.*\biproute2\b' "$control" || fail "control Depends missing iproute2"
+grep -Eq '^Recommends:.*\bnats-server\b' "$control" || fail "control Recommends missing nats-server"
+
+# postinst restarts active managed phone server units on upgrade (NATS before
+# server) without failing standalone oshioki-server or sudo if a phone unit warns.
+new_case postinst-phone-units
+make_stub_installer
+sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
+  "$SCRIPT_DIR/../packaging/debian/DEBIAN/postinst" > "$CASE_ROOT/postinst"
+POSTINST_FIXTURE="$CASE_ROOT/postinst" INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" \
+  UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server-nats.service oshioki-phone-server.service" \
+  run_postinst 0.8.0 >"$CASE_ROOT/log" 2>&1 || { cat "$CASE_ROOT/log" >&2; fail "postinst failed with active phone units"; }
+nats_line="$(grep -nx 'systemctl try-restart oshioki-phone-server-nats.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+server_line="$(grep -nx 'systemctl try-restart oshioki-phone-server.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+[ -n "$nats_line" ] && [ -n "$server_line" ] || fail "postinst did not try-restart both active phone units"
+[ "$nats_line" -lt "$server_line" ] || fail "postinst restarted phone server before NATS"
+
+# A warning restarting an active phone unit must not break configure.
+: > "$CASE_ROOT/units.log"
+POSTINST_FIXTURE="$CASE_ROOT/postinst" INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" \
+  UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server.service" FAIL_UNITS="oshioki-phone-server.service" \
+  run_postinst 0.8.0 >"$CASE_ROOT/log" 2>&1 || fail "phone unit restart warning broke configure"
+grep -Fq 'warning: upgraded but failed to restart oshioki-phone-server.service' "$CASE_ROOT/log" ||
+  fail "postinst did not warn on phone unit restart failure"
+
+# prerm stops active managed phone units (server before NATS) and refuses removal
+# if stopping a running phone unit fails.
+new_case prerm-phone-units
+sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
+  "$SCRIPT_DIR/../packaging/debian/DEBIAN/prerm" > "$CASE_ROOT/prerm"
+PRERM_FIXTURE="$CASE_ROOT/prerm" UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server-nats.service" \
+  run_prerm >"$CASE_ROOT/log" 2>&1 || { cat "$CASE_ROOT/log" >&2; fail "prerm failed stopping active phone units"; }
+stop_server="$(grep -nx 'systemctl stop oshioki-phone-server.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+stop_nats="$(grep -nx 'systemctl stop oshioki-phone-server-nats.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+[ -n "$stop_server" ] && [ -n "$stop_nats" ] || fail "prerm did not stop both active phone units"
+[ "$stop_server" -lt "$stop_nats" ] || fail "prerm stopped NATS before phone server"
+if PRERM_FIXTURE="$CASE_ROOT/prerm" ACTIVE_UNITS="oshioki-phone-server.service" \
+   FAIL_UNITS="oshioki-phone-server.service" run_prerm >"$CASE_ROOT/log" 2>&1; then
+  fail "prerm ignored failure stopping active phone server"
+fi
+
+# postrm purge cleans up managed phone server units, config, and copied binaries.
+new_case postrm-phone-purge
+new_pam_fixture without-block
+mkdir -p "$CASE_ROOT/phone-etc" "$CASE_ROOT/phone-opt/bin" "$CASE_ROOT/systemd/multi-user.target.wants"
+: > "$CASE_ROOT/phone-etc/runtime.json"
+: > "$CASE_ROOT/phone-opt/bin/oshioki-server"
+: > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+: > "$CASE_ROOT/systemd/oshioki-phone-server-nats.service"
+ln -s ../oshioki-phone-server.service "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service"
+PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" PHONE_OPT_OVERRIDE="$CASE_ROOT/phone-opt" \
+  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" run_postrm_purge
+[ ! -e "$CASE_ROOT/phone-etc" ] || fail "postrm purge left phone-etc behind"
+[ ! -e "$CASE_ROOT/phone-opt" ] || fail "postrm purge left phone-opt behind"
+[ ! -e "$CASE_ROOT/systemd/oshioki-phone-server.service" ] || fail "postrm purge left phone server unit"
+[ ! -e "$CASE_ROOT/systemd/oshioki-phone-server-nats.service" ] || fail "postrm purge left phone NATS unit"
+[ ! -L "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service" ] ||
+  fail "postrm purge left phone server wants symlink"
 
 echo "test-debian-package-scripts: PASS"
