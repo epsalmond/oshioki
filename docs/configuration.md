@@ -132,10 +132,20 @@ state keeps subsequent package updates on PAM even if the opt-in key is removed.
 
 ## Server
 
+`oshioki-server` reads settings from the process environment and optionally
+from a private `KEY=VALUE` file passed with `--env-file <PATH>` or
+`OSHIOKI_ENV_FILE=<PATH>` (`--env-file` takes precedence). Explicit process
+environment variables override values from the file. The file path must be
+absolute, regular (not a symlink), at most 64 KiB, owned by root or the
+server's effective user, mode `0600` or `0640` (not group-writable or
+world-accessible) inside a non-world-writable parent directory, and contain
+only recognized server, NATS, or `RUST_LOG` keys.
+
 These are binary defaults, not Compose test values:
 
 | Variable | Default / meaning |
 | --- | --- |
+| `OSHIOKI_ENV_FILE` | Optional absolute path to a private `KEY=VALUE` server configuration file; overridden by `--env-file <PATH>`. |
 | `OSHIOKI_LISTEN` | Defaults to `127.0.0.1:8443` behind an HTTPS proxy. Direct mode requires the Linux node's Tailscale IP and the HTTPS origin's port. |
 | `OSHIOKI_ORIGIN` | Public HTTPS origin; must match the hook and browser. |
 | `OSHIOKI_RP_ID` | WebAuthn relying-party hostname. Keep stable after enrollment. |

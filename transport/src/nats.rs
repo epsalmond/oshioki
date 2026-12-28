@@ -357,22 +357,23 @@ impl NatsTransport {
             .map(Self::from_client)
     }
 
+    /// Server role: configuration comes from the caller-supplied lookup
+    /// function (such as process environment merged with `--env-file`).
+    pub async fn from_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let settings = NatsConnectSettings::from_lookup(lookup)?;
+        Self::connect_with_settings(settings).await
+    }
+
     /// Server role: configuration comes from the process environment.
     pub async fn from_env() -> Result<Self> {
-        let url = required_env("NATS_URL")?;
-        check_nats_url(
-            &url,
-            allow_plaintext_nats(std::env::var(ALLOW_PLAINTEXT_NATS_ENV).ok().as_deref()),
-        )
-        .context("invalid NATS_URL")?;
-        // Same both-or-neither credential contract as the hook.
-        let user = std::env::var("NATS_USER")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let pass = std::env::var("NATS_PASS")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let mut options = match (user, pass) {
+        Self::from_lookup(|name| std::env::var(name).ok()).await
+    }
+
+    async fn connect_with_settings(settings: NatsConnectSettings) -> Result<Self> {
+        let mut options = match (settings.user, settings.pass) {
             (Some(user), Some(pass)) => {
                 async_nats::ConnectOptions::new().user_and_password(user, pass)
             }
@@ -380,14 +381,41 @@ impl NatsTransport {
             _ => anyhow::bail!("set NATS_USER and NATS_PASS together or neither"),
         }
         .ignore_discovered_servers();
-        if nats_url_is_tls(&url) {
+        if nats_url_is_tls(&settings.url) {
             options = options.require_tls(true);
         }
         options
-            .connect(url)
+            .connect(settings.url)
             .await
             .context("connect to NATS")
             .map(Self::from_client)
+    }
+}
+
+struct NatsConnectSettings {
+    url: String,
+    user: Option<String>,
+    pass: Option<String>,
+}
+
+impl NatsConnectSettings {
+    fn from_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let url = lookup("NATS_URL").context("NATS_URL not set")?;
+        check_nats_url(
+            &url,
+            allow_plaintext_nats(lookup(ALLOW_PLAINTEXT_NATS_ENV).as_deref()),
+        )
+        .context("invalid NATS_URL")?;
+        // Same both-or-neither credential contract as the hook.
+        let user = lookup("NATS_USER").filter(|value| !value.is_empty());
+        let pass = lookup("NATS_PASS").filter(|value| !value.is_empty());
+        if user.is_some() != pass.is_some() {
+            anyhow::bail!("set NATS_USER and NATS_PASS together or neither");
+        }
+        Ok(Self { url, user, pass })
     }
 }
 
@@ -400,10 +428,6 @@ fn read_env_file(path: &Path) -> Result<HashMap<String, String>> {
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect())
-}
-
-fn required_env(name: &str) -> Result<String> {
-    std::env::var(name).with_context(|| format!("{name} not set"))
 }
 
 impl NatsTransport {
@@ -1211,5 +1235,96 @@ mod tests {
         primary_task.abort();
         decoy_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nats_settings_from_lookup_validates_url_and_credentials() {
+        let mut map = HashMap::new();
+        assert!(NatsConnectSettings::from_lookup(|k| map.get(k).cloned()).is_err());
+
+        map.insert("NATS_URL", "nats://broker.example.com:4222".to_owned());
+        assert!(
+            NatsConnectSettings::from_lookup(|k| map.get(k).cloned()).is_err(),
+            "plaintext non-loopback URL must be rejected without override"
+        );
+
+        map.insert(ALLOW_PLAINTEXT_NATS_ENV, "1".to_owned());
+        let settings = NatsConnectSettings::from_lookup(|k| map.get(k).cloned()).unwrap();
+        assert_eq!(settings.url, "nats://broker.example.com:4222");
+        assert_eq!(settings.user, None);
+        assert_eq!(settings.pass, None);
+
+        map.insert("NATS_USER", "oshioki-server".to_owned());
+        assert!(
+            NatsConnectSettings::from_lookup(|k| map.get(k).cloned()).is_err(),
+            "NATS_USER without NATS_PASS must be rejected"
+        );
+
+        map.insert("NATS_PASS", "top-secret-password".to_owned());
+        let settings = NatsConnectSettings::from_lookup(|k| map.get(k).cloned()).unwrap();
+        assert_eq!(settings.user.as_deref(), Some("oshioki-server"));
+        assert_eq!(settings.pass.as_deref(), Some("top-secret-password"));
+
+        map.insert("NATS_USER", String::new());
+        assert!(
+            NatsConnectSettings::from_lookup(|k| map.get(k).cloned()).is_err(),
+            "empty NATS_USER with non-empty NATS_PASS must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn from_lookup_connects_with_credentials_from_map() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (connect_tx, connect_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let info = format!(
+                "INFO {{\"server_id\":\"S1\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":{port},\"max_payload\":1048576,\"auth_required\":true}}\r\n"
+            );
+            if write_half.write_all(info.as_bytes()).await.is_err() {
+                return;
+            }
+            let mut connect_tx = Some(connect_tx);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                if let Some(payload) = line.strip_prefix("CONNECT ") {
+                    if let Some(tx) = connect_tx.take() {
+                        let _ = tx.send(payload.trim().to_owned());
+                    }
+                } else if line.starts_with("PING") {
+                    let _ = write_half.write_all(b"PONG\r\n").await;
+                    let _ = write_half.flush().await;
+                    break;
+                }
+                line.clear();
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert("NATS_URL".to_owned(), format!("nats://127.0.0.1:{port}"));
+        env_map.insert("NATS_USER".to_owned(), "server-from-map".to_owned());
+        env_map.insert("NATS_PASS".to_owned(), "pass-from-map".to_owned());
+
+        let transport = NatsTransport::from_lookup(|name| env_map.get(name).cloned())
+            .await
+            .unwrap();
+        let connect_json = tokio::time::timeout(Duration::from_secs(5), connect_rx)
+            .await
+            .expect("received CONNECT frame")
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&connect_json).unwrap();
+        assert_eq!(parsed["user"], "server-from-map");
+        assert_eq!(parsed["pass"], "pass-from-map");
+
+        drop(transport);
+        server_task.abort();
     }
 }

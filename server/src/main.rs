@@ -1,6 +1,7 @@
 //! Persistent relay and browser application for sudo approval.
 
 mod db;
+mod env_file;
 #[cfg(target_os = "linux")]
 mod tailscale;
 
@@ -17,7 +18,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use clap::Parser;
 use db::{InsertResult, RequestLifecycle, Store};
+use env_file::ServerEnv;
 use futures::StreamExt as _;
 use oshioki_protocol::{
     AUTH_ENVELOPE_TYPE, ActivationV1, AliveV1, ApproveV1, AuthApproveWebauthnV1, AuthDecisionV1,
@@ -159,23 +162,37 @@ struct ToolDecisionSubmission {
     decision: ToolApprovalDecisionV1,
 }
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "oshioki-server",
+    version,
+    about = "Oshioki sudo approval server"
+)]
+struct Cli {
+    /// Read server configuration from an absolute, owner-private KEY=VALUE file.
+    #[arg(long = "env-file", value_name = "PATH")]
+    env_file: Option<PathBuf>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let env = env_file::load_server_env(cli.env_file.as_deref())?;
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("oshioki_server=info".parse().expect("valid directive")),
-        )
+        .with_env_filter(env_file::build_env_filter(env.get("RUST_LOG").as_deref()))
         .init();
-    let database_path = required_env("OSHIOKI_STATE_PATH")?;
-    let listen = std::env::var("OSHIOKI_LISTEN").unwrap_or_else(|_| "127.0.0.1:8443".into());
-    let dist_root = std::env::var("OSHIOKI_DARWIN_DIST")
-        .unwrap_or_else(|_| "/opt/oshioki/dist/v1/darwin-arm64".into());
-    let origin = required_env("OSHIOKI_ORIGIN")?;
+    let database_path = env.required("OSHIOKI_STATE_PATH")?;
+    let listen = env
+        .get("OSHIOKI_LISTEN")
+        .unwrap_or_else(|| "127.0.0.1:8443".into());
+    let dist_root = env
+        .get("OSHIOKI_DARWIN_DIST")
+        .unwrap_or_else(|| "/opt/oshioki/dist/v1/darwin-arm64".into());
+    let origin = env.required("OSHIOKI_ORIGIN")?;
     let runtime_config = oshioki_protocol::HookConfigV1 {
         version: 1,
         origin: origin.clone(),
-        rp_id: required_env("OSHIOKI_RP_ID")?,
+        rp_id: env.required("OSHIOKI_RP_ID")?,
         server_base_url: origin.clone(),
     };
     runtime_config
@@ -183,7 +200,7 @@ async fn main() -> Result<()> {
         .context("validate server origin and RP ID")?;
     info!(origin=%runtime_config.origin, rp_id=%runtime_config.rp_id, "validated server WebAuthn configuration");
     #[cfg(target_os = "linux")]
-    let direct = if std::env::var("OSHIOKI_TRANSPORT").as_deref() == Ok("tailscale") {
+    let direct = if env.get("OSHIOKI_TRANSPORT").as_deref() == Some("tailscale") {
         Some(tailscale::Endpoint::open(&origin, &listen).await?)
     } else {
         None
@@ -192,17 +209,21 @@ async fn main() -> Result<()> {
     let transport: Arc<dyn ServerTransport> = if let Some(endpoint) = &direct {
         endpoint.transport.clone()
     } else {
-        transport_from_env().await?
+        transport_from_env(&env).await?
     };
     #[cfg(not(target_os = "linux"))]
-    let transport = transport_from_env().await?;
+    let transport = transport_from_env(&env).await?;
     let store = Arc::new(Store::open(FsPath::new(&database_path))?);
     #[cfg(target_os = "linux")]
     store.pin_transport(transport.direct().then_some(&origin))?;
     #[cfg(not(target_os = "linux"))]
     store.pin_transport(None)?;
     store.ready()?;
-    let vapid = Arc::new(load_vapid_config(FsPath::new(&database_path), &origin)?);
+    let vapid = Arc::new(load_vapid_config_with_env(
+        FsPath::new(&database_path),
+        &origin,
+        &env,
+    )?);
     let state = AppState {
         store,
         transport,
@@ -213,7 +234,7 @@ async fn main() -> Result<()> {
         push_worker_last_ok: Arc::new(AtomicI64::new(now())),
         origin: Arc::new(runtime_config.origin),
         rp_id: Arc::new(runtime_config.rp_id),
-        ntfy_url: std::env::var("OSHIOKI_NTFY_URL").ok().map(Arc::new),
+        ntfy_url: env.get("OSHIOKI_NTFY_URL").map(Arc::new),
         vapid,
     };
     spawn_workers(&state);
@@ -294,8 +315,17 @@ fn browser_routes() -> Router<AppState> {
         .route("/dist/v1/darwin-arm64/*path", get(dist_file))
 }
 
+#[cfg(test)]
 fn load_vapid_config(state_path: &FsPath, origin: &str) -> Result<VapidConfig> {
-    let path = std::env::var_os("OSHIOKI_VAPID_KEY_PATH").map_or_else(
+    load_vapid_config_with_env(state_path, origin, &ServerEnv::default())
+}
+
+fn load_vapid_config_with_env(
+    state_path: &FsPath,
+    origin: &str,
+    env: &ServerEnv,
+) -> Result<VapidConfig> {
+    let path = env.get_os("OSHIOKI_VAPID_KEY_PATH").map_or_else(
         || {
             state_path
                 .parent()
@@ -323,7 +353,9 @@ fn load_vapid_config(state_path: &FsPath, origin: &str) -> Result<VapidConfig> {
     let public_key = oshioki_protocol::encode_base64url(
         signing_key.verifying_key().to_sec1_point(false).as_bytes(),
     );
-    let subject = std::env::var("OSHIOKI_VAPID_SUBJECT").unwrap_or_else(|_| origin.to_owned());
+    let subject = env
+        .get("OSHIOKI_VAPID_SUBJECT")
+        .unwrap_or_else(|| origin.to_owned());
     let parsed_subject = url::Url::parse(&subject).context("parse OSHIOKI_VAPID_SUBJECT")?;
     if !matches!(parsed_subject.scheme(), "https" | "mailto") {
         bail!("OSHIOKI_VAPID_SUBJECT must be an https or mailto URI");
@@ -2053,14 +2085,13 @@ fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError> {
         .ok_or(ApiError(StatusCode::UNAUTHORIZED))
 }
 /// The direct listener is handled separately on Linux. Unknown names always fail closed.
-async fn transport_from_env() -> Result<Arc<dyn ServerTransport>> {
-    match std::env::var("OSHIOKI_TRANSPORT").as_deref() {
-        Err(_) | Ok("" | "nats") => Ok(Arc::new(NatsTransport::from_env().await?)),
-        Ok(other) => bail!("unsupported transport: {other}"),
+async fn transport_from_env(env: &ServerEnv) -> Result<Arc<dyn ServerTransport>> {
+    match env.get("OSHIOKI_TRANSPORT").as_deref() {
+        None | Some("" | "nats") => Ok(Arc::new(
+            NatsTransport::from_lookup(|name| env.get(name)).await?,
+        )),
+        Some(other) => bail!("unsupported transport: {other}"),
     }
-}
-fn required_env(name: &str) -> Result<String> {
-    std::env::var(name).with_context(|| format!("{name} not set"))
 }
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -4331,6 +4362,67 @@ mod tests {
         .unwrap_err();
         assert_eq!(mismatch.0, StatusCode::CONFLICT);
         assert_eq!(transport.published().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_env_file_flags_help_and_version() {
+        let none = Cli::try_parse_from(["oshioki-server"]).unwrap();
+        assert_eq!(none.env_file, None);
+
+        let spaced =
+            Cli::try_parse_from(["oshioki-server", "--env-file", "/etc/oshioki/server.env"])
+                .unwrap();
+        assert_eq!(
+            spaced.env_file,
+            Some(PathBuf::from("/etc/oshioki/server.env"))
+        );
+
+        let equals =
+            Cli::try_parse_from(["oshioki-server", "--env-file=/etc/oshioki/server.env"]).unwrap();
+        assert_eq!(
+            equals.env_file,
+            Some(PathBuf::from("/etc/oshioki/server.env"))
+        );
+
+        let help = Cli::try_parse_from(["oshioki-server", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("--env-file <PATH>"));
+
+        let version = Cli::try_parse_from(["oshioki-server", "--version"]).unwrap_err();
+        assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
+
+        assert!(Cli::try_parse_from(["oshioki-server", "--unknown"]).is_err());
+        assert!(Cli::try_parse_from(["oshioki-server", "extra"]).is_err());
+    }
+
+    #[test]
+    fn load_vapid_config_with_env_uses_env_file_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "oshioki-server-vapid-env-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.sqlite3");
+        let custom_key_path = dir.join("custom").join("vapid.pem");
+
+        let mut file_map = std::collections::BTreeMap::new();
+        file_map.insert(
+            "OSHIOKI_VAPID_KEY_PATH".to_owned(),
+            custom_key_path.to_string_lossy().into_owned(),
+        );
+        file_map.insert(
+            "OSHIOKI_VAPID_SUBJECT".to_owned(),
+            "mailto:security@example.com".to_owned(),
+        );
+        let env = ServerEnv::from_maps(std::collections::BTreeMap::new(), file_map);
+
+        let vapid = load_vapid_config_with_env(&state_path, "https://sudo.test", &env).unwrap();
+        assert_eq!(vapid.subject, "mailto:security@example.com");
+        assert!(custom_key_path.is_file());
+        assert!(!dir.join("vapid-private.pem").exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
