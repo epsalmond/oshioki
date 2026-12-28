@@ -2873,8 +2873,19 @@ else
   run install -d -m 0755 -o root -g "$ROOT_GROUP" "$SBIN_DIR" "$PLUGIN_DIR"
   if [ "$DRY_RUN" -eq 0 ]; then validate_plugin_paths; fi
   if [ "$MODE" = prelaunch ]; then check_upgrade_rule; fi
-  run install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$SBIN_DIR/oshioki"
-  run install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$PLUGIN_DEST"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    run install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$SBIN_DIR/oshioki"
+    run install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$PLUGIN_DEST"
+  else
+    hook_staged="$(mktemp "$SBIN_DIR/oshioki.XXXXXX")"
+    plugin_staged="$(mktemp "$PLUGIN_DEST.XXXXXX")"
+    install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$hook_staged"
+    install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$plugin_staged"
+    mv -f "$hook_staged" "$SBIN_DIR/oshioki"
+    hook_staged=""
+    mv -f "$plugin_staged" "$PLUGIN_DEST"
+    plugin_staged=""
+  fi
 fi
 if [ "$refresh_active" = 0 ]; then prepare_state_directory; fi
 

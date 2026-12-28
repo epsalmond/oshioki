@@ -442,6 +442,23 @@ if INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" STUB_FAIL_MODE=--prelaunch STU
   fail "postinst ignored a failed --prelaunch"
 fi
 
+# On an already-migrated PAM host with install.env, a failed helper refresh
+# in --prelaunch --refresh-only --config-file must abort configure before
+# --contextual-pam tries to refresh the PAM module against the old helper.
+new_case postinst-migrated-prelaunch-fails
+new_pam_fixture with-block
+make_stub_installer
+printf 'OSHIOKI_ORIGIN=https://sudo.test\n' > "$CASE_ROOT/install.env"
+if INSTALLER_OVERRIDE="$CASE_ROOT/stub-installer" STUB_FAIL_MODE=--prelaunch STUB_FAIL_STATUS=1 \
+   run_postinst >"$CASE_ROOT/log" 2>&1; then
+  fail "postinst ignored a failed --prelaunch on a migrated PAM host"
+fi
+grep -Fxq -- "--prelaunch --refresh-only --config-file $CASE_ROOT/install.env" "$CASE_ROOT/installer.log" ||
+  fail "postinst did not run --prelaunch --refresh-only on a migrated PAM host"
+if grep -q -- '--contextual-pam' "$CASE_ROOT/installer.log"; then
+  fail "postinst ran --contextual-pam after the helper refresh failed"
+fi
+
 # The drift watcher ships, only ever runs the remove-only reconcile mode, and
 # is enabled and started by configure whether or not install.env exists: a
 # host can carry the rule from an earlier configure. prerm stops it.

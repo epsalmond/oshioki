@@ -75,12 +75,29 @@ cat > "$TEST_ROOT/fake-bin/install" <<'SH'
 #!/usr/bin/env bash
 args=(); while [ "$#" -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
 last_arg="${args[${#args[@]}-1]}"
+if [ -n "${INSTALL_TRACE:-}" ]; then
+  printf 'install:%s\n' "$last_arg" >> "$INSTALL_TRACE"
+fi
 if [ "${last_arg}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; then
   echo "replacing hook before managed grant removal" >&2
   exit 1
 fi
+if [ "${FAIL_PARTIAL_HELPER_INSTALL:-0}" = 1 ]; then
+  case "$last_arg" in
+    */sbin/oshioki|*/sbin/oshioki.*|*/sbin/.oshioki.*)
+      : > "$last_arg"
+      chmod 0600 "$last_arg"
+      printf 'partial' > "$last_arg"
+      exit 1
+      ;;
+  esac
+fi
 if [ "${FAIL_STAGE_PLUGIN:-0}" = 1 ] && [[ "$last_arg" == */plugin/oshioki.*.* ]]; then exit 1; fi
-[ -n "${FAIL_INSTALL_TARGET:-}" ] && [ "$(basename "$last_arg")" = "$FAIL_INSTALL_TARGET" ] && exit 1
+if [ -n "${FAIL_INSTALL_TARGET:-}" ]; then
+  case "$(basename "$last_arg")" in
+    "$FAIL_INSTALL_TARGET"|"$FAIL_INSTALL_TARGET".*|."$FAIL_INSTALL_TARGET".*) exit 1 ;;
+  esac
+fi
 exec /usr/bin/install "${args[@]}"
 SH
 cat > "$TEST_ROOT/fake-bin/sudo" <<'SH'
@@ -339,6 +356,7 @@ run_installer() {
     FAKE_STAT_SPECIAL_OWNER="${FAKE_STAT_SPECIAL_OWNER:-0}" \
     FAKE_STAT_SPECIAL_MODE="${FAKE_STAT_SPECIAL_MODE:-600}" \
     FAIL_INSTALL_TARGET="${FAIL_INSTALL_TARGET:-}" \
+    FAIL_PARTIAL_HELPER_INSTALL="${FAIL_PARTIAL_HELPER_INSTALL:-0}" \
     FAIL_SUDO_AFTER_DROPIN="${FAIL_SUDO_AFTER_DROPIN:-0}" \
     SIGNAL_ON_SUDO_AFTER_DROPIN="${SIGNAL_ON_SUDO_AFTER_DROPIN:-0}" \
     SIGNAL_ON_SUDO_AFTER_DROPIN_MARKER="$root/signal-on-sudo-after-dropin.marker" \
@@ -2198,6 +2216,59 @@ run_installer "$REFRESH" --disable-contextual-pam >"$REFRESH/disable.log" 2>&1 |
 [ ! -e "$refresh_module" ] || fail "disable left the module"
 [ ! -e "$refresh_module.oshioki-new" ] || fail "disable left a staged module"
 [ ! -e "$refresh_module.oshioki-previous" ] || fail "disable left a module backup"
+
+# Refreshing via --prelaunch --refresh-only --config-file on a PAM-lane host
+# (the path Debian postinst takes when install.env exists) must stage the
+# helper beside /usr/local/sbin/oshioki and rename it atomically. A failed
+# copy must never leave a partial 0600 helper at the live path.
+PAM_HELPER_STAGE="$TEST_ROOT/pam-helper-stage"
+setup_legacy_host "$PAM_HELPER_STAGE" ubuntu-24.04
+run_installer --sudo-user testuser "$PAM_HELPER_STAGE" --contextual-pam >"$PAM_HELPER_STAGE/install.log" 2>&1 ||
+  { sed -n '1,40p' "$PAM_HELPER_STAGE/install.log" >&2; fail "could not migrate the staged-helper host"; }
+cat > "$PAM_HELPER_STAGE/install.env" <<'ENV'
+OSHIOKI_ORIGIN=https://sudo.test
+OSHIOKI_RP_ID=sudo.test
+NATS_URL=tls://nats.test:4222
+NATS_PASS=test-only
+ENV
+chmod 0600 "$PAM_HELPER_STAGE/install.env"
+printf '#!/bin/sh\necho "previous-live-helper"\n' > "$PAM_HELPER_STAGE/sbin/oshioki"
+chmod 0755 "$PAM_HELPER_STAGE/sbin/oshioki"
+prev_helper_hash="$(sha256_file "$PAM_HELPER_STAGE/sbin/oshioki")"
+real_file_mode() {
+  python3 -c 'import os,stat,sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$1"
+}
+if INSTALL_ORIGIN='' INSTALL_RP_ID='' INSTALL_NATS_URL='' INSTALL_NATS_PASS='' \
+   FAIL_PARTIAL_HELPER_INSTALL=1 run_installer "$PAM_HELPER_STAGE" --prelaunch --refresh-only \
+   --config-file "$PAM_HELPER_STAGE/install.env" >"$PAM_HELPER_STAGE/fail.log" 2>&1; then
+  fail "accepted a failed helper install on a PAM-lane host"
+fi
+[ "$(real_file_mode "$PAM_HELPER_STAGE/sbin/oshioki")" = 755 ] ||
+  fail "failed helper install changed the live PAM helper mode from 0755"
+[ "$(sha256_file "$PAM_HELPER_STAGE/sbin/oshioki")" = "$prev_helper_hash" ] ||
+  fail "failed helper install modified the live PAM helper in place"
+for leftover in "$PAM_HELPER_STAGE/sbin"/oshioki.* "$PAM_HELPER_STAGE/sbin"/.oshioki.* \
+                "$PAM_HELPER_STAGE/plugin/$PLUGIN_NAME".* "$PAM_HELPER_STAGE/plugin/.$PLUGIN_NAME".*; do
+  [ ! -e "$leftover" ] || fail "failed helper install left staged file $leftover"
+done
+: > "$PAM_HELPER_STAGE/trace"
+INSTALL_ORIGIN='' INSTALL_RP_ID='' INSTALL_NATS_URL='' INSTALL_NATS_PASS='' \
+  INSTALL_TRACE="$PAM_HELPER_STAGE/trace" run_installer "$PAM_HELPER_STAGE" --prelaunch --refresh-only \
+  --config-file "$PAM_HELPER_STAGE/install.env" >"$PAM_HELPER_STAGE/ok.log" 2>&1 ||
+  { cat "$PAM_HELPER_STAGE/ok.log" >&2; fail "staged helper refresh failed on a PAM-lane host"; }
+[ "$(real_file_mode "$PAM_HELPER_STAGE/sbin/oshioki")" = 755 ] ||
+  fail "refreshed PAM helper does not have mode 0755"
+cmp -s "$TEST_ROOT/service/target/release/oshioki" "$PAM_HELPER_STAGE/sbin/oshioki" ||
+  fail "staged helper refresh did not install the new helper"
+if grep -Fxq "install:$PAM_HELPER_STAGE/sbin/oshioki" "$PAM_HELPER_STAGE/trace"; then
+  fail "PAM-lane helper refresh wrote directly to $PAM_HELPER_STAGE/sbin/oshioki instead of staging"
+fi
+grep -Eq "^mv:$PAM_HELPER_STAGE/sbin/\.?oshioki\.[^:]+:$PAM_HELPER_STAGE/sbin/oshioki$" "$PAM_HELPER_STAGE/trace" ||
+  fail "PAM-lane helper refresh did not atomically rename a staged helper into place"
+for leftover in "$PAM_HELPER_STAGE/sbin"/oshioki.* "$PAM_HELPER_STAGE/sbin"/.oshioki.* \
+                "$PAM_HELPER_STAGE/plugin/$PLUGIN_NAME".* "$PAM_HELPER_STAGE/plugin/.$PLUGIN_NAME".*; do
+  [ ! -e "$leftover" ] || fail "successful helper refresh left staged file $leftover"
+done
 
 # Two modes at once is still rejected.
 if run_installer "$TEST_ROOT/pam-two-modes" --contextual-pam --prelaunch >"$TEST_ROOT/pam-two-modes.log" 2>&1; then
