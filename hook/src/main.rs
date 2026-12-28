@@ -30,6 +30,8 @@ mod sudo_lane;
 #[path = "../../cli/terminal_logo.rs"]
 mod terminal_logo;
 
+#[cfg(test)]
+use oshioki_protocol::DenyV1;
 use oshioki_protocol::auth_v1::{
     AUTH_ENVELOPE_TYPE, AUTH_REQUEST_TYPE, AUTH_WIRE_VERSION, AuthDecisionV1, AuthEnvelopeV1,
     AuthInvocationV1, AuthRequestV1, SubmittedAuthContextV1, TrustedAuthContextV1,
@@ -37,7 +39,7 @@ use oshioki_protocol::auth_v1::{
 };
 use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext, request_digest};
 use oshioki_protocol::{
-    ActivationV1, DecisionV1, DenyV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1,
+    ActivationV1, DecisionV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1,
     EnrollmentIntentV1, EnrollmentSubmissionV1, EnvEntryV1, HookConfigV1,
     PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION, RequestEnvelopeV1, RequestV1, VERSION_V1,
     escape_for_terminal, verify_approval_v1, verify_deny_v1, verify_enrollment_v1,
@@ -81,11 +83,14 @@ fn approval_unavailable(detail: impl Into<String>) -> anyhow::Error {
 
 /// A decision that arrived and could not be authenticated for this request:
 /// the wrong request ID, an unpinned or mismatched device, a bad signature,
-/// or an unsigned denial nobody can confirm. Anyone who can publish on a
-/// request's reply subject can produce one, so it is never a denial. The
-/// NATS wait discards it and reads the next decision; on the socket lane it
-/// ends the attempt as unavailable. Contrast a verified denial, which is an
-/// ordinary error (exit 1) and still beats a password.
+/// or an unsigned denial for a native device or over the local socket. Anyone
+/// who can publish on a request's reply subject can produce one, so it is
+/// never a denial. The NATS wait discards it and reads the next decision; on
+/// the socket lane it ends the attempt as unavailable. An unsigned denial
+/// naming a pinned browser device over a remote transport ends the wait as
+/// unavailable (exit 2) so password fallback stays eligible. Contrast a
+/// verified signed denial, which is an ordinary error (exit 1) and still
+/// beats a password.
 #[derive(Debug)]
 struct InvalidDecision(String);
 
@@ -1211,9 +1216,10 @@ async fn execute_request_at(
     .await
 }
 
-/// Where a decision came from. It decides who may vouch for an unsigned
-/// denial: only the server's record can, and only for a decision the server
-/// relayed over NATS or direct HTTPS. Nothing on the local socket is ever unsigned.
+/// Where a decision came from. Native agents always sign and the server never
+/// writes to the local socket, so an unsigned denial is only recognized as a
+/// browser denial (ending as unavailable) when it arrives over a remote
+/// transport (NATS or direct HTTPS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecisionLane {
     Socket,
@@ -1237,17 +1243,17 @@ fn socket_decision_outcome(result: Result<()>) -> Result<()> {
     })
 }
 
-/// Applies NATS decision candidates in arrival order until one is valid.
+/// Applies remote decision candidates in arrival order until one ends the wait.
 ///
 /// "The first valid decision wins" is literal here: a candidate that fails
 /// authentication ([`InvalidDecision`]) is logged and discarded, and the wait
 /// continues for the next one. Anyone with publish rights on the verdict
 /// subject can send such a candidate, so it must not be able to end the
-/// request. Every other result -- an approval, a verified denial, a
-/// revocation found at final authorization, a host fault -- is final. The
-/// transport ends the stream at the deadline, which is unavailable; checking
-/// one candidate (a server confirmation, say) is bounded by the same
-/// deadline.
+/// request. Every other result -- an approval, a verified signed denial, an
+/// unsigned browser denial (unavailable, keeping password fallback), a
+/// revocation found at final authorization, a host fault -- ends the wait.
+/// The transport ends the stream at the deadline, which is unavailable;
+/// checking one candidate is bounded by the same deadline.
 async fn first_valid_decision<T, F, Fut>(
     mut decisions: oshioki_transport::DecisionStream<T>,
     deadline: tokio::time::Instant,
@@ -1928,9 +1934,13 @@ async fn final_authorization(
 ///
 /// A decision that cannot be authenticated for this request returns
 /// [`InvalidDecision`]: the caller keeps waiting (NATS) or reports the
-/// socket unavailable, and the request is never denied on its account. A
-/// verified denial, a late verdict, and a revocation found at final
-/// authorization are ordinary errors and deny. Host faults are unavailable.
+/// socket unavailable, and the request is never denied on its account. An
+/// unsigned denial naming a pinned browser device over a remote transport
+/// cannot be cryptographically verified by the device, so it ends the wait as
+/// unavailable (exit 2, keeping password fallback eligible) without contacting
+/// the server. A verified signed denial, a late verified verdict, and a
+/// revocation found at final authorization are ordinary errors and deny. Host
+/// faults are unavailable.
 #[allow(clippy::too_many_lines)]
 async fn apply_decision(
     decision: DecisionV1,
@@ -1960,17 +1970,16 @@ async fn apply_decision(
                 verify_deny_v1(&denial, device)
                     .map_err(|error| invalid_because("deny verification failed", error))?;
             } else {
-                // Browser verdicts carry no device signature (the key never
-                // leaves its authenticator); they arrive relayed by the
-                // server after bearer-token authentication, so the server's
-                // record confirms them. A direct forgery has no record and is
-                // ignored rather than honoured. Native devices always sign,
-                // and nothing on the local socket is relayed by the server, so
-                // an unsigned denial is only ever a candidate for a pinned
-                // browser device over NATS, and the server is asked only then.
+                // Browser denials carry no device signature (the WebAuthn key
+                // is only exercised on approval), so only the server can vouch
+                // for them. A denial that only the server vouches for must
+                // never cancel password fallback: end the wait as unavailable
+                // without calling the server to confirm it. Native devices
+                // always sign, and nothing on the local socket is relayed by
+                // the server, so unsigned denials there are invalid candidates.
                 if lane != DecisionLane::Remote {
                     return Err(invalid_decision(
-                        "unsigned denial on the local socket; only the server relays unsigned denials",
+                        "unsigned denial on the local socket; only remote transports carry browser denials",
                     ));
                 }
                 if device.kind != DeviceKindV1::Webauthn {
@@ -1978,12 +1987,9 @@ async fn apply_decision(
                         "unsigned denial names a native device, which always signs",
                     ));
                 }
-                let config = load_hook_config_from(directory).map_err(|error| {
-                    invalid_because("cannot confirm an unsigned denial without hook.json", error)
-                })?;
-                if !server_confirms_denial(&config.server_base_url, &denial).await {
-                    return Err(invalid_decision("denial is not server-confirmed"));
-                }
+                return Err(approval_unavailable(
+                    "browser denial is unsigned; approval unavailable",
+                ));
             }
             // A verdict is an answer about one request during its lifetime.
             // Checked after authenticity so that only a genuine late verdict
@@ -3411,39 +3417,6 @@ async fn activate_device(
         escape_for_terminal(&last_error),
         url
     )
-}
-
-/// Whether the server's record authenticates an unsigned denial: the recorded
-/// verdict must be a denial for the same request from the same fingerprint.
-/// Only the authenticated API writes that record, so a directly forged NATS
-/// denial — which has none — fails here. Pure, so tests can drive it without
-/// a server.
-fn denial_confirmed_by(recorded: &DecisionV1, denial: &DenyV1) -> bool {
-    matches!(recorded, DecisionV1::Deny(recorded)
-        if recorded.request_id == denial.request_id
-            && recorded.device_fingerprint == denial.device_fingerprint)
-}
-
-/// Fetches the server's recorded verdict for a request and checks it against
-/// an unsigned denial. Unreachable server, missing record, and mismatch all
-/// mean the same thing: no confirmation, so the denial is not a decision and
-/// the hook keeps waiting for one that is.
-async fn server_confirms_denial(server_base_url: &str, denial: &DenyV1) -> bool {
-    let url = format!(
-        "{server_base_url}/api/v1/requests/{}/verdict",
-        denial.request_id
-    );
-    // `apply_decision` does not pass its directory down; `config_dir()`
-    // and the lane check both pin a sudo verb to the system curl config.
-    let recorded: DecisionV1 = match http_get(&url, CurlConfig::for_directory(&config_dir())).await
-    {
-        Ok(body) => match serde_json::from_slice(&body) {
-            Ok(recorded) => recorded,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
-    };
-    denial_confirmed_by(&recorded, denial)
 }
 
 fn pairing_label_hint(device: &DevicePublicRecordV1, served: &DevicePublicRecordV1) -> String {
@@ -6017,43 +5990,6 @@ mod tests {
     fn pin_record_takes_a_path() {
         let cli = Cli::try_parse_from(["oshioki", "pin-record", "/tmp/record.json"]).unwrap();
         assert!(matches!(cli.verb, Verb::PinRecord { .. }));
-    }
-
-    /// The server's record confirms exactly the denial it recorded: same
-    /// request, same fingerprint, denial kind. Anything else stands alone.
-    #[test]
-    fn server_records_confirm_only_matching_denials() {
-        let denial = DenyV1 {
-            version: VERSION_V1,
-            request_id: "req-1".into(),
-            device_fingerprint: URL_SAFE_NO_PAD.encode([26; 16]),
-            signature: None,
-        };
-        assert!(denial_confirmed_by(
-            &DecisionV1::Deny(denial.clone()),
-            &denial
-        ));
-        let mut other_request = denial.clone();
-        other_request.request_id = "req-2".into();
-        assert!(!denial_confirmed_by(
-            &DecisionV1::Deny(other_request),
-            &denial
-        ));
-        let mut other_device = denial.clone();
-        other_device.device_fingerprint = URL_SAFE_NO_PAD.encode([27; 16]);
-        assert!(!denial_confirmed_by(
-            &DecisionV1::Deny(other_device),
-            &denial
-        ));
-        assert!(!denial_confirmed_by(
-            &DecisionV1::ApproveNative(oshioki_protocol::ApproveNativeV1 {
-                version: VERSION_V1,
-                request_id: "req-1".into(),
-                device_fingerprint: denial.device_fingerprint.clone(),
-                signature: URL_SAFE_NO_PAD.encode([28; 64]),
-            }),
-            &denial
-        ));
     }
 
     /// The TLS gate runs before any network: plaintext past loopback (or a
@@ -9366,10 +9302,29 @@ mod auth_tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
-    /// Only forgeries, including an unsigned denial for a pinned browser
-    /// device that the server does not confirm: the request ends unavailable
-    /// at its deadline, never denied. The browser denial is the one case that
-    /// asks the server.
+    /// A stand-in for the server's verdict lookup that accepts TCP connections
+    /// and holds them open so any blocking `curl --max-time 15` lookup would
+    /// stall and be counted.
+    fn h2_stalling_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (origin, count)
+    }
+
+    /// Only forgeries: the request ignores them and ends unavailable at its
+    /// deadline, never denied and without contacting the server.
     #[tokio::test]
     async fn nats_only_invalid_decisions_end_unavailable() {
         let Some((_broker, url)) = h2_broker().await else {
@@ -9385,13 +9340,7 @@ mod auth_tests {
         let (origin, contacted) = h2_counting_server();
         h2_server_config(&directory, &origin);
         let request = build_synthetic_request();
-        let mut verdicts = h2_forgeries(&request, &device);
-        verdicts.push(h2_json(&DecisionV1::Deny(DenyV1 {
-            version: VERSION_V1,
-            request_id: request.request_id.clone(),
-            device_fingerprint: browser.fingerprint.clone(),
-            signature: None,
-        })));
+        let verdicts = h2_forgeries(&request, &device);
         let peer = h2_nats_peer(
             &url,
             format!("oshioki.request.{}", request.host),
@@ -9411,7 +9360,281 @@ mod auth_tests {
             "{error:#}"
         );
         assert!(display_error(&error).contains("were ignored"), "{error:#}");
-        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// An unsigned browser denial cannot be verified by the device, so it
+    /// ends as unavailable (exit 2, keeping password fallback) immediately
+    /// without contacting the server.
+    #[tokio::test]
+    async fn unsigned_browser_denial_ends_unavailable_without_server_lookup() {
+        let (browser, _) = webauthn_test_device();
+        let directory = h2_dir("unsigned-browser-deny", "", vec![browser.clone()]);
+        let (origin, contacted) = h2_counting_server();
+        h2_server_config(&directory, &origin);
+        let request = build_synthetic_request();
+        let raw = request.raw_json().unwrap();
+        let denial = DecisionV1::Deny(DenyV1 {
+            version: VERSION_V1,
+            request_id: request.request_id.clone(),
+            device_fingerprint: browser.fingerprint.clone(),
+            signature: None,
+        });
+
+        let started = std::time::Instant::now();
+        let error = apply_decision(
+            denial.clone(),
+            DecisionLane::Remote,
+            &request,
+            &raw,
+            std::slice::from_ref(&browser),
+            0,
+            &directory,
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
+        assert!(
+            !is_invalid_decision(&error),
+            "unsigned browser denial must end the wait rather than be ignored: {error:#}"
+        );
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Even past request expiry, an unsigned browser denial stays unavailable
+        // and never escalates to exit 1.
+        let mut expired = request;
+        expired.expires_at = now() - 10;
+        let error = apply_decision(
+            denial,
+            DecisionLane::Remote,
+            &expired,
+            &raw,
+            std::slice::from_ref(&browser),
+            0,
+            &directory,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A validly signed native denial stays final (exit 1) even when preceded
+    /// by invalid candidates.
+    #[tokio::test]
+    async fn signed_native_denial_remains_explicit_denial() {
+        let (device, signing) = super::tests::deny_test_device();
+        let impostor = SigningKey::from_slice(&[81; 32]).unwrap();
+        let directory = h2_dir("signed-native-deny", "", vec![device.clone()]);
+        let request = build_synthetic_request();
+        let raw = request.raw_json().unwrap();
+        let candidates = vec![
+            Ok(DecisionV1::Deny(DenyV1 {
+                version: VERSION_V1,
+                request_id: request.request_id.clone(),
+                device_fingerprint: device.fingerprint.clone(),
+                signature: None,
+            })),
+            Ok(DecisionV1::Deny(super::tests::deny_for(
+                &impostor,
+                &request.request_id,
+                &device,
+            ))),
+            Ok(DecisionV1::Deny(super::tests::deny_for(
+                &signing,
+                &request.request_id,
+                &device,
+            ))),
+        ];
+        let stream: oshioki_transport::DecisionStream<DecisionV1> =
+            Box::pin(futures::stream::iter(candidates));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let error = first_valid_decision(stream, deadline, |decision| {
+            apply_decision(
+                decision,
+                DecisionLane::Remote,
+                &request,
+                &raw,
+                std::slice::from_ref(&device),
+                0,
+                &directory,
+            )
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(check_error_exit_code(&error), CHECK_RC_DENIED, "{error:#}");
+        assert!(
+            display_error(&error).contains("explicitly denied"),
+            "{error:#}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A flood of forged unsigned denials cannot stall the decision loop behind
+    /// 15-second server confirmation lookups: browser-targeted ones end
+    /// immediately as unavailable, and native/unpinned ones are skipped at once
+    /// so a genuine signed approval still succeeds.
+    #[tokio::test]
+    async fn forged_unsigned_denial_flood_cannot_block_decision_loop() {
+        let (device, signing) = super::tests::deny_test_device();
+        let (browser, _) = webauthn_test_device();
+        let directory = h2_dir(
+            "unsigned-deny-flood",
+            "",
+            vec![device.clone(), browser.clone()],
+        );
+        let (origin, contacted) = h2_stalling_server();
+        h2_server_config(&directory, &origin);
+        let request = build_synthetic_request();
+        let raw = request.raw_json().unwrap();
+        let active = vec![device.clone(), browser.clone()];
+
+        // Flood naming the pinned browser device ends promptly as unavailable
+        // with zero server lookups.
+        let browser_flood: Vec<Result<DecisionV1>> = (0..20)
+            .map(|_| {
+                Ok(DecisionV1::Deny(DenyV1 {
+                    version: VERSION_V1,
+                    request_id: request.request_id.clone(),
+                    device_fingerprint: browser.fingerprint.clone(),
+                    signature: None,
+                }))
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let error = first_valid_decision(
+            Box::pin(futures::stream::iter(browser_flood)),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            |decision| {
+                apply_decision(
+                    decision,
+                    DecisionLane::Remote,
+                    &request,
+                    &raw,
+                    &active,
+                    0,
+                    &directory,
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unsigned browser denial flood stalled for {:?}: {error:#}",
+            started.elapsed()
+        );
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Flood naming native or unpinned devices is skipped immediately and
+        // does not starve a subsequent genuine signed approval.
+        let mut native_flood: Vec<Result<DecisionV1>> = (0..20)
+            .map(|i| {
+                Ok(DecisionV1::Deny(DenyV1 {
+                    version: VERSION_V1,
+                    request_id: request.request_id.clone(),
+                    device_fingerprint: if i % 2 == 0 {
+                        device.fingerprint.clone()
+                    } else {
+                        URL_SAFE_NO_PAD.encode([82; 16])
+                    },
+                    signature: None,
+                }))
+            })
+            .collect();
+        native_flood.push(Ok(h2_native_approval(&signing, &device, &request)));
+        let started = std::time::Instant::now();
+        first_valid_decision(
+            Box::pin(futures::stream::iter(native_flood)),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            |decision| {
+                apply_decision(
+                    decision,
+                    DecisionLane::Remote,
+                    &request,
+                    &raw,
+                    &active,
+                    0,
+                    &directory,
+                )
+            },
+        )
+        .await
+        .expect("genuine signed approval after unsigned denial flood must succeed");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unsigned native denial flood stalled for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Over real NATS, a flood of unsigned denials naming a pinned browser
+    /// device ends promptly as unavailable without contacting the server.
+    #[tokio::test]
+    async fn nats_unsigned_browser_denial_flood_ends_unavailable_without_blocking() {
+        let Some((_broker, url)) = h2_broker().await else {
+            return;
+        };
+        let (browser, _) = webauthn_test_device();
+        let directory = h2_dir(
+            "nats-browser-deny-flood",
+            &format!("NATS_URL={url}\n"),
+            vec![browser.clone()],
+        );
+        let (origin, contacted) = h2_stalling_server();
+        h2_server_config(&directory, &origin);
+        let request = build_synthetic_request();
+        let verdicts: Vec<Vec<u8>> = (0..20)
+            .map(|_| {
+                h2_json(&DecisionV1::Deny(DenyV1 {
+                    version: VERSION_V1,
+                    request_id: request.request_id.clone(),
+                    device_fingerprint: browser.fingerprint.clone(),
+                    signature: None,
+                }))
+            })
+            .collect();
+        let peer = h2_nats_peer(
+            &url,
+            format!("oshioki.request.{}", request.host),
+            request.request_id.clone(),
+            verdicts,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let error = execute_request_at(request, Duration::from_secs(20), &directory, false)
+            .await
+            .unwrap_err();
+        peer.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "NATS unsigned browser denial flood stalled for {:?}: {error:#}",
+            started.elapsed()
+        );
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&directory);
     }
 

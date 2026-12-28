@@ -87,11 +87,15 @@ bytes. Native approvals sign the corresponding challenge with P-256.
 
 The first valid decision wins, at the hook as well as the server. A decision
 that does not verify for the request (wrong request ID, unpinned device, bad
-signature, an unsigned denial the server does not confirm) is ignored and the
+signature, or an unsigned denial naming a native device) is ignored and the
 hook keeps waiting, because anyone who can publish on the verdict subject can
-send one. A verified denial ends command approval. No valid decision by the
-deadline is unavailable, never a denial. The hook's command-approval deadline
-is 90 seconds. Server decisions and outbox records commit together.
+send one. A verified signed denial from a native device ends command approval
+and cancels password fallback. An unsigned browser denial is vouched for only
+by the server, so the hook ends the approval wait as unavailable and leaves
+password fallback eligible without contacting the server to confirm it. No
+valid decision by the deadline is unavailable, never a denial. The hook's
+command-approval deadline is 90 seconds. Server decisions and outbox records
+commit together.
 A broker-backed server retries NATS publication after restart. Direct
 requesters wait on the original HTTPS connection for their own reply.
 
@@ -110,10 +114,10 @@ See [transport rules](transports.md) for fallback behavior.
 On Linux, the command plugin also starts the system sudo PAM service on
 an interactive terminal. PAM can authenticate without a prompt, for example
 with a fingerprint reader. When a module asks for a secret, the plugin
-displays its prompt with terminal controls escaped. Only a verified denial,
+displays its prompt with terminal controls escaped. Only a verified signed denial,
 a genuine verdict that arrives after the request expired, or a revocation found at final authorization
 defeats that fallback. Invalid decisions,
-transport outages, host faults (configuration, registry, no active device),
+unsigned browser denials, transport outages, host faults (configuration, registry, no active device),
 a hook that cannot be executed, and a hook killed by a signal or panic leave it open. `sudo -n` never opens this
 plugin password prompt. On macOS the plugin waits for the hook first.
 If the hook is unavailable or fails locally, it checks that Apple's
