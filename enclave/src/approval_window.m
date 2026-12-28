@@ -28,7 +28,7 @@ enum { DetailCount = 7 };
 
 typedef NS_ENUM(NSUInteger, Field) {
     FieldTitle, FieldCommandLabel, FieldCommand, FieldWarning, FieldEnvironmentLabel,
-    FieldEnvironment, FieldSignatureScope, FieldFirstDetail,
+    FieldEnvironment, FieldSignatureScope, FieldPromptKind, FieldFirstDetail,
     FieldCount = FieldFirstDetail + 2 * DetailCount
 };
 
@@ -331,9 +331,24 @@ static CGFloat WrappedLabel(NSTextField *label, NSString *text, CGFloat width) {
                                                    options:NSStringDrawingUsesLineFragmentOrigin])) + 2;
 }
 
+static NSString *DetailSymbol(NSString *label, NSUInteger index) {
+    if ([label isEqualToString:@"Host"]) return @"display";
+    if ([label hasPrefix:@"Editor"]) return @"square.and.pencil";
+    if ([label isEqualToString:@"Requested by"]) return @"person";
+    if ([label isEqualToString:@"Target account"] || [label isEqualToString:@"Sudo account"]) {
+        return @"person.crop.circle";
+    }
+    if ([label isEqualToString:@"Working folder"]) return @"folder";
+    if ([label isEqualToString:@"Caller chain"]) return @"link";
+    if ([label isEqualToString:@"Terminal"]) return @"terminal";
+    if ([label isEqualToString:@"Requester’s label"]) return @"tag";
+    if ([label isEqualToString:@"PAM service"]) return @"gearshape";
+    NSArray<NSString *> *fallback = @[@"display", @"person", @"person.crop.circle", @"folder",
+                                      @"link", @"tag", @"gearshape"];
+    return index < fallback.count ? fallback[index] : @"tag";
+}
+
 static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, BOOL compact) {
-    NSArray<NSString *> *icons = @[@"display", @"person", @"person.crop.circle", @"folder",
-                                 @"link", @"tag", @"gearshape"];
     OshiokiFlippedView *rows = [[OshiokiFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 1)];
     CGFloat valueX = compact ? 129 : 164;
     CGFloat rowTop = 0;
@@ -342,7 +357,7 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
         NSString *label = copy[FieldFirstDetail + 2 * i];
         if (label.length == 0) continue;
         NSString *value = copy[FieldFirstDetail + 2 * i + 1];
-        NSString *symbol = [label isEqualToString:@"Terminal"] ? @"terminal" : icons[i];
+        NSString *symbol = DetailSymbol(label, i);
         Icon(rows, symbol, Muted(), NSMakeRect(1, rowTop + 6, 16, 16));
         NSTextField *caption = Label(rows, label, font, Muted(), NSMakeRect(23, rowTop + 4, valueX - 23, 21));
         // The selectable value exposes the row's full label through AX.
@@ -373,6 +388,7 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic, strong) NSButton *disclosure;
 @property(nonatomic, strong) NSView *disclosureRule;
 @property(nonatomic, copy) NSString *signatureScope;
+@property(nonatomic) BOOL fileEdit;
 @property(nonatomic) BOOL rendering;
 @property(nonatomic) CGFloat footerHeight;
 @property(nonatomic) CGFloat maxHeight;
@@ -445,6 +461,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     CGFloat inset = compact ? 19 : 26;
     CGFloat contentWidth = width - 2 * inset;
     self.signatureScope = copy[FieldSignatureScope];
+    self.fileEdit = [copy[FieldPromptKind] isEqualToString:@"edit"];
     self.environmentText = copy[FieldEnvironment];
     self.surface = [[OshiokiSealSurface alloc] initWithFrame:NSMakeRect(0, 0, width, maxHeight)];
     self.surface.wantsLayer = YES;
@@ -501,8 +518,13 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     [self.surface addSubview:self.commandBackground];
     self.commandPane = ScrollPane(command, command.accessibilityLabel);
     [self.commandBackground addSubview:self.commandPane];
-    [self.commandBackground addSubview:[[OshiokiCommandPrompt alloc]
-        initWithFrame:NSMakeRect(15, compact ? 12 : 18, 18, 18)]];
+    if (self.fileEdit) {
+        Icon(self.commandBackground, @"square.and.pencil", Muted(),
+             NSMakeRect(15, compact ? 12 : 18, 18, 18));
+    } else {
+        [self.commandBackground addSubview:[[OshiokiCommandPrompt alloc]
+            initWithFrame:NSMakeRect(15, compact ? 12 : 18, 18, 18)]];
+    }
     self.commandHint = Label(self.commandBackground, @"More below",
         [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], Muted(), NSZeroRect);
     self.scrollIcon = Icon(self.commandBackground, @"arrow.down", Muted(), NSZeroRect);
@@ -718,7 +740,9 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
 }
 
 - (void)updateCommandHint {
-    self.commandHint.stringValue = self.commandEndVisible ? @"End of command" : @"More below";
+    self.commandHint.stringValue = self.commandEndVisible
+        ? (self.fileEdit ? @"End of file list" : @"End of command")
+        : @"More below";
 }
 
 - (void)attachAuthenticationView {

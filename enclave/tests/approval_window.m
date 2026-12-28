@@ -41,7 +41,7 @@ static OshiokiReview *Fixture(NSString *command, NSSize available) {
     NSData *logo = [NSData dataWithContentsOfFile:@"assets/oshioki-cli.png"];
     NSArray *fields = @[
         @"Run as administrator on WWWWWWWWWWWWWWWW", @"", command, @"", @"Environment (2)",
-        @"PATH=one\nPATH=two", @"Signs only this command.",
+        @"PATH=one\nPATH=two", @"Signs only this command.", @"",
         @"", @"", @"Requested by", @"demo (UID 501)", @"Target account", @"UID 0",
         @"Working folder", @"/srv", @"Caller chain", @"sudo (123) → shell (122)",
         @"Requester’s label", @"Example", @"", @""
@@ -322,6 +322,37 @@ static void TestDisplayMigration(void) {
     [review deny:nil];
 }
 
+static void TestSudoedit(void) {
+    OshiokiReview *review = [VisibleReview new];
+    NSData *logo = [NSData dataWithContentsOfFile:@"assets/oshioki-cli.png"];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (int i = 0; i < 20; i++) {
+        [paths addObject:[NSString stringWithFormat:@"/etc/nginx/sites-available/site-%02d.conf", i]];
+    }
+    NSString *fileList = [paths componentsJoinedByString:@"\n"];
+    NSArray *fields = @[
+        @"Edit 20 files as root on build",
+        @"Files to write as root",
+        fileList,
+        @"Writes back as root. Sudo copies files to caller-owned temp copies, so even a read-only viewer grants full write access to these paths.",
+        @"Environment (1)",
+        @"SUDO_EDITOR=/usr/bin/less",
+        @"Signs only editing these 20 files.",
+        @"edit",
+        @"", @"",
+        @"Editor (as demo)", @"/usr/bin/less",
+        @"Requested by", @"demo (UID 501)",
+        @"Target account", @"UID 0 · root",
+        @"Working folder", @"/etc/nginx",
+        @"Caller chain", @"sudoedit (123) → shell (122)",
+        @"Requester’s label", @"Update nginx"
+    ];
+    Require(logo.length && fields.count == FieldCount, "invalid sudoedit fixture");
+    Require([review layout:fields width:560 maxHeight:720 logo:logo], "sudoedit panel did not fit");
+    Require(review.fileEdit, "sudoedit panel did not enable fileEdit mode");
+    TestCommand(review, fileList, YES);
+}
+
 int main(void) {
     @autoreleasepool {
         // The packaged agent declares LSUIElement, so AppKit can already
@@ -348,6 +379,7 @@ int main(void) {
         TestDisplayChange(longText);
         TestDisclosureAfterChange();
         TestDisplayMigration();
+        TestSudoedit();
         puts("Mac approval window checks passed");
     }
     return 0;

@@ -164,6 +164,11 @@ fn receipt(entry: &ledger::ActivityEntry) -> view::ReceiptFacts {
                 argv: captured.argv.clone(),
                 cwd: captured.cwd.clone(),
             }),
+        edit: receipt.edit.as_ref().map(|edit| view::EditReceipt {
+            file_count: edit.file_count,
+            editor: edit.editor.clone(),
+            targets: edit.targets.clone(),
+        }),
         recipients: receipt.recipients.clone(),
     }
 }
@@ -223,6 +228,7 @@ mod tests {
                                 ],
                                 cwd: Some("/Users/operator/projects/deployment".into()),
                             }),
+                            edit: None,
                         },
                         delivery: ledger::Delivery::NotRecorded,
                     }
@@ -340,6 +346,7 @@ mod tests {
                     executable: ledger::Executable::NotKnown,
                     recipients: vec!["local-device".into(), "remote-device".into()],
                     captured: None,
+                    edit: None,
                 },
                 delivery: ledger::Delivery::Sent,
             }],

@@ -1,7 +1,15 @@
 //! macOS manual approval window demo. --render never creates a key or window.
 
 #[cfg(any(target_os = "macos", test))]
-const SAMPLE_NAMES: [&str; 5] = ["short", "windows", "long", "escaped", "sudo"];
+const SAMPLE_NAMES: [&str; 7] = [
+    "short",
+    "windows",
+    "long",
+    "escaped",
+    "sudo",
+    "sudoedit",
+    "sudoedit-long",
+];
 
 #[cfg(any(target_os = "macos", test))]
 fn select_sample(names: &[std::ffi::OsString]) -> anyhow::Result<&'static str> {
@@ -13,7 +21,9 @@ fn select_sample(names: &[std::ffi::OsString]) -> anyhow::Result<&'static str> {
             .ok_or_else(|| {
                 anyhow::anyhow!("unknown sample {}", name.to_string_lossy().escape_debug())
             }),
-        _ => anyhow::bail!("choose one sample: short, windows, long, escaped, or sudo"),
+        _ => anyhow::bail!(
+            "choose one sample: short, windows, long, escaped, sudo, sudoedit, or sudoedit-long"
+        ),
     }
 }
 
@@ -25,6 +35,11 @@ mod tests {
     fn interactive_demo_opens_one_sample() {
         assert_eq!(select_sample(&[]).unwrap(), "short");
         assert_eq!(select_sample(&["long".into()]).unwrap(), "long");
+        assert_eq!(select_sample(&["sudoedit".into()]).unwrap(), "sudoedit");
+        assert_eq!(
+            select_sample(&["sudoedit-long".into()]).unwrap(),
+            "sudoedit-long"
+        );
         assert!(select_sample(&["typo".into()]).is_err());
         assert!(select_sample(&["short".into(), "long".into()]).is_err());
     }
@@ -180,8 +195,114 @@ mod demo {
                 raw: serde_json::to_vec(&request)?,
             });
         }
-        samples.push(sudo_sample(now, nonce)?);
+        samples.push(sudo_sample(now, nonce.clone())?);
+        samples.push(sudoedit_sample(now, nonce.clone())?);
+        samples.push(sudoedit_long_sample(now, nonce)?);
         Ok(samples)
+    }
+
+    fn sudoedit_sample(now: i64, nonce: String) -> Result<Sample> {
+        use oshioki_protocol::v1::{EDIT_VERSION, EditContext, ExecutionContext};
+        let request = RequestV1 {
+            version: EDIT_VERSION,
+            request_id: "sample-sudoedit".into(),
+            nonce,
+            host: "nas".into(),
+            user: "codex".into(),
+            uid: 501,
+            runas_uid: 0,
+            execution: Some(ExecutionContext {
+                edit: Some(EditContext {
+                    files: vec!["/etc/sudoers".into()],
+                    editor_argv: vec!["/usr/bin/less".into()],
+                    follow_symlinks: false,
+                }),
+                ..ExecutionContext::default()
+            }),
+            cwd: "/home/codex".into(),
+            tty: None,
+            command: "/usr/bin/less".into(),
+            argv: vec!["/usr/bin/less".into(), "--".into(), "/etc/sudoers".into()],
+            pid_chain: vec!["sudoedit (2410)".into(), "codex (2383)".into()],
+            env: vec![
+                EnvEntryV1 {
+                    name: "SUDO_EDITOR".into(),
+                    value: "/usr/bin/less".into(),
+                },
+                EnvEntryV1 {
+                    name: "LANG".into(),
+                    value: "en_US.UTF-8".into(),
+                },
+            ],
+            session: Some("Check sudoers".into()),
+            issued_at: now,
+            expires_at: now + 60,
+        };
+        request.validate()?;
+        Ok(Sample {
+            name: "sudoedit",
+            text: ApprovalView::command(&request).into(),
+            challenge: approve_challenge,
+            raw: serde_json::to_vec(&request)?,
+        })
+    }
+
+    fn sudoedit_long_sample(now: i64, nonce: String) -> Result<Sample> {
+        use oshioki_protocol::v1::{EDIT_VERSION, EditContext, ExecutionContext};
+        let editor_argv = vec!["/usr/bin/vim".into(), "-u".into(), "NONE".into()];
+        let files: Vec<String> = (1..=14)
+            .map(|n| format!("/etc/nginx/sites-available/service-{n:02}.conf"))
+            .chain(["/etc/sudoers".into()])
+            .collect();
+        let argv = editor_argv
+            .iter()
+            .cloned()
+            .chain(std::iter::once("--".to_owned()))
+            .chain(files.iter().cloned())
+            .collect();
+        let request = RequestV1 {
+            version: EDIT_VERSION,
+            request_id: "sample-sudoedit-long".into(),
+            nonce,
+            host: "web-01".into(),
+            user: "codex".into(),
+            uid: 501,
+            runas_uid: 33,
+            execution: Some(ExecutionContext {
+                runas_gid: Some(33),
+                edit: Some(EditContext {
+                    files,
+                    editor_argv,
+                    follow_symlinks: true,
+                }),
+                ..ExecutionContext::default()
+            }),
+            cwd: "/etc/nginx".into(),
+            tty: None,
+            command: "/usr/bin/vim".into(),
+            argv,
+            pid_chain: vec!["sudoedit (2419)".into(), "codex (2383)".into()],
+            env: vec![
+                EnvEntryV1 {
+                    name: "SUDO_EDITOR".into(),
+                    value: "/usr/bin/vim -u NONE".into(),
+                },
+                EnvEntryV1 {
+                    name: "LANG".into(),
+                    value: "en_US.UTF-8".into(),
+                },
+            ],
+            session: Some("Update nginx sites".into()),
+            issued_at: now,
+            expires_at: now + 60,
+        };
+        request.validate()?;
+        Ok(Sample {
+            name: "sudoedit-long",
+            text: ApprovalView::command(&request).into(),
+            challenge: approve_challenge,
+            raw: serde_json::to_vec(&request)?,
+        })
     }
 
     fn sudo_sample(now: i64, nonce: String) -> Result<Sample> {

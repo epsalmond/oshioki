@@ -2064,8 +2064,18 @@ fn sheet_folder(path: &str, limit: usize) -> String {
 fn command_head(request: &oshioki_protocol::RequestV1, compact: bool) -> String {
     use std::fmt::Write as _;
     let (user, host, folder) = if compact { (8, 10, 12) } else { (26, 22, 32) };
+    let verb = if request
+        .execution
+        .as_ref()
+        .and_then(|context| context.edit.as_ref())
+        .is_some()
+    {
+        "sudoedit"
+    } else {
+        "sudo"
+    };
     let mut head = format!(
-        "{}@{} sudo",
+        "{}@{} {verb}",
         truncate_chars(&escape_for_terminal(&request.user), user),
         truncate_chars(&escape_for_terminal(&request.host), host)
     );
@@ -2106,13 +2116,25 @@ fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1, raw: &[u8]) ->
     if compact {
         head = command_head(request, true);
     }
-    let argv = quote_argv(&request.argv);
-    let command = if argv.is_empty() {
-        request.command.clone()
-    } else if request.argv[0] == request.command {
-        argv
+    let command = if let Some(edit) = request
+        .execution
+        .as_ref()
+        .and_then(|context| context.edit.as_ref())
+    {
+        format!(
+            "{} (editor {})",
+            quote_argv(&edit.files),
+            quote_argv(&edit.editor_argv)
+        )
     } else {
-        format!("{} (argv {argv})", request.command)
+        let argv = quote_argv(&request.argv);
+        if argv.is_empty() {
+            request.command.clone()
+        } else if request.argv[0] == request.command {
+            argv
+        } else {
+            format!("{} (argv {argv})", request.command)
+        }
     };
     let omitted = !request.env.is_empty()
         || !request.pid_chain.is_empty()
@@ -2247,6 +2269,26 @@ fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
     let session = session_name_for(request)
         .map(|name| format!("  session: {name}\n"))
         .unwrap_or_default();
+    if let Some(edit) = request
+        .execution
+        .as_ref()
+        .and_then(|context| context.edit.as_ref())
+    {
+        return format!(
+            "sudoedit on {}: {} (uid {}) wants to edit as {}:\n  files: {}\n  editor (as {}): {}\n  cwd: {}\n{details}  tty: {}\n  callers: {}\n{session}{}",
+            escape_for_terminal(&request.host),
+            escape_for_terminal(&request.user),
+            request.uid,
+            runas_label(request.runas_uid),
+            escape_for_terminal(&quote_argv(&edit.files)),
+            escape_for_terminal(&request.user),
+            escape_for_terminal(&quote_argv(&edit.editor_argv)),
+            escape_for_terminal(&request.cwd),
+            escape_for_terminal(request.tty.as_deref().unwrap_or("unknown")),
+            escape_for_terminal(&request.pid_chain.join(" <- ")),
+            format_env(request),
+        );
+    }
     format!(
         "sudo on {}: {} (uid {}) wants to run as {}: {}\n  argv: {}\n  cwd: {}\n{details}  tty: {}\n  callers: {}\n{session}{}",
         escape_for_terminal(&request.host),
@@ -3233,18 +3275,18 @@ mod tests {
         assert!(view.command.ends_with(&request.argv[2]));
         assert!(
             view.details
-                .contains(&("Working folder", r"C:\Windows".into()))
+                .contains(&("Working folder".into(), r"C:\Windows".into()))
         );
         assert!(
             view.details
-                .contains(&("Requester’s label", "caller label".into()))
+                .contains(&("Requester’s label".into(), "caller label".into()))
         );
         assert!(
             view.details
-                .contains(&("Requested by", "eric (UID 1000)".into()))
+                .contains(&("Requested by".into(), "eric (UID 1000)".into()))
         );
         assert!(view.details.contains(&(
-            "Target account",
+            "Target account".into(),
             "UID 0 · root on Unix · SYSTEM on Windows".into()
         )));
         assert!(view.warning.is_empty());
@@ -3268,11 +3310,11 @@ mod tests {
         assert_eq!(view.title, "Run as UID 1001");
         assert!(
             view.details
-                .contains(&("Host", r"host\u{000a}Deny\u{202e}".into()))
+                .contains(&("Host".into(), r"host\u{000a}Deny\u{202e}".into()))
         );
         assert!(
             view.details
-                .contains(&("Requester’s label", "Touch ID ready".into()))
+                .contains(&("Requester’s label".into(), "Touch ID ready".into()))
         );
         assert_eq!(view.environment, r"'A=B'=value\u{200b}");
         assert_eq!(view.warning, "Hidden characters are shown as escapes.");
@@ -3281,7 +3323,7 @@ mod tests {
         assert!(
             ApprovalView::command(&request)
                 .details
-                .contains(&("Host", request.host))
+                .contains(&("Host".into(), request.host))
         );
     }
 
@@ -3301,17 +3343,96 @@ mod tests {
         );
         assert!(
             view.details
-                .contains(&("Sudo account", "root (UID 0)".into()))
+                .contains(&("Sudo account".into(), "root (UID 0)".into()))
         );
         assert!(
             view.details
-                .contains(&("Requested by", "eric (UID 1000)".into()))
+                .contains(&("Requested by".into(), "eric (UID 1000)".into()))
         );
         request.submitted.invocation = oshioki_protocol::AuthInvocationV1::Unavailable;
         assert_eq!(
             ApprovalView::authentication(&request).command,
             "unavailable"
         );
+    }
+
+    #[test]
+    fn approval_window_and_terminal_distinguish_sudoedit_requests() {
+        use oshioki_agent::approval_view::ApprovalView;
+        use oshioki_protocol::v1::{EDIT_VERSION, EditContext, ExecutionContext};
+
+        let mut request = request_for_reason();
+        request.version = EDIT_VERSION;
+        request.command = "/usr/bin/less".into();
+        request.argv = vec!["/usr/bin/less".into(), "--".into(), "/etc/sudoers".into()];
+        request.execution = Some(ExecutionContext {
+            edit: Some(EditContext {
+                files: vec!["/etc/sudoers".into()],
+                editor_argv: vec!["/usr/bin/less".into()],
+                follow_symlinks: false,
+            }),
+            ..ExecutionContext::default()
+        });
+        let view = ApprovalView::command(&request);
+        assert!(view.is_file_edit);
+        assert_eq!(view.title, "Edit file as root on host.example");
+        assert_eq!(view.command_label, "File to write as root");
+        assert_eq!(view.command, "/etc/sudoers");
+        assert!(
+            view.warning
+                .contains("even a read-only viewer grants full write access to this path")
+        );
+        assert_eq!(view.signature_scope, "Signs only this file edit.");
+        assert!(
+            view.details
+                .contains(&("Editor (as eric)".into(), "/usr/bin/less".into()))
+        );
+        assert!(
+            view.details
+                .contains(&("Target account".into(), "UID 0 · root".into()))
+        );
+        let reason = approval_reason(&request);
+        assert!(reason.contains("sudoedit"), "{reason}");
+        assert!(reason.contains("/etc/sudoers"), "{reason}");
+        let terminal = super::terminal_approval_summary(&request);
+        assert!(terminal.contains("sudoedit on host.example"), "{terminal}");
+        assert!(terminal.contains("files: /etc/sudoers"), "{terminal}");
+        assert!(
+            terminal.contains("editor (as eric): /usr/bin/less"),
+            "{terminal}"
+        );
+
+        // Multi-file non-root with follow_symlinks.
+        request.runas_uid = 33;
+        request.command = "/usr/bin/vim".into();
+        request.argv = vec![
+            "/usr/bin/vim".into(),
+            "-u".into(),
+            "NONE".into(),
+            "--".into(),
+            "/etc/a".into(),
+            "/etc/b".into(),
+        ];
+        request.execution = Some(ExecutionContext {
+            runas_gid: Some(33),
+            edit: Some(EditContext {
+                files: vec!["/etc/a".into(), "/etc/b".into()],
+                editor_argv: vec!["/usr/bin/vim".into(), "-u".into(), "NONE".into()],
+                follow_symlinks: true,
+            }),
+            ..ExecutionContext::default()
+        });
+        let multi = ApprovalView::command(&request);
+        assert_eq!(multi.title, "Edit 2 files as UID 33 on host.example");
+        assert_eq!(multi.command_label, "Files to write as UID 33");
+        assert!(multi.command.starts_with("/etc/a\n/etc/b\n"));
+        assert!(multi.command.contains("GID 33"));
+        assert!(
+            multi
+                .command
+                .contains("Follows symbolic links when opening target files")
+        );
+        assert_eq!(multi.signature_scope, "Signs only editing these 2 files.");
     }
 
     fn auth_request_for_tests() -> oshioki_protocol::AuthRequestV1 {

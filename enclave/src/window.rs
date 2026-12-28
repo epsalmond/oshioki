@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+use std::borrow::Cow;
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,10 +26,11 @@ pub struct ReviewText {
     pub command_label: String,
     pub command: String,
     pub warning: String,
-    pub details: [(&'static str, String); 7],
+    pub details: [(Cow<'static, str>, String); 7],
     pub environment_label: String,
     pub environment: String,
-    pub signature_scope: &'static str,
+    pub signature_scope: Cow<'static, str>,
+    pub is_file_edit: bool,
 }
 
 impl ReviewText {
@@ -42,13 +44,14 @@ impl ReviewText {
             &self.warning,
             &self.environment_label,
             &self.environment,
-            self.signature_scope,
+            self.signature_scope.as_ref(),
+            if self.is_file_edit { "edit" } else { "" },
         ]
         .into_iter()
         .chain(
             self.details
                 .iter()
-                .flat_map(|(label, value)| [*label, value.as_str()]),
+                .flat_map(|(label, value)| [label.as_ref(), value.as_str()]),
         )
         .map(|field| CString::new(field).context("review text contains a NUL"))
         .collect()

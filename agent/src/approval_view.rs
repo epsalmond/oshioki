@@ -1,5 +1,7 @@
 //! Platform-independent approval window copy. All host-supplied strings are escaped.
 
+use std::borrow::Cow;
+
 use oshioki_protocol::{AuthInvocationV1, AuthRequestV1, RequestV1, escape_for_terminal};
 
 /// Names the account that invoked sudo. The numeric UID is always shown: the
@@ -64,7 +66,7 @@ pub fn quote_argv(argv: &[String]) -> String {
 ///
 /// The escape is the shell's own: a single quote ends the quoted run, adds a
 /// backslash-escaped quote, and opens the next run.
-fn quote_argument(argument: &str) -> String {
+pub(crate) fn quote_argument(argument: &str) -> String {
     let plain = !argument.is_empty()
         && argument
             .chars()
@@ -120,6 +122,13 @@ pub fn execution_details(request: &RequestV1) -> Vec<String> {
             lines.push(format!("{label} {}", quote_argument(value)));
         }
     }
+    if context
+        .edit
+        .as_ref()
+        .is_some_and(|edit| edit.follow_symlinks)
+    {
+        lines.push("Follows symbolic links when opening target files".to_owned());
+    }
     lines
 }
 
@@ -155,7 +164,11 @@ impl DisplayCopy {
         rendered
     }
 
-    fn title_and_host(&mut self, action: &str, host: &str) -> (String, (&'static str, String)) {
+    fn title_and_host(
+        &mut self,
+        action: &str,
+        host: &str,
+    ) -> (String, (Cow<'static, str>, String)) {
         // Long, complex or untrusted display names belong in a selectable
         // detail row. Keep the action and target legible in the heading.
         if host.len() <= 16
@@ -165,8 +178,32 @@ impl DisplayCopy {
         {
             (format!("{action} on {host}"), HIDDEN_DETAIL)
         } else {
-            (action.to_owned(), ("Host", self.text(host)))
+            (action.to_owned(), (Cow::Borrowed("Host"), self.text(host)))
         }
+    }
+
+    fn environment(&mut self, request: &RequestV1) -> (String, String) {
+        let environment = request
+            .env
+            .iter()
+            .map(|entry| {
+                // Quote names containing '=' so the boundary is visible.
+                let name = if entry.name.contains('=') {
+                    format!("'{}'", entry.name.replace('\'', r"'\''"))
+                } else {
+                    quote_argument(&entry.name)
+                };
+                format!("{}={}", self.text(&name), self.text(&entry.value))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let label = format!("Environment ({})", request.env.len());
+        let body = if environment.is_empty() {
+            "No entries".into()
+        } else {
+            environment
+        };
+        (label, body)
     }
 
     fn warning(&self, invocation_status: &str) -> String {
@@ -180,7 +217,7 @@ impl DisplayCopy {
     }
 }
 
-const HIDDEN_DETAIL: (&str, String) = ("", String::new());
+const HIDDEN_DETAIL: (Cow<'static, str>, String) = (Cow::Borrowed(""), String::new());
 
 /// Complete visible copy for one approval. Details carry independent labels
 /// and values. Do not add Debug or use these strings in diagnostics.
@@ -189,38 +226,63 @@ pub struct ApprovalView {
     pub command_label: String,
     pub command: String,
     pub warning: String,
-    pub details: [(&'static str, String); 7],
+    pub details: [(Cow<'static, str>, String); 7],
     pub environment_label: String,
     pub environment: String,
-    pub signature_scope: &'static str,
+    pub signature_scope: Cow<'static, str>,
+    pub is_file_edit: bool,
 }
 
 impl ApprovalView {
     pub fn command(request: &RequestV1) -> Self {
         let mut display = DisplayCopy::default();
+        let uid = request.runas_uid;
+        let effective = request.execution.as_ref().and_then(|c| c.runas_euid);
+        let callers = request
+            .pid_chain
+            .iter()
+            .map(|caller| display.text(caller))
+            .collect::<Vec<_>>();
+        let caller_chain = if callers.is_empty() {
+            "Unavailable".into()
+        } else {
+            callers.join("  →  ")
+        };
+        let (environment_label, environment) = display.environment(request);
+
+        if let Some(edit) = request.execution.as_ref().and_then(|c| c.edit.as_ref()) {
+            return Self::edit_command(
+                request,
+                edit,
+                effective,
+                caller_chain,
+                environment_label,
+                environment,
+                &mut display,
+            );
+        }
+
         // v1 sends a number but no platform. Zero indicates elevation for
         // the Unix and Windows producers, with a Unix-specific account name.
-        let uid = request.runas_uid;
-        let (action, target) =
-            if let Some(euid) = request.execution.as_ref().and_then(|c| c.runas_euid) {
+        let (action, target) = if let Some(euid) = effective {
+            (
+                format!("Run as UID {euid}"),
                 (
-                    format!("Run as UID {euid}"),
-                    (
-                        "Target account",
-                        format!("Real UID {uid} · effective UID {euid}"),
-                    ),
-                )
-            } else if uid == 0 {
+                    Cow::Borrowed("Target account"),
+                    format!("Real UID {uid} · effective UID {euid}"),
+                ),
+            )
+        } else if uid == 0 {
+            (
+                "Run as administrator".into(),
                 (
-                    "Run as administrator".into(),
-                    (
-                        "Target account",
-                        "UID 0 · root on Unix · SYSTEM on Windows".into(),
-                    ),
-                )
-            } else {
-                (format!("Run as UID {uid}"), HIDDEN_DETAIL)
-            };
+                    Cow::Borrowed("Target account"),
+                    "UID 0 · root on Unix · SYSTEM on Windows".into(),
+                ),
+            )
+        } else {
+            (format!("Run as UID {uid}"), HIDDEN_DETAIL)
+        };
         let (title, host) = display.title_and_host(&action, &request.host);
         let argv = quote_argv(&request.argv);
         let mut command = if argv.is_empty() {
@@ -238,58 +300,124 @@ impl ApprovalView {
             command.push('\n');
             command.push_str(&display.text(&line));
         }
-        let callers = request
-            .pid_chain
-            .iter()
-            .map(|caller| display.text(caller))
-            .collect::<Vec<_>>();
-        let caller_chain = if callers.is_empty() {
-            "Unavailable".into()
-        } else {
-            callers.join("  →  ")
-        };
         let details = [
             host,
             (
-                "Requested by",
+                Cow::Borrowed("Requested by"),
                 format!("{} (UID {})", display.text(&request.user), request.uid),
             ),
             target,
-            ("Working folder", display.text(&request.cwd)),
-            ("Caller chain", caller_chain),
+            (Cow::Borrowed("Working folder"), display.text(&request.cwd)),
+            (Cow::Borrowed("Caller chain"), caller_chain),
             (
-                "Requester’s label",
+                Cow::Borrowed("Requester’s label"),
                 display.text(request.session.as_deref().unwrap_or("—")),
             ),
             HIDDEN_DETAIL,
         ];
-        let environment = request
-            .env
-            .iter()
-            .map(|entry| {
-                // Quote names containing '=' so the boundary is visible.
-                let name = if entry.name.contains('=') {
-                    format!("'{}'", entry.name.replace('\'', r"'\''"))
-                } else {
-                    quote_argument(&entry.name)
-                };
-                format!("{}={}", display.text(&name), display.text(&entry.value))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
         Self {
             title,
             command_label: String::new(),
             command,
             warning: display.warning(""),
             details,
-            environment_label: format!("Environment ({})", request.env.len()),
-            environment: if environment.is_empty() {
-                "No entries".into()
-            } else {
-                environment
-            },
-            signature_scope: "Signs only this command.",
+            environment_label,
+            environment,
+            signature_scope: Cow::Borrowed("Signs only this command."),
+            is_file_edit: false,
+        }
+    }
+
+    fn edit_command(
+        request: &RequestV1,
+        edit: &oshioki_protocol::v1::EditContext,
+        effective: Option<u32>,
+        caller_chain: String,
+        environment_label: String,
+        environment: String,
+        display: &mut DisplayCopy,
+    ) -> Self {
+        let uid = request.runas_uid;
+        let target_uid = effective.unwrap_or(uid);
+        let target_name = if target_uid == 0 {
+            "root".to_owned()
+        } else {
+            format!("UID {target_uid}")
+        };
+        let count = edit.files.len();
+        let action = if count == 1 {
+            format!("Edit file as {target_name}")
+        } else {
+            format!("Edit {count} files as {target_name}")
+        };
+        let (title, host) = display.title_and_host(&action, &request.host);
+        let command_label = if count == 1 {
+            format!("File to write as {target_name}")
+        } else {
+            format!("Files to write as {target_name}")
+        };
+        let mut command = edit
+            .files
+            .iter()
+            .map(|path| display.text(&quote_argument(path)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for line in execution_details(request) {
+            command.push('\n');
+            command.push_str(&display.text(&line));
+        }
+        let target = if let Some(euid) = effective {
+            (
+                Cow::Borrowed("Target account"),
+                format!("Real UID {uid} · effective UID {euid}"),
+            )
+        } else if uid == 0 {
+            (Cow::Borrowed("Target account"), "UID 0 · root".into())
+        } else {
+            (Cow::Borrowed("Target account"), format!("UID {uid}"))
+        };
+        let user_display = display.text(&request.user);
+        let editor_label = Cow::Owned(format!("Editor (as {user_display})"));
+        let editor_value = display.text(&quote_argv(&edit.editor_argv));
+        let base_warning = if count == 1 {
+            format!(
+                "Writes back as {target_name}. Sudo copies the file to a caller-owned temp copy, so even a read-only viewer grants full write access to this path."
+            )
+        } else {
+            format!(
+                "Writes back as {target_name}. Sudo copies files to caller-owned temp copies, so even a read-only viewer grants full write access to these paths."
+            )
+        };
+        let details = [
+            host,
+            (editor_label, editor_value),
+            (
+                Cow::Borrowed("Requested by"),
+                format!("{user_display} (UID {})", request.uid),
+            ),
+            target,
+            (Cow::Borrowed("Working folder"), display.text(&request.cwd)),
+            (Cow::Borrowed("Caller chain"), caller_chain),
+            (
+                Cow::Borrowed("Requester’s label"),
+                display.text(request.session.as_deref().unwrap_or("—")),
+            ),
+        ];
+        let signature_scope = if count == 1 {
+            Cow::Borrowed("Signs only this file edit.")
+        } else {
+            Cow::Owned(format!("Signs only editing these {count} files."))
+        };
+        Self {
+            title,
+            command_label,
+            command,
+            warning: display.warning(&base_warning),
+            details,
+            environment_label,
+            environment,
+            signature_scope,
+            is_file_edit: true,
         }
     }
 
@@ -313,22 +441,25 @@ impl ApprovalView {
         };
         let details = [
             host,
-            ("Requested by", requester),
+            (Cow::Borrowed("Requested by"), requester),
             (
-                "Sudo account",
+                Cow::Borrowed("Sudo account"),
                 format!(
                     "{} (UID {})",
                     display.text(&trusted.pam_user),
                     trusted.pam_uid
                 ),
             ),
-            ("Working folder", display.text(cwd.unwrap_or("Unavailable"))),
             (
-                "Terminal",
+                Cow::Borrowed("Working folder"),
+                display.text(cwd.unwrap_or("Unavailable")),
+            ),
+            (
+                Cow::Borrowed("Terminal"),
                 display.text(trusted.tty.as_deref().unwrap_or("Unavailable")),
             ),
             (
-                "Requester’s label",
+                Cow::Borrowed("Requester’s label"),
                 display.text(
                     request
                         .submitted
@@ -338,7 +469,7 @@ impl ApprovalView {
                         .unwrap_or("—"),
                 ),
             ),
-            ("PAM service", display.text(&trusted.service)),
+            (Cow::Borrowed("PAM service"), display.text(&trusted.service)),
         ];
         Self {
             title,
@@ -348,7 +479,8 @@ impl ApprovalView {
             details,
             environment_label: String::new(),
             environment: String::new(),
-            signature_scope: "Authenticates only this sudo session.",
+            signature_scope: Cow::Borrowed("Authenticates only this sudo session."),
+            is_file_edit: false,
         }
     }
 }
@@ -365,6 +497,7 @@ impl From<ApprovalView> for oshioki_enclave::ReviewText {
             environment_label: view.environment_label,
             environment: view.environment,
             signature_scope: view.signature_scope,
+            is_file_edit: view.is_file_edit,
         }
     }
 }

@@ -76,7 +76,7 @@ case "$name" in
   approval-window)
     require_mac "$name"
     if wants_help "$@"; then
-      echo "usage: scripts/prototype approval-window [short|windows|long|escaped|sudo]"
+      echo "usage: scripts/prototype approval-window [short|windows|long|escaped|sudo|sudoedit|sudoedit-long]"
       echo "       scripts/prototype approval-window --render DIRECTORY"
       exit 0
     fi

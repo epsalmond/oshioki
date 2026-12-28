@@ -17,7 +17,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use oshioki_protocol::escape_for_terminal;
 
-use crate::approval_view::quote_argv;
+use crate::approval_view::{quote_argument, quote_argv};
 
 pub const TITLE: &str = "Oshioki";
 pub const LOCK_LABEL: &str = "Lock";
@@ -155,6 +155,14 @@ pub struct CapturedCommand {
     pub cwd: Option<String>,
 }
 
+/// Present for `sudoedit` receipts.
+#[derive(Clone)]
+pub struct EditReceipt {
+    pub file_count: usize,
+    pub editor: String,
+    pub targets: Vec<String>,
+}
+
 /// One request as recorded, before escaping.
 #[derive(Clone)]
 pub struct ReceiptFacts {
@@ -172,6 +180,7 @@ pub struct ReceiptFacts {
     pub transport: Transport,
     pub executable: Executable,
     pub captured: Option<CapturedCommand>,
+    pub edit: Option<EditReceipt>,
     /// Fingerprints of the devices the host sent the request to.
     pub recipients: Vec<String>,
 }
@@ -188,6 +197,10 @@ impl Drop for ReceiptFacts {
         if let Some(captured) = &mut self.captured {
             captured.argv.zeroize();
             captured.cwd.zeroize();
+        }
+        if let Some(edit) = &mut self.edit {
+            edit.editor.zeroize();
+            edit.targets.zeroize();
         }
         self.recipients.zeroize();
     }
@@ -675,7 +688,7 @@ pub struct Receipt {
     #[zeroize(skip)]
     pub statement: &'static str,
     #[zeroize(skip)]
-    pub command_label: &'static str,
+    pub command_label: Cow<'static, str>,
     pub command: String,
     /// In display order.
     pub fields: Vec<Field>,
@@ -690,9 +703,32 @@ impl Receipt {
         if facts.outcome == Outcome::Signed(Decision::Deny) {
             row_title.push_str(" · Deny");
         }
-        let program = match &facts.executable {
-            Executable::Resolved(path) | Executable::AsTyped(path) => program_name(path),
-            Executable::NotKnown => service.label().to_owned(),
+        let row_summary = if let Some(edit) = &facts.edit {
+            let editor = program_name(&edit.editor);
+            if edit.file_count == 1 {
+                let target = edit
+                    .targets
+                    .first()
+                    .map_or_else(|| "file".to_owned(), |path| program_name(path));
+                format!("{host} · edit {target} ({editor})")
+            } else {
+                format!("{host} · edit {} files ({editor})", edit.file_count)
+            }
+        } else {
+            let program = match &facts.executable {
+                Executable::Resolved(path) | Executable::AsTyped(path) => program_name(path),
+                Executable::NotKnown => service.label().to_owned(),
+            };
+            format!("{host} · {program}")
+        };
+        let statement = match (&facts.edit, facts.outcome) {
+            (Some(edit), Outcome::Signed(Decision::Approve)) if edit.file_count == 1 => {
+                "This Mac signed a file edit approval. Oshioki can’t tell whether the file was changed."
+            }
+            (Some(_), Outcome::Signed(Decision::Approve)) => {
+                "This Mac signed a file edit approval. Oshioki can’t tell whether the files were changed."
+            }
+            _ => facts.outcome.statement(),
         };
         Self {
             id: facts.id,
@@ -701,9 +737,9 @@ impl Receipt {
             date: facts.at.date(),
             time: facts.at.time(),
             row_title,
-            row_summary: format!("{host} · {program}"),
+            row_summary,
             title: title(facts, &host),
-            statement: facts.outcome.statement(),
+            statement,
             command_label,
             command,
             fields: fields(facts, host),
@@ -750,10 +786,24 @@ fn host_name(host: &str) -> String {
 }
 
 fn title(facts: &ReceiptFacts, host: &str) -> String {
-    let action = match facts.service {
-        Service::Command if facts.target.uid == 0 => "Run as administrator".to_owned(),
-        Service::Command => format!("Run as UID {}", facts.target.uid),
-        Service::Authentication => "Authenticate sudo".to_owned(),
+    let action = if let Some(edit) = &facts.edit {
+        let target = if facts.target.uid == 0 {
+            "root".to_owned()
+        } else {
+            format!("UID {}", facts.target.uid)
+        };
+        let files = if edit.file_count == 1 {
+            "file".to_owned()
+        } else {
+            format!("{} files", edit.file_count)
+        };
+        format!("Edit {files} as {target}")
+    } else {
+        match facts.service {
+            Service::Command if facts.target.uid == 0 => "Run as administrator".to_owned(),
+            Service::Command => format!("Run as UID {}", facts.target.uid),
+            Service::Authentication => "Authenticate sudo".to_owned(),
+        }
     };
     // The approval window's rule: a long or odd host name appears only in its
     // own row, so it cannot crowd out the action.
@@ -765,7 +815,29 @@ fn title(facts: &ReceiptFacts, host: &str) -> String {
     }
 }
 
-fn command(facts: &ReceiptFacts) -> (&'static str, String) {
+fn command(facts: &ReceiptFacts) -> (Cow<'static, str>, String) {
+    if let Some(edit) = &facts.edit {
+        let target = if facts.target.uid == 0 {
+            "root".to_owned()
+        } else {
+            format!("UID {}", facts.target.uid)
+        };
+        let label = if edit.file_count == 1 {
+            Cow::Owned(format!("File to write as {target}"))
+        } else {
+            Cow::Owned(format!("Files to write as {target}"))
+        };
+        let value = if edit.targets.is_empty() {
+            NOT_KNOWN.to_owned()
+        } else {
+            edit.targets
+                .iter()
+                .map(|path| escape_for_terminal(&quote_argument(path)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        return (label, value);
+    }
     if let Some(captured) = facts
         .captured
         .as_ref()
@@ -774,24 +846,29 @@ fn command(facts: &ReceiptFacts) -> (&'static str, String) {
         let line = Zeroizing::new(quote_argv(&captured.argv));
         let line = escape_for_terminal(&line);
         return match (&facts.service, &facts.executable) {
-            (Service::Authentication, _) => ("Command from host, context only", line),
+            (Service::Authentication, _) => {
+                (Cow::Borrowed("Command from host, context only"), line)
+            }
             (Service::Command, Executable::Resolved(path)) if *path != captured.argv[0] => {
                 let path = Zeroizing::new(quote_argv(std::slice::from_ref(path)));
                 (
-                    "Command",
+                    Cow::Borrowed("Command"),
                     format!(
                         "Executable  {}\nArguments  {line}",
                         escape_for_terminal(&path)
                     ),
                 )
             }
-            (Service::Command, _) => ("Command", line),
+            (Service::Command, _) => (Cow::Borrowed("Command"), line),
         };
     }
     match &facts.executable {
-        Executable::Resolved(path) => ("Executable", escape_for_terminal(path)),
-        Executable::AsTyped(word) => ("Executable, as typed", escape_for_terminal(word)),
-        Executable::NotKnown => ("Executable", NOT_KNOWN.to_owned()),
+        Executable::Resolved(path) => (Cow::Borrowed("Executable"), escape_for_terminal(path)),
+        Executable::AsTyped(word) => (
+            Cow::Borrowed("Executable, as typed"),
+            escape_for_terminal(word),
+        ),
+        Executable::NotKnown => (Cow::Borrowed("Executable"), NOT_KNOWN.to_owned()),
     }
 }
 
@@ -800,14 +877,29 @@ fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
     let mut fields = vec![
         field("Host", host),
         field("Requested by", account(&facts.requester)),
-        match facts.service {
-            Service::Command if facts.target.name.is_none() && facts.target.uid == 0 => {
+        match (&facts.edit, facts.service) {
+            (Some(_), Service::Command) if facts.target.name.is_none() && facts.target.uid == 0 => {
+                field("Target account", "UID 0 · root")
+            }
+            (None, Service::Command) if facts.target.name.is_none() && facts.target.uid == 0 => {
                 field("Target account", "UID 0 · root on Unix · SYSTEM on Windows")
             }
-            Service::Command => field("Target account", account(&facts.target)),
-            Service::Authentication => field("Sudo account", account(&facts.target)),
+            (_, Service::Command) => field("Target account", account(&facts.target)),
+            (_, Service::Authentication) => field("Sudo account", account(&facts.target)),
         },
     ];
+    if let Some(edit) = &facts.edit {
+        let editor = facts
+            .captured
+            .as_ref()
+            .and_then(|captured| {
+                let sep = captured.argv.len().checked_sub(edit.file_count + 1)?;
+                (sep > 0 && captured.argv.get(sep).is_some_and(|arg| arg == "--"))
+                    .then(|| escape_for_terminal(&quote_argv(&captured.argv[..sep])))
+            })
+            .unwrap_or_else(|| escape_for_terminal(&edit.editor));
+        fields.push(field("Editor (as caller)", editor));
+    }
     if let Some(captured) = &facts.captured {
         fields.push(field(
             "Working folder",
@@ -817,7 +909,14 @@ fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
                 .map_or_else(|| NOT_KNOWN.to_owned(), escape_for_terminal),
         ));
     }
-    fields.push(field("Service", facts.service.label()));
+    fields.push(field(
+        "Service",
+        if facts.edit.is_some() {
+            "Sudo file edit"
+        } else {
+            facts.service.label()
+        },
+    ));
     if let Some(service) = &facts.pam_service {
         fields.push(field("PAM service", escape_for_terminal(service)));
     }
@@ -1215,6 +1314,7 @@ mod tests {
             transport: Transport::Nats,
             executable: Executable::Resolved("/usr/bin/systemctl".into()),
             captured: None,
+            edit: None,
             recipients: vec!["mac".into()],
         }
     }
@@ -1555,5 +1655,65 @@ mod tests {
             (NOT_KNOWN, "--:--")
         );
         assert_eq!(at.full(), NOT_KNOWN);
+    }
+
+    #[test]
+    fn sudoedit_receipt_formats_list_and_detail_for_single_and_multi_file() {
+        let mut single = facts(1, NOW, "build");
+        single.executable = Executable::Resolved("/usr/bin/less".into());
+        single.edit = Some(EditReceipt {
+            file_count: 1,
+            editor: "/usr/bin/less".into(),
+            targets: vec!["sudoers".into()],
+        });
+
+        let mut multi = facts(2, NOW - 60, "web-01");
+        multi.target = Account {
+            name: None,
+            uid: 33,
+        };
+        multi.executable = Executable::Resolved("/usr/bin/vim".into());
+        multi.captured = Some(CapturedCommand {
+            argv: vec![
+                "/usr/bin/vim".into(),
+                "-u".into(),
+                "NONE".into(),
+                "--".into(),
+                "/etc/nginx/a.conf".into(),
+                "/etc/nginx/b.conf".into(),
+            ],
+            cwd: Some("/etc/nginx".into()),
+        });
+        multi.edit = Some(EditReceipt {
+            file_count: 2,
+            editor: "/usr/bin/vim".into(),
+            targets: vec!["/etc/nginx/a.conf".into(), "/etc/nginx/b.conf".into()],
+        });
+
+        let view = view(vec![single, multi], on());
+        let [single, multi] = &view.activity.receipts[..] else {
+            panic!("two receipts");
+        };
+        assert_eq!(single.row_summary, "build · edit sudoers (less)");
+        assert_eq!(single.title, "Edit file as root on build");
+        assert_eq!(single.command_label, "File to write as root");
+        assert_eq!(single.command, "sudoers");
+        assert!(single.statement.contains(
+            "signed a file edit approval. Oshioki can’t tell whether the file was changed."
+        ));
+        assert_eq!(value(single, "Service"), Some("Sudo file edit"));
+        assert_eq!(value(single, "Editor (as caller)"), Some("/usr/bin/less"));
+        assert_eq!(value(single, "Target account"), Some("UID 0 · root"));
+
+        assert_eq!(multi.row_summary, "web-01 · edit 2 files (vim)");
+        assert_eq!(multi.title, "Edit 2 files as UID 33 on web-01");
+        assert_eq!(multi.command_label, "Files to write as UID 33");
+        assert_eq!(multi.command, "/etc/nginx/a.conf\n/etc/nginx/b.conf");
+        assert_eq!(
+            value(multi, "Editor (as caller)"),
+            Some("/usr/bin/vim -u NONE")
+        );
+        assert_eq!(value(multi, "Working folder"), Some("/etc/nginx"));
+        assert_eq!(value(multi, "Service"), Some("Sudo file edit"));
     }
 }
