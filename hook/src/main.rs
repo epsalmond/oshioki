@@ -309,22 +309,27 @@ fn display_error(error: &anyhow::Error) -> String {
 }
 
 /// Redacts NATS/TLS userinfo, escapes terminal controls, and caps diagnostics
-/// before they reach stderr or the audit logger. Error details are useful for
-/// transport repair, but they are still untrusted library text.
+/// by UTF-8 byte length before they reach stderr or the audit logger. Error
+/// details are useful for transport repair, but they are still untrusted
+/// library text.
 fn sanitize_terminal_text(text: &str) -> String {
+    const ELLIPSIS: &str = "...";
     let redacted = text
         .split_whitespace()
         .map(redact_url_token)
         .collect::<Vec<_>>()
         .join(" ");
     let escaped = escape_for_terminal(&redacted);
-    let mut output = escaped
-        .chars()
-        .take(MAX_TERMINAL_ERROR_BYTES)
-        .collect::<String>();
-    if escaped.chars().count() > MAX_TERMINAL_ERROR_BYTES {
-        output.push_str("...");
+    if escaped.len() <= MAX_TERMINAL_ERROR_BYTES {
+        return escaped;
     }
+    let mut end = MAX_TERMINAL_ERROR_BYTES - ELLIPSIS.len();
+    while end > 0 && !escaped.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut output = String::with_capacity(end + ELLIPSIS.len());
+    output.push_str(&escaped[..end]);
+    output.push_str(ELLIPSIS);
     output
 }
 
@@ -375,10 +380,13 @@ mod logging {
     use std::os::unix::net::UnixDatagram;
 
     use tracing::field::{Field, Visit};
-    use tracing::{Event, Level, Subscriber};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Level, Metadata, Subscriber};
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::filter::LevelFilter;
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+    use tracing_subscriber::layer::{Context, Filter, Layer, SubscriberExt as _};
+    use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
     /// syslog(3) facility for security and authorization messages, the one
@@ -411,13 +419,79 @@ mod logging {
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(std::io::stderr)
-                    .with_filter(terminal_filter(directives.as_deref())),
+                    .with_filter(terminal_filter(directives.as_deref(), checking)),
             )
             .with(
                 SyslogLayer::new(move |severity, line| syslog.send(severity, line))
                     .with_filter(syslog_filter()),
             )
             .init();
+    }
+
+    /// Targets owned by Oshioki (and its audit trail). On the sudo lanes
+    /// (`check` and `authenticate`), third-party crates such as `async_nats`
+    /// must not write raw protocol diagnostics (for example unescaped or
+    /// uncapped broker `-ERR` payloads) directly to stderr.
+    fn is_oshioki_or_audit_target(target: &str) -> bool {
+        matches!(
+            target.split("::").next(),
+            Some("oshioki" | "oshioki_hook" | "oshioki_transport" | "oshioki_protocol" | "audit")
+        )
+    }
+
+    pub struct TerminalFilter {
+        inner: EnvFilter,
+        oshioki_only: bool,
+    }
+
+    impl<S> Filter<S> for TerminalFilter
+    where
+        S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+    {
+        fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
+            if self.oshioki_only && !is_oshioki_or_audit_target(meta.target()) {
+                return false;
+            }
+            Filter::<S>::enabled(&self.inner, meta, cx)
+        }
+
+        fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+            if self.oshioki_only && !is_oshioki_or_audit_target(meta.target()) {
+                return Interest::never();
+            }
+            Filter::<S>::callsite_enabled(&self.inner, meta)
+        }
+
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Filter::<S>::max_level_hint(&self.inner)
+        }
+
+        fn event_enabled(&self, event: &Event<'_>, cx: &Context<'_, S>) -> bool {
+            if self.oshioki_only && !is_oshioki_or_audit_target(event.metadata().target()) {
+                return false;
+            }
+            Filter::<S>::event_enabled(&self.inner, event, cx)
+        }
+
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_new_span(&self.inner, attrs, id, ctx);
+        }
+
+        fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+            Filter::<S>::on_record(&self.inner, id, values, ctx);
+        }
+
+        fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_enter(&self.inner, id, ctx);
+        }
+
+        fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_exit(&self.inner, id, ctx);
+        }
+
+        fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_close(&self.inner, id, ctx);
+        }
     }
 
     /// An override is added on top of the default rather than replacing
@@ -427,15 +501,21 @@ mod logging {
     /// global level; each alone would take the warnings with it. `info`
     /// opens the hook's own chatter; the audit trail stays off the terminal
     /// unless asked for by name with `audit=info`, since a denial already
-    /// has sudo's own error line there.
-    pub fn terminal_filter(directives: Option<&str>) -> EnvFilter {
-        directives
+    /// has sudo's own error line there. When `checking` is true (sudo
+    /// `check` and `authenticate`), third-party library targets stay
+    /// suppressed on the terminal layer regardless of directives.
+    pub fn terminal_filter(directives: Option<&str>, checking: bool) -> TerminalFilter {
+        let inner = directives
             .map(str::trim)
             .filter(|directives| !directives.is_empty() && keeps_the_warn_floor(directives))
             .and_then(|directives| {
                 EnvFilter::try_new(format!("{TERMINAL_DEFAULT},{directives}")).ok()
             })
-            .unwrap_or_else(|| EnvFilter::new(TERMINAL_DEFAULT))
+            .unwrap_or_else(|| EnvFilter::new(TERMINAL_DEFAULT));
+        TerminalFilter {
+            inner,
+            oshioki_only: checking,
+        }
     }
 
     /// A bare level in an override becomes the global level, so `off` and
@@ -647,7 +727,10 @@ mod logging {
         /// Both production layers with their real filters, the terminal
         /// under the given override; returns what each sink received after
         /// one of every kind of event.
-        fn run_both(terminal_directives: Option<&str>) -> (String, Vec<(u8, String)>) {
+        fn run_both_in_lane(
+            terminal_directives: Option<&str>,
+            checking: bool,
+        ) -> (String, Vec<(u8, String)>) {
             let terminal = Captured::default();
             let writer = terminal.clone();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -657,7 +740,7 @@ mod logging {
                     tracing_subscriber::fmt::layer()
                         .with_ansi(false)
                         .with_writer(move || writer.clone())
-                        .with_filter(terminal_filter(terminal_directives)),
+                        .with_filter(terminal_filter(terminal_directives, checking)),
                 )
                 .with(
                     SyslogLayer::new(move |severity, line| {
@@ -675,6 +758,10 @@ mod logging {
             });
             let seen = seen.lock().unwrap().clone();
             (terminal.text(), seen)
+        }
+
+        fn run_both(terminal_directives: Option<&str>) -> (String, Vec<(u8, String)>) {
+            run_both_in_lane(terminal_directives, true)
         }
 
         #[test]
@@ -748,6 +835,53 @@ mod logging {
                 !terminal.contains("trying the remote transport"),
                 "{terminal}"
             );
+        }
+
+        #[test]
+        fn sudo_lane_suppresses_third_party_targets_on_terminal() {
+            for directives in [None, Some("info"), Some("debug"), Some("async_nats=trace")] {
+                let terminal = Captured::default();
+                let writer = terminal.clone();
+                let subscriber = tracing_subscriber::registry().with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(move || writer.clone())
+                        .with_filter(terminal_filter(directives, true)),
+                );
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::error!(
+                        target: "async_nats",
+                        "server error: \u{001b}[2Jraw broker payload"
+                    );
+                    tracing::warn!(
+                        target: "async_nats::connection",
+                        "reconnect failed"
+                    );
+                    tracing::warn!(
+                        target: "oshioki_transport::nats",
+                        "transport warning"
+                    );
+                    tracing::warn!("hook warning");
+                });
+                let output = terminal.text();
+                assert!(
+                    !output.contains("raw broker payload"),
+                    "{directives:?}: {output}"
+                );
+                assert!(
+                    !output.contains("reconnect failed"),
+                    "{directives:?}: {output}"
+                );
+                assert!(
+                    output.contains("transport warning"),
+                    "{directives:?}: {output}"
+                );
+                assert!(output.contains("hook warning"), "{directives:?}: {output}");
+            }
+
+            // Non-sudo interactive verbs still allow explicit third-party debugging.
+            let (terminal, _) = run_both_in_lane(Some("debug"), false);
+            assert!(terminal.contains("event: connected"), "{terminal}");
         }
 
         #[test]
@@ -6835,6 +6969,7 @@ mod tests {
         assert!(!noisy.contains("s3cret"));
         assert!(!noisy.contains('\u{001b}'));
         assert!(noisy.ends_with("..."));
+        assert!(noisy.len() <= MAX_TERMINAL_ERROR_BYTES);
         assert_eq!(
             sanitize_terminal_text("connect to oshioki:s3cret@nats.example.com:4222 failed"),
             "connect to <redacted>@nats.example.com:4222 failed"
@@ -6843,6 +6978,18 @@ mod tests {
             sanitize_terminal_text("connect to sometoken@nats.example.com:4222 failed"),
             "connect to <redacted>@nats.example.com:4222 failed"
         );
+
+        // Truncation caps UTF-8 byte length on a char boundary, not char count.
+        for sample in ["漢".repeat(4096), "🔥".repeat(4096)] {
+            let truncated = sanitize_terminal_text(&sample);
+            assert!(
+                truncated.len() <= MAX_TERMINAL_ERROR_BYTES,
+                "len {} exceeded byte cap {}",
+                truncated.len(),
+                MAX_TERMINAL_ERROR_BYTES
+            );
+            assert!(truncated.ends_with("..."));
+        }
     }
 
     /// Credentials are both-or-neither: one without the other is a config
