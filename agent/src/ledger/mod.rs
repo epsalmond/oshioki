@@ -22,6 +22,21 @@
 //! readable. The one setting that must not be forged, `allow tmux`, carries a
 //! tag. Restoring an older tagged settings file can still undo an opt-out.
 //!
+//! On all current macOS builds (not only unsigned or ad-hoc signed builds),
+//! Touch-ID-gated Ledger reading and "what you see is what you sign" hold
+//! against remote requesters, NATS peers, the server, and other local accounts
+//! — not against other processes running as the same macOS user. Same-user
+//! code can read the enclave key blob in `agent.json`, swap `history-key.json`
+//! and edit `settings.json` (`recording`, `capture_commands`) to read *future*
+//! receipts (already-sealed receipts remain unreadable without Touch ID), or
+//! replace the user-owned `LaunchAgent` or `agent.sock`; a genuine Touch ID
+//! touch is still required to sign any approval. Developer ID signing with
+//! hardened runtime and entitlements (`scripts/mac/bundle-agent --sign`)
+//! blocks `DYLD_INSERT_LIBRARIES` library injection and restricts the Data
+//! Protection box-secret item, but does not yet isolate `agent.json` or Ledger
+//! `history-key.json` / `settings.json` (which would require moving those keys
+//! into a keychain access group).
+//!
 //! Expiry goes by this device's clock, and a wrong clock can only do so much.
 //! One set back deletes nothing: receipts that then lie more than a day
 //! ahead are hidden, counted in [`Activity::dated_ahead`], and back when the

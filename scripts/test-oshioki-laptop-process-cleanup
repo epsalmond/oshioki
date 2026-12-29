@@ -37,6 +37,7 @@ LOCAL_PREPARATION = "# Scenario E:" + LOCAL_PREPARATION
 DARWIN_AUTOSTART = SETUP_SOURCE.split("start_agent() {", 1)[1]
 DARWIN_AUTOSTART = DARWIN_AUTOSTART.split("  Darwin)\n", 1)[1].split("  Linux)\n", 1)[0].rsplit("    ;;", 1)[0]
 NATS_PROBE = re.search(r'(nats_probe\(\) \{.*?\n\})', SETUP_SOURCE, re.S).group(1)
+ADHOC_NOTE_FN = re.search(r'(note_adhoc_mac_signing\(\) \{.*?\n\})', SETUP_SOURCE, re.S).group(1)
 PLUTIL = re.search(r'cat > "\$TEST_ROOT/fake-bin/plutil" <<\x27SH\x27\n(.*?)\nSH',
                   SOURCE, re.S).group(1)
 
@@ -148,6 +149,53 @@ fi
                     else:
                         self.assertFalse(any(key.startswith("NATS_") for key in configured), configured)
                         self.assertNotIn("agent connected to its NATS bus", result.stderr)
+
+    def test_adhoc_mac_signing_note(self):
+        cases = [
+            ("adhoc", "Darwin", "Signature=adhoc\nTeamIdentifier=not set\n", 0, True),
+            ("missing-team", "Darwin", "Format=Mach-O thin (arm64)\n", 0, True),
+            ("unsigned", "Darwin", "/path/oshioki-agent: code object is not signed at all\n", 1, True),
+            ("codesign-other-error", "Darwin", "Permission denied\n", 1, False),
+            ("developer-id", "Darwin", "Authority=Developer ID Application: Example\nTeamIdentifier=ABCDE12345\n", 0, False),
+            ("codesign-absent", "Darwin", None, 0, False),
+            ("linux", "Linux", "Signature=adhoc\nTeamIdentifier=not set\n", 0, False),
+        ]
+        for label, os_name, cs_output, cs_rc, expect_note in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="oshioki-adhoc-note-", dir="/tmp") as tmp:
+                root = Path(tmp)
+                agent = root / "oshioki-agent"
+                agent.write_text("#!/bin/sh\n")
+                agent.chmod(0o755)
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                uname = fake_bin / "uname"
+                uname.write_text(f"#!/bin/sh\necho {os_name}\n")
+                uname.chmod(0o755)
+                if cs_output is not None:
+                    codesign = fake_bin / "codesign"
+                    codesign.write_text(f"#!/bin/sh\ncat <<'EOF' >&2\n{cs_output}EOF\nexit {cs_rc}\n")
+                    codesign.chmod(0o755)
+                script = ('set -euo pipefail\ninfo() { echo "oshioki-laptop-setup: $*" >&2; }\n'
+                          + ADHOC_NOTE_FN + '\nnote_adhoc_mac_signing\n')
+                path = f"{fake_bin}:/usr/bin:/bin" if cs_output is not None else f"{fake_bin}"
+                if cs_output is None:
+                    # Ensure real codesign cannot be found on macOS hosts either.
+                    for tool in ("sed", "grep", "head"):
+                        for directory in ("/usr/bin", "/bin"):
+                            src = Path(directory) / tool
+                            if src.exists():
+                                (fake_bin / tool).symlink_to(src)
+                                break
+                result = subprocess.run(["/bin/bash", "-c", script],
+                                        env=dict(PATH=path, AGENT_BIN=str(agent)),
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if expect_note:
+                    self.assertIn("lacks the hardened runtime and signing entitlements", result.stderr)
+                    self.assertIn("docs/native-agent.md", result.stderr)
+                    self.assertNotIn("isolate the Secure Enclave", result.stderr)
+                else:
+                    self.assertNotIn("hardened runtime", result.stderr)
 
     def test_symlinked_temp_parent_keeps_exact_keg_checks(self):
         # Model Darwin's /tmp -> /private/tmp on every host. Spaces also catch

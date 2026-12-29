@@ -181,3 +181,26 @@ the content those processes receive. A process started directly by a GUI app
 can also host a private terminal if the process has no controlling terminal
 of its own. Unlocking there still requires the app to be in front and a real
 Touch ID touch.
+
+## Same-user boundary on macOS
+
+On all current macOS builds (not only unsigned or ad-hoc signed builds),
+"what you see is what you sign" and Touch-ID-gated Ledger reading hold
+against remote requesters, NATS peers, the Oshioki server, and other local
+accounts, **not** against other processes running as the same macOS user.
+
+On all current builds, another process running as your macOS user can read
+the Secure Enclave key blob in `agent.json` (which persists the ephemeral
+enclave key outside a keychain access group), swap `history-key.json` and
+edit `settings.json` (`recording`, `capture_commands`) to read *future*
+receipts (already-sealed receipts remain unreadable without Touch ID), or
+replace the user-owned `LaunchAgent` or `agent.sock`. Signing any approval
+still requires a genuine Touch ID touch.
+
+Signing `Oshioki.app` with a Developer ID certificate, hardened runtime, and
+entitlements (`scripts/mac/bundle-agent --sign`) hardens the binary today by
+blocking `DYLD_INSERT_LIBRARIES` library injection and restricting the Data
+Protection box-secret item. It does **not** yet isolate the `agent.json`
+enclave blob or Ledger `history-key.json` / `settings.json`; isolating those
+keys from same-user processes would require moving them into a keychain
+access group.

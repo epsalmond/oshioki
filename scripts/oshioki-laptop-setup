@@ -1758,6 +1758,25 @@ offer_agent_skill() {
   fi
 }
 
+note_adhoc_mac_signing() {
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ -n "${AGENT_BIN:-}" ] && [ -e "$AGENT_BIN" ] || return 0
+  command -v codesign >/dev/null 2>&1 || return 0
+  local cs_out cs_rc=0 team_id
+  cs_out="$(codesign -dv "$AGENT_BIN" 2>&1)" || cs_rc=$?
+  if [ "$cs_rc" -ne 0 ]; then
+    if printf '%s\n' "$cs_out" | grep -Fq 'code object is not signed at all'; then
+      info "Note: this unsigned or ad-hoc signed build lacks the hardened runtime and signing entitlements; see docs/native-agent.md for the Mac same-user trust boundary."
+    fi
+    return 0
+  fi
+  team_id="$(printf '%s\n' "$cs_out" | sed -n 's/^TeamIdentifier=//p' | head -1)"
+  if printf '%s\n' "$cs_out" | grep -Eq '^Signature=adhoc$' ||
+     [ -z "$team_id" ] || [ "$team_id" = "not set" ]; then
+    info "Note: this unsigned or ad-hoc signed build lacks the hardened runtime and signing entitlements; see docs/native-agent.md for the Mac same-user trust boundary."
+  fi
+}
+
 if [ "$(uname -s)" = Linux ] && ! agent_running "$AGENT_SOCKET_V"; then
   check_migration
   offer_agent_skill
@@ -1776,3 +1795,4 @@ if [ -t 0 ]; then
 else
   info "the agent socket is live. Run 'sudo true' in a terminal to verify sudo."
 fi
+note_adhoc_mac_signing
