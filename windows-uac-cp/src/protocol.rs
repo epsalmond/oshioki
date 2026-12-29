@@ -14,10 +14,10 @@ pub const MAX_UAC_PIPE_FRAME_BYTES: usize = 64 * 1024;
 
 /// Named pipe served exclusively to `SYSTEM` by `OshiokiElevation`.
 #[cfg(debug_assertions)]
-pub const UAC_PIPE_NAME: &str = r"\\.\pipe\oshioki-uac-dev";
+pub const UAC_PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\oshioki-uac-dev";
 /// Named pipe served exclusively to `SYSTEM` by `OshiokiElevation`.
 #[cfg(not(debug_assertions))]
-pub const UAC_PIPE_NAME: &str = r"\\.\pipe\oshioki-uac";
+pub const UAC_PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\oshioki-uac";
 
 /// Release CLSID `{9F4D6B2A-7C31-4E8B-A102-5E9C3D8F41A8}`.
 #[cfg(not(debug_assertions))]
@@ -167,6 +167,11 @@ pub fn is_secure_desktop_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uac_pipe_uses_protected_administrators_namespace() {
+        assert!(UAC_PIPE_NAME.starts_with(r"\\.\pipe\ProtectedPrefix\Administrators\"));
+    }
 
     #[test]
     fn consent_path_check_is_strict_and_case_insensitive() {

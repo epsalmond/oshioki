@@ -63,6 +63,8 @@ mod service {
     };
 
     const PIPE_TIMEOUT: Duration = Duration::from_secs(10);
+    const PIPE_RETRY_LIMIT: Duration = Duration::from_secs(3);
+    const PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
     const MAX_CLIENTS: usize = 16;
     const MAX_QUESTIONS: usize = 4;
 
@@ -128,9 +130,7 @@ mod service {
             [verb] if verb == "configure" || verb == "reconfigure" => {
                 let settings = serde_json::from_reader(std::io::stdin().lock())
                     .map_err(|_| anyhow::anyhow!("use setup.ps1 to configure this host"))?;
-                enrollment::configure(&directory, &settings, verb == "reconfigure")?;
-                let _ = win::configure_service_recovery(SERVICE_NAME);
-                Ok(())
+                enrollment::configure(&directory, &settings, verb == "reconfigure")
             }
             [verb] if verb == "configure-uac" => {
                 let accounts = allowed_accounts(&directory)?;
@@ -139,7 +139,6 @@ mod service {
                     uac_admin::DEFAULT_UAC_ADMIN_ACCOUNT,
                     &accounts,
                 )?;
-                let _ = win::configure_service_recovery(SERVICE_NAME);
                 println!(
                     "Configured Windows UAC admin account '{}'",
                     uac_admin::DEFAULT_UAC_ADMIN_ACCOUNT
@@ -149,7 +148,6 @@ mod service {
             [verb, account] if verb == "configure-uac" => {
                 let accounts = allowed_accounts(&directory)?;
                 enrollment::configure_uac(&directory, account, &accounts)?;
-                let _ = win::configure_service_recovery(SERVICE_NAME);
                 println!("Configured Windows UAC admin account '{account}'");
                 Ok(())
             }
@@ -260,9 +258,6 @@ mod service {
         // disconnected Mac is not a startup failure. Each request reconnects.
         let result = tokio::runtime::Runtime::new()?.block_on(async {
             let directory = win::state_directory()?;
-            if win::configure_service_recovery(SERVICE_NAME).is_err() {
-                log(&directory, "failed to configure service failure recovery");
-            }
             let accounts = allowed_accounts(&directory)?;
             if directory.join("devices.json").try_exists()? {
                 Registry::load(&directory)?;
@@ -275,14 +270,17 @@ mod service {
                 log(&directory, "uac ETW consumer failed to start");
                 None
             };
-            let pipe = win::create_pipe(&accounts, true)?;
-            let uac_pipe = win::create_uac_pipe(true)?;
+            let pipe = create_initial_pipe(|| win::create_pipe(&accounts, true)).await?;
+            let uac_pipe = create_initial_pipe(|| win::create_uac_pipe(true)).await?;
             let uac_admin_lock = Arc::new(Mutex::new(()));
             handle.set_service_status(status(
                 ServiceState::Running,
                 ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
                 0,
             ))?;
+            if win::configure_service_recovery(SERVICE_NAME).is_err() {
+                log(&directory, "warning: could not configure service recovery");
+            }
             log(&directory, "service started");
             let serve_result = tokio::select! {
                 result = serve(pipe, directory.clone(), accounts.clone()) => result,
@@ -313,6 +311,24 @@ mod service {
             u32::from(result.is_err()),
         ))?;
         result
+    }
+
+    async fn create_initial_pipe(
+        mut create: impl FnMut() -> Result<NamedPipeServer>,
+    ) -> Result<NamedPipeServer> {
+        let deadline = tokio::time::Instant::now() + PIPE_RETRY_LIMIT;
+        loop {
+            match create() {
+                Ok(pipe) => return Ok(pipe),
+                Err(error)
+                    if win::is_transient_pipe_error(&error)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(PIPE_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     async fn serve(

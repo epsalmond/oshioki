@@ -18,8 +18,15 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
+use windows_service::{
+    service::{
+        ServiceAccess, ServiceAction, ServiceActionType, ServiceFailureActions,
+        ServiceFailureResetPeriod,
+    },
+    service_manager::{ServiceManager, ServiceManagerAccess},
+};
 use windows_sys::Win32::{
-    Foundation::{ERROR_PIPE_BUSY, HANDLE, LocalFree},
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE, LocalFree},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER,
         Authorization::{
@@ -44,12 +51,6 @@ use windows_sys::Win32::{
             SetInformationJobObject,
         },
         Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient},
-        Services::{
-            ChangeServiceConfig2W, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_ACTION,
-            SC_ACTION_RESTART, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
-            SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-            SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_START,
-        },
         SystemServices::ACCESS_ALLOWED_ACE_TYPE,
         Threading::{GetCurrentThread, OpenThreadToken},
     },
@@ -65,82 +66,56 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-/// Configures SCM restart-on-failure recovery actions for `service_name`
-/// (restarting after 5 s, 5 s, and 15 s with a 1-day failure counter reset on
-/// crash/abort, while disabling restarts on clean non-crash failures) so an
-/// unexpected abort never leaves Windows Desktop UAC or `osudo` permanently
-/// offline without infinite-looping on a persistent configuration error.
-pub fn configure_service_recovery(service_name: &str) -> Result<()> {
-    // SAFETY: read-only SCM connect on local machine.
-    let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
-    if scm.is_null() {
-        return Err(io::Error::last_os_error()).context("OpenSCManagerW");
-    }
-    let name_w = wide(service_name);
-    // `SERVICE_START` is required by SCM alongside `SERVICE_CHANGE_CONFIG`
-    // whenever configuring `SC_ACTION_RESTART`.
-    // SAFETY: `scm` is live and `name_w` is NUL-terminated.
-    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_CHANGE_CONFIG | SERVICE_START) };
-    if svc.is_null() {
-        let err = io::Error::last_os_error();
-        // SAFETY: closing SCM handle.
-        unsafe {
-            CloseServiceHandle(scm);
-        }
-        return Err(err).context("OpenServiceW");
-    }
+/// Returns `true` when creating the first pipe instance failed with an error
+/// that can occur briefly while a previous service process finishes draining
+/// its pipe handles during a rapid restart.
+pub fn is_transient_pipe_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|io_error| {
+            io_error.kind() == io::ErrorKind::PermissionDenied
+                || io_error.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok()
+                || io_error.raw_os_error() == i32::try_from(ERROR_PIPE_BUSY).ok()
+        })
+    })
+}
 
-    let mut actions = [
-        SC_ACTION {
-            Type: SC_ACTION_RESTART,
-            Delay: 5_000,
-        },
-        SC_ACTION {
-            Type: SC_ACTION_RESTART,
-            Delay: 5_000,
-        },
-        SC_ACTION {
-            Type: SC_ACTION_RESTART,
-            Delay: 15_000,
-        },
-    ];
-    let failure_actions = SERVICE_FAILURE_ACTIONSW {
-        dwResetPeriod: 86_400,
-        lpRebootMsg: null_mut(),
-        lpCommand: null_mut(),
-        cActions: u32::try_from(actions.len())?,
-        lpsaActions: actions.as_mut_ptr(),
-    };
-    // SAFETY: `svc` is live and `failure_actions` / `actions` outlive the call.
-    let ok = unsafe {
-        ChangeServiceConfig2W(
-            svc,
-            SERVICE_CONFIG_FAILURE_ACTIONS,
-            (&raw const failure_actions).cast::<c_void>(),
+/// Configures SCM automatic restart recovery for the running elevation service.
+/// Call only after reporting `ServiceState::Running` so startup failures still
+/// abort `StartServices` immediately for Windows Installer rollback.
+pub fn configure_service_recovery(service_name: &str) -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .context("open the service control manager")?;
+    let service = manager
+        .open_service(
+            service_name,
+            ServiceAccess::START | ServiceAccess::CHANGE_CONFIG,
         )
+        .context("open the elevation service for recovery configuration")?;
+    let actions = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(10),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(30),
+            },
+        ]),
     };
-    let err = io::Error::last_os_error();
-    if ok != 0 {
-        let flag = SERVICE_FAILURE_ACTIONS_FLAG {
-            fFailureActionsOnNonCrashFailures: 0,
-        };
-        // SAFETY: `svc` is live and `flag` outlives the call.
-        let _ = unsafe {
-            ChangeServiceConfig2W(
-                svc,
-                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-                (&raw const flag).cast::<c_void>(),
-            )
-        };
-    }
-    // SAFETY: closing service and SCM handles.
-    unsafe {
-        CloseServiceHandle(svc);
-        CloseServiceHandle(scm);
-    }
-    if ok == 0 {
-        return Err(err).context("ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS)");
-    }
+    service
+        .update_failure_actions(actions)
+        .context("configure service failure actions")?;
+    service
+        .set_failure_actions_on_non_crash_failures(true)
+        .context("enable failure actions on non-crash exits")?;
     Ok(())
 }
 
@@ -617,4 +592,33 @@ pub fn start_in_job(command: &mut tokio::process::Command) -> Result<(tokio::pro
         read = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &raw mut entry) };
     }
     bail!("the command's initial thread was not found");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_pipe_errors_match_only_teardown_races() {
+        let busy = anyhow::Error::new(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_PIPE_BUSY).unwrap(),
+        ))
+        .context("create the elevation pipe");
+        let denied = anyhow::Error::new(io::Error::from_raw_os_error(
+            i32::try_from(ERROR_ACCESS_DENIED).unwrap(),
+        ))
+        .context("create the elevation pipe");
+        let perm = anyhow::Error::new(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pipe draining",
+        ));
+        let not_found = anyhow::Error::new(io::Error::new(io::ErrorKind::NotFound, "missing"));
+        let config = anyhow::anyhow!("not an account SID: S-1-5-18");
+
+        assert!(is_transient_pipe_error(&busy));
+        assert!(is_transient_pipe_error(&denied));
+        assert!(is_transient_pipe_error(&perm));
+        assert!(!is_transient_pipe_error(&not_found));
+        assert!(!is_transient_pipe_error(&config));
+    }
 }

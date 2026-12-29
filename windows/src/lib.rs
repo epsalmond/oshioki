@@ -23,10 +23,21 @@ pub const STATE_NAME: &str = "OshiokiDev";
 #[cfg(not(debug_assertions))]
 pub const STATE_NAME: &str = "Oshioki";
 #[cfg(debug_assertions)]
-pub const PIPE_NAME: &str = r"\\.\pipe\oshioki-elevation-dev";
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\oshioki-elevation-dev";
 #[cfg(not(debug_assertions))]
-pub const PIPE_NAME: &str = r"\\.\pipe\oshioki-elevation";
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\oshioki-elevation";
 #[cfg(debug_assertions)]
-pub const UAC_PIPE_NAME: &str = r"\\.\pipe\oshioki-uac-dev";
+pub const UAC_PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\oshioki-uac-dev";
 #[cfg(not(debug_assertions))]
-pub const UAC_PIPE_NAME: &str = r"\\.\pipe\oshioki-uac";
+pub const UAC_PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\oshioki-uac";
+
+#[cfg(test)]
+mod tests {
+    use super::{PIPE_NAME, UAC_PIPE_NAME};
+
+    #[test]
+    fn pipes_use_protected_administrators_namespace() {
+        assert!(PIPE_NAME.starts_with(r"\\.\pipe\ProtectedPrefix\Administrators\"));
+        assert!(UAC_PIPE_NAME.starts_with(r"\\.\pipe\ProtectedPrefix\Administrators\"));
+    }
+}

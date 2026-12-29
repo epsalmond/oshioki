@@ -275,8 +275,10 @@ or any SID listed in `OSHIOKI_ALLOWED_SIDS`:
   and refuses Desktop UAC requests while keeping `osudo` running.
 - On a verified approval, `OshiokiElevation` acquires a serialized lock,
   rechecks the pin, enables the account with a one-time 32-character random
-  password, and hands it to `consent.exe` over a `SYSTEM`-only named pipe
-  under a drop-guarded lease. As soon as `consent.exe` exits (or after a
+  password, and hands it to `consent.exe` over the administrator-protected,
+  `SYSTEM`-only named pipe
+  (`\\.\pipe\ProtectedPrefix\Administrators\oshioki-uac`) under a drop-guarded
+  lease. As soon as `consent.exe` exits (or after a
   10-second cap), the lease performs best-effort disable-first teardown and
   logs any failure to `service.log`.
 - Elevated GUI applications started through Oshioki UAC run under that
@@ -287,7 +289,11 @@ or any SID listed in `OSHIOKI_ALLOWED_SIDS`:
 
 ### CLI elevation (`osudo`)
 
-- The service gets the user SID from the local pipe. It prepares the request
+- The service listens on the administrator-protected local pipes
+  (`\\.\pipe\ProtectedPrefix\Administrators\oshioki-elevation` for `osudo` and
+  `\\.\pipe\ProtectedPrefix\Administrators\oshioki-uac` for Desktop UAC),
+  configures automatic restart recovery once running, and gets the user SID
+  from the connected pipe. It prepares the request
   for that Windows account with a fixed working folder of System32, the
   resolved executable, argument list and service-selected environment.
   The Mac signs those exact request bytes. Compare the `#` code printed by
