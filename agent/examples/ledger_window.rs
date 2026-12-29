@@ -408,7 +408,7 @@ mod pictures {
             ),
             ("05-activity", open(Scenario::Everyday), PLAIN),
             (
-                "05-activity-signed-denial",
+                "05-activity-sudoedit",
                 open(Scenario::Everyday),
                 Picture {
                     selected: 1,
@@ -416,10 +416,18 @@ mod pictures {
                 },
             ),
             (
-                "05-activity-sudo-login",
+                "05-activity-signed-denial",
                 open(Scenario::Everyday),
                 Picture {
                     selected: 2,
+                    ..PLAIN
+                },
+            ),
+            (
+                "05-activity-sudo-login",
+                open(Scenario::Everyday),
+                Picture {
+                    selected: 3,
                     ..PLAIN
                 },
             ),
@@ -446,6 +454,14 @@ mod pictures {
                 open(Scenario::Difficult),
                 Picture {
                     selected: 1,
+                    ..PLAIN
+                },
+            ),
+            (
+                "06-sudoedit-multi",
+                open(Scenario::Difficult),
+                Picture {
+                    selected: 2,
                     ..PLAIN
                 },
             ),

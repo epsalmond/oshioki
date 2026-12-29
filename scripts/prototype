@@ -8,16 +8,20 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 usage() {
   cat <<'USAGE'
 usage: scripts/prototype NAME [OPTION ...]
+       scripts/prototype render OUT_DIR [--theme dark|light|both] [--browser-only|--mac-only|--gallery-only]
        scripts/prototype list
        scripts/prototype --help
 
-Opens an interactive design prototype built from this checkout.
+Opens an interactive design prototype built from this checkout, or renders a
+review gallery of prototype screenshots.
 
   browser FILE      export the offline browser approval prototype to FILE
   ledger-terminal   the Ledger in a terminal (macOS and Linux)
   ledger-mac        the Ledger window (macOS only)
   approval-window   the Touch ID approval window, with a sample request
                     (macOS only)
+  render OUT_DIR    render prototype screenshots and index.html into OUT_DIR
+                    (default --theme dark)
 
 Options after NAME go to the prototype. To see them, run
 `scripts/prototype NAME --help`.
@@ -28,12 +32,39 @@ throwaway key.
 USAGE
 }
 
+render_usage() {
+  cat <<'USAGE'
+usage: scripts/prototype render OUT_DIR [--theme dark|light|both] [--browser-only|--mac-only|--gallery-only]
+
+Renders prototype screenshots into OUT_DIR and builds a dark-mode index.html gallery.
+
+  --theme dark|light|both   colour scheme to render (default: dark)
+  --browser-only            export browser/approvals.html and render browser screenshots only
+  --mac-only                render approval-window and ledger-mac PNGs only (macOS required)
+  --gallery-only            regenerate OUT_DIR/index.html from existing rendered files
+
+Without a --*-only flag, browser screenshots render on all platforms and the two
+Mac window surfaces also render when running on macOS.
+USAGE
+}
+
 require_mac() {
   if [ "$(uname -s)" != Darwin ]; then
     echo "scripts/prototype: $1 is a Mac window, so it runs only on macOS." >&2
     echo "On this system, try: scripts/prototype ledger-terminal" >&2
     exit 1
   fi
+}
+
+run_example() {
+  local name="$1"
+  shift
+  if [ ! -f "$REPO_ROOT/agent/examples/$name.rs" ]; then
+    echo "scripts/prototype: this checkout does not have that prototype yet." >&2
+    exit 1
+  fi
+  cargo run --quiet --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
+    -p oshioki-agent --example "$name" -- "$@"
 }
 
 # exec matters: the prototype must be the shell's own job, or Ctrl-Z would stop
@@ -47,6 +78,156 @@ example() {
   fi
   exec cargo run --quiet --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
     -p oshioki-agent --example "$name" -- "$@"
+}
+
+render_browser() {
+  local out_dir="$1"
+  local theme="$2"
+  local html_path="$out_dir/browser/approvals.html"
+  local shots_dir="$out_dir/browser/screenshots"
+
+  if ! command -v node >/dev/null 2>&1; then
+    echo "scripts/prototype: node is required for browser prototype screenshots." >&2
+    exit 1
+  fi
+  if ! node -e 'const { createRequire } = require("node:module"); createRequire(process.argv[1])("playwright");' \
+    "$REPO_ROOT/server/web/package.json" >/dev/null 2>&1; then
+    echo "scripts/prototype: Playwright is not available for browser screenshots." >&2
+    echo "Install it with: npm ci --prefix server/web && npx --prefix server/web playwright install chromium" >&2
+    echo "Or set NODE_PATH to an existing server/web/node_modules directory." >&2
+    exit 1
+  fi
+
+  mkdir -p "$out_dir/browser"
+  rm -f "$html_path"
+  python3 "$SCRIPT_DIR/browser-prototype.py" "$html_path"
+
+  mkdir -p "$shots_dir"
+  find "$shots_dir" -mindepth 1 -delete
+
+  if [ "$theme" = both ]; then
+    OSHIOKI_BROWSER_THEME=dark node "$SCRIPT_DIR/test-browser-prototype.mjs" "$html_path" "$shots_dir/dark"
+    OSHIOKI_BROWSER_THEME=light node "$SCRIPT_DIR/test-browser-prototype.mjs" "$html_path" "$shots_dir/light"
+  else
+    OSHIOKI_BROWSER_THEME="$theme" node "$SCRIPT_DIR/test-browser-prototype.mjs" "$html_path" "$shots_dir"
+  fi
+}
+
+render_mac() {
+  local out_dir="$1"
+  local theme="$2"
+  local approval_dir="$out_dir/approval-window"
+  local ledger_dir="$out_dir/ledger-mac"
+
+  mkdir -p "$approval_dir" "$ledger_dir"
+  find "$approval_dir" "$ledger_dir" -maxdepth 1 -type f -name '*.png' -delete
+
+  run_example approval_window --render "$approval_dir"
+  run_example ledger_window --render "$ledger_dir"
+
+  case "$theme" in
+    dark)
+      find "$approval_dir" "$ledger_dir" -maxdepth 1 -type f -name '*-light.png' -delete
+      ;;
+    light)
+      find "$approval_dir" "$ledger_dir" -maxdepth 1 -type f -name '*-dark.png' -delete
+      ;;
+    both) ;;
+  esac
+}
+
+cmd_render() {
+  local out_dir=""
+  local theme="dark"
+  local mode="all"
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h | --help)
+        render_usage
+        exit 0
+        ;;
+      --theme)
+        if [ "$#" -lt 2 ]; then
+          echo "scripts/prototype render: --theme requires a value (dark, light, or both)" >&2
+          render_usage >&2
+          exit 2
+        fi
+        theme="$2"
+        shift 2
+        ;;
+      --theme=*)
+        theme="${1#--theme=}"
+        shift
+        ;;
+      --browser-only | --mac-only | --gallery-only)
+        if [ "$mode" != all ]; then
+          echo "scripts/prototype render: choose at most one of --browser-only, --mac-only, --gallery-only" >&2
+          render_usage >&2
+          exit 2
+        fi
+        mode="${1#--}"
+        shift
+        ;;
+      -*)
+        echo "scripts/prototype render: unknown option '$1'" >&2
+        render_usage >&2
+        exit 2
+        ;;
+      *)
+        if [ -n "$out_dir" ]; then
+          echo "scripts/prototype render: unexpected extra argument '$1'" >&2
+          render_usage >&2
+          exit 2
+        fi
+        out_dir="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [ -z "$out_dir" ]; then
+    echo "scripts/prototype render: OUT_DIR is required" >&2
+    render_usage >&2
+    exit 2
+  fi
+
+  case "$theme" in
+    dark | light | both) ;;
+    *)
+      echo "scripts/prototype render: invalid --theme '$theme' (choose dark, light, or both)" >&2
+      exit 2
+      ;;
+  esac
+
+  case "$mode" in
+    browser-only)
+      mkdir -p "$out_dir"
+      render_browser "$out_dir" "$theme"
+      ;;
+    mac-only)
+      require_mac "render --mac-only"
+      mkdir -p "$out_dir"
+      render_mac "$out_dir" "$theme"
+      ;;
+    gallery-only)
+      if [ ! -d "$out_dir" ]; then
+        echo "scripts/prototype render: directory does not exist: $out_dir" >&2
+        exit 1
+      fi
+      ;;
+    all)
+      mkdir -p "$out_dir"
+      render_browser "$out_dir" "$theme"
+      if [ "$(uname -s)" = Darwin ]; then
+        render_mac "$out_dir" "$theme"
+      else
+        echo "scripts/prototype: skipping Mac window renders (approval-window and ledger-mac require macOS)." >&2
+      fi
+      ;;
+  esac
+
+  python3 "$SCRIPT_DIR/render-prototype-gallery.py" "$out_dir" --theme "$theme" --repo "$REPO_ROOT"
 }
 
 wants_help() {
@@ -63,6 +244,7 @@ shift
 case "$name" in
   -h | --help | help) usage ;;
   list) printf '%s\n' ledger-terminal ledger-mac approval-window browser ;;
+  render) cmd_render "$@" ;;
   browser) exec python3 "$SCRIPT_DIR/browser-prototype.py" "$@" ;;
   ledger-terminal) example ledger_terminal "$@" ;;
   ledger-mac)

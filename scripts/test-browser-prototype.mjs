@@ -8,12 +8,23 @@ import { pathToFileURL } from "node:url";
 const playwright = createRequire(new URL("../server/web/package.json", import.meta.url))("playwright");
 const engine = process.env.OSHIOKI_BROWSER_ENGINE ?? "chromium";
 assert(["chromium", "firefox", "webkit"].includes(engine), "choose chromium, firefox or webkit");
+const theme = process.env.OSHIOKI_BROWSER_THEME ?? "default";
+const viewportsByTheme = {
+  default: [[390, 844, "light"], [320, 640, "dark"], [1024, 768, "light"]],
+  dark: [[320, 640, "dark"], [390, 844, "dark"], [1024, 768, "dark"]],
+  light: [[320, 640, "light"], [390, 844, "light"], [1024, 768, "light"]],
+};
+assert(
+  ["default", "dark", "light"].includes(theme),
+  `invalid OSHIOKI_BROWSER_THEME=${JSON.stringify(theme)}: choose default, dark or light`
+);
+const viewports = viewportsByTheme[theme];
 const [file, output] = process.argv.slice(2);
 assert(file, "usage: node scripts/test-browser-prototype.mjs FILE [SCREENSHOT_DIR]");
 if (output) await mkdir(output, { recursive: true });
 const browser = await playwright[engine].launch();
 try {
-  for (const [width, height, colorScheme] of [[390, 844, "light"], [320, 640, "dark"], [1024, 768, "light"]]) {
+  for (const [width, height, colorScheme] of viewports) {
     const page = await browser.newPage({ viewport: { width, height }, colorScheme, locale: "en-US" });
     page.setDefaultTimeout(18000);
     const failures = [];
