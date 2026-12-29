@@ -7,14 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-28
+
 ### Added
 
 - Attach an optional agent explanation (`OSHIOKI_REASON`) to sudo requests and
   display it separately from the signed command under an **"Unverified claim"**
   card in the Mac approval window, browser approval page, and terminal prompt.
 - Install a version-matched agent skill stub into `~/.agents/skills/oshioki/SKILL.md`
-  with `oshioki skill setup` (offered interactively during setup), backed by
-  `oshioki __internal skill`.
+  with `oshioki skill setup` (offered interactively during
+  `oshioki-laptop-setup` and `oshioki approvals install`, with
+  `--install-skill` / `--no-skill`), backed by `oshioki __internal skill`.
 - Jump from a Mac approval window to the originating terminal or harness with
   opt-in session openers (`oshioki-agent openers ...`, built-in Rex preset with
   strict `block:<hex>` targets and explicit per-host remote allow-listing, plus
