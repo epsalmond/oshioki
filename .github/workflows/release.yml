@@ -76,13 +76,6 @@ jobs:
           TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
         run: scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/build-deb-source.json"
       - run: rustup show active-toolchain
-      # Release runs on tag refs, which cannot share caches with each other, so
-      # this restores the default branch's cache and never writes. Only
-      # dependencies are cached; workspace crates rebuild from the tagged source.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: compat-upgrade
-          save-if: false
       # The oshioki-pam workspace member links libpam.
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libpam0g-dev
       - run: packaging/build-release-deb "${{ needs.gate.outputs.version }}"
@@ -134,12 +127,6 @@ jobs:
           TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
         run: scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/build-mac-source.json"
       - run: rustup show active-toolchain
-      # No compat job builds for macOS, so only a manual run on main writes
-      # this cache; tag runs restore it.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: release-macos-arm64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/build-darwin-artifact dist
       # COPYFILE_DISABLE keeps bsdtar from writing ._ AppleDouble members for
       # extended attributes. Inside Oshioki.app those would be unsealed

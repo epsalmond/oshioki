@@ -37,6 +37,7 @@ jobs:
         run: python -X utf8 scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/build-windows-source.json"
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: ${{ !inputs.publish && !inputs.version }}
         with:
           shared-key: windows-msvc
           save-if: ${{ github.ref == 'refs/heads/main' }}
