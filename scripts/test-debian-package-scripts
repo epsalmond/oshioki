@@ -180,6 +180,9 @@ run_prerm() {
     PAM_D="${PAM_D_OVERRIDE:-$CASE_ROOT/pam.d}" \
     PAM_SECURITY_DIR="${PAM_SECURITY_DIR_OVERRIDE:-$CASE_ROOT/security}" \
     OSHIOKI_PAM_MULTIARCH="$CASE_ROOT/pam-multiarch" \
+    OSHIOKI_SYSTEMD_DIR="${SYSTEMD_DIR_OVERRIDE:-/etc/systemd/system}" \
+    OSHIOKI_PHONE_ETC_DIR="${PHONE_ETC_OVERRIDE:-/etc/oshioki-phone-server}" \
+    OSHIOKI_TAILSCALE_BIN="${TAILSCALE_BIN_OVERRIDE:-/usr/bin/tailscale}" \
     INSTALL_TRACE="${INSTALL_TRACE:-}" UNIT_LOG="${UNIT_LOG:-}" \
     ACTIVE_UNITS="${ACTIVE_UNITS:-}" FAIL_UNITS="${FAIL_UNITS:-}" \
     OSHIOKI_SUDO_RS_PATHS="$CASE_ROOT/absent-sudo-rs" OSHIOKI_SETUID_SCAN_DIRS="$CASE_ROOT/absent-bin" \
@@ -206,8 +209,8 @@ run_postrm_purge() {
     OSHIOKI_PHONE_ETC_DIR="${PHONE_ETC_OVERRIDE:-/etc/oshioki-phone-server}" \
     OSHIOKI_PHONE_OPT_DIR="${PHONE_OPT_OVERRIDE:-/opt/oshioki/phone-server}" \
     OSHIOKI_SYSTEMD_DIR="${SYSTEMD_DIR_OVERRIDE:-/etc/systemd/system}" \
-    UNIT_LOG="${UNIT_LOG:-}" \
-    bash "$SCRIPT_DIR/../packaging/debian/DEBIAN/postrm" purge
+    UNIT_LOG="${UNIT_LOG:-}" ACTIVE_UNITS="${ACTIVE_UNITS:-}" \
+    bash "${POSTRM_FIXTURE:-$SCRIPT_DIR/../packaging/debian/DEBIAN/postrm}" purge
 }
 
 # Package configure safely tightens legacy setup state even with no install.env.
@@ -632,10 +635,13 @@ grep -Fq "leaving $CASE_ROOT/security/liboshioki_pam.so in place" "$CASE_ROOT/lo
 grep -Fq "leaving /usr/local/sbin/oshioki and /etc/oshioki in place" "$CASE_ROOT/log" ||
   fail "postrm purge did not keep the helper a referenced module still execs"
 
-# Control file declares iproute2 (ss) and recommends nats-server for phone setup.
+# Control file declares iproute2 (ss) and suggests (not recommends) nats-server.
 control="$SCRIPT_DIR/../packaging/debian/DEBIAN/control"
 grep -Eq '^Depends:.*\biproute2\b' "$control" || fail "control Depends missing iproute2"
-grep -Eq '^Recommends:.*\bnats-server\b' "$control" || fail "control Recommends missing nats-server"
+grep -Eq '^Suggests:.*\bnats-server\b' "$control" || fail "control Suggests missing nats-server"
+if grep -Eq '^Recommends:.*\bnats-server\b' "$control"; then
+  fail "control must not put nats-server in Recommends"
+fi
 
 # postinst restarts active oshioki-phone-server.service on upgrade ONLY when it
 # executes /usr/sbin/oshioki-server, and never restarts oshioki-phone-server-nats.service.
@@ -682,32 +688,114 @@ POSTINST_FIXTURE="$CASE_ROOT/postinst" INSTALLER_OVERRIDE="$CASE_ROOT/stub-insta
 grep -Fq 'warning: upgraded but failed to restart oshioki-phone-server.service' "$CASE_ROOT/log" ||
   fail "postinst did not warn on phone unit restart failure"
 
-# prerm stops active managed phone units (server before NATS) and refuses removal
-# if stopping a running phone unit fails.
+# prerm stops active managed phone units (server, then socket, then NATS) ONLY
+# when oshioki-phone-server.service executes /usr/sbin/oshioki-server, removes
+# an exact verified Tailscale Serve route first, refuses if Serve cleanup fails,
+# and leaves /opt source installs untouched.
 new_case prerm-phone-units
+mkdir -p "$CASE_ROOT/systemd" "$CASE_ROOT/phone-etc"
+printf '[Service]\nExecStart=/usr/sbin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
 sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
   "$SCRIPT_DIR/../packaging/debian/DEBIAN/prerm" > "$CASE_ROOT/prerm"
-PRERM_FIXTURE="$CASE_ROOT/prerm" UNIT_LOG="$CASE_ROOT/units.log" \
-  ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server-nats.service" \
+PRERM_FIXTURE="$CASE_ROOT/prerm" SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
+  PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service" \
   run_prerm >"$CASE_ROOT/log" 2>&1 || { cat "$CASE_ROOT/log" >&2; fail "prerm failed stopping active phone units"; }
 stop_server="$(grep -nx 'systemctl stop oshioki-phone-server.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+stop_socket="$(grep -nx 'systemctl stop oshioki-phone-server.socket' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
 stop_nats="$(grep -nx 'systemctl stop oshioki-phone-server-nats.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
-[ -n "$stop_server" ] && [ -n "$stop_nats" ] || fail "prerm did not stop both active phone units"
-[ "$stop_server" -lt "$stop_nats" ] || fail "prerm stopped NATS before phone server"
-if PRERM_FIXTURE="$CASE_ROOT/prerm" ACTIVE_UNITS="oshioki-phone-server.service" \
+[ -n "$stop_server" ] && [ -n "$stop_socket" ] && [ -n "$stop_nats" ] || fail "prerm did not stop service, socket, and NATS"
+[ "$stop_server" -lt "$stop_socket" ] || fail "prerm stopped socket before phone server"
+[ "$stop_socket" -lt "$stop_nats" ] || fail "prerm stopped NATS before phone server socket"
+if PRERM_FIXTURE="$CASE_ROOT/prerm" SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
+   PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" \
+   ACTIVE_UNITS="oshioki-phone-server.service" \
    FAIL_UNITS="oshioki-phone-server.service" run_prerm >"$CASE_ROOT/log" 2>&1; then
   fail "prerm ignored failure stopping active phone server"
 fi
 
-# postrm remove disables oshioki-phone-server.service when it executes
-# /usr/sbin/oshioki-server (preserving the unit file and state) and leaves
+# Copied-binary /opt phone unit must NOT be stopped by apt remove.
+printf '[Service]\nExecStart=/opt/oshioki/phone-server/bin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+: > "$CASE_ROOT/units.log"
+PRERM_FIXTURE="$CASE_ROOT/prerm" SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
+  PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service" \
+  run_prerm >"$CASE_ROOT/log" 2>&1 || { cat "$CASE_ROOT/log" >&2; fail "prerm failed with /opt phone server"; }
+if grep -Fq 'oshioki-phone-server' "$CASE_ROOT/units.log"; then
+  fail "prerm stopped /opt phone server unit during apt remove"
+fi
+
+# prerm removes exact verified Tailscale Serve route BEFORE stopping server/socket,
+# and refuses removal if Serve cleanup fails.
+printf '[Service]\nExecStart=/usr/sbin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+printf '{"version":1,"nats_bin":"/usr/bin/nats-server","server_bin":"/usr/sbin/oshioki-server","nats_port":14222,"server_port":18443,"origin":"https://phone.example:18444","rp_id":"phone.example","script":"/usr/sbin/oshioki-phone-setup"}\n' \
+  > "$CASE_ROOT/phone-etc/runtime.json"
+chmod 0600 "$CASE_ROOT/phone-etc/runtime.json"
+cat > "$CASE_ROOT/fake-tailscale" <<'SH'
+#!/usr/bin/env bash
+printf 'tailscale %s\n' "$*" >> "${UNIT_LOG:?}"
+if [ "$1 $2 $3" = "serve status --json" ]; then
+  if [ -f "${SERVE_REMOVED_FLAG:?}" ]; then
+    echo '{}'
+  else
+    echo '{"TCP":{"18444":{"HTTPS":true}},"Web":{"phone.example:18444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:18443"}}}}}'
+  fi
+  exit 0
+fi
+if [ "$1 $2 $3 $4" = "serve --bg --https=18444 off" ]; then
+  if [ "${FAIL_SERVE_OFF:-0}" = 1 ]; then
+    exit 1
+  fi
+  : > "${SERVE_REMOVED_FLAG:?}"
+  exit 0
+fi
+exit 1
+SH
+chmod 0755 "$CASE_ROOT/fake-tailscale"
+: > "$CASE_ROOT/units.log"
+rm -f "$CASE_ROOT/serve-removed"
+SERVE_REMOVED_FLAG="$CASE_ROOT/serve-removed" \
+  TAILSCALE_BIN_OVERRIDE="$CASE_ROOT/fake-tailscale" \
+  PRERM_FIXTURE="$CASE_ROOT/prerm" SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
+  PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server.socket" \
+  run_prerm >"$CASE_ROOT/log" 2>&1 || { cat "$CASE_ROOT/log" >&2; fail "prerm failed cleaning verified Serve route"; }
+serve_off_line="$(grep -nx 'tailscale serve --bg --https=18444 off' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+stop_srv_line="$(grep -nx 'systemctl stop oshioki-phone-server.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+[ -n "$serve_off_line" ] && [ -n "$stop_srv_line" ] && [ "$serve_off_line" -lt "$stop_srv_line" ] ||
+  fail "prerm did not remove verified Serve route BEFORE stopping server"
+
+# If removing Serve fails, prerm must refuse removal and NOT stop the server!
+: > "$CASE_ROOT/units.log"
+rm -f "$CASE_ROOT/serve-removed"
+if FAIL_SERVE_OFF=1 SERVE_REMOVED_FLAG="$CASE_ROOT/serve-removed" \
+   TAILSCALE_BIN_OVERRIDE="$CASE_ROOT/fake-tailscale" \
+   PRERM_FIXTURE="$CASE_ROOT/prerm" SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
+   PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" UNIT_LOG="$CASE_ROOT/units.log" \
+   ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server.socket" \
+   run_prerm >"$CASE_ROOT/log" 2>&1; then
+  fail "prerm proceeded when verified Serve route could not be removed"
+fi
+grep -Fq 'oshioki-phone-setup --uninstall' "$CASE_ROOT/log" || fail "prerm failure did not instruct oshioki-phone-setup --uninstall"
+if grep -Fq 'systemctl stop oshioki-phone-server' "$CASE_ROOT/units.log"; then
+  fail "prerm stopped server after failing to remove Serve route"
+fi
+
+# postrm remove disables oshioki-phone-server.service AND .socket when it executes
+# /usr/sbin/oshioki-server (preserving the unit files and state) and leaves
 # copied-binary units enabled.
 new_case postrm-phone-remove
-mkdir -p "$CASE_ROOT/phone-etc" "$CASE_ROOT/systemd/multi-user.target.wants"
+mkdir -p "$CASE_ROOT/phone-etc" "$CASE_ROOT/systemd/multi-user.target.wants" "$CASE_ROOT/systemd/sockets.target.wants"
 : > "$CASE_ROOT/phone-etc/runtime.json"
 printf '[Service]\nExecStart=/usr/sbin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
   > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+printf '[Socket]\nListenStream=127.0.0.1:18443\n' \
+  > "$CASE_ROOT/systemd/oshioki-phone-server.socket"
 ln -s ../oshioki-phone-server.service "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service"
+ln -s ../oshioki-phone-server.socket "$CASE_ROOT/systemd/sockets.target.wants/oshioki-phone-server.socket"
 sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
   "$SCRIPT_DIR/../packaging/debian/DEBIAN/postrm" > "$CASE_ROOT/postrm"
 POSTRM_FIXTURE="$CASE_ROOT/postrm" PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" \
@@ -715,10 +803,16 @@ POSTRM_FIXTURE="$CASE_ROOT/postrm" PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" \
   run_postrm_remove
 grep -Fxq 'systemctl disable oshioki-phone-server.service' "$CASE_ROOT/units.log" ||
   fail "postrm remove did not disable phone server executing /usr/sbin/oshioki-server"
+grep -Fxq 'systemctl disable oshioki-phone-server.socket' "$CASE_ROOT/units.log" ||
+  fail "postrm remove did not disable phone server socket executing /usr/sbin/oshioki-server"
 [ ! -L "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service" ] ||
   fail "postrm remove left phone server wants symlink behind"
+[ ! -L "$CASE_ROOT/systemd/sockets.target.wants/oshioki-phone-server.socket" ] ||
+  fail "postrm remove left phone server socket wants symlink behind"
 [ -f "$CASE_ROOT/systemd/oshioki-phone-server.service" ] ||
   fail "postrm remove deleted phone server unit file (must wait for purge)"
+[ -f "$CASE_ROOT/systemd/oshioki-phone-server.socket" ] ||
+  fail "postrm remove deleted phone server socket file (must wait for purge)"
 [ -f "$CASE_ROOT/phone-etc/runtime.json" ] ||
   fail "postrm remove deleted phone-etc state (must wait for purge)"
 
@@ -726,32 +820,50 @@ grep -Fxq 'systemctl disable oshioki-phone-server.service' "$CASE_ROOT/units.log
 printf '[Service]\nExecStart=/opt/oshioki/phone-server/bin/oshioki-server --env-file /etc/oshioki-phone-server/server.env\n' \
   > "$CASE_ROOT/systemd/oshioki-phone-server.service"
 ln -s ../oshioki-phone-server.service "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service"
+ln -s ../oshioki-phone-server.socket "$CASE_ROOT/systemd/sockets.target.wants/oshioki-phone-server.socket"
 : > "$CASE_ROOT/units.log"
 POSTRM_FIXTURE="$CASE_ROOT/postrm" PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" \
   SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" UNIT_LOG="$CASE_ROOT/units.log" \
   run_postrm_remove
-if grep -Fxq 'systemctl disable oshioki-phone-server.service' "$CASE_ROOT/units.log"; then
-  fail "postrm remove disabled phone server that does not execute /usr/sbin/oshioki-server"
+if grep -Fq 'oshioki-phone-server' "$CASE_ROOT/units.log"; then
+  fail "postrm remove disabled phone server/socket that does not execute /usr/sbin/oshioki-server"
 fi
 [ -L "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service" ] ||
   fail "postrm remove removed wants symlink for copied-binary phone unit"
+[ -L "$CASE_ROOT/systemd/sockets.target.wants/oshioki-phone-server.socket" ] ||
+  fail "postrm remove removed wants symlink for copied-binary phone socket"
 
-# postrm purge cleans up managed phone server units, config, and copied binaries.
+# postrm purge STOPS active managed phone units/socket BEFORE disabling and deleting unit files.
 new_case postrm-phone-purge
 new_pam_fixture without-block
-mkdir -p "$CASE_ROOT/phone-etc" "$CASE_ROOT/phone-opt/bin" "$CASE_ROOT/systemd/multi-user.target.wants"
+mkdir -p "$CASE_ROOT/phone-etc" "$CASE_ROOT/phone-opt/bin" "$CASE_ROOT/systemd/multi-user.target.wants" "$CASE_ROOT/systemd/sockets.target.wants"
 : > "$CASE_ROOT/phone-etc/runtime.json"
 : > "$CASE_ROOT/phone-opt/bin/oshioki-server"
 : > "$CASE_ROOT/systemd/oshioki-phone-server.service"
+: > "$CASE_ROOT/systemd/oshioki-phone-server.socket"
 : > "$CASE_ROOT/systemd/oshioki-phone-server-nats.service"
 ln -s ../oshioki-phone-server.service "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service"
-PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" PHONE_OPT_OVERRIDE="$CASE_ROOT/phone-opt" \
-  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" run_postrm_purge
+ln -s ../oshioki-phone-server.socket "$CASE_ROOT/systemd/sockets.target.wants/oshioki-phone-server.socket"
+sed 's|\[ -d /run/systemd/system \]|[ -d "$CASE_ROOT" ]|' \
+  "$SCRIPT_DIR/../packaging/debian/DEBIAN/postrm" > "$CASE_ROOT/postrm"
+POSTRM_FIXTURE="$CASE_ROOT/postrm" PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" PHONE_OPT_OVERRIDE="$CASE_ROOT/phone-opt" \
+  SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" UNIT_LOG="$CASE_ROOT/units.log" \
+  ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service" \
+  run_postrm_purge
+for unit in oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service; do
+  stop_line="$(grep -nx "systemctl stop $unit" "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+  disable_line="$(grep -nx "systemctl disable $unit" "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+  [ -n "$stop_line" ] && [ -n "$disable_line" ] && [ "$stop_line" -lt "$disable_line" ] ||
+    fail "postrm purge did not stop $unit before disabling it"
+done
 [ ! -e "$CASE_ROOT/phone-etc" ] || fail "postrm purge left phone-etc behind"
 [ ! -e "$CASE_ROOT/phone-opt" ] || fail "postrm purge left phone-opt behind"
 [ ! -e "$CASE_ROOT/systemd/oshioki-phone-server.service" ] || fail "postrm purge left phone server unit"
+[ ! -e "$CASE_ROOT/systemd/oshioki-phone-server.socket" ] || fail "postrm purge left phone server socket"
 [ ! -e "$CASE_ROOT/systemd/oshioki-phone-server-nats.service" ] || fail "postrm purge left phone NATS unit"
 [ ! -L "$CASE_ROOT/systemd/multi-user.target.wants/oshioki-phone-server.service" ] ||
   fail "postrm purge left phone server wants symlink"
+[ ! -L "$CASE_ROOT/systemd/sockets.target.wants/oshioki-phone-server.socket" ] ||
+  fail "postrm purge left phone server socket wants symlink"
 
 echo "test-debian-package-scripts: PASS"

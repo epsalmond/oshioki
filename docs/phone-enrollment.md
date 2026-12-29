@@ -88,9 +88,11 @@ See [server requirements](requirements.md) if you operate that deployment.
 ### Rotate an existing host’s NATS credentials
 
 Phone setup preserves the broker and credentials of a paired host. It
-refuses to replace either, even when only the password changed. For an
-external broker, keep an independent administrator session open and keep
-the old hook account working until you have verified its replacement.
+refuses to replace either, even when only the password changed. Keep an
+independent administrator session open and keep the old hook account working
+until you have verified its replacement.
+
+For an external broker:
 
 1. Give the new account the existing hook permissions on the same broker.
    Keep the server, agent and tool accounts separate. Check the new
@@ -103,6 +105,25 @@ the old hook account working until you have verified its replacement.
 3. Test a new approval and a denial from a second terminal. If either fails,
    restore both configurations and test again. Retire the old account only
    after every host that used it has switched successfully.
+
+For the root-managed local phone broker (for example after migrating from
+`0.8.0`):
+
+1. Back up `/etc/oshioki/{config.env,install.env}` and the managed broker
+   config (`/etc/oshioki-phone-server/{credentials.json,nats.conf}` on Linux,
+   or `/Library/Application Support/Oshioki/phone-server/etc/{credentials.json,nats.conf}`
+   on macOS) privately as root.
+2. Generate a fresh URL-safe password (for example
+   `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`), update
+   `hook_pass` in `credentials.json` (`0600`) and the `oshioki-hook` password
+   in `nats.conf` (`0640`), then restart the managed NATS service
+   (`sudo systemctl restart oshioki-phone-server-nats.service` on Linux, or
+   `sudo launchctl kickstart -k system/com.oshioki.phone-server.nats` on macOS).
+3. Update `NATS_PASS` in `/etc/oshioki/config.env` and `/etc/oshioki/install.env`
+   (if present) to the same new password while preserving `0600` root ownership
+   and all other settings.
+4. Verify with `sudo oshioki test` and a real `sudo -k && sudo true` from a
+   second terminal before closing your backup administrator session.
 
 ## 2. Enroll
 
@@ -212,33 +233,40 @@ Managed system configuration, state, and service files live under:
 
 | Platform | Config (`0750`) | Runtime state (`0700`) | Root-owned binaries | System services |
 | --- | --- | --- | --- | --- |
-| Linux | `/etc/oshioki-phone-server` | `/var/lib/oshioki/phone-server` | Validated system path or `/opt/oshioki/phone-server/bin` | `oshioki-phone-server-nats.service`, `oshioki-phone-server.service` |
-| macOS | `/Library/Application Support/Oshioki/phone-server/etc` | `/Library/Application Support/Oshioki/phone-server/state` | `/Library/Application Support/Oshioki/phone-server/bin` | `com.oshioki.phone-server.nats`, `com.oshioki.phone-server.server` (`/Library/LaunchDaemons`, logs in `/Library/Logs/Oshioki/phone-server`) |
+| Linux | `/etc/oshioki-phone-server` | `/var/lib/oshioki/phone-server` | Validated system path or `/opt/oshioki/phone-server/bin` | `oshioki-phone-server-nats.service`, `oshioki-phone-server.socket`, `oshioki-phone-server.service` |
+| macOS | `/Library/Application Support/Oshioki/phone-server/etc` | `/Library/Application Support/Oshioki/phone-server/state` | `/Library/Application Support/Oshioki/phone-server/bin` | `com.oshioki.phone-server.nats`, `com.oshioki.phone-server.server` (`/Library/LaunchDaemons`, `Sockets` held by `launchd`, logs in `/Library/Logs/Oshioki/phone-server`) |
 
 The invoking user retains only `~/.local/share/oshioki/phone-server/requester.env`
 (`0600`) for unprivileged tool approvals. The default ports are NATS 14222,
 HTTP 18443, and Tailscale HTTPS 18444, configurable with `--nats-port`,
-`--server-port`, and `--https-port`. Re-run setup after a package update if
-binaries were copied or to migrate an earlier `0.8.0` user-level setup.
+`--server-port`, and `--https-port`. On Linux, `oshioki-phone-server.socket`
+holds `127.0.0.1:<server-port>` in PID 1 across restarts and package upgrades;
+on macOS, `launchd` holds the same socket via the LaunchDaemon `Sockets`
+dictionary. Re-run setup after a package update if binaries were copied or to
+migrate an earlier `0.8.0` user-level setup.
 Existing phone setup state keeps its recorded browser origin; setup refuses an
 origin change because passkeys and browser enrollment data are scoped to that
 origin.
 
 When re-running setup on a host with a `0.8.0` user-level installation under
-`~/.local/share/oshioki/phone-server`, setup stops and archives the legacy user
-units (`*.migrated-<timestamp>`), copies and integrity-checks `state.sqlite3`
-(including WAL and `state.pre-v*.sqlite3` snapshots), `vapid-private.pem`, and
-JetStream store into the system state directory, rotates the internal
-`server_pass`, and preserves `hook_pass` so paired sudo hooks and rollback stay
-intact. The legacy directory is left in place as a rollback backup with a
-`MIGRATED-TO-SYSTEM` marker. Because `hook_pass` was readable by the invoking
-user under `0.8.0`, rotate it after migration following
+`~/.local/share/oshioki/phone-server`, setup leaves the legacy user services
+running during the `sudo` approval prompt so phone-only accounts can approve
+the migration. After `sudo` succeeds, root stops the legacy user services,
+copies and integrity-checks `state.sqlite3` (including WAL and
+`state.pre-v*.sqlite3` snapshots), `vapid-private.pem`, and the JetStream store
+into the system state directory, rotates the internal `server_pass`, preserves
+`hook_pass` so paired sudo hooks and rollback stay intact, and starts the new
+system services and socket. The unprivileged post-step then archives the legacy
+user units (`*.migrated-<timestamp>`) and writes a `MIGRATED-TO-SYSTEM` marker,
+leaving the legacy directory intact as a rollback backup. Because `hook_pass`
+was readable by the invoking user under `0.8.0`, rotate it after migration
+following
 [Rotate an existing host’s NATS credentials](#rotate-an-existing-hosts-nats-credentials).
 
 On Linux, check or restart the managed system units with:
 
 ```sh
-sudo systemctl status oshioki-phone-server-nats.service oshioki-phone-server.service
+sudo systemctl status oshioki-phone-server-nats.service oshioki-phone-server.socket oshioki-phone-server.service
 sudo systemctl restart oshioki-phone-server.service
 ```
 

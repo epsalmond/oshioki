@@ -274,10 +274,12 @@ managed rule. Never source this file or delete it to unblock a retry.
 
 ### Other services
 
-Managed phone setup runs system services (`oshioki-phone-server-nats.service`
-and `oshioki-phone-server.service`) separate from the standalone
-`oshioki-server.service` unit. On Debian upgrades, active managed phone units
-that execute `/usr/sbin/oshioki-server` are restarted automatically. If your
+Managed phone setup runs system services (`oshioki-phone-server-nats.service`,
+`oshioki-phone-server.socket`, and `oshioki-phone-server.service`) separate
+from the standalone `oshioki-server.service` unit. On Debian upgrades, active
+managed phone units that execute `/usr/sbin/oshioki-server` are restarted
+automatically while `oshioki-phone-server.socket` continues holding the
+loopback port. If your
 host still runs an unmigrated `0.8.0` user-level phone setup, or uses copied
 binaries under `/opt/oshioki/phone-server/bin`, re-run
 `/usr/sbin/oshioki-phone-setup` as your normal user to migrate or refresh them
@@ -325,19 +327,34 @@ login keychain as well as the identity file.
 
 To roll back a migrated managed phone setup to `0.8.0` user-level services:
 
-1. Run `oshioki-phone-setup --uninstall` (without `--purge`) to stop and remove
-   the system units/LaunchDaemons while preserving state and `/etc/oshioki`.
-2. If new enrollments were created after migration, first remove any stale
-   `state.sqlite3-wal` and `state.sqlite3-shm` sidecar files in
-   `~/.local/share/oshioki/phone-server/server/`, then copy the checkpointed
-   `state.sqlite3` and `vapid-private.pem` from the system state directory back
-   into `~/.local/share/oshioki/phone-server/server/` (`0600`, user-owned).
-   Remove `~/.local/share/oshioki/phone-server/MIGRATED-TO-SYSTEM`.
-3. Move the archived `*.migrated-<timestamp>` user units or LaunchAgents back
-   to their original names and re-enable them (`systemctl --user daemon-reload && systemctl --user enable --now oshioki-phone-server-nats.service oshioki-phone-server.service`
-   on Linux, or `launchctl bootstrap "gui/$(id -u)" ...` on macOS). Because
-   `hook_pass` and the SQLite schema (`user_version` 5) are preserved across
-   migration, existing paired sudo hooks and browser passkeys continue to work.
+1. Run `oshioki-phone-setup --uninstall` (without `--purge`) **first**, before
+   downgrading to `0.8.0`. This stops and removes the system units,
+   `oshioki-phone-server.socket` (or macOS LaunchDaemons), `--env-file`
+   references, `runtime.json`, and verified Tailscale Serve route while
+   preserving SQLite/NATS state and `/etc/oshioki`.
+2. Checkpoint the system SQLite WAL before copying anything back (Linux path
+   shown; on macOS use
+   `/Library/Application Support/Oshioki/phone-server/state/server/state.sqlite3`):
+
+   ```sh
+   sudo sqlite3 /var/lib/oshioki/phone-server/server/state.sqlite3 "PRAGMA wal_checkpoint(TRUNCATE);"
+   ```
+
+   Then remove any stale `state.sqlite3-wal` and `state.sqlite3-shm` sidecar
+   files in `~/.local/share/oshioki/phone-server/server/`, and copy the
+   checkpointed `state.sqlite3` and `vapid-private.pem` back into
+   `~/.local/share/oshioki/phone-server/server/` (`0600`, user-owned).
+3. Remove `~/.local/share/oshioki/phone-server/MIGRATED-TO-SYSTEM`, move the
+   archived `*.migrated-<timestamp>` user units or LaunchAgents back to their
+   original names, downgrade to `0.8.0` if desired, and re-enable the legacy
+   units (`systemctl --user daemon-reload && systemctl --user enable --now oshioki-phone-server-nats.service oshioki-phone-server.service`
+   on Linux, or `launchctl bootstrap "gui/$(id -u)" ...` on macOS). If you
+   later upgrade and re-run `oshioki-phone-setup`, it detects the restored
+   legacy directory, archives the older system `state.sqlite3` as
+   `state.pre-remigrate-<timestamp>.sqlite3`, and imports the newer legacy DB.
+   Because `hook_pass` and the SQLite schema (`user_version` 5) are preserved
+   across migration, existing paired sudo hooks and browser passkeys continue
+   to work.
 
 The [compatibility contract](compatibility.md) defines supported version
 combinations, snapshot naming, and the automated upgrade/restore checks.

@@ -121,12 +121,20 @@ RP ID, and ports do not change.
 Re-running `oshioki-phone-setup` on a host with a `0.8.0` user-level setup
 under `~/.local/share/oshioki/phone-server` migrates in place:
 
-- Legacy user units/LaunchAgents are stopped, disabled, and renamed aside
-  (`*.migrated-<timestamp>`) while the Tailscale Serve route stays intact.
+- Legacy user units/LaunchAgents stay running during the `sudo` approval prompt
+  so phone-only accounts can approve the migration, then are stopped in the
+  root phase while the Tailscale Serve route stays intact and archived aside
+  (`*.migrated-<timestamp>`) after migration succeeds.
+- `oshioki-phone-server.socket` (Linux) or the LaunchDaemon `Sockets`
+  dictionary (macOS) holds `127.0.0.1:<server-port>` in PID 1 across restarts
+  and package upgrades.
 - `state.sqlite3` (plus WAL/SHM and `state.pre-v*.sqlite3` snapshots),
   `vapid-private.pem`, and the JetStream store are copied into the system state
   directory via `O_NOFOLLOW`, verified with `PRAGMA integrity_check` and
-  `PRAGMA user_version <= 5`, and chowned to the service account.
+  `PRAGMA user_version <= 5`, and chowned to the service account. Re-migrating
+  after a rollback archives any stale system `state.sqlite3` to
+  `state.pre-remigrate-<timestamp>.sqlite3` before importing the newer legacy
+  database.
 - Internal `server_pass` is rotated; `hook_pass` and the user's `0600`
   `requester.env` (`oshioki-tools`) are preserved so paired hooks and rollback
   remain intact. Operators should rotate `hook_pass` afterward per
@@ -135,9 +143,11 @@ under `~/.local/share/oshioki/phone-server` migrates in place:
   `MIGRATED-TO-SYSTEM` marker. Package upgrades keep `--run-service` working
   for unmigrated `0.8.0` user units until the operator runs
   `oshioki-phone-setup`.
-- Rollback stops/removes the system services (`oshioki-phone-setup --uninstall`),
-  restores any post-migration SQLite/VAPID updates to the user directory, and
-  re-enables the archived user units.
+- Rollback stops/removes the system services and socket
+  (`oshioki-phone-setup --uninstall`), checkpoints and restores any
+  post-migration SQLite/VAPID updates to the user directory, removes
+  `MIGRATED-TO-SYSTEM`, and re-enables the archived user units before
+  downgrading to `0.8.0`.
 
 ## Server record ownership
 

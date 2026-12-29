@@ -146,7 +146,8 @@ These are binary defaults, not Compose test values:
 | Variable | Default / meaning |
 | --- | --- |
 | `OSHIOKI_ENV_FILE` | Optional absolute path to a private `KEY=VALUE` server configuration file; overridden by `--env-file <PATH>`. |
-| `OSHIOKI_LISTEN` | Defaults to `127.0.0.1:8443` behind an HTTPS proxy. Direct mode requires the Linux node's Tailscale IP and the HTTPS origin's port. |
+| `OSHIOKI_LAUNCHD_SOCKET` | macOS only: optional `launchd` `Sockets` dictionary name to adopt via `launch_activate_socket`; overridden by `--launchd-socket <NAME>`. On Linux, `oshioki-server` automatically adopts a verified systemd `LISTEN_FDS=1` socket when `LISTEN_PID` matches. |
+| `OSHIOKI_LISTEN` | Defaults to `127.0.0.1:8443` behind an HTTPS proxy. Direct mode requires the Linux node's Tailscale IP and the HTTPS origin's port. Must match the bound address of any systemd/launchd activated socket. |
 | `OSHIOKI_ORIGIN` | Public HTTPS origin; must match the hook and browser. |
 | `OSHIOKI_RP_ID` | WebAuthn relying-party hostname. Keep stable after enrollment. |
 | `OSHIOKI_STATE_PATH` | Writable SQLite database path; use persistent storage. |

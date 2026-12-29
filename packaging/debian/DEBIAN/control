@@ -5,7 +5,7 @@ Maintainer: Oshioki contributors
 Section: admin
 Priority: optional
 Depends: adduser, ca-certificates, curl, file, iproute2, sudo, init-system-helpers, python3 (>= 3.9)
-Recommends: nats-server
+Suggests: nats-server
 Description: Touch ID or WebAuthn approval for sudo requests
  Oshioki asks an enrolled device to approve one exact sudo request.
  The hook encrypts the request for each enrolled device; the server
