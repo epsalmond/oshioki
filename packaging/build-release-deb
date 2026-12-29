@@ -9,5 +9,5 @@ mkdir -p "$stage"
 install -m 0755 target/release/oshioki target/release/oshioki-server target/release/oshioki-browser-relay "$stage/"
 install -m 0755 scripts/oshioki-google-login-setup scripts/oshioki-browser-service "$stage/"
 install -m 0644 target/release/liboshioki_plugin.so target/release/liboshioki_pam.so "$stage/"
-(cd "$stage" && sha256sum oshioki liboshioki_plugin.so liboshioki_pam.so oshioki-browser-relay oshioki-google-login-setup oshioki-browser-service > SHA256SUMS)
+(cd "$stage" && sha256sum oshioki liboshioki_plugin.so liboshioki_pam.so oshioki-server oshioki-browser-relay oshioki-google-login-setup oshioki-browser-service > SHA256SUMS)
 packaging/build-deb "$stage" "$version" "oshioki_${version}_amd64.deb"

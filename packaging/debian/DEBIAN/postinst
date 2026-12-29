@@ -13,6 +13,13 @@ STATE_DIR="${OSHIOKI_STATE_DIR:-/etc/oshioki}"
 PAM_D="${PAM_D:-/etc/pam.d}"
 SUDO_CONF="${SUDO_CONF:-/etc/sudo.conf}"
 SUDOERS_FILE="${SUDOERS_D:-/etc/sudoers.d}/oshioki"
+SYSTEMD_DIR="${OSHIOKI_SYSTEMD_DIR:-/etc/systemd/system}"
+
+phone_server_uses_packaged_binary() {
+  phone_unit_file="$SYSTEMD_DIR/oshioki-phone-server.service"
+  [ -f "$phone_unit_file" ] && [ ! -L "$phone_unit_file" ] || return 1
+  grep -Eq '^[[:space:]]*ExecStart=(")?/usr/sbin/oshioki-server(")?([[:space:]]|$)' "$phone_unit_file" 2>/dev/null
+}
 
 # A failed active refresh may have already withdrawn the managed rule.
 # Even a missing install.env must not turn that into a successful retry.
@@ -175,6 +182,10 @@ case "$1" in
           echo "oshioki: upgraded but failed to restart oshioki-server; inspect systemctl status oshioki-server.service" >&2
           exit 1
         }
+        if phone_server_uses_packaged_binary && systemctl is-active -q oshioki-phone-server.service 2>/dev/null; then
+          systemctl try-restart oshioki-phone-server.service ||
+            echo "oshioki: warning: upgraded but failed to restart oshioki-phone-server.service; inspect systemctl status oshioki-phone-server.service" >&2
+        fi
       fi
     fi
 

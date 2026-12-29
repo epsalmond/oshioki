@@ -106,6 +106,49 @@ original configuration and its matching state together when rolling back.
 Native Mac agents and Windows SYSTEM requests continue to use their
 existing transports.
 
+## Managed phone server migration
+
+Managed Tailscale phone setup runs `nats-server` and `oshioki-server` as
+root-managed system services under a dedicated unprivileged account
+(`oshioki` on Linux, `_oshioki` on macOS), with configuration under
+`/etc/oshioki-phone-server` (Linux) or
+`/Library/Application Support/Oshioki/phone-server/etc` (macOS) and runtime
+state under `/var/lib/oshioki/phone-server` (Linux) or
+`/Library/Application Support/Oshioki/phone-server/state` (macOS). The SQLite
+schema (`user_version` 5), wire formats, cryptographic domains, browser origin,
+RP ID, and ports do not change.
+
+Re-running `oshioki-phone-setup` on a host with a `0.8.0` user-level setup
+under `~/.local/share/oshioki/phone-server` migrates in place:
+
+- Legacy user units/LaunchAgents stay running during the `sudo` approval prompt
+  so phone-only accounts can approve the migration, then are stopped in the
+  root phase while the Tailscale Serve route stays intact and archived aside
+  (`*.migrated-<timestamp>`) after migration succeeds.
+- `oshioki-phone-server.socket` (Linux) or the LaunchDaemon `Sockets`
+  dictionary (macOS) holds `127.0.0.1:<server-port>` in PID 1 across restarts
+  and package upgrades.
+- `state.sqlite3` (plus WAL/SHM and `state.pre-v*.sqlite3` snapshots),
+  `vapid-private.pem`, and the JetStream store are copied into the system state
+  directory via `O_NOFOLLOW`, verified with `PRAGMA integrity_check` and
+  `PRAGMA user_version <= 5`, and chowned to the service account. Re-migrating
+  after a rollback archives any stale system `state.sqlite3` to
+  `state.pre-remigrate-<timestamp>.sqlite3` before importing the newer legacy
+  database.
+- Internal `server_pass` is rotated; `hook_pass` and the user's `0600`
+  `requester.env` (`oshioki-tools`) are preserved so paired hooks and rollback
+  remain intact. Operators should rotate `hook_pass` afterward per
+  [phone enrollment](phone-enrollment.md#rotate-an-existing-hosts-nats-credentials).
+- The legacy user directory stays intact as a rollback backup with a
+  `MIGRATED-TO-SYSTEM` marker. Package upgrades keep `--run-service` working
+  for unmigrated `0.8.0` user units until the operator runs
+  `oshioki-phone-setup`.
+- Rollback stops/removes the system services and socket
+  (`oshioki-phone-setup --uninstall`), checkpoints and restores any
+  post-migration SQLite/VAPID updates to the user directory, removes
+  `MIGRATED-TO-SYSTEM`, and re-enables the archived user units before
+  downgrading to `0.8.0`.
+
 ## Server record ownership
 
 | Hook | Server | Enrollment and revocation |
@@ -198,6 +241,31 @@ interactive password path where available. For restore, keep a root shell
 open and restore the plugin and hook together. An older hook lacks the
 additional execution checks. Retry any pending version 4 request with
 an updated approver. No device needs re-enrollment.
+
+### `sudoedit` file edits
+
+| Writer and reader | Result |
+| --- | --- |
+| Previous hook → updated agent or browser | Ordinary v1 and v4 requests, including pending requests, still work. |
+| Updated hook → previous agent or browser | Ordinary v1 and v4 commands still work. Older readers reject version 5 `sudoedit` requests before display or approval; sudo falls back to a local password prompt where available. |
+| Updated hook → updated agent or browser | `sudoedit` requests use version 5 (`request-v5-sudoedit.json`) with signed `execution.edit` (`files`, `editor_argv`, optional `follow_symlinks`). |
+
+`sudoedit` requests require version 5 of the sealed command body even when
+version 4 execution fields are also present. Both writers and readers
+require `version == 5` if and only if `execution.edit` is present, and verify
+that `command` is a valid non-empty editor executable path and `argv` equals
+`[...editor_argv, "--", ...files]` (`command` may differ from `editor_argv[0]`,
+for example when `SUDO_EDITOR=vim` resolves `command` to `/usr/bin/vim` while
+`editor_argv[0]` stays `vim`). The envelope, decision, signature domain, device
+keys and server database stay at their existing versions.
+
+When the hook sends a version 5 request, the terminal lists the target files
+and editor and says that the approver needs Oshioki 0.8.1 or later. If sudo
+supplies missing or malformed `sudoedit` metadata, the hook reports
+unavailable so sudo can fall back to local password authentication.
+
+Update the approver first (or reload the phone page after upgrading the
+server), then upgrade the hook. No device needs re-enrollment.
 
 ## Wire rule
 

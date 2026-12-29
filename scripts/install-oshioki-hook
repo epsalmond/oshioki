@@ -469,7 +469,7 @@ dropin_ok() {
   dropin_user="$(owned_sudoers_dropin_user)" || return 1
   [ "$dropin_user" = "$user" ]
 }
-backup=""; dropin_backup=""
+backup=""; dropin_backup=""; restore_staged=""
 dropin_original_present=0
 rollback_armed=0
 # The enable/disable windows rewrite sudo.conf before sudo -V proves the
@@ -479,25 +479,51 @@ rollback_armed=0
 # the backstop for die and set -e exits inside the window.
 restore_sudo_backups() {
   [ "$rollback_armed" -eq 1 ] || return 0
-  # Roll back in the reverse order of migration: restore sudo.conf (and its
-  # approval plugin) while the blanket rule is still absent, then restore the
-  # verified sudoers rule. This keeps an interrupted rollback fail-closed.
+  # Step 1: Remove any live managed passwordless rule before touching
+  # sudo.conf. During activation rollback (where sudo.conf is about to lose
+  # the approval plugin) or if restoring sudo.conf fails or is interrupted,
+  # the blanket NOPASSWD rule must already be absent.
+  if owned_sudoers_dropin_user >/dev/null 2>&1; then
+    if ! rm -f "$SUDOERS_FILE"; then
+      echo "install-oshioki-hook: rollback could not remove the current sudoers rule; leaving $SUDO_CONF unchanged" >&2
+      return 1
+    fi
+    pam_trace "pam:rollback:dropin-removed:$SUDOERS_FILE"
+  fi
+  # Step 2: Restore sudo.conf atomically via a staged sibling file while the
+  # blanket rule is absent. An interrupted copy or ENOSPC never truncates
+  # sudo.conf in place, and any failure stops with the sudoers rule absent.
   if [ -n "$backup" ] && [ -f "$backup" ]; then
-    if ! cp -p "$backup" "$SUDO_CONF"; then
+    restore_staged="$(mktemp "${SUDO_CONF}.restore.XXXXXX")" || {
+      echo "install-oshioki-hook: rollback could not restore sudo.conf; leaving the sudoers rule absent" >&2
+      return 1
+    }
+    if ! cp -p "$backup" "$restore_staged"; then
+      rm -f "$restore_staged"
+      restore_staged=""
       echo "install-oshioki-hook: rollback could not restore sudo.conf; leaving the sudoers rule absent" >&2
       return 1
     fi
+    if ! mv -f "$restore_staged" "$SUDO_CONF"; then
+      rm -f "$restore_staged"
+      restore_staged=""
+      echo "install-oshioki-hook: rollback could not restore sudo.conf; leaving the sudoers rule absent" >&2
+      return 1
+    fi
+    restore_staged=""
     if ! rm -f "$backup"; then
       echo "install-oshioki-hook: rollback could not remove its sudo.conf backup; leaving the sudoers rule absent" >&2
       return 1
     fi
+    backup=""
     pam_trace "pam:rollback:plugin-restored:$SUDO_CONF"
   fi
-  # A rollback must not bring back a passwordless rule that the restored
-  # sudo provably does not guard with the plugin (sudo-rs, or a lost plugin
+  # Step 3: Only if sudo.conf restored cleanly and a prior rule existed,
+  # restore it via a staged sibling rename — unless the restored sudo
+  # provably does not guard it with the plugin (sudo-rs, or a lost plugin
   # line): sudo answers, and lists no Oshioki plugin. An unanswered sudo -V
   # proves nothing either way and keeps the prior behavior of restoring.
-  if [ -n "$dropin_backup" ] && [ -f "$dropin_backup" ] && nopasswd_provably_unsafe; then
+  if [ "$dropin_original_present" -eq 1 ] && [ -n "$dropin_backup" ] && [ -f "$dropin_backup" ] && nopasswd_provably_unsafe; then
     echo "install-oshioki-hook: rollback is not restoring $SUDOERS_FILE: sudo does not load the approval plugin or sudo-rs is installed, so sudo keeps its password path" >&2
     if ! rm -f "$dropin_backup"; then
       echo "install-oshioki-hook: rollback could not remove its sudoers backup" >&2
@@ -506,16 +532,24 @@ restore_sudo_backups() {
     dropin_backup=""
     dropin_original_present=0
   fi
-  # rm first: the drop-in is 0440, so overwriting it in place fails.
-  if [ -n "$dropin_backup" ] && [ -f "$dropin_backup" ]; then
-    if ! rm -f "$SUDOERS_FILE"; then
-      echo "install-oshioki-hook: rollback could not remove the current sudoers rule" >&2
+  if [ "$dropin_original_present" -eq 1 ] && [ -n "$dropin_backup" ] && [ -f "$dropin_backup" ]; then
+    restore_staged="$(mktemp "${SUDOERS_FILE}.restore.XXXXXX")" || {
+      echo "install-oshioki-hook: rollback could not restore the sudoers rule" >&2
       return 1
-    fi
-    if ! cp -p "$dropin_backup" "$SUDOERS_FILE"; then
+    }
+    if ! cp -p "$dropin_backup" "$restore_staged"; then
+      rm -f "$restore_staged"
+      restore_staged=""
       echo "install-oshioki-hook: rollback could not restore the sudoers rule" >&2
       return 1
     fi
+    if ! mv -f "$restore_staged" "$SUDOERS_FILE"; then
+      rm -f "$restore_staged"
+      restore_staged=""
+      echo "install-oshioki-hook: rollback could not restore the sudoers rule" >&2
+      return 1
+    fi
+    restore_staged=""
     if ! rm -f "$dropin_backup"; then
       echo "install-oshioki-hook: rollback could not remove its sudoers backup" >&2
       return 1
@@ -524,8 +558,6 @@ restore_sudo_backups() {
     # Keep repeated EXIT-trap cleanup idempotent: a second pass must not
     # mistake this restored file for a newly-created drop-in.
     dropin_original_present=1
-  elif [ "$dropin_original_present" -eq 0 ] && owned_sudoers_dropin_user >/dev/null 2>&1; then
-    rm -f "$SUDOERS_FILE"
   fi
   backup=""; dropin_backup=""; rollback_armed=0
 }
@@ -546,10 +578,10 @@ drop_sudo_backups() {
   return "$cleanup_failed"
 }
 capture_dropin_backup() {
-  # Arm rollback before any managed sudo state is changed. The EXIT trap is
-  # intentionally inert after drop_sudo_backups disarms a successful window.
+  # Arm rollback before any managed sudo state is changed, once any prior
+  # drop-in is verified and backed up. The EXIT trap is intentionally inert
+  # after drop_sudo_backups disarms a successful window.
   local tmp
-  rollback_armed=1
   dropin_backup=""
   if [ -e "$SUDOERS_FILE" ] || [ -L "$SUDOERS_FILE" ]; then
     dropin_original_present=1
@@ -565,6 +597,7 @@ capture_dropin_backup() {
   else
     dropin_original_present=0
   fi
+  rollback_armed=1
 }
 capture_sudo_conf_backup() {
   local suffix="${1:-rollback}" tmp
@@ -1840,7 +1873,9 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$MODE" != contextual-pam-status ]; then
       [ -z "$staged" ] || rm -f "$staged"
     done
     restore_pam_backups || true
+    [ -z "${restore_staged:-}" ] || { rm -f "$restore_staged"; restore_staged=""; }
     restore_sudo_backups || true
+    [ -z "${restore_staged:-}" ] || rm -f "$restore_staged"
     [ -z "${hook_staged:-}" ] || rm -f "$hook_staged"
     [ -z "${plugin_staged:-}" ] || rm -f "$plugin_staged"
     # The refresh path's staging files. Neither is ever referenced by a PAM
@@ -2838,8 +2873,19 @@ else
   run install -d -m 0755 -o root -g "$ROOT_GROUP" "$SBIN_DIR" "$PLUGIN_DIR"
   if [ "$DRY_RUN" -eq 0 ]; then validate_plugin_paths; fi
   if [ "$MODE" = prelaunch ]; then check_upgrade_rule; fi
-  run install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$SBIN_DIR/oshioki"
-  run install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$PLUGIN_DEST"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    run install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$SBIN_DIR/oshioki"
+    run install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$PLUGIN_DEST"
+  else
+    hook_staged="$(mktemp "$SBIN_DIR/oshioki.XXXXXX")"
+    plugin_staged="$(mktemp "$PLUGIN_DEST.XXXXXX")"
+    install -m 0755 -o root -g "$ROOT_GROUP" "$HOOK_BIN" "$hook_staged"
+    install -m 0755 -o root -g "$ROOT_GROUP" "$PLUGIN_BIN" "$plugin_staged"
+    mv -f "$hook_staged" "$SBIN_DIR/oshioki"
+    hook_staged=""
+    mv -f "$plugin_staged" "$PLUGIN_DEST"
+    plugin_staged=""
+  fi
 fi
 if [ "$refresh_active" = 0 ]; then prepare_state_directory; fi
 

@@ -670,7 +670,7 @@ fn receipt_detail(receipt: &Receipt, pane: &mut Pane, columns: usize, theme: The
     pane.value(&receipt.title, columns, Theme::strong());
     pane.prose(receipt.statement, columns, Style::new());
     pane.gap();
-    pane.push(fit(receipt.command_label, columns), Theme::muted());
+    pane.push(fit(&receipt.command_label, columns), Theme::muted());
     pane.value(&receipt.command, columns, Theme::strong());
     pane.gap();
     pane.fields(&receipt.fields, columns);

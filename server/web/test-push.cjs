@@ -603,6 +603,71 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   assert.equal(credentialCalls, 1);
   assert.ok(calls.slice(callCount).every(call => call.options.method !== "POST"));
 }
+async function testSudoeditBareEditorAndRelativeTarget() {
+  const sodium = require("libsodium-wrappers");
+  await sodium.ready;
+  const h = pushHarness({ subscription: false });
+  const box = sodium.crypto_box_keypair();
+  const encode = value => Buffer.from(value).toString("base64url");
+  h.stores.devices.clear();
+  h.stores.devices.set("dev", {
+    fingerprint: "dev", apiToken: "tok", boxSecret: encode(box.privateKey), credentialId: encode([1, 1]),
+  });
+  const request = {
+    version: 5, request_id: "edit-req", host: "build", user: "alex", uid: 501, runas_uid: 0,
+    command: "/usr/bin/vim", argv: ["vim", "-u", "NONE", "--", "./sudoers"],
+    cwd: "/etc", pid_chain: ["sudoedit (10)"], session: null, expires_at: 1900000000,
+    execution: { edit: { files: ["./sudoers"], editor_argv: ["vim", "-u", "NONE"], follow_symlinks: false } },
+  };
+  const raw = Buffer.from(JSON.stringify(request));
+  const ephemeral = sodium.crypto_box_keypair(), nonce = sodium.randombytes_buf(12);
+  const shared = sodium.crypto_scalarmult(ephemeral.privateKey, box.publicKey);
+  const sealed = {
+    device_fingerprint: "dev", ephemeral_pub: encode(ephemeral.publicKey), nonce: encode(nonce),
+    ciphertext: encode(sodium.crypto_aead_chacha20poly1305_ietf_encrypt(raw, null, null, nonce, shared)),
+  };
+  const elements = new Map();
+  h.sandbox.document = {
+    createElement: tag => ({
+      tag, textContent: "", children: [],
+      append(...items) {
+        this.children.push(...items.filter(item => typeof item !== "string"));
+        this.textContent += items.map(item => item.textContent ?? item).join("");
+      },
+    }),
+    createDocumentFragment: () => ({
+      items: [], get firstChild() { return this.items[0]; }, append(item) { this.items.push(item); },
+    }),
+    getElementById(id) {
+      if (!elements.has(id)) {
+        const attrs = new Set(id === "edit-icon" ? ["hidden"] : []);
+        elements.set(id, {
+          hidden: true, textContent: "", attrs,
+          toggleAttribute(name, force) { if (force) attrs.add(name); else attrs.delete(name); },
+          replaceChildren(...items) {
+            items = items.flatMap(item => item.items ?? item);
+            this.children = items.filter(item => typeof item !== "string");
+            this.textContent = items.map(item => item.textContent ?? item).join("");
+          },
+          addEventListener(name, action) { this[name] = action; },
+        });
+      }
+      return elements.get(id);
+    },
+  };
+  h.sandbox.location = { pathname: "/r/edit-req", hostname: "sudo.test" };
+  h.sandbox.sodium = sodium;
+  h.sandbox.fetch = async url => url.endsWith("/edit-req")
+    ? { ok: true, status: 200, json: async () => ({ sealed }) }
+    : { ok: true, status: 200 };
+  await vm.runInContext("approval()", h.sandbox);
+  assert.equal(elements.get("editor").textContent, "/usr/bin/vim (argv vim -u NONE)");
+  assert.equal(elements.get("argv").textContent, "./sudoers");
+  assert.equal(elements.get("execution").hidden, false);
+  assert.equal(elements.get("execution").textContent, 'Working folder: "/etc"');
+  assert.equal(elements.get("command-icon").attrs.has("hidden"), true);
+  assert.equal(elements.get("edit-icon").attrs.has("hidden"), false);
+}
 (async () => {
   await testSharedEnrollment();
   await testPendingRetryAndClaimFailure();
@@ -622,5 +687,6 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   await testApprovalUsesAuthorizedEnrollment({ ...folders, runas_groups: [] }, 1, true);
   const extended = JSON.parse(fs.readFileSync(`${__dirname}/../../tests/compat/goldens/request-execution.json`, "utf8"));
   await testApprovalUsesAuthorizedEnrollment({ ...extended.execution, caller_cwd: "/home/me", runas_euid: 0 });
+  await testSudoeditBareEditorAndRelativeTarget();
   console.log("multi-enrollment push lifecycle and approval identity tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

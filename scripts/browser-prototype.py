@@ -38,7 +38,8 @@ def export() -> str:
 <footer id="controls">Offline prototype · <select aria-label="Scenario">
 <option value="inbox">Requests</option><option value="empty">No requests</option>
 <option value="setup">First use</option><option value="enroll">Passkey setup</option>
-<option value="request">Sudo approval</option><option value="auth">Sudo authentication</option>
+<option value="request">Sudo approval</option><option value="sudoedit">Sudo file edit</option>
+<option value="sudoedit-multi">Sudo multi-file edit</option><option value="auth">Sudo authentication</option>
 <option value="tool-approval">Tool permission</option>
 </select><br>All data and actions are simulated.</footer>
 {"".join(templates)}

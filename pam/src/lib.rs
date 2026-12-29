@@ -1139,12 +1139,14 @@ fn spawn_and_pump_helper(path: &str, request: &[u8], timeout: Duration) -> Helpe
                 &mut stdout,
                 &mut stdout_bytes,
                 MAX_HELPER_STDOUT_BYTES,
+                BoundPolicy::Fail,
                 &mut stdout_open,
             ),
             read_available(
                 &mut stderr,
                 &mut stderr_bytes,
                 MAX_HELPER_STDERR_BYTES,
+                BoundPolicy::DiscardExcess,
                 &mut stderr_open,
             ),
         ];
@@ -1261,8 +1263,20 @@ fn finish_helper(
     let drain_deadline = Instant::now() + HELPER_DRAIN_GRACE;
     while (*stdout_open || *stderr_open) && Instant::now() < drain_deadline {
         let reads = [
-            read_available(stdout, stdout_bytes, MAX_HELPER_STDOUT_BYTES, stdout_open),
-            read_available(stderr, stderr_bytes, MAX_HELPER_STDERR_BYTES, stderr_open),
+            read_available(
+                stdout,
+                stdout_bytes,
+                MAX_HELPER_STDOUT_BYTES,
+                BoundPolicy::Fail,
+                stdout_open,
+            ),
+            read_available(
+                stderr,
+                stderr_bytes,
+                MAX_HELPER_STDERR_BYTES,
+                BoundPolicy::DiscardExcess,
+                stderr_open,
+            ),
         ];
         for read in reads {
             match read {
@@ -1301,6 +1315,7 @@ fn finish_helper(
 }
 
 fn classify_helper_result(status: ExitStatus, stdout: &[u8]) -> HelperOutcome {
+    use std::os::unix::process::ExitStatusExt as _;
     // The helper protocol has no stdout response body. Whitespace is harmless
     // for diagnostics, but any other output is malformed and cannot approve.
     if stdout.iter().any(|byte| !byte.is_ascii_whitespace()) {
@@ -1309,35 +1324,67 @@ fn classify_helper_result(status: ExitStatus, stdout: &[u8]) -> HelperOutcome {
     match status.code() {
         Some(0) => HelperOutcome::Success,
         Some(2) => HelperOutcome::Unavailable,
+        // A helper killed by a signal or abort (for example `panic = "abort"`
+        // or OOM) reached no verified security failure; leave password
+        // fallback available.
+        None if status.signal().is_some() => HelperOutcome::Unavailable,
         Some(_) | None => HelperOutcome::Failure,
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundPolicy {
+    /// Exceeding the bound is a hard protocol error (stdout).
+    Fail,
+    /// Keep at most `limit` bytes in memory and drain/discard excess bytes so
+    /// noisy diagnostics never block the helper or override its exit status.
+    DiscardExcess,
+}
+
+/// Cap bytes drained per `read_available` call when discarding excess output
+/// so a continuous stderr flood cannot starve deadline or cancellation checks
+/// in the pump loop.
+const MAX_DRAIN_BYTES_PER_CALL: usize = 64 * 1024;
 
 fn read_available<R: Read>(
     file: &mut R,
     output: &mut Vec<u8>,
     limit: usize,
+    policy: BoundPolicy,
     open: &mut bool,
 ) -> io::Result<()> {
     if !*open {
         return Ok(());
     }
     let mut buffer = [0u8; 4096];
+    let mut drained = 0usize;
     loop {
         match file.read(&mut buffer) {
             Ok(0) => {
                 *open = false;
                 return Ok(());
             }
-            Ok(read) => {
-                if output.len().saturating_add(read) > limit {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "helper output bound",
-                    ));
+            Ok(read) => match policy {
+                BoundPolicy::Fail => {
+                    if output.len().saturating_add(read) > limit {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "helper output bound",
+                        ));
+                    }
+                    output.extend_from_slice(&buffer[..read]);
                 }
-                output.extend_from_slice(&buffer[..read]);
-            }
+                BoundPolicy::DiscardExcess => {
+                    let keep = read.min(limit.saturating_sub(output.len()));
+                    if keep > 0 {
+                        output.extend_from_slice(&buffer[..keep]);
+                    }
+                    drained = drained.saturating_add(read);
+                    if drained >= MAX_DRAIN_BYTES_PER_CALL {
+                        return Ok(());
+                    }
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             // Reported, not retried.  These descriptors are non-blocking, so
             // an interrupted read is rare, but swallowing it here would hide
@@ -1986,6 +2033,20 @@ mod tests {
             HelperOutcome::Failure
         );
         cleanup(&malformed_dir);
+
+        let (aborted, aborted_dir) = script("cat >/dev/null\nkill -ABRT $$");
+        assert_eq!(
+            locked_run_helper_at(aborted.to_str().unwrap(), &request(), HELPER_TIMEOUT),
+            HelperOutcome::Unavailable
+        );
+        cleanup(&aborted_dir);
+
+        let (killed, killed_dir) = script("cat >/dev/null\nkill -KILL $$");
+        assert_eq!(
+            locked_run_helper_at(killed.to_str().unwrap(), &request(), HELPER_TIMEOUT),
+            HelperOutcome::Unavailable
+        );
+        cleanup(&killed_dir);
     }
 
     #[test]
@@ -2886,6 +2947,25 @@ mod tests {
             HelperOutcome::Failure
         );
         cleanup(&directory);
+    }
+
+    #[test]
+    fn helper_excess_stderr_is_discarded_and_exit_status_decides() {
+        let (path, directory) =
+            script("cat >/dev/null\nhead -c 20480 /dev/zero | tr '\\0' 'e' >&2\nexit 2");
+        assert_eq!(
+            locked_run_helper_at(path.to_str().unwrap(), &request(), HELPER_TIMEOUT),
+            HelperOutcome::Unavailable
+        );
+        cleanup(&directory);
+
+        let (ok_path, ok_dir) =
+            script("cat >/dev/null\nhead -c 20480 /dev/zero | tr '\\0' 'e' >&2\nexit 0");
+        assert_eq!(
+            locked_run_helper_at(ok_path.to_str().unwrap(), &request(), HELPER_TIMEOUT),
+            HelperOutcome::Success
+        );
+        cleanup(&ok_dir);
     }
 
     #[test]

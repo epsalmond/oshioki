@@ -411,6 +411,7 @@ async fn an_answer_sent_on_nats_alone_is_sent() {
             .unwrap(),
     );
     let nats = async_nats::ConnectOptions::new()
+        .ignore_discovered_servers()
         .retry_on_initial_connect()
         .connect(format!("nats://127.0.0.1:{port}"))
         .await

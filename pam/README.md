@@ -59,21 +59,22 @@ Bounds:
 | Other PAM text | 4096 bytes |
 | Submitted argv | 64 values, 4096 raw bytes |
 | Serialized request | 16 KiB after escaping; trim advisory argv with 1 KiB headroom |
-| Helper stdout / stderr | 16 KiB / 8 KiB |
+| Helper stdout / stderr | 16 KiB hard bound / 8 KiB buffered (excess discarded) |
 | Helper execution | 90 seconds |
 
 Trimming sets `truncated` without changing `available`. Large advisory argv
 alone cannot fail authentication. Stdout may contain only ASCII whitespace;
-the exit status is the result. Stderr is bounded and discarded, so this channel
-does not display progress or an approval URL.
+the exit status is the result. Stderr is drained and discarded (retaining at
+most 8 KiB in memory so excess output cannot fail authentication), so this
+channel does not display progress or an approval URL.
 
 ## Results and cancellation
 
 | Helper outcome | PAM result |
 | --- | --- |
 | Exit 0, valid output | `PAM_SUCCESS` |
-| Exit 2; spawn failure; timeout; cancellation | `PAM_AUTHINFO_UNAVAIL` |
-| Other exit/signal, malformed output, insecure path, security failure | `PAM_AUTH_ERR` |
+| Exit 2; killed by signal/abort; spawn failure; timeout; cancellation | `PAM_AUTHINFO_UNAVAIL` |
+| Other exit, malformed output, insecure path, security failure | `PAM_AUTH_ERR` |
 
 A secure helper path that cannot be executed is unavailable; failing the path's
 ownership/mode checks is a hard failure.
@@ -95,9 +96,10 @@ hard failure here is a lockout under `default=die`. Over NATS the helper
 ignores such an assertion and keeps waiting for a valid one until its
 deadline; on the socket it ends the attempt as unavailable. Host faults
 (configuration, registry, registry lock contention past a two-second retry)
-are unavailable too. Hard failures are a verified assertion that arrives after
-the request expired or fails final authorization (a revoked or replaced
-device), plus the protocol and path checks above.
+and a helper killed by a signal or abort are unavailable too. Hard failures
+are a verified assertion that arrives after the request expired or fails
+final authorization (a revoked or replaced device), plus the protocol and
+path checks above.
 
 ## Process lifetime
 

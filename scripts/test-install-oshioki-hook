@@ -75,12 +75,29 @@ cat > "$TEST_ROOT/fake-bin/install" <<'SH'
 #!/usr/bin/env bash
 args=(); while [ "$#" -gt 0 ]; do case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
 last_arg="${args[${#args[@]}-1]}"
+if [ -n "${INSTALL_TRACE:-}" ]; then
+  printf 'install:%s\n' "$last_arg" >> "$INSTALL_TRACE"
+fi
 if [ "${last_arg}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; then
   echo "replacing hook before managed grant removal" >&2
   exit 1
 fi
+if [ "${FAIL_PARTIAL_HELPER_INSTALL:-0}" = 1 ]; then
+  case "$last_arg" in
+    */sbin/oshioki|*/sbin/oshioki.*|*/sbin/.oshioki.*)
+      : > "$last_arg"
+      chmod 0600 "$last_arg"
+      printf 'partial' > "$last_arg"
+      exit 1
+      ;;
+  esac
+fi
 if [ "${FAIL_STAGE_PLUGIN:-0}" = 1 ] && [[ "$last_arg" == */plugin/oshioki.*.* ]]; then exit 1; fi
-[ -n "${FAIL_INSTALL_TARGET:-}" ] && [ "$(basename "$last_arg")" = "$FAIL_INSTALL_TARGET" ] && exit 1
+if [ -n "${FAIL_INSTALL_TARGET:-}" ]; then
+  case "$(basename "$last_arg")" in
+    "$FAIL_INSTALL_TARGET"|"$FAIL_INSTALL_TARGET".*|."$FAIL_INSTALL_TARGET".*) exit 1 ;;
+  esac
+fi
 exec /usr/bin/install "${args[@]}"
 SH
 cat > "$TEST_ROOT/fake-bin/sudo" <<'SH'
@@ -97,6 +114,26 @@ if [ "$*" = '-n -l -U testuser' ]; then
   exit 0
 fi
 [ "${FAIL_SUDO:-0}" = 1 ] && exit 1
+if [ "${SIGNAL_ON_SUDO_AFTER_DROPIN:-0}" = 1 ] &&
+   [ "${1:-}" = -V ] &&
+   [ -e "${SUDOERS_D:-}/oshioki" ] &&
+   [ ! -e "${SIGNAL_ON_SUDO_AFTER_DROPIN_MARKER:-}" ]; then
+  : > "${SIGNAL_ON_SUDO_AFTER_DROPIN_MARKER}"
+  target="$PPID"
+  while [ -n "$target" ] && [ "$target" -gt 1 ]; do
+    cmd="$(ps -o args= -p "$target" 2>/dev/null || true)"
+    case "$cmd" in
+      *install-oshioki-hook*) kill -TERM "$target"; break ;;
+    esac
+    target="$(ps -o ppid= -p "$target" 2>/dev/null | tr -d '[:space:]')"
+  done
+  exit 1
+fi
+if [ "${FAIL_SUDO_AFTER_DROPIN:-0}" = 1 ] &&
+   [ "${1:-}" = -V ] &&
+   [ -e "${SUDOERS_D:-}/oshioki" ]; then
+  exit 1
+fi
 if [ -n "${FAIL_SUDO_ON_CALL:-}" ] && [ -n "${SUDO_CALL_COUNTER:-}" ]; then
   printf 'x' >> "$SUDO_CALL_COUNTER"
   calls="$(wc -c <"$SUDO_CALL_COUNTER" | tr -d '[:space:]')"
@@ -174,11 +211,16 @@ if [ "${FAIL_SUDOERS_BACKUP:-0}" = 1 ] &&
   exit 1
 fi
 if [ "${FAIL_PLUGIN_RESTORE:-0}" = 1 ] &&
-   [ "$destination" = "${FAIL_PLUGIN_RESTORE_DEST:-}" ] &&
-   [[ "$source" == *upgrade-rollback.* ]]; then
+   [[ "$source" == *rollback.* ]] &&
+   { [ "$destination" = "${FAIL_PLUGIN_RESTORE_DEST:-}" ] ||
+     [[ "$destination" == "${FAIL_PLUGIN_RESTORE_DEST:-}".restore.* ]]; }; then
   exit 1
 fi
 if [ -n "${INSTALL_TRACE:-}" ]; then
+  if [ "$destination" = "${SUDO_CONF:-}" ] && [[ "$source" == *rollback.* ]] &&
+     [ -e "${SUDOERS_D:-}/oshioki" ]; then
+    printf 'dropin-present-during-sudo-conf-restore\n' >> "$INSTALL_TRACE"
+  fi
   printf 'cp:%s:%s\n' "$source" "$destination" >> "$INSTALL_TRACE"
 fi
 exec /bin/cp "$@"
@@ -186,6 +228,7 @@ SH
 cat > "$TEST_ROOT/fake-bin/mv" <<'SH'
 #!/usr/bin/env bash
 args=("$@")
+source="${args[${#args[@]}-2]}"
 destination="${args[${#args[@]}-1]}"
 if [ "${destination}" = "$SBIN_DIR/oshioki" ] && [ -e "$SUDOERS_D/oshioki" ]; then
   echo "replacing hook before managed grant removal" >&2
@@ -198,6 +241,13 @@ if [ "${FAIL_SUDO_CONF_MOVE:-0}" = 1 ] &&
    [ ! -e "${FAIL_SUDO_CONF_MOVE_MARKER:-}" ]; then
   : > "${FAIL_SUDO_CONF_MOVE_MARKER}"
   exit 1
+fi
+if [ -n "${INSTALL_TRACE:-}" ]; then
+  if [ "$destination" = "${SUDO_CONF:-}" ] && [[ "$source" == *.restore.* ]] &&
+     [ -e "${SUDOERS_D:-}/oshioki" ]; then
+    printf 'dropin-present-during-sudo-conf-restore\n' >> "$INSTALL_TRACE"
+  fi
+  printf 'mv:%s:%s\n' "$source" "$destination" >> "$INSTALL_TRACE"
 fi
 exec /bin/mv "$@"
 SH
@@ -306,6 +356,10 @@ run_installer() {
     FAKE_STAT_SPECIAL_OWNER="${FAKE_STAT_SPECIAL_OWNER:-0}" \
     FAKE_STAT_SPECIAL_MODE="${FAKE_STAT_SPECIAL_MODE:-600}" \
     FAIL_INSTALL_TARGET="${FAIL_INSTALL_TARGET:-}" \
+    FAIL_PARTIAL_HELPER_INSTALL="${FAIL_PARTIAL_HELPER_INSTALL:-0}" \
+    FAIL_SUDO_AFTER_DROPIN="${FAIL_SUDO_AFTER_DROPIN:-0}" \
+    SIGNAL_ON_SUDO_AFTER_DROPIN="${SIGNAL_ON_SUDO_AFTER_DROPIN:-0}" \
+    SIGNAL_ON_SUDO_AFTER_DROPIN_MARKER="$root/signal-on-sudo-after-dropin.marker" \
     FAIL_REMOVE_SUDOERS_ONCE="${FAIL_REMOVE_SUDOERS_ONCE:-0}" \
     FAIL_REMOVE_SUDOERS_MARKER="$root/remove-sudoers.marker" \
     FAIL_SUDO_CONF_MOVE="${FAIL_SUDO_CONF_MOVE:-0}" \
@@ -615,8 +669,8 @@ run_installer --sudo-user testuser "$ROLLBACK_ORDER" --prelaunch >"$ROLLBACK_ORD
 if FAIL_SUDO_CONF_MOVE=1 INSTALL_TRACE="$ROLLBACK_ORDER/trace" run_installer "$ROLLBACK_ORDER" --prelaunch >"$ROLLBACK_ORDER/fail.log" 2>&1; then fail "accepted a failed sudo.conf rewrite"; fi
 grep -Fq '# BEGIN oshioki' "$ROLLBACK_ORDER/sudo.conf" || fail "rewrite failure did not restore the legacy plugin"
 grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$ROLLBACK_ORDER/sudoers.d/oshioki" || fail "rewrite failure did not restore the blanket rule"
-plugin_restore_line="$(awk -F: -v destination="$ROLLBACK_ORDER/sudo.conf" '$1 == "cp" && $NF == destination { print NR; exit }' "$ROLLBACK_ORDER/trace")"
-dropin_restore_line="$(awk -F: -v destination="$ROLLBACK_ORDER/sudoers.d/oshioki" '$1 == "cp" && $NF == destination { print NR; exit }' "$ROLLBACK_ORDER/trace")"
+plugin_restore_line="$(awk -F: -v destination="$ROLLBACK_ORDER/sudo.conf" '$1 == "mv" && $2 ~ /\.restore\./ && $NF == destination { print NR; exit }' "$ROLLBACK_ORDER/trace")"
+dropin_restore_line="$(awk -F: -v destination="$ROLLBACK_ORDER/sudoers.d/oshioki" '$1 == "mv" && $2 ~ /\.restore\./ && $NF == destination { print NR; exit }' "$ROLLBACK_ORDER/trace")"
 [ -n "$plugin_restore_line" ] || fail "rollback trace did not restore sudo.conf"
 [ -n "$dropin_restore_line" ] || fail "rollback trace did not restore the sudoers rule"
 [ "$plugin_restore_line" -lt "$dropin_restore_line" ] || fail "rollback restored the blanket rule before the legacy plugin"
@@ -646,6 +700,46 @@ if FAIL_SUDO=1 FAIL_PLUGIN_RESTORE=1 run_installer "$PLUGIN_ROLLBACK_FAIL" --pre
 grep -Fq 'rollback could not restore sudo.conf' "$PLUGIN_ROLLBACK_FAIL/fail.log" || fail "plugin rollback failure was not reported"
 if grep -Fq '# BEGIN oshioki' "$PLUGIN_ROLLBACK_FAIL/sudo.conf"; then fail "plugin rollback failure left the legacy plugin active"; fi
 [ ! -e "$PLUGIN_ROLLBACK_FAIL/sudoers.d/oshioki" ] || fail "plugin rollback failure restored the blanket rule"
+
+# Activation rollback starting from no plugin block and no sudoers rule must
+# remove the newly written passwordless rule BEFORE restoring sudo.conf, even
+# when interrupted by TERM during post-install validation.
+ACTIVATION_TERM="$TEST_ROOT/activation-term"; mkdir -p "$ACTIVATION_TERM/state"
+printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$ACTIVATION_TERM/state/devices.json"
+printf '#includedir %s\n' "$ACTIVATION_TERM/sudoers.d" > "$ACTIVATION_TERM/sudoers"
+printf '# existing sudo.conf\n' > "$ACTIVATION_TERM/sudo.conf"
+: > "$ACTIVATION_TERM/trace"
+if SIGNAL_ON_SUDO_AFTER_DROPIN=1 INSTALL_TRACE="$ACTIVATION_TERM/trace" \
+   run_installer --sudo-user testuser "$ACTIVATION_TERM" --prelaunch >"$ACTIVATION_TERM/signal.log" 2>&1; then
+  fail "ignored TERM during activation validation"
+fi
+if grep -Fxq 'dropin-present-during-sudo-conf-restore' "$ACTIVATION_TERM/trace"; then
+  fail "activation rollback restored sudo.conf while the managed passwordless rule still existed"
+fi
+activation_rm_line="$(grep -nF "rm:$ACTIVATION_TERM/sudoers.d/oshioki" "$ACTIVATION_TERM/trace" | head -n1 | cut -d: -f1)"
+activation_conf_restore_line="$(awk -F: -v destination="$ACTIVATION_TERM/sudo.conf" '$1 == "mv" && $2 ~ /\.restore\./ && $NF == destination { print NR; exit }' "$ACTIVATION_TERM/trace")"
+[ -n "$activation_rm_line" ] || fail "activation rollback trace did not remove the sudoers rule"
+[ -n "$activation_conf_restore_line" ] || fail "activation rollback trace did not atomically restore sudo.conf"
+[ "$activation_rm_line" -lt "$activation_conf_restore_line" ] || fail "activation rollback removed sudoers rule after restoring sudo.conf"
+[ ! -e "$ACTIVATION_TERM/sudoers.d/oshioki" ] || fail "activation rollback left the passwordless rule at exit"
+if grep -Fq '# BEGIN oshioki' "$ACTIVATION_TERM/sudo.conf"; then fail "activation rollback left the plugin block in sudo.conf"; fi
+grep -Fxq '# existing sudo.conf' "$ACTIVATION_TERM/sudo.conf" || fail "activation rollback did not restore original sudo.conf"
+
+# If restoring sudo.conf fails during activation rollback, the newly written
+# passwordless rule must already have been removed rather than left standing.
+ACTIVATION_RESTORE_FAIL="$TEST_ROOT/activation-restore-fail"; mkdir -p "$ACTIVATION_RESTORE_FAIL/state"
+printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$ACTIVATION_RESTORE_FAIL/state/devices.json"
+printf '#includedir %s\n' "$ACTIVATION_RESTORE_FAIL/sudoers.d" > "$ACTIVATION_RESTORE_FAIL/sudoers"
+printf '# existing sudo.conf\n' > "$ACTIVATION_RESTORE_FAIL/sudo.conf"
+if FAIL_SUDO_AFTER_DROPIN=1 FAIL_PLUGIN_RESTORE=1 \
+   run_installer --sudo-user testuser "$ACTIVATION_RESTORE_FAIL" --prelaunch >"$ACTIVATION_RESTORE_FAIL/fail.log" 2>&1; then
+  fail "accepted a failed sudo.conf restore during activation rollback"
+fi
+grep -Fq 'rollback could not restore sudo.conf' "$ACTIVATION_RESTORE_FAIL/fail.log" || fail "activation rollback failure was not reported"
+[ ! -e "$ACTIVATION_RESTORE_FAIL/sudoers.d/oshioki" ] || fail "failed sudo.conf restore during activation rollback left the passwordless rule standing"
+for leftover in "$ACTIVATION_RESTORE_FAIL"/sudo.conf.restore.*; do
+  [ ! -e "$leftover" ] || fail "failed sudo.conf restore left staged file $leftover"
+done
 
 # If copying the plugin is interrupted after the hook copy, the disabled
 # state is retained: neither half of the old/new pair is re-enabled.
@@ -2122,6 +2216,59 @@ run_installer "$REFRESH" --disable-contextual-pam >"$REFRESH/disable.log" 2>&1 |
 [ ! -e "$refresh_module" ] || fail "disable left the module"
 [ ! -e "$refresh_module.oshioki-new" ] || fail "disable left a staged module"
 [ ! -e "$refresh_module.oshioki-previous" ] || fail "disable left a module backup"
+
+# Refreshing via --prelaunch --refresh-only --config-file on a PAM-lane host
+# (the path Debian postinst takes when install.env exists) must stage the
+# helper beside /usr/local/sbin/oshioki and rename it atomically. A failed
+# copy must never leave a partial 0600 helper at the live path.
+PAM_HELPER_STAGE="$TEST_ROOT/pam-helper-stage"
+setup_legacy_host "$PAM_HELPER_STAGE" ubuntu-24.04
+run_installer --sudo-user testuser "$PAM_HELPER_STAGE" --contextual-pam >"$PAM_HELPER_STAGE/install.log" 2>&1 ||
+  { sed -n '1,40p' "$PAM_HELPER_STAGE/install.log" >&2; fail "could not migrate the staged-helper host"; }
+cat > "$PAM_HELPER_STAGE/install.env" <<'ENV'
+OSHIOKI_ORIGIN=https://sudo.test
+OSHIOKI_RP_ID=sudo.test
+NATS_URL=tls://nats.test:4222
+NATS_PASS=test-only
+ENV
+chmod 0600 "$PAM_HELPER_STAGE/install.env"
+printf '#!/bin/sh\necho "previous-live-helper"\n' > "$PAM_HELPER_STAGE/sbin/oshioki"
+chmod 0755 "$PAM_HELPER_STAGE/sbin/oshioki"
+prev_helper_hash="$(sha256_file "$PAM_HELPER_STAGE/sbin/oshioki")"
+real_file_mode() {
+  python3 -c 'import os,stat,sys; print(format(stat.S_IMODE(os.stat(sys.argv[1]).st_mode), "o"))' "$1"
+}
+if INSTALL_ORIGIN='' INSTALL_RP_ID='' INSTALL_NATS_URL='' INSTALL_NATS_PASS='' \
+   FAIL_PARTIAL_HELPER_INSTALL=1 run_installer "$PAM_HELPER_STAGE" --prelaunch --refresh-only \
+   --config-file "$PAM_HELPER_STAGE/install.env" >"$PAM_HELPER_STAGE/fail.log" 2>&1; then
+  fail "accepted a failed helper install on a PAM-lane host"
+fi
+[ "$(real_file_mode "$PAM_HELPER_STAGE/sbin/oshioki")" = 755 ] ||
+  fail "failed helper install changed the live PAM helper mode from 0755"
+[ "$(sha256_file "$PAM_HELPER_STAGE/sbin/oshioki")" = "$prev_helper_hash" ] ||
+  fail "failed helper install modified the live PAM helper in place"
+for leftover in "$PAM_HELPER_STAGE/sbin"/oshioki.* "$PAM_HELPER_STAGE/sbin"/.oshioki.* \
+                "$PAM_HELPER_STAGE/plugin/$PLUGIN_NAME".* "$PAM_HELPER_STAGE/plugin/.$PLUGIN_NAME".*; do
+  [ ! -e "$leftover" ] || fail "failed helper install left staged file $leftover"
+done
+: > "$PAM_HELPER_STAGE/trace"
+INSTALL_ORIGIN='' INSTALL_RP_ID='' INSTALL_NATS_URL='' INSTALL_NATS_PASS='' \
+  INSTALL_TRACE="$PAM_HELPER_STAGE/trace" run_installer "$PAM_HELPER_STAGE" --prelaunch --refresh-only \
+  --config-file "$PAM_HELPER_STAGE/install.env" >"$PAM_HELPER_STAGE/ok.log" 2>&1 ||
+  { cat "$PAM_HELPER_STAGE/ok.log" >&2; fail "staged helper refresh failed on a PAM-lane host"; }
+[ "$(real_file_mode "$PAM_HELPER_STAGE/sbin/oshioki")" = 755 ] ||
+  fail "refreshed PAM helper does not have mode 0755"
+cmp -s "$TEST_ROOT/service/target/release/oshioki" "$PAM_HELPER_STAGE/sbin/oshioki" ||
+  fail "staged helper refresh did not install the new helper"
+if grep -Fxq "install:$PAM_HELPER_STAGE/sbin/oshioki" "$PAM_HELPER_STAGE/trace"; then
+  fail "PAM-lane helper refresh wrote directly to $PAM_HELPER_STAGE/sbin/oshioki instead of staging"
+fi
+grep -Eq "^mv:$PAM_HELPER_STAGE/sbin/\.?oshioki\.[^:]+:$PAM_HELPER_STAGE/sbin/oshioki$" "$PAM_HELPER_STAGE/trace" ||
+  fail "PAM-lane helper refresh did not atomically rename a staged helper into place"
+for leftover in "$PAM_HELPER_STAGE/sbin"/oshioki.* "$PAM_HELPER_STAGE/sbin"/.oshioki.* \
+                "$PAM_HELPER_STAGE/plugin/$PLUGIN_NAME".* "$PAM_HELPER_STAGE/plugin/.$PLUGIN_NAME".*; do
+  [ ! -e "$leftover" ] || fail "successful helper refresh left staged file $leftover"
+done
 
 # Two modes at once is still rejected.
 if run_installer "$TEST_ROOT/pam-two-modes" --contextual-pam --prelaunch >"$TEST_ROOT/pam-two-modes.log" 2>&1; then

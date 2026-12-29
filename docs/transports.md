@@ -44,8 +44,8 @@ With `OSHIOKI_AGENT_SOCKET` configured, the hook tries the socket first.
 
 Whoever holds the socket path can send any message, so nothing but a verified
 decision ends a request. Native agents always sign, and the server never
-writes to the socket, so an unsigned denial there is never sent to the server
-for confirmation.
+writes to the socket, so an unsigned denial on the socket is never treated as
+a denial.
 
 With the default transport, omitting `NATS_URL` makes the hook socket-only.
 A hook needs at least one path. An agent without NATS settings serves the
@@ -66,8 +66,8 @@ stream of candidates:
 | Unrecognized kind, undecodable bytes, wrong kind for the subject, or another request's ID | Skipped; keep waiting. |
 | Receipt of the expected kind for this request | Accepted as liveness. |
 | Decision for this request that does not verify | Ignored (audit log); keep waiting. |
-| Unsigned denial | Confirmed against the server's record only for a pinned browser device; otherwise ignored. |
-| First decision that verifies | Final. A verified denial still beats a password. |
+| Unsigned denial | Ends the wait as unavailable (keeping password fallback) for a pinned browser device; ignored for native or unpinned devices. |
+| First decision that verifies | Final. A verified signed denial still beats a password. |
 
 Running out the deadline, with or without ignored candidates, is unavailable.
 

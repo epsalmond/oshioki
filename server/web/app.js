@@ -782,15 +782,76 @@ async function enrollment() {
   }, { once: true });
 }
 
+const EDIT_VERSION = 5;
+
 function commandVersion(context) {
   if (!context) return 1;
+  if (context.edit != null) return EDIT_VERSION;
   const fields = ["runas_euid", "runas_gid", "runas_egid", "runas_groups", "chroot",
     "selinux_role", "selinux_type", "apparmor_profile"];
   return context.preserve_groups || fields.some(key => context[key] != null) ? 4 : 1;
 }
 
-function executionDetails(context) {
+const MAX_EDIT_ENTRY_BYTES = 65536;
+const MAX_EDIT_ARGV_ITEMS = 4096;
+
+function validEditEntry(value) {
+  return typeof value === "string"
+    && value.length > 0
+    && new TextEncoder().encode(value).length <= MAX_EDIT_ENTRY_BYTES
+    && !/[\0\r\n]/.test(value);
+}
+
+function validateCommandRequest(request, expectedId) {
+  if (!request || typeof request !== "object") throw new Error("request mismatch");
+  if (request.version !== commandVersion(request.execution)) throw new Error("request mismatch");
+  if (expectedId !== undefined && request.request_id !== expectedId) throw new Error("request mismatch");
+  const edit = request.execution?.edit;
+  if (edit != null) {
+    if (typeof edit !== "object" || Array.isArray(edit)) throw new Error("request mismatch");
+    if (!Array.isArray(edit.files) || edit.files.length === 0 || !edit.files.every(validEditEntry)) {
+      throw new Error("request mismatch");
+    }
+    if (!Array.isArray(edit.editor_argv) || edit.editor_argv.length === 0 || !edit.editor_argv.every(validEditEntry)) {
+      throw new Error("request mismatch");
+    }
+    if (edit.follow_symlinks !== undefined && typeof edit.follow_symlinks !== "boolean") {
+      throw new Error("request mismatch");
+    }
+    if (!validEditEntry(request.command)) throw new Error("request mismatch");
+    const expectedLen = edit.editor_argv.length + 1 + edit.files.length;
+    if (!Array.isArray(request.argv) || request.argv.length !== expectedLen || expectedLen > MAX_EDIT_ARGV_ITEMS) {
+      throw new Error("request mismatch");
+    }
+    if (!edit.editor_argv.every((arg, index) => request.argv[index] === arg)) {
+      throw new Error("request mismatch");
+    }
+    if (request.argv[edit.editor_argv.length] !== "--") throw new Error("request mismatch");
+    if (!edit.files.every((file, index) => request.argv[edit.editor_argv.length + 1 + index] === file)) {
+      throw new Error("request mismatch");
+    }
+  }
+}
+
+function formatEditEditor(command, editorArgv) {
+  const argv = editorArgv.map(quoteArgument).join(" ");
+  if (editorArgv[0] === command) return argv;
+  return `${quoteArgument(command)} (argv ${argv})`;
+}
+
+// SVGElement does not implement HTMLElement.prototype.hidden; toggleAttribute
+// keeps the `hidden` content attribute in sync for both HTML and SVG elements.
+function setHidden(element, hidden) {
+  if (!element) return;
+  if (typeof element.toggleAttribute === "function") element.toggleAttribute("hidden", hidden);
+  else element.hidden = hidden;
+}
+
+function executionDetails(context, cwd) {
   const lines = [];
+  if (context.edit?.files?.some(path => !path.startsWith("/")) && cwd != null) {
+    lines.push(`Working folder: ${quoteReviewString(cwd)}`);
+  }
   if (context.caller_cwd != null) lines.push(`Caller folder: ${quoteReviewString(context.caller_cwd)}`);
   if (context.cwd_optional) lines.push("If this folder is unavailable, runs in the caller's folder");
   for (const [key, label] of [["runas_euid", "Effective UID"], ["runas_gid", "GID"], ["runas_egid", "Effective GID"]]) {
@@ -801,6 +862,7 @@ function executionDetails(context) {
   for (const [key, label] of [["chroot", "Root folder"], ["selinux_role", "SELinux role"], ["selinux_type", "SELinux type"], ["apparmor_profile", "AppArmor profile"]]) {
     if (context[key] != null) lines.push(`${label}: ${quoteReviewString(context[key])}`);
   }
+  if (context.edit?.follow_symlinks) lines.push("Follows symbolic links when opening target files");
   return lines.join("\n");
 }
 
@@ -854,26 +916,90 @@ function showReview(request, acknowledgement, warning = "") {
 
 function presentCommand(request, acknowledgement) {
   const effective = request.execution?.runas_euid;
-  const title = effective == null && request.runas_uid === 0 ? "Run as administrator" :
-    "Run as UID " + (effective ?? request.runas_uid);
-  reviewTitle(title, request.host);
+  const edit = request.execution?.edit;
+  const commandLabel = document.getElementById("command-label");
+  const commandIcon = document.getElementById("command-icon");
+  const editIcon = document.getElementById("edit-icon");
+  const editorLabel = document.getElementById("editor-label");
+  const editorValue = document.getElementById("editor");
+  const executionElement = document.getElementById("execution");
+  const scopeElement = document.getElementById("signature-scope");
+  const details = request.execution ? executionDetails(request.execution, request.cwd) : "";
+  let warning = "";
+
+  if (edit) {
+    const targetUid = effective ?? request.runas_uid;
+    const targetName = targetUid === 0 ? "root" : "UID " + targetUid;
+    const count = edit.files.length;
+    const action = count === 1 ? "Edit file as " + targetName : "Edit " + count + " files as " + targetName;
+    reviewTitle(action, request.host);
+    warning = count === 1
+      ? `Writes back as ${targetName}. Sudo copies the file to a caller-owned temp copy, so even a read-only viewer grants full write access to this path.`
+      : `Writes back as ${targetName}. Sudo copies files to caller-owned temp copies, so even a read-only viewer grants full write access to these paths.`;
+    if (commandLabel) {
+      text("command-label", (count === 1 ? "File to write as " : "Files to write as ") + targetName);
+      commandLabel.hidden = false;
+    }
+    setHidden(commandIcon, true);
+    setHidden(editIcon, false);
+    document.getElementById("executable").hidden = true;
+    reviewLines("argv", edit.files.map(quoteArgument).join("\n"), "\n");
+    if (editorLabel && editorValue) {
+      document.getElementById("editor-label-text")?.replaceChildren(
+        "Editor (as ", isolated(escapeReview(request.user)), ")",
+      );
+      if (edit.editor_argv[0] === request.command) {
+        reviewLines("editor", edit.editor_argv.map(quoteArgument).join("\n"), " ");
+      } else {
+        const parts = [isolated(quoteArgument(request.command)), " (argv "];
+        for (const [index, arg] of edit.editor_argv.entries()) {
+          if (index > 0) parts.push(" ");
+          parts.push(isolated(quoteArgument(arg)));
+        }
+        parts.push(")");
+        editorValue.replaceChildren(...parts);
+      }
+      editorLabel.hidden = false;
+      editorValue.hidden = false;
+    }
+    review("runas", effective == null ? (request.runas_uid === 0 ? "UID 0 · root" : `UID ${request.runas_uid}`)
+      : `Real UID ${request.runas_uid} · effective UID ${effective}`);
+    if (scopeElement) {
+      scopeElement.textContent = count === 1 ? "Signs only this file edit." : `Signs only editing these ${count} files.`;
+    }
+  } else {
+    const title = effective == null && request.runas_uid === 0 ? "Run as administrator" :
+      "Run as UID " + (effective ?? request.runas_uid);
+    reviewTitle(title, request.host);
+    if (commandLabel) commandLabel.hidden = true;
+    setHidden(commandIcon, false);
+    setHidden(editIcon, true);
+    if (editorLabel) editorLabel.hidden = true;
+    if (editorValue) editorValue.hidden = true;
+    review("runas", effective == null ? runAsLabel(request.runas_uid) :
+      `Real UID ${request.runas_uid} · effective UID ${effective}`);
+    review("command", request.command, quoteArgument);
+    document.getElementById("executable").hidden = request.command === request.argv[0];
+    reviewLines("argv", request.argv.map(quoteArgument).join("\n"), " ");
+    if (scopeElement) scopeElement.textContent = "Signs only this command.";
+  }
+
   reviewAccount("user", request.user, request.uid);
-  review("runas", effective == null ? runAsLabel(request.runas_uid) :
-    `Real UID ${request.runas_uid} · effective UID ${effective}`);
   review("session", request.session ?? "—");
-  review("command", request.command, quoteArgument);
-  document.getElementById("executable").hidden = request.command === request.argv[0];
-  reviewLines("argv", request.argv.map(quoteArgument).join("\n"), " ");
   review("cwd", request.cwd);
   reviewLines("process-chain", request.pid_chain.map(escapeReview).join("\n") || "Unavailable", "  →  ");
-  if (request.execution) {
-    reviewLines("execution", executionDetails(request.execution));
-    document.getElementById("execution").hidden = false;
+  if (details) {
+    reviewLines("execution", details);
+    executionElement.classList?.toggle("edit-details", Boolean(edit));
+    executionElement.hidden = false;
+  } else {
+    executionElement.classList?.remove("edit-details");
+    executionElement.hidden = true;
   }
   const environment = request.env ?? [];
   text("env-label", "Environment (" + environment.length + ")");
   reviewLines("env", formatEnvironment(environment));
-  showReview(request, acknowledgement);
+  showReview(request, acknowledgement, warning);
 }
 
 function presentAuthentication(request, acknowledgement) {
@@ -925,7 +1051,7 @@ async function approval() {
   if (shared.every(value => value === 0)) throw new Error("invalid shared secret");
   const raw = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(null, unb64(sealed.ciphertext), null, unb64(sealed.nonce), shared);
   const request = JSON.parse(dec.decode(raw));
-  if (request.version !== commandVersion(request.execution) || request.request_id !== id) throw new Error("request mismatch");
+  validateCommandRequest(request, id);
   const acknowledgement = await fetch(`/api/v1/requests/${id}/ack`, { method: "POST", headers: { authorization: `Bearer ${selected.device.apiToken}`, "content-type": "application/json" }, body: JSON.stringify({ type: "alive", version: 1, request_id: id }) });
   if (!acknowledgement.ok) throw new Error(`acknowledgement failed ${acknowledgement.status}`);
   presentCommand(request, acknowledgement);
@@ -1145,7 +1271,10 @@ async function authentication() {
 // Keep the formatter available to the small, DOM-free unit test as well as
 // the page. The approval flow still starts only in a browser document.
 if (typeof globalThis !== "undefined") {
-  globalThis.OshiokiApprovalReview = { escapeReview, formatEnvironment, quoteReviewString, formatInvocation };
+  globalThis.OshiokiApprovalReview = {
+    escapeReview, formatEnvironment, quoteReviewString, formatInvocation,
+    commandVersion, validateCommandRequest, executionDetails, formatEditEditor,
+  };
   globalThis.OshiokiPush = {
     parseEnrollmentUrl, pushSupport, pushSubscriptionRequest, pushStatusText,
     deviceByFingerprint, getSetting, setSetting, createPushBinding, savePushRegistration, syncOwnedPushSubscription, enablePushForDevice,

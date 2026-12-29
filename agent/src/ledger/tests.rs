@@ -331,6 +331,86 @@ fn command_receipt_records_the_effective_target() {
 }
 
 #[test]
+fn sudoedit_receipt_records_basenames_without_capture_and_full_paths_with_capture() {
+    use super::{ClaimKey, Receipt};
+    use oshioki_protocol::v1::{EDIT_VERSION, EditContext, ExecutionContext};
+    let mut opened = command("req-sudoedit");
+    opened.request.version = EDIT_VERSION;
+    opened.request.command = "/usr/bin/less".into();
+    opened.request.argv = vec![
+        "/usr/bin/less".into(),
+        "--".into(),
+        "/etc/sudoers".into(),
+        "/etc/cron.d/nightly".into(),
+    ];
+    opened.request.execution = Some(ExecutionContext {
+        edit: Some(EditContext {
+            files: vec!["/etc/sudoers".into(), "/etc/cron.d/nightly".into()],
+            editor_argv: vec!["/usr/bin/less".into()],
+            follow_symlinks: false,
+        }),
+        ..ExecutionContext::default()
+    });
+    opened.raw = serde_json::to_vec(&opened.request).unwrap();
+    let claimed = ClaimedRequest::Command(&opened);
+    let key = claimed.claim_key(&hash(&opened.raw));
+
+    let without_capture = claimed.receipt(key, NOON, SIGNED, Transport::Socket, false);
+    let edit_off = without_capture.edit.as_ref().unwrap();
+    assert_eq!(edit_off.file_count, 2);
+    assert_eq!(edit_off.editor, "/usr/bin/less");
+    assert_eq!(edit_off.targets, ["sudoers", "nightly"]);
+    assert!(without_capture.captured.is_none());
+
+    let with_capture = claimed.receipt(key, NOON, SIGNED, Transport::Socket, true);
+    let edit_on = with_capture.edit.as_ref().unwrap();
+    assert_eq!(edit_on.file_count, 2);
+    assert_eq!(edit_on.editor, "/usr/bin/less");
+    assert_eq!(edit_on.targets, ["/etc/sudoers", "/etc/cron.d/nightly"]);
+    assert!(with_capture.captured.is_some());
+
+    // Ordinary receipts serialize without an `edit` field and pre-edit JSON still loads.
+    let ordinary = ClaimedRequest::Command(&command("req-ordinary")).receipt(
+        ClaimKey::new(Lane::Command, "req-ordinary", &[1; 32]),
+        NOON,
+        SIGNED,
+        Transport::Socket,
+        false,
+    );
+    let json = serde_json::to_string(&ordinary).unwrap();
+    assert!(!json.contains("\"edit\""), "{json}");
+    let reloaded: Receipt = serde_json::from_str(&json).unwrap();
+    assert!(reloaded.edit.is_none());
+}
+
+#[test]
+fn sudoedit_receipt_records_resolved_editor_command_path() {
+    use oshioki_protocol::v1::{EDIT_VERSION, EditContext, ExecutionContext};
+    let mut opened = command("req-sudoedit-bare-editor");
+    opened.request.version = EDIT_VERSION;
+    opened.request.command = "/usr/bin/vim".into();
+    opened.request.argv = vec!["vim".into(), "--".into(), "/etc/hosts".into()];
+    opened.request.execution = Some(ExecutionContext {
+        edit: Some(EditContext {
+            files: vec!["/etc/hosts".into()],
+            editor_argv: vec!["vim".into()],
+            follow_symlinks: false,
+        }),
+        ..ExecutionContext::default()
+    });
+    opened.raw = serde_json::to_vec(&opened.request).unwrap();
+    let claimed = ClaimedRequest::Command(&opened);
+    let key = claimed.claim_key(&hash(&opened.raw));
+
+    let receipt = claimed.receipt(key, NOON, SIGNED, Transport::Socket, false);
+    assert_eq!(
+        receipt.executable,
+        Executable::Resolved("/usr/bin/vim".into())
+    );
+    assert_eq!(receipt.edit.as_ref().unwrap().editor, "/usr/bin/vim");
+}
+
+#[test]
 fn a_receipt_has_the_default_fields_and_no_secrets() {
     let fixture = Fixture::recording();
     fixture.sign("req-1");

@@ -11,6 +11,153 @@ SUDOERS_FILE="${SUDOERS_FILE:-${SUDOERS_D:-/etc/sudoers.d}/oshioki}"
 # Same spelling and default as the installer's own PAM_D, so a test harness or
 # a packager overriding one overrides both.
 PAM_D="${PAM_D:-/etc/pam.d}"
+SYSTEMD_DIR="${OSHIOKI_SYSTEMD_DIR:-/etc/systemd/system}"
+PHONE_ETC_DIR="${OSHIOKI_PHONE_ETC_DIR:-/etc/oshioki-phone-server}"
+TAILSCALE_BIN="${OSHIOKI_TAILSCALE_BIN:-/usr/bin/tailscale}"
+
+phone_server_uses_packaged_binary() {
+  phone_unit_file="$SYSTEMD_DIR/oshioki-phone-server.service"
+  [ -f "$phone_unit_file" ] && [ ! -L "$phone_unit_file" ] || return 1
+  grep -Eq '^[[:space:]]*ExecStart=(")?/usr/sbin/oshioki-server(")?([[:space:]]|$)' "$phone_unit_file" 2>/dev/null
+}
+
+cleanup_verified_phone_serve_route() {
+  runtime_file="$PHONE_ETC_DIR/runtime.json"
+  [ -f "$runtime_file" ] && [ ! -L "$runtime_file" ] || return 0
+  # Only check Tailscale Serve when a tailscale binary exists at the fixed path.
+  if [ ! -e "$TAILSCALE_BIN" ] && [ ! -L "$TAILSCALE_BIN" ]; then
+    return 0
+  fi
+  python3 -I - "$runtime_file" "$TAILSCALE_BIN" <<'PY'
+import json, os, stat, subprocess, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+runtime_path = Path(sys.argv[1])
+ts_path = Path(sys.argv[2])
+
+def canonical(value):
+    if isinstance(value, dict):
+        return {k: canonical(v) for k, v in sorted(value.items()) if v is not None and v != {}}
+    if isinstance(value, list):
+        return [canonical(v) for v in value]
+    return value
+
+def contains_target(value, target):
+    if isinstance(value, dict):
+        return any(contains_target(v, target) for v in value.values())
+    if isinstance(value, list):
+        return any(contains_target(v, target) for v in value)
+    return value == target
+
+def is_trusted_tailscale(path):
+    euid = os.geteuid()
+    try:
+        meta = path.lstat()
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(meta.st_mode)
+        or not stat.S_ISREG(meta.st_mode)
+        or meta.st_uid != euid
+        or (stat.S_IMODE(meta.st_mode) & 0o022) != 0
+        or (stat.S_IMODE(meta.st_mode) & 0o111) == 0
+    ):
+        return False
+    if euid == 0:
+        cur = path.parent
+        while True:
+            try:
+                am = cur.lstat()
+            except OSError:
+                return False
+            if stat.S_ISLNK(am.st_mode) or not stat.S_ISDIR(am.st_mode) or am.st_uid != 0 or (stat.S_IMODE(am.st_mode) & 0o022) != 0:
+                return False
+            if cur == cur.parent:
+                break
+            cur = cur.parent
+    return True
+
+try:
+    fd = os.open(runtime_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode):
+            sys.exit(0)
+        runtime = json.loads(stream.read(65536).decode("utf-8"))
+except (OSError, UnicodeError, ValueError):
+    sys.exit(0)
+
+if not isinstance(runtime, dict):
+    sys.exit(0)
+origin = runtime.get("origin")
+rp_id = runtime.get("rp_id")
+server_port = runtime.get("server_port")
+if not isinstance(origin, str) or not isinstance(rp_id, str) or type(server_port) is not int:
+    sys.exit(0)
+parsed = urlsplit(origin)
+https_port = parsed.port or 443
+if not (1 <= server_port <= 65535 and 1 <= https_port <= 65535):
+    sys.exit(0)
+
+if not is_trusted_tailscale(ts_path):
+    print(
+        f"oshioki: refusing to run untrusted tailscale binary {ts_path}; "
+        "run /usr/sbin/oshioki-phone-setup --uninstall before removing the package",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+res = subprocess.run([str(ts_path), "serve", "status", "--json"], capture_output=True, timeout=15)
+if res.returncode != 0:
+    sys.exit(0)
+try:
+    current = json.loads(res.stdout.decode("utf-8"))
+except (UnicodeError, ValueError):
+    sys.exit(0)
+
+norm = canonical(current)
+if not norm:
+    sys.exit(0)
+
+route_key = f"{rp_id}:{https_port}" if https_port != 443 else f"{rp_id}:443"
+target_url = f"http://127.0.0.1:{server_port}"
+expected = canonical({
+    "TCP": {str(https_port): {"HTTPS": True}},
+    "Web": {route_key: {"Handlers": {"/": {"Proxy": target_url}}}},
+})
+
+if norm == expected:
+    off = subprocess.run(
+        [str(ts_path), "serve", "--bg", f"--https={https_port}", "off"],
+        capture_output=True,
+        timeout=30,
+    )
+    after_res = subprocess.run([str(ts_path), "serve", "status", "--json"], capture_output=True, timeout=15)
+    after_ok = False
+    if off.returncode == 0 and after_res.returncode == 0:
+        try:
+            after_ok = not canonical(json.loads(after_res.stdout.decode("utf-8")))
+        except (UnicodeError, ValueError):
+            after_ok = False
+    if not after_ok:
+        print(
+            f"oshioki: could not remove Tailscale Serve route on port {https_port} pointing at {target_url}; "
+            "run /usr/sbin/oshioki-phone-setup --uninstall before removing the package",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    sys.exit(0)
+
+if contains_target(norm, target_url):
+    print(
+        f"oshioki: Tailscale Serve still proxies to {target_url}; "
+        "remove that route or run /usr/sbin/oshioki-phone-setup --uninstall before removing the package",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+}
 
 case "$1" in
   upgrade)
@@ -40,6 +187,17 @@ case "$1" in
         echo "oshioki: cannot stop oshioki-server; refusing to remove a running server" >&2
         exit 1
       }
+    fi
+    if [ -d /run/systemd/system ] && phone_server_uses_packaged_binary; then
+      cleanup_verified_phone_serve_route || exit 1
+      for phone_unit in oshioki-phone-server.socket oshioki-phone-server.service oshioki-phone-server-nats.service; do
+        if systemctl is-active -q "$phone_unit" 2>/dev/null; then
+          systemctl stop "$phone_unit" || {
+            echo "oshioki: cannot stop $phone_unit; refusing to remove a running phone server" >&2
+            exit 1
+          }
+        fi
+      done
     fi
     cleanup_failed=0
     # PAM first, and independently of the two blocks below: the module must

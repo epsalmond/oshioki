@@ -92,6 +92,30 @@ The terminal version is used from the keyboard only. Its own keys:
 | Ctrl-L | Lock |
 | q, Ctrl-C | Quit |
 
+### Render a review gallery
+
+To capture screenshots and assemble an offline dark-mode review page in one
+step:
+
+```sh
+scripts/prototype render OUT_DIR [--theme dark|light|both] [--browser-only|--mac-only|--gallery-only]
+```
+
+By default it renders in dark mode (`--theme dark`), captures the browser
+prototype across phone and desktop widths (after `npm ci --prefix server/web`
+and installing Playwright Chromium), and on macOS also renders the approval and
+Ledger windows. It writes a self-contained `OUT_DIR/index.html` linking the
+rendered PNGs, `browser/approvals.html`, and any optional `vm/` evidence placed
+under `OUT_DIR`.
+
+- `--theme dark|light|both` chooses which colour scheme to keep (for `--theme both`,
+  browser screenshots are split into `browser/screenshots/dark` and
+  `browser/screenshots/light`).
+- `--browser-only` renders only the browser prototype and `index.html`.
+- `--mac-only` renders only `approval-window` and `ledger-mac` on macOS.
+- `--gallery-only` regenerates `OUT_DIR/index.html` from already rendered
+  directories, for example after combining browser and macOS renders.
+
 ## Get a design approved
 
 A change to layout, wording, interaction or visual style updates the prototype

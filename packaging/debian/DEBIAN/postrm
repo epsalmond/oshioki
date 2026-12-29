@@ -11,6 +11,9 @@ set -e
 SUDOERS_D="${SUDOERS_D:-/etc/sudoers.d}"
 SUDOERS_FILE="${SUDOERS_FILE:-$SUDOERS_D/oshioki}"
 PAM_D="${PAM_D:-/etc/pam.d}"
+PHONE_ETC_DIR="${OSHIOKI_PHONE_ETC_DIR:-/etc/oshioki-phone-server}"
+PHONE_OPT_DIR="${OSHIOKI_PHONE_OPT_DIR:-/opt/oshioki/phone-server}"
+SYSTEMD_DIR="${OSHIOKI_SYSTEMD_DIR:-/etc/systemd/system}"
 # Overridable only so the package-script tests can point the sweep at a
 # fixture tree; on a real host these are the two multiarch-shaped locations
 # the installer will ever have written the module to.
@@ -27,32 +30,31 @@ valid_sudoers_user() {
 # Oshioki rule. Both the current NOSETENV form and the pre-#50 form are
 # recognized so upgrades cannot strand the older Oshioki artifact.
 owned_sudoers_dropin_user() {
-  local line user owner mode lines last
   [ -f "$SUDOERS_FILE" ] && [ ! -L "$SUDOERS_FILE" ] || return 1
-  if owner="$(stat -c '%u' "$SUDOERS_FILE" 2>/dev/null)"; then
-    mode="$(stat -c '%a' "$SUDOERS_FILE")"
+  if dropin_owner="$(stat -c '%u' "$SUDOERS_FILE" 2>/dev/null)"; then
+    dropin_mode="$(stat -c '%a' "$SUDOERS_FILE")"
   else
-    owner="$(stat -f '%u' "$SUDOERS_FILE" 2>/dev/null)" || return 1
-    mode="$(stat -f '%Lp' "$SUDOERS_FILE")"
+    dropin_owner="$(stat -f '%u' "$SUDOERS_FILE" 2>/dev/null)" || return 1
+    dropin_mode="$(stat -f '%Lp' "$SUDOERS_FILE")"
   fi
-  [ "$owner" = 0 ] || return 1
-  [ "$mode" = 440 ] || return 1
-  lines="$(wc -l < "$SUDOERS_FILE" | tr -d '[:space:]')"
-  [ "$lines" = 1 ] || return 1
-  last="$(tail -c 1 "$SUDOERS_FILE" | od -An -t x1 | tr -d '[:space:]')"
-  [ "$last" = 0a ] || return 1
-  line="$(sed -n '1p' "$SUDOERS_FILE")"
-  case "$line" in
+  [ "$dropin_owner" = 0 ] || return 1
+  [ "$dropin_mode" = 440 ] || return 1
+  dropin_lines="$(wc -l < "$SUDOERS_FILE" | tr -d '[:space:]')"
+  [ "$dropin_lines" = 1 ] || return 1
+  dropin_last="$(tail -c 1 "$SUDOERS_FILE" | od -An -t x1 | tr -d '[:space:]')"
+  [ "$dropin_last" = 0a ] || return 1
+  dropin_line="$(sed -n '1p' "$SUDOERS_FILE")"
+  case "$dropin_line" in
     *' ALL=(ALL) NOSETENV: NOPASSWD: ALL')
-      user="${line% ALL=(ALL) NOSETENV: NOPASSWD: ALL}" ;;
+      dropin_user="${dropin_line% ALL=(ALL) NOSETENV: NOPASSWD: ALL}" ;;
     *' ALL=(ALL) NOPASSWD: ALL')
-      user="${line% ALL=(ALL) NOPASSWD: ALL}" ;;
+      dropin_user="${dropin_line% ALL=(ALL) NOPASSWD: ALL}" ;;
     *) return 1 ;;
   esac
-  valid_sudoers_user "$user" || return 1
-  [ "$line" = "$user ALL=(ALL) NOSETENV: NOPASSWD: ALL" ] ||
-    [ "$line" = "$user ALL=(ALL) NOPASSWD: ALL" ] || return 1
-  printf '%s\n' "$user"
+  valid_sudoers_user "$dropin_user" || return 1
+  [ "$dropin_line" = "$dropin_user ALL=(ALL) NOSETENV: NOPASSWD: ALL" ] ||
+    [ "$dropin_line" = "$dropin_user ALL=(ALL) NOPASSWD: ALL" ] || return 1
+  printf '%s\n' "$dropin_user"
 }
 
 # Last-chance sweep for the PAM module after a partial or interrupted
@@ -98,6 +100,12 @@ remove_verified_sudoers_dropin() {
   rm -f "$SUDOERS_FILE"
 }
 
+phone_server_uses_packaged_binary() {
+  phone_unit_file="$SYSTEMD_DIR/oshioki-phone-server.service"
+  [ -f "$phone_unit_file" ] && [ ! -L "$phone_unit_file" ] || return 1
+  grep -Eq '^[[:space:]]*ExecStart=(")?/usr/sbin/oshioki-server(")?([[:space:]]|$)' "$phone_unit_file" 2>/dev/null
+}
+
 case "$1" in
   abort-install|abort-upgrade) exit 0 ;;
   remove)
@@ -106,12 +114,35 @@ case "$1" in
     # the dangling wants/ symlink. Reinstall unmasks and re-enables.
     deb-systemd-helper mask oshioki-server.service >/dev/null || true
     deb-systemd-helper mask oshioki-sudo-reconcile.path >/dev/null || true
+    # Disable the managed phone server unit and socket when they execute the
+    # removed packaged binary so a reboot does not try to start a deleted
+    # executable, while leaving unit files and state intact until purge.
+    if phone_server_uses_packaged_binary; then
+      if [ -d /run/systemd/system ]; then
+        systemctl disable oshioki-phone-server.socket >/dev/null 2>&1 || true
+        systemctl disable oshioki-phone-server.service >/dev/null 2>&1 || true
+      fi
+      rm -f "$SYSTEMD_DIR/multi-user.target.wants/oshioki-phone-server.service"
+      rm -f "$SYSTEMD_DIR/sockets.target.wants/oshioki-phone-server.socket"
+    fi
     ;;
   purge)
     deb-systemd-helper purge oshioki-server.service >/dev/null || true
     deb-systemd-helper unmask oshioki-server.service >/dev/null || true
     deb-systemd-helper purge oshioki-sudo-reconcile.path >/dev/null || true
     deb-systemd-helper unmask oshioki-sudo-reconcile.path >/dev/null || true
+    for phone_unit in oshioki-phone-server.socket oshioki-phone-server.service oshioki-phone-server-nats.service; do
+      if [ -d /run/systemd/system ]; then
+        systemctl stop "$phone_unit" >/dev/null 2>&1 || true
+        systemctl disable "$phone_unit" >/dev/null 2>&1 || true
+      fi
+      rm -f "$SYSTEMD_DIR/multi-user.target.wants/$phone_unit"
+      rm -f "$SYSTEMD_DIR/sockets.target.wants/$phone_unit"
+      if [ -f "$SYSTEMD_DIR/$phone_unit" ] && [ ! -L "$SYSTEMD_DIR/$phone_unit" ]; then
+        rm -f "$SYSTEMD_DIR/$phone_unit"
+      fi
+    done
+    rm -rf "$PHONE_ETC_DIR" "$PHONE_OPT_DIR"
     # prerm normally removes this first, but purge is the last opportunity
     # after a partial or interrupted removal. This verifier is self-contained
     # because the packaged installer may already have been deleted.

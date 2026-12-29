@@ -86,12 +86,13 @@ p { margin: .65rem 0; color: var(--muted); overflow-wrap: anywhere; }
 dl { display: grid; grid-template-columns: 164px minmax(0, 1fr); gap: 10px 0; margin: 17px 0 12px; }
 dt { color: var(--muted); gap: 8px; align-self: start; }
 dd, pre, code, #description { margin: 0; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-pre, code { font: 15.5px/1.46 ui-monospace, "SFMono-Regular", Consolas, monospace; letter-spacing: -.25px; }
+pre, code, .mono { font: 15.5px/1.46 ui-monospace, "SFMono-Regular", Consolas, monospace; letter-spacing: -.25px; }
 .command { display: flex; align-items: flex-start; gap: 14px; margin-top: 15px; }
 .command svg { color: var(--muted); margin-top: .2em; }
 #tool-input { display: block; }
 #execution { display: block; }
-#invocation-note + .command, #tool-input { margin-top: 7px; }
+#execution.edit-details { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--edge); }
+#invocation-note + .command, #command-label + .command, #tool-input { margin-top: 7px; }
 #description { margin-top: .55rem; }
 #cancel-note, .hint, #push-help { font-size: .96em; }
 bdi[dir="ltr"] { direction: ltr; unicode-bidi: isolate; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -144,7 +145,7 @@ button:disabled { opacity: .6; cursor: progress; }
   h1 { font-size: 22px; }
   header { margin-bottom: 14px; }
   .command { gap: 10px; padding: 10px 12px; margin-top: 11px; }
-  pre, code { font-size: 14px; }
+  pre, code, .mono { font-size: 14px; }
   dl { grid-template-columns: 42% minmax(0, 1fr); gap: 10px 0; }
   dt { font-size: 13px; gap: 5px; padding-right: 8px; }
   #actions { min-height: 84px; }

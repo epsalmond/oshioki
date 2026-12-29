@@ -155,6 +155,7 @@ async fn authenticated_nats_url_uses_url_credentials() {
                 USER.to_owned(),
                 PASSWORD.to_owned(),
             )
+            .ignore_discovered_servers()
             .connect(&nats_url)
             .await
             .is_ok()

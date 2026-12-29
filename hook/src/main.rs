@@ -30,14 +30,18 @@ mod sudo_lane;
 #[path = "../../cli/terminal_logo.rs"]
 mod terminal_logo;
 
+#[cfg(test)]
+use oshioki_protocol::DenyV1;
 use oshioki_protocol::auth_v1::{
     AUTH_ENVELOPE_TYPE, AUTH_REQUEST_TYPE, AUTH_WIRE_VERSION, AuthDecisionV1, AuthEnvelopeV1,
     AuthInvocationV1, AuthRequestV1, SubmittedAuthContextV1, TrustedAuthContextV1,
     hardware_auth_recipients, verify_native_authentication_v1, verify_webauthn_authentication_v1,
 };
-use oshioki_protocol::v1::{EXECUTION_VERSION, ExecutionContext, request_digest};
+use oshioki_protocol::v1::{
+    EDIT_VERSION, EXECUTION_VERSION, EditContext, ExecutionContext, request_digest,
+};
 use oshioki_protocol::{
-    ActivationV1, DecisionV1, DenyV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1,
+    ActivationV1, DecisionV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1,
     EnrollmentIntentV1, EnrollmentSubmissionV1, EnvEntryV1, HookConfigV1,
     PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION, RequestEnvelopeV1, RequestV1, VERSION_V1,
     escape_for_terminal, verify_approval_v1, verify_deny_v1, verify_enrollment_v1,
@@ -81,11 +85,14 @@ fn approval_unavailable(detail: impl Into<String>) -> anyhow::Error {
 
 /// A decision that arrived and could not be authenticated for this request:
 /// the wrong request ID, an unpinned or mismatched device, a bad signature,
-/// or an unsigned denial nobody can confirm. Anyone who can publish on a
-/// request's reply subject can produce one, so it is never a denial. The
-/// NATS wait discards it and reads the next decision; on the socket lane it
-/// ends the attempt as unavailable. Contrast a verified denial, which is an
-/// ordinary error (exit 1) and still beats a password.
+/// or an unsigned denial for a native device or over the local socket. Anyone
+/// who can publish on a request's reply subject can produce one, so it is
+/// never a denial. The NATS wait discards it and reads the next decision; on
+/// the socket lane it ends the attempt as unavailable. An unsigned denial
+/// naming a pinned browser device over a remote transport ends the wait as
+/// unavailable (exit 2) so password fallback stays eligible. Contrast a
+/// verified signed denial, which is an ordinary error (exit 1) and still
+/// beats a password.
 #[derive(Debug)]
 struct InvalidDecision(String);
 
@@ -309,22 +316,27 @@ fn display_error(error: &anyhow::Error) -> String {
 }
 
 /// Redacts NATS/TLS userinfo, escapes terminal controls, and caps diagnostics
-/// before they reach stderr or the audit logger. Error details are useful for
-/// transport repair, but they are still untrusted library text.
+/// by UTF-8 byte length before they reach stderr or the audit logger. Error
+/// details are useful for transport repair, but they are still untrusted
+/// library text.
 fn sanitize_terminal_text(text: &str) -> String {
+    const ELLIPSIS: &str = "...";
     let redacted = text
         .split_whitespace()
         .map(redact_url_token)
         .collect::<Vec<_>>()
         .join(" ");
     let escaped = escape_for_terminal(&redacted);
-    let mut output = escaped
-        .chars()
-        .take(MAX_TERMINAL_ERROR_BYTES)
-        .collect::<String>();
-    if escaped.chars().count() > MAX_TERMINAL_ERROR_BYTES {
-        output.push_str("...");
+    if escaped.len() <= MAX_TERMINAL_ERROR_BYTES {
+        return escaped;
     }
+    let mut end = MAX_TERMINAL_ERROR_BYTES - ELLIPSIS.len();
+    while end > 0 && !escaped.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut output = String::with_capacity(end + ELLIPSIS.len());
+    output.push_str(&escaped[..end]);
+    output.push_str(ELLIPSIS);
     output
 }
 
@@ -375,10 +387,13 @@ mod logging {
     use std::os::unix::net::UnixDatagram;
 
     use tracing::field::{Field, Visit};
-    use tracing::{Event, Level, Subscriber};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Level, Metadata, Subscriber};
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::filter::LevelFilter;
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+    use tracing_subscriber::layer::{Context, Filter, Layer, SubscriberExt as _};
+    use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
     /// syslog(3) facility for security and authorization messages, the one
@@ -411,13 +426,79 @@ mod logging {
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(std::io::stderr)
-                    .with_filter(terminal_filter(directives.as_deref())),
+                    .with_filter(terminal_filter(directives.as_deref(), checking)),
             )
             .with(
                 SyslogLayer::new(move |severity, line| syslog.send(severity, line))
                     .with_filter(syslog_filter()),
             )
             .init();
+    }
+
+    /// Targets owned by Oshioki (and its audit trail). On the sudo lanes
+    /// (`check` and `authenticate`), third-party crates such as `async_nats`
+    /// must not write raw protocol diagnostics (for example unescaped or
+    /// uncapped broker `-ERR` payloads) directly to stderr.
+    fn is_oshioki_or_audit_target(target: &str) -> bool {
+        matches!(
+            target.split("::").next(),
+            Some("oshioki" | "oshioki_hook" | "oshioki_transport" | "oshioki_protocol" | "audit")
+        )
+    }
+
+    pub struct TerminalFilter {
+        inner: EnvFilter,
+        oshioki_only: bool,
+    }
+
+    impl<S> Filter<S> for TerminalFilter
+    where
+        S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+    {
+        fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
+            if self.oshioki_only && !is_oshioki_or_audit_target(meta.target()) {
+                return false;
+            }
+            Filter::<S>::enabled(&self.inner, meta, cx)
+        }
+
+        fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+            if self.oshioki_only && !is_oshioki_or_audit_target(meta.target()) {
+                return Interest::never();
+            }
+            Filter::<S>::callsite_enabled(&self.inner, meta)
+        }
+
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Filter::<S>::max_level_hint(&self.inner)
+        }
+
+        fn event_enabled(&self, event: &Event<'_>, cx: &Context<'_, S>) -> bool {
+            if self.oshioki_only && !is_oshioki_or_audit_target(event.metadata().target()) {
+                return false;
+            }
+            Filter::<S>::event_enabled(&self.inner, event, cx)
+        }
+
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_new_span(&self.inner, attrs, id, ctx);
+        }
+
+        fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+            Filter::<S>::on_record(&self.inner, id, values, ctx);
+        }
+
+        fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_enter(&self.inner, id, ctx);
+        }
+
+        fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_exit(&self.inner, id, ctx);
+        }
+
+        fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+            Filter::<S>::on_close(&self.inner, id, ctx);
+        }
     }
 
     /// An override is added on top of the default rather than replacing
@@ -427,15 +508,21 @@ mod logging {
     /// global level; each alone would take the warnings with it. `info`
     /// opens the hook's own chatter; the audit trail stays off the terminal
     /// unless asked for by name with `audit=info`, since a denial already
-    /// has sudo's own error line there.
-    pub fn terminal_filter(directives: Option<&str>) -> EnvFilter {
-        directives
+    /// has sudo's own error line there. When `checking` is true (sudo
+    /// `check` and `authenticate`), third-party library targets stay
+    /// suppressed on the terminal layer regardless of directives.
+    pub fn terminal_filter(directives: Option<&str>, checking: bool) -> TerminalFilter {
+        let inner = directives
             .map(str::trim)
             .filter(|directives| !directives.is_empty() && keeps_the_warn_floor(directives))
             .and_then(|directives| {
                 EnvFilter::try_new(format!("{TERMINAL_DEFAULT},{directives}")).ok()
             })
-            .unwrap_or_else(|| EnvFilter::new(TERMINAL_DEFAULT))
+            .unwrap_or_else(|| EnvFilter::new(TERMINAL_DEFAULT));
+        TerminalFilter {
+            inner,
+            oshioki_only: checking,
+        }
     }
 
     /// A bare level in an override becomes the global level, so `off` and
@@ -647,7 +734,10 @@ mod logging {
         /// Both production layers with their real filters, the terminal
         /// under the given override; returns what each sink received after
         /// one of every kind of event.
-        fn run_both(terminal_directives: Option<&str>) -> (String, Vec<(u8, String)>) {
+        fn run_both_in_lane(
+            terminal_directives: Option<&str>,
+            checking: bool,
+        ) -> (String, Vec<(u8, String)>) {
             let terminal = Captured::default();
             let writer = terminal.clone();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -657,7 +747,7 @@ mod logging {
                     tracing_subscriber::fmt::layer()
                         .with_ansi(false)
                         .with_writer(move || writer.clone())
-                        .with_filter(terminal_filter(terminal_directives)),
+                        .with_filter(terminal_filter(terminal_directives, checking)),
                 )
                 .with(
                     SyslogLayer::new(move |severity, line| {
@@ -675,6 +765,10 @@ mod logging {
             });
             let seen = seen.lock().unwrap().clone();
             (terminal.text(), seen)
+        }
+
+        fn run_both(terminal_directives: Option<&str>) -> (String, Vec<(u8, String)>) {
+            run_both_in_lane(terminal_directives, true)
         }
 
         #[test]
@@ -748,6 +842,53 @@ mod logging {
                 !terminal.contains("trying the remote transport"),
                 "{terminal}"
             );
+        }
+
+        #[test]
+        fn sudo_lane_suppresses_third_party_targets_on_terminal() {
+            for directives in [None, Some("info"), Some("debug"), Some("async_nats=trace")] {
+                let terminal = Captured::default();
+                let writer = terminal.clone();
+                let subscriber = tracing_subscriber::registry().with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(move || writer.clone())
+                        .with_filter(terminal_filter(directives, true)),
+                );
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::error!(
+                        target: "async_nats",
+                        "server error: \u{001b}[2Jraw broker payload"
+                    );
+                    tracing::warn!(
+                        target: "async_nats::connection",
+                        "reconnect failed"
+                    );
+                    tracing::warn!(
+                        target: "oshioki_transport::nats",
+                        "transport warning"
+                    );
+                    tracing::warn!("hook warning");
+                });
+                let output = terminal.text();
+                assert!(
+                    !output.contains("raw broker payload"),
+                    "{directives:?}: {output}"
+                );
+                assert!(
+                    !output.contains("reconnect failed"),
+                    "{directives:?}: {output}"
+                );
+                assert!(
+                    output.contains("transport warning"),
+                    "{directives:?}: {output}"
+                );
+                assert!(output.contains("hook warning"), "{directives:?}: {output}");
+            }
+
+            // Non-sudo interactive verbs still allow explicit third-party debugging.
+            let (terminal, _) = run_both_in_lane(Some("debug"), false);
+            assert!(terminal.contains("event: connected"), "{terminal}");
         }
 
         #[test]
@@ -831,6 +972,32 @@ fn command_recipients(directory: &Path, registry: &DeviceRegistryV1) -> Vec<Devi
 fn command_announcement(request: &RequestV1, raw: &[u8]) -> String {
     let command = escape_for_terminal(&request.command);
     let code = request_digest(raw);
+    if let Some(context) = &request.execution
+        && let Some(edit) = &context.edit
+        && request.version == EDIT_VERSION
+    {
+        let target = match context.runas_euid {
+            Some(euid) => format!("uid {euid}"),
+            None if request.runas_uid == 0 => "root".into(),
+            None => format!("uid {}", request.runas_uid),
+        };
+        let files = edit
+            .files
+            .iter()
+            .map(|file| escape_for_terminal(file))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = context.summary();
+        let details = if summary.is_empty() {
+            format!("editor: {command}")
+        } else {
+            format!("editor: {command}; {summary}")
+        };
+        return format!(
+            "Oshioki is trying to edit as {target}: {files} ({details}) [#{code}]\n\
+             This request needs an approver that supports sudoedit (Oshioki 0.8.1 or later)."
+        );
+    }
     if let Some(context) = &request.execution
         && request.version == EXECUTION_VERSION
     {
@@ -1077,9 +1244,10 @@ async fn execute_request_at(
     .await
 }
 
-/// Where a decision came from. It decides who may vouch for an unsigned
-/// denial: only the server's record can, and only for a decision the server
-/// relayed over NATS or direct HTTPS. Nothing on the local socket is ever unsigned.
+/// Where a decision came from. Native agents always sign and the server never
+/// writes to the local socket, so an unsigned denial is only recognized as a
+/// browser denial (ending as unavailable) when it arrives over a remote
+/// transport (NATS or direct HTTPS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecisionLane {
     Socket,
@@ -1103,17 +1271,17 @@ fn socket_decision_outcome(result: Result<()>) -> Result<()> {
     })
 }
 
-/// Applies NATS decision candidates in arrival order until one is valid.
+/// Applies remote decision candidates in arrival order until one ends the wait.
 ///
 /// "The first valid decision wins" is literal here: a candidate that fails
 /// authentication ([`InvalidDecision`]) is logged and discarded, and the wait
 /// continues for the next one. Anyone with publish rights on the verdict
 /// subject can send such a candidate, so it must not be able to end the
-/// request. Every other result -- an approval, a verified denial, a
-/// revocation found at final authorization, a host fault -- is final. The
-/// transport ends the stream at the deadline, which is unavailable; checking
-/// one candidate (a server confirmation, say) is bounded by the same
-/// deadline.
+/// request. Every other result -- an approval, a verified signed denial, an
+/// unsigned browser denial (unavailable, keeping password fallback), a
+/// revocation found at final authorization, a host fault -- ends the wait.
+/// The transport ends the stream at the deadline, which is unavailable;
+/// checking one candidate is bounded by the same deadline.
 async fn first_valid_decision<T, F, Fut>(
     mut decisions: oshioki_transport::DecisionStream<T>,
     deadline: tokio::time::Instant,
@@ -1794,9 +1962,13 @@ async fn final_authorization(
 ///
 /// A decision that cannot be authenticated for this request returns
 /// [`InvalidDecision`]: the caller keeps waiting (NATS) or reports the
-/// socket unavailable, and the request is never denied on its account. A
-/// verified denial, a late verdict, and a revocation found at final
-/// authorization are ordinary errors and deny. Host faults are unavailable.
+/// socket unavailable, and the request is never denied on its account. An
+/// unsigned denial naming a pinned browser device over a remote transport
+/// cannot be cryptographically verified by the device, so it ends the wait as
+/// unavailable (exit 2, keeping password fallback eligible) without contacting
+/// the server. A verified signed denial, a late verified verdict, and a
+/// revocation found at final authorization are ordinary errors and deny. Host
+/// faults are unavailable.
 #[allow(clippy::too_many_lines)]
 async fn apply_decision(
     decision: DecisionV1,
@@ -1826,17 +1998,16 @@ async fn apply_decision(
                 verify_deny_v1(&denial, device)
                     .map_err(|error| invalid_because("deny verification failed", error))?;
             } else {
-                // Browser verdicts carry no device signature (the key never
-                // leaves its authenticator); they arrive relayed by the
-                // server after bearer-token authentication, so the server's
-                // record confirms them. A direct forgery has no record and is
-                // ignored rather than honoured. Native devices always sign,
-                // and nothing on the local socket is relayed by the server, so
-                // an unsigned denial is only ever a candidate for a pinned
-                // browser device over NATS, and the server is asked only then.
+                // Browser denials carry no device signature (the WebAuthn key
+                // is only exercised on approval), so only the server can vouch
+                // for them. A denial that only the server vouches for must
+                // never cancel password fallback: end the wait as unavailable
+                // without calling the server to confirm it. Native devices
+                // always sign, and nothing on the local socket is relayed by
+                // the server, so unsigned denials there are invalid candidates.
                 if lane != DecisionLane::Remote {
                     return Err(invalid_decision(
-                        "unsigned denial on the local socket; only the server relays unsigned denials",
+                        "unsigned denial on the local socket; only remote transports carry browser denials",
                     ));
                 }
                 if device.kind != DeviceKindV1::Webauthn {
@@ -1844,12 +2015,9 @@ async fn apply_decision(
                         "unsigned denial names a native device, which always signs",
                     ));
                 }
-                let config = load_hook_config_from(directory).map_err(|error| {
-                    invalid_because("cannot confirm an unsigned denial without hook.json", error)
-                })?;
-                if !server_confirms_denial(&config.server_base_url, &denial).await {
-                    return Err(invalid_decision("denial is not server-confirmed"));
-                }
+                return Err(approval_unavailable(
+                    "browser denial is unsigned; approval unavailable",
+                ));
             }
             // A verdict is an answer about one request during its lifetime.
             // Checked after authenticity so that only a genuine late verdict
@@ -3279,39 +3447,6 @@ async fn activate_device(
     )
 }
 
-/// Whether the server's record authenticates an unsigned denial: the recorded
-/// verdict must be a denial for the same request from the same fingerprint.
-/// Only the authenticated API writes that record, so a directly forged NATS
-/// denial — which has none — fails here. Pure, so tests can drive it without
-/// a server.
-fn denial_confirmed_by(recorded: &DecisionV1, denial: &DenyV1) -> bool {
-    matches!(recorded, DecisionV1::Deny(recorded)
-        if recorded.request_id == denial.request_id
-            && recorded.device_fingerprint == denial.device_fingerprint)
-}
-
-/// Fetches the server's recorded verdict for a request and checks it against
-/// an unsigned denial. Unreachable server, missing record, and mismatch all
-/// mean the same thing: no confirmation, so the denial is not a decision and
-/// the hook keeps waiting for one that is.
-async fn server_confirms_denial(server_base_url: &str, denial: &DenyV1) -> bool {
-    let url = format!(
-        "{server_base_url}/api/v1/requests/{}/verdict",
-        denial.request_id
-    );
-    // `apply_decision` does not pass its directory down; `config_dir()`
-    // and the lane check both pin a sudo verb to the system curl config.
-    let recorded: DecisionV1 = match http_get(&url, CurlConfig::for_directory(&config_dir())).await
-    {
-        Ok(body) => match serde_json::from_slice(&body) {
-            Ok(recorded) => recorded,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
-    };
-    denial_confirmed_by(&recorded, denial)
-}
-
 fn pairing_label_hint(device: &DevicePublicRecordV1, served: &DevicePublicRecordV1) -> String {
     if served.fingerprint == device.fingerprint && served.label != device.label {
         format!(
@@ -4004,6 +4139,8 @@ fn working_folders(values: &[(String, String)], jailed: bool) -> (&str, Option<&
 
 fn execution_context<'a>(
     values: &[(String, String)],
+    command: &str,
+    argv: &[String],
     get: impl Fn(&str) -> Option<&'a str>,
 ) -> Result<(u32, String, Option<ExecutionContext>)> {
     let id = |key: &str| {
@@ -4032,6 +4169,44 @@ fn execution_context<'a>(
                 .map_err(|_| approval_unavailable("invalid sudo supplementary groups"))?,
         ),
     };
+    let edit = if flag("info.sudoedit")? {
+        let nfiles = get("info.sudoedit_nfiles")
+            .ok_or_else(|| approval_unavailable("sudo did not supply sudoedit_nfiles"))?
+            .parse::<usize>()
+            .map_err(|_| approval_unavailable("invalid sudo info.sudoedit_nfiles"))?;
+        if nfiles == 0 {
+            return Err(approval_unavailable("invalid sudo info.sudoedit_nfiles"));
+        }
+        let min_argv = nfiles
+            .checked_add(2)
+            .ok_or_else(|| approval_unavailable("invalid sudo info.sudoedit_nfiles"))?;
+        if argv.len() < min_argv {
+            return Err(approval_unavailable("malformed sudoedit argv"));
+        }
+        let sep_idx = argv.len() - nfiles - 1;
+        if argv[sep_idx] != "--" {
+            return Err(approval_unavailable("sudoedit argv missing -- separator"));
+        }
+        let editor_argv = argv[..sep_idx].to_vec();
+        let files = argv[sep_idx + 1..].to_vec();
+        if command.is_empty()
+            || command.contains(['\0', '\r', '\n'])
+            || editor_argv
+                .iter()
+                .chain(&files)
+                .any(|entry| entry.is_empty() || entry.contains(['\0', '\r', '\n']))
+        {
+            return Err(approval_unavailable("malformed sudoedit context"));
+        }
+        let follow_symlinks = flag("info.sudoedit_follow")?;
+        Some(EditContext {
+            files,
+            editor_argv,
+            follow_symlinks,
+        })
+    } else {
+        None
+    };
     let mut context = ExecutionContext {
         caller_cwd: caller_cwd.map(str::to_owned),
         cwd_optional: flag("info.cwd_optional")?,
@@ -4044,6 +4219,7 @@ fn execution_context<'a>(
         selinux_role: get("info.selinux_role").map(str::to_owned),
         selinux_type: get("info.selinux_type").map(str::to_owned),
         apparmor_profile: get("info.apparmor_profile").map(str::to_owned),
+        edit,
     };
     // With separate real and effective users, neither one's groups are
     // implicit to the reviewer. Keep the complete supplied group context.
@@ -4082,7 +4258,7 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
     let command = last_value("info.command")
         .map(str::to_owned)
         .context("missing info.command")?;
-    let argv = values
+    let argv: Vec<String> = values
         .iter()
         .filter_map(|(key, _)| key.strip_prefix("argv.")?.parse::<u32>().ok())
         .collect::<std::collections::BTreeSet<_>>()
@@ -4108,7 +4284,7 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
             env.len()
         );
     }
-    let (runas_uid, cwd, execution) = execution_context(values, last_value)?;
+    let (runas_uid, cwd, execution) = execution_context(values, &command, &argv, last_value)?;
     let caller = |key: &str| {
         if last_value("caller.uid").is_some() {
             last_value(&format!("caller.{key}"))
@@ -5305,6 +5481,180 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_request_distinguishes_sudoedit_from_ordinary_command() {
+        let edit_req = build_request(&command_context(&[
+            ("info.command", "/usr/bin/less"),
+            ("info.cwd", "/home/caller"),
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]))
+        .unwrap();
+        assert_eq!(edit_req.version, EDIT_VERSION);
+        let edit = edit_req.execution.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(edit.files, vec!["/etc/sudoers"]);
+        assert_eq!(edit.editor_argv, vec!["/usr/bin/less"]);
+        assert!(!edit.follow_symlinks);
+        assert_eq!(edit_req.argv, vec!["/usr/bin/less", "--", "/etc/sudoers"]);
+
+        // Identical argv without info.sudoedit stays an ordinary v1 command.
+        let ordinary_req = build_request(&command_context(&[
+            ("info.command", "/usr/bin/less"),
+            ("info.cwd", "/home/caller"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]))
+        .unwrap();
+        assert_eq!(ordinary_req.version, VERSION_V1);
+        assert!(ordinary_req.execution.is_none());
+
+        let notice = command_announcement(&edit_req, &edit_req.raw_json().unwrap());
+        assert!(
+            notice.contains(
+                "Oshioki is trying to edit as root: /etc/sudoers (editor: /usr/bin/less)"
+            ),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(
+                "This request needs an approver that supports sudoedit (Oshioki 0.8.1 or later)."
+            ),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn build_request_splits_sudoedit_from_tail_when_editor_contains_separator() {
+        let request = build_request(&command_context(&[
+            ("info.command", "/usr/bin/vim"),
+            ("info.cwd", "/etc"),
+            ("info.runas_uid", "33"),
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "2"),
+            ("info.sudoedit_follow", "true"),
+            ("argv.1", "/usr/bin/vim"),
+            ("argv.2", "--"),
+            ("argv.3", "-u"),
+            ("argv.4", "NONE"),
+            ("argv.5", "--"),
+            ("argv.6", "/etc/sudoers"),
+            ("argv.7", "/etc/hosts"),
+        ]))
+        .unwrap();
+        assert_eq!(request.version, EDIT_VERSION);
+        let edit = request.execution.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(edit.editor_argv, vec!["/usr/bin/vim", "--", "-u", "NONE"]);
+        assert_eq!(edit.files, vec!["/etc/sudoers", "/etc/hosts"]);
+        assert!(edit.follow_symlinks);
+
+        let notice = command_announcement(&request, &request.raw_json().unwrap());
+        assert!(
+            notice.contains("Oshioki is trying to edit as uid 33: /etc/sudoers, /etc/hosts (editor: /usr/bin/vim; follow symlinks)"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn build_request_accepts_bare_sudo_editor_name() {
+        let request = build_request(&command_context(&[
+            ("info.command", "/usr/bin/vim"),
+            ("info.cwd", "/home/caller"),
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "vim"),
+            ("argv.2", "-u"),
+            ("argv.3", "NONE"),
+            ("argv.4", "--"),
+            ("argv.5", "/etc/hosts"),
+        ]))
+        .unwrap();
+        assert_eq!(request.version, EDIT_VERSION);
+        assert_eq!(request.command, "/usr/bin/vim");
+        assert_eq!(request.argv, vec!["vim", "-u", "NONE", "--", "/etc/hosts"]);
+        let edit = request.execution.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(edit.editor_argv, vec!["vim", "-u", "NONE"]);
+        assert_eq!(edit.files, vec!["/etc/hosts"]);
+    }
+
+    #[test]
+    fn malformed_sudoedit_metadata_leaves_password_available() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut items = vec![
+                ("info.command", "/usr/bin/less"),
+                ("info.cwd", "/home/caller"),
+            ];
+            items.extend_from_slice(extra);
+            let result = build_request(&command_context(&items));
+            assert_eq!(
+                check_error_exit_code(&result.unwrap_err()),
+                CHECK_RC_UNAVAILABLE,
+                "expected unavailable for {extra:?}"
+            );
+        };
+        // Unrecognized boolean value for info.sudoedit.
+        base(&[("info.sudoedit", "maybe")]);
+        // Missing sudoedit_nfiles.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // sudoedit_nfiles == 0.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "0"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+        ]);
+        // Non-numeric sudoedit_nfiles.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "one"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // Missing -- separator at sep_idx.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "/etc/sudoers"),
+            ("argv.3", "/etc/hosts"),
+        ]);
+        // Too few argv elements for nfiles.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "2"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // Invalid control character in info.command for sudoedit.
+        base(&[
+            ("info.command", "/usr/bin/\nvim"),
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "vim"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+        // Unrecognized sudoedit_follow.
+        base(&[
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("info.sudoedit_follow", "always"),
+            ("argv.1", "/usr/bin/less"),
+            ("argv.2", "--"),
+            ("argv.3", "/etc/sudoers"),
+        ]);
+    }
+
     /// The complete effective environment reaches the signed request in its
     /// original order, including variables not in the finite display
     /// classification and duplicate names.
@@ -5883,43 +6233,6 @@ mod tests {
     fn pin_record_takes_a_path() {
         let cli = Cli::try_parse_from(["oshioki", "pin-record", "/tmp/record.json"]).unwrap();
         assert!(matches!(cli.verb, Verb::PinRecord { .. }));
-    }
-
-    /// The server's record confirms exactly the denial it recorded: same
-    /// request, same fingerprint, denial kind. Anything else stands alone.
-    #[test]
-    fn server_records_confirm_only_matching_denials() {
-        let denial = DenyV1 {
-            version: VERSION_V1,
-            request_id: "req-1".into(),
-            device_fingerprint: URL_SAFE_NO_PAD.encode([26; 16]),
-            signature: None,
-        };
-        assert!(denial_confirmed_by(
-            &DecisionV1::Deny(denial.clone()),
-            &denial
-        ));
-        let mut other_request = denial.clone();
-        other_request.request_id = "req-2".into();
-        assert!(!denial_confirmed_by(
-            &DecisionV1::Deny(other_request),
-            &denial
-        ));
-        let mut other_device = denial.clone();
-        other_device.device_fingerprint = URL_SAFE_NO_PAD.encode([27; 16]);
-        assert!(!denial_confirmed_by(
-            &DecisionV1::Deny(other_device),
-            &denial
-        ));
-        assert!(!denial_confirmed_by(
-            &DecisionV1::ApproveNative(oshioki_protocol::ApproveNativeV1 {
-                version: VERSION_V1,
-                request_id: "req-1".into(),
-                device_fingerprint: denial.device_fingerprint.clone(),
-                signature: URL_SAFE_NO_PAD.encode([28; 64]),
-            }),
-            &denial
-        ));
     }
 
     /// The TLS gate runs before any network: plaintext past loopback (or a
@@ -6835,6 +7148,7 @@ mod tests {
         assert!(!noisy.contains("s3cret"));
         assert!(!noisy.contains('\u{001b}'));
         assert!(noisy.ends_with("..."));
+        assert!(noisy.len() <= MAX_TERMINAL_ERROR_BYTES);
         assert_eq!(
             sanitize_terminal_text("connect to oshioki:s3cret@nats.example.com:4222 failed"),
             "connect to <redacted>@nats.example.com:4222 failed"
@@ -6843,6 +7157,18 @@ mod tests {
             sanitize_terminal_text("connect to sometoken@nats.example.com:4222 failed"),
             "connect to <redacted>@nats.example.com:4222 failed"
         );
+
+        // Truncation caps UTF-8 byte length on a char boundary, not char count.
+        for sample in ["漢".repeat(4096), "🔥".repeat(4096)] {
+            let truncated = sanitize_terminal_text(&sample);
+            assert!(
+                truncated.len() <= MAX_TERMINAL_ERROR_BYTES,
+                "len {} exceeded byte cap {}",
+                truncated.len(),
+                MAX_TERMINAL_ERROR_BYTES
+            );
+            assert!(truncated.ends_with("..."));
+        }
     }
 
     /// Credentials are both-or-neither: one without the other is a config
@@ -9219,10 +9545,29 @@ mod auth_tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
-    /// Only forgeries, including an unsigned denial for a pinned browser
-    /// device that the server does not confirm: the request ends unavailable
-    /// at its deadline, never denied. The browser denial is the one case that
-    /// asks the server.
+    /// A stand-in for the server's verdict lookup that accepts TCP connections
+    /// and holds them open so any blocking `curl --max-time 15` lookup would
+    /// stall and be counted.
+    fn h2_stalling_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (origin, count)
+    }
+
+    /// Only forgeries: the request ignores them and ends unavailable at its
+    /// deadline, never denied and without contacting the server.
     #[tokio::test]
     async fn nats_only_invalid_decisions_end_unavailable() {
         let Some((_broker, url)) = h2_broker().await else {
@@ -9238,13 +9583,7 @@ mod auth_tests {
         let (origin, contacted) = h2_counting_server();
         h2_server_config(&directory, &origin);
         let request = build_synthetic_request();
-        let mut verdicts = h2_forgeries(&request, &device);
-        verdicts.push(h2_json(&DecisionV1::Deny(DenyV1 {
-            version: VERSION_V1,
-            request_id: request.request_id.clone(),
-            device_fingerprint: browser.fingerprint.clone(),
-            signature: None,
-        })));
+        let verdicts = h2_forgeries(&request, &device);
         let peer = h2_nats_peer(
             &url,
             format!("oshioki.request.{}", request.host),
@@ -9264,7 +9603,281 @@ mod auth_tests {
             "{error:#}"
         );
         assert!(display_error(&error).contains("were ignored"), "{error:#}");
-        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// An unsigned browser denial cannot be verified by the device, so it
+    /// ends as unavailable (exit 2, keeping password fallback) immediately
+    /// without contacting the server.
+    #[tokio::test]
+    async fn unsigned_browser_denial_ends_unavailable_without_server_lookup() {
+        let (browser, _) = webauthn_test_device();
+        let directory = h2_dir("unsigned-browser-deny", "", vec![browser.clone()]);
+        let (origin, contacted) = h2_counting_server();
+        h2_server_config(&directory, &origin);
+        let request = build_synthetic_request();
+        let raw = request.raw_json().unwrap();
+        let denial = DecisionV1::Deny(DenyV1 {
+            version: VERSION_V1,
+            request_id: request.request_id.clone(),
+            device_fingerprint: browser.fingerprint.clone(),
+            signature: None,
+        });
+
+        let started = std::time::Instant::now();
+        let error = apply_decision(
+            denial.clone(),
+            DecisionLane::Remote,
+            &request,
+            &raw,
+            std::slice::from_ref(&browser),
+            0,
+            &directory,
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
+        assert!(
+            !is_invalid_decision(&error),
+            "unsigned browser denial must end the wait rather than be ignored: {error:#}"
+        );
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Even past request expiry, an unsigned browser denial stays unavailable
+        // and never escalates to exit 1.
+        let mut expired = request;
+        expired.expires_at = now() - 10;
+        let error = apply_decision(
+            denial,
+            DecisionLane::Remote,
+            &expired,
+            &raw,
+            std::slice::from_ref(&browser),
+            0,
+            &directory,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A validly signed native denial stays final (exit 1) even when preceded
+    /// by invalid candidates.
+    #[tokio::test]
+    async fn signed_native_denial_remains_explicit_denial() {
+        let (device, signing) = super::tests::deny_test_device();
+        let impostor = SigningKey::from_slice(&[81; 32]).unwrap();
+        let directory = h2_dir("signed-native-deny", "", vec![device.clone()]);
+        let request = build_synthetic_request();
+        let raw = request.raw_json().unwrap();
+        let candidates = vec![
+            Ok(DecisionV1::Deny(DenyV1 {
+                version: VERSION_V1,
+                request_id: request.request_id.clone(),
+                device_fingerprint: device.fingerprint.clone(),
+                signature: None,
+            })),
+            Ok(DecisionV1::Deny(super::tests::deny_for(
+                &impostor,
+                &request.request_id,
+                &device,
+            ))),
+            Ok(DecisionV1::Deny(super::tests::deny_for(
+                &signing,
+                &request.request_id,
+                &device,
+            ))),
+        ];
+        let stream: oshioki_transport::DecisionStream<DecisionV1> =
+            Box::pin(futures::stream::iter(candidates));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let error = first_valid_decision(stream, deadline, |decision| {
+            apply_decision(
+                decision,
+                DecisionLane::Remote,
+                &request,
+                &raw,
+                std::slice::from_ref(&device),
+                0,
+                &directory,
+            )
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(check_error_exit_code(&error), CHECK_RC_DENIED, "{error:#}");
+        assert!(
+            display_error(&error).contains("explicitly denied"),
+            "{error:#}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A flood of forged unsigned denials cannot stall the decision loop behind
+    /// 15-second server confirmation lookups: browser-targeted ones end
+    /// immediately as unavailable, and native/unpinned ones are skipped at once
+    /// so a genuine signed approval still succeeds.
+    #[tokio::test]
+    async fn forged_unsigned_denial_flood_cannot_block_decision_loop() {
+        let (device, signing) = super::tests::deny_test_device();
+        let (browser, _) = webauthn_test_device();
+        let directory = h2_dir(
+            "unsigned-deny-flood",
+            "",
+            vec![device.clone(), browser.clone()],
+        );
+        let (origin, contacted) = h2_stalling_server();
+        h2_server_config(&directory, &origin);
+        let request = build_synthetic_request();
+        let raw = request.raw_json().unwrap();
+        let active = vec![device.clone(), browser.clone()];
+
+        // Flood naming the pinned browser device ends promptly as unavailable
+        // with zero server lookups.
+        let browser_flood: Vec<Result<DecisionV1>> = (0..20)
+            .map(|_| {
+                Ok(DecisionV1::Deny(DenyV1 {
+                    version: VERSION_V1,
+                    request_id: request.request_id.clone(),
+                    device_fingerprint: browser.fingerprint.clone(),
+                    signature: None,
+                }))
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let error = first_valid_decision(
+            Box::pin(futures::stream::iter(browser_flood)),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            |decision| {
+                apply_decision(
+                    decision,
+                    DecisionLane::Remote,
+                    &request,
+                    &raw,
+                    &active,
+                    0,
+                    &directory,
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unsigned browser denial flood stalled for {:?}: {error:#}",
+            started.elapsed()
+        );
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Flood naming native or unpinned devices is skipped immediately and
+        // does not starve a subsequent genuine signed approval.
+        let mut native_flood: Vec<Result<DecisionV1>> = (0..20)
+            .map(|i| {
+                Ok(DecisionV1::Deny(DenyV1 {
+                    version: VERSION_V1,
+                    request_id: request.request_id.clone(),
+                    device_fingerprint: if i % 2 == 0 {
+                        device.fingerprint.clone()
+                    } else {
+                        URL_SAFE_NO_PAD.encode([82; 16])
+                    },
+                    signature: None,
+                }))
+            })
+            .collect();
+        native_flood.push(Ok(h2_native_approval(&signing, &device, &request)));
+        let started = std::time::Instant::now();
+        first_valid_decision(
+            Box::pin(futures::stream::iter(native_flood)),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            |decision| {
+                apply_decision(
+                    decision,
+                    DecisionLane::Remote,
+                    &request,
+                    &raw,
+                    &active,
+                    0,
+                    &directory,
+                )
+            },
+        )
+        .await
+        .expect("genuine signed approval after unsigned denial flood must succeed");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unsigned native denial flood stalled for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Over real NATS, a flood of unsigned denials naming a pinned browser
+    /// device ends promptly as unavailable without contacting the server.
+    #[tokio::test]
+    async fn nats_unsigned_browser_denial_flood_ends_unavailable_without_blocking() {
+        let Some((_broker, url)) = h2_broker().await else {
+            return;
+        };
+        let (browser, _) = webauthn_test_device();
+        let directory = h2_dir(
+            "nats-browser-deny-flood",
+            &format!("NATS_URL={url}\n"),
+            vec![browser.clone()],
+        );
+        let (origin, contacted) = h2_stalling_server();
+        h2_server_config(&directory, &origin);
+        let request = build_synthetic_request();
+        let verdicts: Vec<Vec<u8>> = (0..20)
+            .map(|_| {
+                h2_json(&DecisionV1::Deny(DenyV1 {
+                    version: VERSION_V1,
+                    request_id: request.request_id.clone(),
+                    device_fingerprint: browser.fingerprint.clone(),
+                    signature: None,
+                }))
+            })
+            .collect();
+        let peer = h2_nats_peer(
+            &url,
+            format!("oshioki.request.{}", request.host),
+            request.request_id.clone(),
+            verdicts,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let error = execute_request_at(request, Duration::from_secs(20), &directory, false)
+            .await
+            .unwrap_err();
+        peer.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "NATS unsigned browser denial flood stalled for {:?}: {error:#}",
+            started.elapsed()
+        );
+        assert_eq!(
+            check_error_exit_code(&error),
+            CHECK_RC_UNAVAILABLE,
+            "{error:#}"
+        );
+        assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&directory);
     }
 

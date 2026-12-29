@@ -103,7 +103,19 @@ Leave out `--local` if this Mac uses an Oshioki server. If sudo already uses
 Oshioki through PAM, setup updates the PAM module too. Keep a root shell open
 until setup reports that `sudo true` succeeded.
 
-If phone setup runs the server on this Mac, restart it to load the new version:
+If phone setup runs the server on this Mac, re-run `oshioki-phone-setup` to
+update the root-owned binary copies under
+`/Library/Application Support/Oshioki/phone-server/bin/` and reload the
+LaunchDaemons (this also migrates an earlier `0.8.0` user-level LaunchAgent
+setup to system LaunchDaemons):
+
+```sh
+oshioki-phone-setup
+sudo oshioki-phone-setup --status
+```
+
+If an existing `0.8.0` user-level setup has not been migrated yet, restarting
+its legacy user LaunchAgent still works until you re-run `oshioki-phone-setup`:
 
 ```sh
 launchctl kickstart -k "gui/$(id -u)/com.oshioki.phone-server.server"
@@ -262,14 +274,19 @@ managed rule. Never source this file or delete it to unblock a retry.
 
 ### Other services
 
-Phone setup's user services are separate from the packaged system service.
-For a managed Tailscale setup, run `/usr/sbin/oshioki-phone-setup` as the
-hosting user to refresh them. Then run
-`systemctl --user restart oshioki-phone-server.service` to load
-the updated binary. Setup leaves a running service alone when its unit is
-unchanged. See the [phone guide](phone-enrollment.md#keep-it-working)
-for the status check. For external HTTPS, restart the server in its own
-deployment.
+Managed phone setup runs system services (`oshioki-phone-server-nats.service`,
+`oshioki-phone-server.socket`, and `oshioki-phone-server.service`) separate
+from the standalone `oshioki-server.service` unit. On Debian upgrades, active
+managed phone units that execute `/usr/sbin/oshioki-server` are restarted
+automatically while `oshioki-phone-server.socket` continues holding the
+loopback port. If your
+host still runs an unmigrated `0.8.0` user-level phone setup, or uses copied
+binaries under `/opt/oshioki/phone-server/bin`, re-run
+`/usr/sbin/oshioki-phone-setup` as your normal user to migrate or refresh them
+and inspect status with `sudo /usr/sbin/oshioki-phone-setup --status`. See the
+[phone guide](phone-enrollment.md#keep-it-working) for paths, migration
+details, and post-migration `hook_pass` rotation. For external HTTPS, restart
+the server in its own deployment.
 
 For source installs, rebuild the same components, regenerate the installer
 manifest, and repeat the [installation](install.md) using the existing state.
@@ -307,6 +324,37 @@ Data created after the snapshot will be lost.
 If an older agent cannot read a migrated identity, stop it and restore
 `agent.json.prev` to `agent.json` with mode 0600. On macOS, retain the
 login keychain as well as the identity file.
+
+To roll back a migrated managed phone setup to `0.8.0` user-level services:
+
+1. Run `oshioki-phone-setup --uninstall` (without `--purge`) **first**, before
+   downgrading to `0.8.0`. This stops and removes the system units,
+   `oshioki-phone-server.socket` (or macOS LaunchDaemons), `--env-file`
+   references, `runtime.json`, and verified Tailscale Serve route while
+   preserving SQLite/NATS state and `/etc/oshioki`.
+2. Checkpoint the system SQLite WAL before copying anything back (Linux path
+   shown; on macOS use
+   `/Library/Application Support/Oshioki/phone-server/state/server/state.sqlite3`):
+
+   ```sh
+   sudo sqlite3 /var/lib/oshioki/phone-server/server/state.sqlite3 "PRAGMA wal_checkpoint(TRUNCATE);"
+   ```
+
+   Then remove any stale `state.sqlite3-wal` and `state.sqlite3-shm` sidecar
+   files in `~/.local/share/oshioki/phone-server/server/`, and copy the
+   checkpointed `state.sqlite3` and `vapid-private.pem` back into
+   `~/.local/share/oshioki/phone-server/server/` (`0600`, user-owned).
+3. Remove `~/.local/share/oshioki/phone-server/MIGRATED-TO-SYSTEM`, move the
+   archived `*.migrated-<timestamp>` user units or LaunchAgents back to their
+   original names, downgrade to `0.8.0` if desired, and re-enable the legacy
+   units (`systemctl --user daemon-reload && systemctl --user enable --now oshioki-phone-server-nats.service oshioki-phone-server.service`
+   on Linux, or `launchctl bootstrap "gui/$(id -u)" ...` on macOS). If you
+   later upgrade and re-run `oshioki-phone-setup`, it detects the restored
+   legacy directory, archives the older system `state.sqlite3` as
+   `state.pre-remigrate-<timestamp>.sqlite3`, and imports the newer legacy DB.
+   Because `hook_pass` and the SQLite schema (`user_version` 5) are preserved
+   across migration, existing paired sudo hooks and browser passkeys continue
+   to work.
 
 The [compatibility contract](compatibility.md) defines supported version
 combinations, snapshot naming, and the automated upgrade/restore checks.

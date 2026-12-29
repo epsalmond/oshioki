@@ -89,6 +89,15 @@ pub struct CapturedCommand {
     pub cwd: Option<String>,
 }
 
+/// Summary of a `sudoedit` request. When command capture is off, `targets`
+/// stores basenames only; when capture is on, `targets` stores full paths.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptEdit {
+    pub file_count: usize,
+    pub editor: String,
+    pub targets: Vec<String>,
+}
+
 /// One request this device claimed, and how it ended here.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -113,6 +122,8 @@ pub struct Receipt {
     pub recipients: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured: Option<CapturedCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<ReceiptEdit>,
 }
 
 impl Drop for Receipt {
@@ -129,6 +140,10 @@ impl Drop for Receipt {
         if let Some(captured) = &mut self.captured {
             captured.argv.zeroize();
             captured.cwd.zeroize();
+        }
+        if let Some(edit) = &mut self.edit {
+            edit.editor.zeroize();
+            edit.targets.zeroize();
         }
         self.recipients.zeroize();
     }
@@ -175,11 +190,19 @@ redacted_debug!(
     Account,
     Executable,
     CapturedCommand,
+    ReceiptEdit,
     Receipt,
     DeliveryEvent,
     Record,
     ActivityEntry
 );
+
+fn path_basename(path: &str) -> String {
+    path.rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
 
 /// The claimed request a receipt describes.
 #[derive(Clone, Copy)]
@@ -213,6 +236,19 @@ impl ClaimedRequest<'_> {
         match self {
             Self::Command(opened) => {
                 let request = &opened.request;
+                let edit = request
+                    .execution
+                    .as_ref()
+                    .and_then(|ctx| ctx.edit.as_ref())
+                    .map(|edit| ReceiptEdit {
+                        file_count: edit.files.len(),
+                        editor: request.command.clone(),
+                        targets: if capture {
+                            edit.files.clone()
+                        } else {
+                            edit.files.iter().map(|path| path_basename(path)).collect()
+                        },
+                    });
                 Receipt {
                     key,
                     at,
@@ -239,6 +275,7 @@ impl ClaimedRequest<'_> {
                         argv: request.argv.clone(),
                         cwd: Some(request.cwd.clone()),
                     }),
+                    edit,
                 }
             }
             Self::Authentication(opened) => {
@@ -273,6 +310,7 @@ impl ClaimedRequest<'_> {
                         argv: argv.to_vec(),
                         cwd: cwd.cloned(),
                     }),
+                    edit: None,
                 }
             }
         }

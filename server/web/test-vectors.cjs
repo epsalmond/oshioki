@@ -13,7 +13,10 @@ sodium.ready.then(() => {
   const browserContext = { console, TextEncoder, TextDecoder, crypto: {}, globalThis: {} };
   vm.createContext(browserContext);
   vm.runInContext(browserSource, browserContext, { filename: "app.js" });
-  const { formatEnvironment, quoteReviewString, formatInvocation, escapeReview } = browserContext.globalThis.OshiokiApprovalReview;
+  const {
+    formatEnvironment, quoteReviewString, formatInvocation, escapeReview,
+    commandVersion, validateCommandRequest, executionDetails, formatEditEditor,
+  } = browserContext.globalThis.OshiokiApprovalReview;
   for (const [input, expected] of require("./review-vectors.json")) {
     assert.equal(escapeReview(input), expected);
   }
@@ -40,6 +43,75 @@ sodium.ready.then(() => {
   assert.equal(requestGolden.version, 1);
   assert.equal(requestGolden.request_id, "req-1");
   assert.equal(requestGolden.command, "/usr/bin/apt");
+  validateCommandRequest(requestGolden, "req-1");
+
+  const execGolden = JSON.parse(fs.readFileSync(
+    `${__dirname}/../../tests/compat/goldens/request-execution.json`,
+    "utf8",
+  ));
+  assert.equal(commandVersion(execGolden.execution), 4);
+  validateCommandRequest(execGolden, "req-1");
+
+  const sudoeditGolden = JSON.parse(fs.readFileSync(
+    `${__dirname}/../../tests/compat/goldens/request-v5-sudoedit.json`,
+    "utf8",
+  ));
+  assert.equal(sudoeditGolden.version, 5);
+  assert.equal(commandVersion(sudoeditGolden.execution), 5);
+  validateCommandRequest(sudoeditGolden, "req-1");
+  assert.equal(executionDetails(sudoeditGolden.execution), "");
+  assert.equal(executionDetails(sudoeditGolden.execution, "/home/alex"), "");
+  assert.equal(
+    executionDetails({ edit: { ...sudoeditGolden.execution.edit, follow_symlinks: true } }),
+    "Follows symbolic links when opening target files",
+  );
+  assert.equal(
+    executionDetails(
+      { edit: { files: ["./sudoers"], editor_argv: ["/usr/bin/less"], follow_symlinks: false } },
+      "/etc",
+    ),
+    'Working folder: "/etc"',
+  );
+  assert.equal(
+    executionDetails(
+      { edit: { files: ["/etc/hosts", "nginx.conf"], editor_argv: ["/usr/bin/vim"], follow_symlinks: true } },
+      "/etc/nginx",
+    ),
+    'Working folder: "/etc/nginx"\nFollows symbolic links when opening target files',
+  );
+  // Bare SUDO_EDITOR=vim resolves command to /usr/bin/vim while argv[0] stays "vim".
+  const bareEditorEdit = {
+    ...sudoeditGolden,
+    command: "/usr/bin/vim",
+    argv: ["vim", "-u", "NONE", "--", "/etc/sudoers"],
+    execution: { edit: { files: ["/etc/sudoers"], editor_argv: ["vim", "-u", "NONE"] } },
+  };
+  validateCommandRequest(bareEditorEdit, "req-1");
+  assert.equal(formatEditEditor("/usr/bin/less", ["/usr/bin/less"]), "/usr/bin/less");
+  assert.equal(formatEditEditor("/usr/bin/vim", ["vim", "-u", "NONE"]), "/usr/bin/vim (argv vim -u NONE)");
+  // Version downgrade and malformed v5 shapes are rejected before display/signing.
+  assert.throws(() => validateCommandRequest({ ...sudoeditGolden, version: 1 }, "req-1"));
+  assert.throws(() => validateCommandRequest({ ...sudoeditGolden, version: 4 }, "req-1"));
+  assert.throws(() => validateCommandRequest({ ...requestGolden, version: 5 }, "req-1"));
+  assert.throws(() => validateCommandRequest({ ...sudoeditGolden, command: "" }, "req-1"));
+  assert.throws(() => validateCommandRequest({ ...sudoeditGolden, command: "/usr/bin/\nvim" }, "req-1"));
+  assert.throws(() => validateCommandRequest({
+    ...sudoeditGolden, argv: ["/usr/bin/less", "/etc/sudoers"],
+  }, "req-1"));
+  assert.throws(() => validateCommandRequest({
+    ...sudoeditGolden,
+    argv: ["/usr/bin/less", "--", "/etc/other"],
+  }, "req-1"));
+  assert.throws(() => validateCommandRequest({
+    ...sudoeditGolden,
+    argv: ["/usr/bin/less", "--"],
+    execution: { edit: { files: [], editor_argv: ["/usr/bin/less"] } },
+  }, "req-1"));
+  assert.throws(() => validateCommandRequest({
+    ...sudoeditGolden,
+    argv: ["/usr/bin/less", "--", "/etc/\nsudoers"],
+    execution: { edit: { files: ["/etc/\nsudoers"], editor_argv: ["/usr/bin/less"] } },
+  }, "req-1"));
   const authGolden = JSON.parse(fs.readFileSync(
     `${__dirname}/../../tests/compat/goldens/auth-envelope-v2.json`,
     "utf8",

@@ -27,7 +27,8 @@ function previewPush(enabled) {
 function demo(page) {
   picker.value = page;
   const setup = ["inbox", "empty", "setup"].includes(page);
-  const main = element("page-" + (setup ? "setup" : page)).content.cloneNode(true);
+  const template = ["sudoedit", "sudoedit-multi"].includes(page) ? "request" : setup ? "setup" : page;
+  const main = element("page-" + template).content.cloneNode(true);
   document.querySelector("main").replaceWith(main);
   scrollTo(0, 0);
   if (setup) {
@@ -54,7 +55,7 @@ function demo(page) {
     };
     return;
   }
-  const lane = page === "tool-approval" ? "tool" : page;
+  const lane = page === "tool-approval" ? "tool" : ["sudoedit", "sudoedit-multi"].includes(page) ? "request" : page;
   const time = { issued_at: at(-0.2), expires_at: at(0.8) };
   const command = ["/usr/bin/systemctl", "restart", "caddy"];
   if (page === "request") {
@@ -62,6 +63,26 @@ function demo(page) {
       command: command[0], argv: command, cwd: "/etc/caddy",
       pid_chain: ["sudo (2406)", "bash (2383)"], session: "Restart web proxy",
       env: [{ name: "LANG", value: "C.UTF-8" }, { name: "TERM", value: "xterm-256color" }] });
+  } else if (page === "sudoedit") {
+    presentCommand({ ...time, version: 5, host: "build", user: "alex", uid: 501, runas_uid: 0,
+      command: "/usr/bin/less", argv: ["/usr/bin/less", "--", "/etc/sudoers"],
+      execution: { edit: { files: ["/etc/sudoers"], editor_argv: ["/usr/bin/less"], follow_symlinks: false } },
+      cwd: "/home/alex", pid_chain: ["sudoedit (2410)", "bash (2383)"], session: "Check sudoers",
+      env: [{ name: "SUDO_EDITOR", value: "/usr/bin/less" }, { name: "LANG", value: "C.UTF-8" }] });
+  } else if (page === "sudoedit-multi") {
+    presentCommand({ ...time, version: 5, host: "web-01", user: "alex", uid: 501, runas_uid: 33,
+      command: "/usr/bin/vim",
+      argv: ["/usr/bin/vim", "-u", "NONE", "--", "/etc/nginx/sites-available/app.conf", "/etc/nginx/snippets/tls.conf"],
+      execution: {
+        runas_gid: 33,
+        edit: {
+          files: ["/etc/nginx/sites-available/app.conf", "/etc/nginx/snippets/tls.conf"],
+          editor_argv: ["/usr/bin/vim", "-u", "NONE"],
+          follow_symlinks: true,
+        },
+      },
+      cwd: "/etc/nginx", pid_chain: ["sudoedit (2419)", "bash (2383)"], session: "Update TLS config",
+      env: [{ name: "SUDO_EDITOR", value: "/usr/bin/vim -u NONE" }, { name: "TERM", value: "xterm-256color" }] });
   } else if (page === "auth") {
     presentAuthentication({ ...time,
       trusted: { host: "build", pam_user: "alex", pam_uid: 501, invoking_user: "alex",

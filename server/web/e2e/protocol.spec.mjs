@@ -328,7 +328,7 @@ async function requestWith(profile, device, action, { binary = hookBinary, befor
     expect(result.code, result.stderr).toBe(0);
   } else {
     expect(result.code).not.toBe(0);
-    expect(result.stderr).toContain("request explicitly denied");
+    expect(result.stderr).toContain("browser denial is unsigned; approval unavailable");
   }
   return { envelope, result };
 }
@@ -888,7 +888,7 @@ if (direct) {
         expect(result.code, result.stderr).toBe(0);
       } else if (action === "deny") {
         expect(result.code).not.toBe(0);
-        expect(result.stderr).toContain("request explicitly denied");
+        expect(result.stderr).toContain("browser denial is unsigned; approval unavailable");
       } else {
         expect(result.code).not.toBe(0);
         expect(result.stderr).toMatch(/expired|deadline|timed out/i);

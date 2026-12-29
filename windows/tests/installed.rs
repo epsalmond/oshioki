@@ -58,6 +58,7 @@ impl Fixture {
             "expected an isolated test broker"
         );
         let bus = async_nats::ConnectOptions::new()
+            .ignore_discovered_servers()
             .user_and_password(get("NATS_USER=")?.into(), get("NATS_PASS=")?.into())
             .connect(url)
             .await?;

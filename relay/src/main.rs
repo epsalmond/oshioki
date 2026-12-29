@@ -219,8 +219,9 @@ async fn authorize_account(
 
 fn nats_options(url: &str) -> Result<async_nats::ConnectOptions> {
     let parsed = url::Url::parse(url).context("parse NATS URL")?;
-    let mut options =
-        async_nats::ConnectOptions::new().require_tls(oshioki_protocol::nats_url_is_tls(url));
+    let mut options = async_nats::ConnectOptions::new()
+        .ignore_discovered_servers()
+        .require_tls(oshioki_protocol::nats_url_is_tls(url));
     if parsed.username().is_empty() {
         ensure!(
             parsed.password().is_none(),

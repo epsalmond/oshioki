@@ -49,12 +49,22 @@ If the check succeeds, run setup in the same shell.
 "$PHONE_SETUP"
 ```
 
-Setup starts a local server and JetStream broker on loopback and publishes
-HTTPS through Tailscale Serve on port 18444 by default. Serve takes that port
-for **all tailnet traffic to this host**, not only its `*.ts.net` name. Setup
-refuses an unrelated Serve configuration or an existing TCP listener on the
-chosen port, and stops if it cannot inspect listeners. On Linux it requires a
-systemd user service manager.
+Setup starts a root-managed local server and JetStream broker on loopback under
+a dedicated unprivileged service account (`oshioki` on Linux, `_oshioki` on
+macOS) and publishes HTTPS through Tailscale Serve on port 18444 by default.
+Serve takes that port for **all tailnet traffic to this host**, not only its
+`*.ts.net` name. Setup refuses an unrelated Serve configuration or an existing
+TCP listener on the chosen port, verifies listener ownership by UID before
+trusting the broker, server, or Tailscale Serve, and stops if it cannot inspect
+listeners. On Linux it configures systemd system units; on macOS it configures
+system LaunchDaemons.
+
+Run `"$PHONE_SETUP" --status` (or `sudo "$PHONE_SETUP" --status` for full
+listener UID verification) to inspect managed paths, service status, binary
+paths, migration state, and health. Run `"$PHONE_SETUP" --uninstall` to stop
+and remove the managed system services and verified Tailscale Serve route while
+preserving SQLite/NATS state and `/etc/oshioki`; add `--purge` to also remove
+managed phone-server config, copied binaries, logs, and state.
 
 Choose another free port with `--https-port <port>` if needed. You can request
 `--https-port 443`, but Serve will intercept port 443 for every tailnet client;
@@ -75,12 +85,32 @@ That option configures the host without starting services. The server's
 `OSHIOKI_ORIGIN` must match the HTTPS URL and `OSHIOKI_RP_ID` its hostname.
 See [server requirements](requirements.md) if you operate that deployment.
 
+### Managed Tailscale Serve trust boundary
+
+Managed local setup isolates the Oshioki server, NATS broker, configuration,
+and state from the guarded user account, while relying on Tailscale Serve for
+HTTPS ingress. Note two platform limits on who can modify Tailscale Serve:
+
+- **Linux:** Do not set the guarded account as Tailscale's `--operator`
+  (`sudo tailscale set --operator=""`), because a Tailscale operator can
+  re-point Tailscale Serve without `sudo`. Setup checks Tailscale preferences
+  on Linux and prints a warning if the invoking account is configured as the
+  Tailscale operator.
+- **macOS:** The Tailscale GUI app (App Store or Standalone) grants the
+  logged-in user direct control over Tailscale Serve, and Homebrew or app
+  bundle paths do not provide a strictly root-owned `tailscale` CLI. On first
+  setup, check the `--origin` URL in the `sudo` approval prompt. When guarding
+  macOS `sudo` with browser approval, run the approval server on a separate
+  host (or use native Mac Touch ID / Secure Enclave approvals).
+
 ### Rotate an existing host’s NATS credentials
 
 Phone setup preserves the broker and credentials of a paired host. It
-refuses to replace either, even when only the password changed. For an
-external broker, keep an independent administrator session open and keep
-the old hook account working until you have verified its replacement.
+refuses to replace either, even when only the password changed. Keep an
+independent administrator session open and keep the old hook account working
+until you have verified its replacement.
+
+For an external broker:
 
 1. Give the new account the existing hook permissions on the same broker.
    Keep the server, agent and tool accounts separate. Check the new
@@ -93,6 +123,25 @@ the old hook account working until you have verified its replacement.
 3. Test a new approval and a denial from a second terminal. If either fails,
    restore both configurations and test again. Retire the old account only
    after every host that used it has switched successfully.
+
+For the root-managed local phone broker (for example after migrating from
+`0.8.0`):
+
+1. Back up `/etc/oshioki/{config.env,install.env}` and the managed broker
+   config (`/etc/oshioki-phone-server/{credentials.json,nats.conf}` on Linux,
+   or `/Library/Application Support/Oshioki/phone-server/etc/{credentials.json,nats.conf}`
+   on macOS) privately as root.
+2. Generate a fresh URL-safe password (for example
+   `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`), update
+   `hook_pass` in `credentials.json` (`0600`) and the `oshioki-hook` password
+   in `nats.conf` (`0640`), then restart the managed NATS service
+   (`sudo systemctl restart oshioki-phone-server-nats.service` on Linux, or
+   `sudo launchctl kickstart -k system/com.oshioki.phone-server.nats` on macOS).
+3. Update `NATS_PASS` in `/etc/oshioki/config.env` and `/etc/oshioki/install.env`
+   (if present) to the same new password while preserving `0600` root ownership
+   and all other settings.
+4. Verify with `sudo oshioki test` and a real `sudo -k && sudo true` from a
+   second terminal before closing your backup administrator session.
 
 ## 2. Enroll
 
@@ -198,29 +247,57 @@ endpoint, creates a fresh one, and registers the enrollments still saved in the
 app. Re-enroll first if the enrollment credentials themselves were also lost.
 Clearing browser storage is not a way to transfer endpoint ownership.
 
-Managed state and logs live under `~/.local/share/oshioki/phone-server`.
-The default ports are NATS 14222, HTTP 18443, and Tailscale HTTPS 18444,
-configurable with `--nats-port`, `--server-port`, and `--https-port`. Re-run
-setup after a package update. Existing phone setup state keeps its recorded
-browser origin; setup refuses an origin change because passkeys and browser
-enrollment data are scoped to that origin. On
-Linux, setup may leave a running service on the previous binary when its unit
-is unchanged. Restart and verify the server unit:
+Managed system configuration, state, and service files live under:
+
+| Platform | Config (`0750`) | Runtime state (`0700`) | Root-owned binaries | System services |
+| --- | --- | --- | --- | --- |
+| Linux | `/etc/oshioki-phone-server` | `/var/lib/oshioki/phone-server` | Validated system path or `/opt/oshioki/phone-server/bin` | `oshioki-phone-server-nats.service`, `oshioki-phone-server.socket`, `oshioki-phone-server.service` |
+| macOS | `/Library/Application Support/Oshioki/phone-server/etc` | `/Library/Application Support/Oshioki/phone-server/state` | `/Library/Application Support/Oshioki/phone-server/bin` | `com.oshioki.phone-server.nats`, `com.oshioki.phone-server.server` (`/Library/LaunchDaemons`, `Sockets` held by `launchd`, logs in `/Library/Logs/Oshioki/phone-server`) |
+
+The invoking user retains only `~/.local/share/oshioki/phone-server/requester.env`
+(`0600`) for unprivileged tool approvals. The default ports are NATS 14222,
+HTTP 18443, and Tailscale HTTPS 18444, configurable with `--nats-port`,
+`--server-port`, and `--https-port`. On Linux, `oshioki-phone-server.socket`
+holds `127.0.0.1:<server-port>` in PID 1 across restarts and package upgrades;
+on macOS, `launchd` holds the same socket via the LaunchDaemon `Sockets`
+dictionary. Re-run setup after a package update if binaries were copied or to
+migrate an earlier `0.8.0` user-level setup.
+Existing phone setup state keeps its recorded browser origin; setup refuses an
+origin change because passkeys and browser enrollment data are scoped to that
+origin.
+
+When re-running setup on a host with a `0.8.0` user-level installation under
+`~/.local/share/oshioki/phone-server`, setup leaves the legacy user services
+running during the `sudo` approval prompt so phone-only accounts can approve
+the migration. After `sudo` succeeds, root stops the legacy user services,
+copies and integrity-checks `state.sqlite3` (including WAL and
+`state.pre-v*.sqlite3` snapshots), `vapid-private.pem`, and the JetStream store
+into the system state directory, rotates the internal `server_pass`, preserves
+`hook_pass` so paired sudo hooks and rollback stay intact, and starts the new
+system services and socket. The unprivileged post-step then archives the legacy
+user units (`*.migrated-<timestamp>`) and writes a `MIGRATED-TO-SYSTEM` marker,
+leaving the legacy directory intact as a rollback backup. Because `hook_pass`
+was readable by the invoking user under `0.8.0`, rotate it after migration
+following
+[Rotate an existing host’s NATS credentials](#rotate-an-existing-hosts-nats-credentials).
+
+On Linux, check or restart the managed system units with:
 
 ```sh
-systemctl --user restart oshioki-phone-server.service
-systemctl --user status oshioki-phone-server.service
+sudo systemctl status oshioki-phone-server-nats.service oshioki-phone-server.socket oshioki-phone-server.service
+sudo systemctl restart oshioki-phone-server.service
 ```
 
-On macOS the service labels are `com.oshioki.phone-server.nats` and
-`com.oshioki.phone-server.server`. On Linux:
+On macOS, inspect the LaunchDaemons in the `system` domain:
 
 ```sh
-systemctl --user status oshioki-phone-server-nats.service oshioki-phone-server.service
+sudo launchctl print system/com.oshioki.phone-server.nats
+sudo launchctl print system/com.oshioki.phone-server.server
 ```
 
-The hosting user's service manager must remain running. Use an always-on server
-if approvals must work while a laptop sleeps.
+Because these run as system services, approvals keep working across user login
+and logout without user-session lingering. Use an always-on server if approvals
+must work while a laptop sleeps.
 
 | Problem | Next step |
 | --- | --- |

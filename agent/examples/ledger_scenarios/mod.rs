@@ -8,8 +8,8 @@
 #![allow(dead_code)]
 
 use oshioki_agent::ledger_view::{
-    Account, CapturedCommand, Change, Decision, Delivery, Executable, LedgerFacts, LedgerView,
-    Moment, Outcome, ReceiptFacts, Refusal, Service, Settings, ThisMac, Transport,
+    Account, CapturedCommand, Change, Decision, Delivery, EditReceipt, Executable, LedgerFacts,
+    LedgerView, Moment, Outcome, ReceiptFacts, Refusal, Service, Settings, ThisMac, Transport,
 };
 
 /// Where a prototype starts, or what a screenshot shows.
@@ -144,8 +144,19 @@ fn command(id: u64, ago: i64, host: &str, path: &str) -> ReceiptFacts {
         transport: Transport::Nats,
         executable: Executable::Resolved(path.into()),
         captured: None,
+        edit: None,
         recipients: vec![MAC.into(), PHONE.into(), TABLET.into()],
     }
+}
+
+fn sudoedit(id: u64, ago: i64, host: &str, editor: &str, targets: &[&str]) -> ReceiptFacts {
+    let mut facts = command(id, ago, host, editor);
+    facts.edit = Some(EditReceipt {
+        file_count: targets.len(),
+        editor: editor.into(),
+        targets: targets.iter().map(|path| (*path).to_owned()).collect(),
+    });
+    facts
 }
 
 fn login(id: u64, ago: i64, host: &str, word: Option<&str>) -> ReceiptFacts {
@@ -176,6 +187,7 @@ fn everyday() -> Vec<ReceiptFacts> {
     database.target = account("postgres", 113);
     vec![
         command(1, 0, "nas", "/usr/bin/systemctl"),
+        sudoedit(13, 4 * MINUTE, "build", "/usr/bin/less", &["sudoers"]),
         ended(
             command(2, 8 * MINUTE, "nas", "/usr/bin/rm"),
             Outcome::Signed(Decision::Deny),
@@ -258,7 +270,32 @@ fn difficult() -> Vec<ReceiptFacts> {
         argv: vec!["sudo".into(), "TOKEN=example".into(), "./install.sh".into()],
         cwd: Some("/home/codex/Downloads".into()),
     });
-    vec![escapes, long, renamed, unicode, nothing, typed]
+    let mut edited = sudoedit(
+        7,
+        30 * MINUTE,
+        "web-01",
+        "/usr/bin/vim",
+        &[
+            "/etc/nginx/sites-available/app.conf",
+            "/etc/nginx/snippets/tls\u{200b}.conf",
+        ],
+    );
+    edited.target = Account {
+        name: None,
+        uid: 33,
+    };
+    edited.captured = Some(CapturedCommand {
+        argv: vec![
+            "/usr/bin/vim".into(),
+            "-u".into(),
+            "NONE".into(),
+            "--".into(),
+            "/etc/nginx/sites-available/app.conf".into(),
+            "/etc/nginx/snippets/tls\u{200b}.conf".into(),
+        ],
+        cwd: Some("/etc/nginx".into()),
+    });
+    vec![escapes, long, edited, renamed, unicode, nothing, typed]
 }
 
 fn busy() -> Vec<ReceiptFacts> {
