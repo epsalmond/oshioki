@@ -78,6 +78,20 @@ pub(crate) fn quote_argument(argument: &str) -> String {
     }
 }
 
+/// Formats the editor for a `sudoedit` request. When `editor_argv[0]` differs
+/// from the resolved `command` binary path (for example bare `SUDO_EDITOR=vim`
+/// resolving to `/usr/bin/vim`), both the resolved path and `argv` are shown.
+pub fn format_editor(command: &str, editor_argv: &[String]) -> String {
+    let argv = quote_argv(editor_argv);
+    if argv.is_empty() {
+        quote_argument(command)
+    } else if editor_argv[0] == command {
+        argv
+    } else {
+        format!("{} (argv {argv})", quote_argument(command))
+    }
+}
+
 /// Formats the target account for the terminal sudo summary.
 pub fn runas_label(runas_uid: u32) -> String {
     if runas_uid == 0 {
@@ -122,12 +136,13 @@ pub fn execution_details(request: &RequestV1) -> Vec<String> {
             lines.push(format!("{label} {}", quote_argument(value)));
         }
     }
-    if context
-        .edit
-        .as_ref()
-        .is_some_and(|edit| edit.follow_symlinks)
-    {
-        lines.push("Follows symbolic links when opening target files".to_owned());
+    if let Some(edit) = &context.edit {
+        if edit.files.iter().any(|path| !path.starts_with('/')) {
+            lines.push(format!("Working folder: {}", quote_argument(&request.cwd)));
+        }
+        if edit.follow_symlinks {
+            lines.push("Follows symbolic links when opening target files".to_owned());
+        }
     }
     lines
 }
@@ -378,7 +393,7 @@ impl ApprovalView {
         };
         let user_display = display.text(&request.user);
         let editor_label = Cow::Owned(format!("Editor (as {user_display})"));
-        let editor_value = display.text(&quote_argv(&edit.editor_argv));
+        let editor_value = display.text(&format_editor(&request.command, &edit.editor_argv));
         let base_warning = if count == 1 {
             format!(
                 "Writes back as {target_name}. Sudo copies the file to a caller-owned temp copy, so even a read-only viewer grants full write access to this path."
@@ -504,10 +519,57 @@ impl From<ApprovalView> for oshioki_enclave::ReviewText {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayCopy, quote_argv};
+    use oshioki_protocol::{
+        RequestV1,
+        v1::{EDIT_VERSION, EditContext, ExecutionContext},
+    };
+
+    use super::{ApprovalView, DisplayCopy, quote_argv};
 
     fn display_text(value: &str) -> String {
         DisplayCopy::default().text(value)
+    }
+
+    fn sudoedit_request(
+        command: &str,
+        editor_argv: &[&str],
+        files: &[&str],
+        cwd: &str,
+    ) -> RequestV1 {
+        let editor_argv: Vec<String> = editor_argv.iter().map(|s| (*s).to_owned()).collect();
+        let files: Vec<String> = files.iter().map(|s| (*s).to_owned()).collect();
+        let argv = editor_argv
+            .iter()
+            .cloned()
+            .chain(std::iter::once("--".to_owned()))
+            .chain(files.iter().cloned())
+            .collect();
+        RequestV1 {
+            version: EDIT_VERSION,
+            request_id: "req-edit-1".into(),
+            nonce: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            host: "build".into(),
+            user: "alex".into(),
+            uid: 501,
+            runas_uid: 0,
+            execution: Some(ExecutionContext {
+                edit: Some(EditContext {
+                    files,
+                    editor_argv,
+                    follow_symlinks: false,
+                }),
+                ..ExecutionContext::default()
+            }),
+            cwd: cwd.into(),
+            tty: Some("/dev/pts/1".into()),
+            command: command.into(),
+            argv,
+            pid_chain: vec!["sudoedit (10)".into()],
+            env: vec![],
+            session: None,
+            issued_at: 1_000,
+            expires_at: 1_090,
+        }
     }
 
     #[test]
@@ -530,5 +592,79 @@ mod tests {
             r"a\u{202e}b\u{001b}c\u{200b}d\u{034f}"
         );
         assert_ne!(display_text(r"\u{200b}"), display_text("\u{200b}"));
+    }
+
+    #[test]
+    fn sudoedit_editor_displays_resolved_command_when_argv0_differs() {
+        let request = sudoedit_request(
+            "/usr/bin/vim",
+            &["vim", "-u", "NONE"],
+            &["/etc/hosts"],
+            "/home/alex",
+        );
+        request.validate().unwrap();
+        let view = ApprovalView::command(&request);
+        assert!(
+            view.details.contains(&(
+                "Editor (as alex)".into(),
+                "/usr/bin/vim (argv vim -u NONE)".into(),
+            )),
+            "{:?}",
+            view.details
+        );
+
+        let same = sudoedit_request(
+            "/usr/bin/less",
+            &["/usr/bin/less"],
+            &["/etc/sudoers"],
+            "/home/alex",
+        );
+        let same_view = ApprovalView::command(&same);
+        assert!(
+            same_view
+                .details
+                .contains(&("Editor (as alex)".into(), "/usr/bin/less".into())),
+            "{:?}",
+            same_view.details
+        );
+    }
+
+    #[test]
+    fn sudoedit_relative_target_includes_working_folder_in_gated_command_pane() {
+        let relative = sudoedit_request("/usr/bin/vim", &["vim"], &["./sudoers"], "/etc");
+        let view = ApprovalView::command(&relative);
+        assert!(
+            view.command.contains("Working folder: /etc"),
+            "{}",
+            view.command
+        );
+
+        let spaced_cwd = sudoedit_request(
+            "/usr/bin/vim",
+            &["vim"],
+            &["/etc/hosts", "nginx.conf"],
+            "/etc/my nginx",
+        );
+        let spaced_view = ApprovalView::command(&spaced_cwd);
+        assert!(
+            spaced_view
+                .command
+                .contains("Working folder: '/etc/my nginx'"),
+            "{}",
+            spaced_view.command
+        );
+
+        let absolute = sudoedit_request(
+            "/usr/bin/less",
+            &["/usr/bin/less"],
+            &["/etc/sudoers"],
+            "/home/alex",
+        );
+        let abs_view = ApprovalView::command(&absolute);
+        assert!(
+            !abs_view.command.contains("Working folder:"),
+            "{}",
+            abs_view.command
+        );
     }
 }

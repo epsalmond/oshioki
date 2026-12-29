@@ -291,9 +291,9 @@ impl RequestV1 {
                     .and_then(|len| len.checked_add(edit.files.len()));
                 if edit.files.is_empty()
                     || edit.editor_argv.is_empty()
+                    || !valid_entry(&self.command)
                     || !edit.files.iter().all(valid_entry)
                     || !edit.editor_argv.iter().all(valid_entry)
-                    || self.command != edit.editor_argv[0]
                     || expected_len != Some(self.argv.len())
                     || self.argv[..edit.editor_argv.len()] != edit.editor_argv[..]
                     || self.argv[edit.editor_argv.len()] != "--"
@@ -1590,5 +1590,34 @@ mod tests {
         let round_tripped: DenyV1 =
             serde_json::from_str(&serde_json::to_string(&denial).unwrap()).unwrap();
         assert_eq!(round_tripped.signature, None);
+    }
+
+    #[test]
+    fn sudoedit_accepts_resolved_command_differing_from_editor_argv0() {
+        let mut request = minimal_request();
+        request.version = EDIT_VERSION;
+        request.command = "/usr/bin/vim".into();
+        request.argv = vec![
+            "vim".into(),
+            "-u".into(),
+            "NONE".into(),
+            "--".into(),
+            "/etc/hosts".into(),
+        ];
+        request.execution = Some(ExecutionContext {
+            edit: Some(EditContext {
+                files: vec!["/etc/hosts".into()],
+                editor_argv: vec!["vim".into(), "-u".into(), "NONE".into()],
+                follow_symlinks: false,
+            }),
+            ..ExecutionContext::default()
+        });
+        request.validate().unwrap();
+
+        for bad in ["", "/usr/bin/\0vim", "/usr/bin/\rvim", "/usr/bin/\nvim"] {
+            let mut invalid = request.clone();
+            invalid.command = bad.into();
+            assert!(invalid.validate().is_err(), "{bad:?}");
+        }
     }
 }

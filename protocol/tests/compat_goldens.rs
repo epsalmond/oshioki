@@ -258,9 +258,30 @@ fn sudoedit_rejects_invalid_edit_invariants() {
     bad_argv.argv = vec!["/usr/bin/less".into(), "/etc/sudoers".into()];
     assert!(bad_argv.validate().is_err());
 
-    let mut bad_command = edit_request.clone();
-    bad_command.command = "/usr/bin/vim".into();
-    assert!(bad_command.validate().is_err());
+    let mut bare_editor = edit_request.clone();
+    bare_editor.command = "/usr/bin/vim".into();
+    bare_editor.argv = vec![
+        "vim".into(),
+        "-u".into(),
+        "NONE".into(),
+        "--".into(),
+        "/etc/sudoers".into(),
+    ];
+    bare_editor
+        .execution
+        .as_mut()
+        .unwrap()
+        .edit
+        .as_mut()
+        .unwrap()
+        .editor_argv = vec!["vim".into(), "-u".into(), "NONE".into()];
+    bare_editor.validate().unwrap();
+
+    for bad in ["", "/usr/bin/\0vim", "/usr/bin/\rvim", "/usr/bin/\nvim"] {
+        let mut bad_command = bare_editor.clone();
+        bad_command.command = bad.into();
+        assert!(bad_command.validate().is_err(), "{bad:?}");
+    }
 
     let mut empty_files = edit_request.clone();
     empty_files

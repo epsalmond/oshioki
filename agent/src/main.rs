@@ -23,7 +23,8 @@ use clap::ValueEnum;
 use clap::{CommandFactory as _, Parser, Subcommand};
 use futures::StreamExt as _;
 use oshioki_agent::approval_view::{
-    execution_details, invocation_label, invoking_user_label, quote_argv, runas_label,
+    execution_details, format_editor, invocation_label, invoking_user_label, quote_argv,
+    runas_label,
 };
 use oshioki_agent::{
     Identity, OpenedRequest, SignerKind,
@@ -2124,7 +2125,7 @@ fn approval_reason_for_raw(request: &oshioki_protocol::RequestV1, raw: &[u8]) ->
         format!(
             "{} (editor {})",
             quote_argv(&edit.files),
-            quote_argv(&edit.editor_argv)
+            format_editor(&request.command, &edit.editor_argv)
         )
     } else {
         let argv = quote_argv(&request.argv);
@@ -2283,7 +2284,7 @@ fn terminal_approval_summary(request: &oshioki_protocol::RequestV1) -> String {
             runas_label(request.runas_uid),
             escape_for_terminal(&quote_argv(&edit.files)),
             escape_for_terminal(&request.user),
-            escape_for_terminal(&quote_argv(&edit.editor_argv)),
+            escape_for_terminal(&format_editor(&request.command, &edit.editor_argv)),
             escape_for_terminal(&request.cwd),
             escape_for_terminal(request.tty.as_deref().unwrap_or("unknown")),
             escape_for_terminal(&request.pid_chain.join(" <- ")),
@@ -3434,6 +3435,52 @@ mod tests {
                 .contains("Follows symbolic links when opening target files")
         );
         assert_eq!(multi.signature_scope, "Signs only editing these 2 files.");
+    }
+
+    #[test]
+    fn approval_window_and_terminal_show_resolved_editor_when_argv0_differs() {
+        use oshioki_agent::approval_view::ApprovalView;
+        use oshioki_protocol::v1::{EDIT_VERSION, EditContext, ExecutionContext};
+
+        // Bare SUDO_EDITOR=vim: resolved binary differs from editor_argv[0].
+        let mut request = request_for_reason();
+        request.version = EDIT_VERSION;
+        request.runas_uid = 0;
+        request.command = "/usr/bin/vim".into();
+        request.argv = vec![
+            "vim".into(),
+            "-u".into(),
+            "NONE".into(),
+            "--".into(),
+            "/etc/hosts".into(),
+        ];
+        request.execution = Some(ExecutionContext {
+            edit: Some(EditContext {
+                files: vec!["/etc/hosts".into()],
+                editor_argv: vec!["vim".into(), "-u".into(), "NONE".into()],
+                follow_symlinks: false,
+            }),
+            ..ExecutionContext::default()
+        });
+        let bare_view = ApprovalView::command(&request);
+        assert!(
+            bare_view.details.contains(&(
+                "Editor (as eric)".into(),
+                "/usr/bin/vim (argv vim -u NONE)".into(),
+            )),
+            "{:?}",
+            bare_view.details
+        );
+        let bare_reason = approval_reason(&request);
+        assert!(
+            bare_reason.contains("/usr/bin/vim (argv vim -u NONE)"),
+            "{bare_reason}"
+        );
+        let bare_terminal = super::terminal_approval_summary(&request);
+        assert!(
+            bare_terminal.contains("editor (as eric): /usr/bin/vim (argv vim -u NONE)"),
+            "{bare_terminal}"
+        );
     }
 
     fn auth_request_for_tests() -> oshioki_protocol::AuthRequestV1 {

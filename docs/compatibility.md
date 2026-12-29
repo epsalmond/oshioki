@@ -243,8 +243,10 @@ an updated approver. No device needs re-enrollment.
 `sudoedit` requests require version 5 of the sealed command body even when
 version 4 execution fields are also present. Both writers and readers
 require `version == 5` if and only if `execution.edit` is present, and verify
-that `argv` equals `[...editor_argv, "--", ...files]` with
-`command == editor_argv[0]`. The envelope, decision, signature domain, device
+that `command` is a valid non-empty editor executable path and `argv` equals
+`[...editor_argv, "--", ...files]` (`command` may differ from `editor_argv[0]`,
+for example when `SUDO_EDITOR=vim` resolves `command` to `/usr/bin/vim` while
+`editor_argv[0]` stays `vim`). The envelope, decision, signature domain, device
 keys and server database stay at their existing versions.
 
 When the hook sends a version 5 request, the terminal lists the target files

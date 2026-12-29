@@ -45,6 +45,8 @@ try {
       await page.locator("#pending a").first().click();
       await shot(name);
       if (name === "request") {
+        assert(await page.locator("#command-icon").isVisible());
+        assert(await page.locator("#edit-icon").isHidden());
         await page.locator("summary").click();
         assert.match(await page.locator("#env").innerText(), /C.UTF-8/);
         assert.match(await page.locator("#title").innerText(), /Run as administrator on build/);
@@ -61,6 +63,8 @@ try {
     assert(await page.locator("#enrollment-url").isVisible());
     await scenario.selectOption("sudoedit");
     await shot("sudoedit");
+    assert(await page.locator("#edit-icon").isVisible());
+    assert(await page.locator("#command-icon").isHidden());
     assert.match(await page.locator("#title").innerText(), /Edit file as root on build/);
     assert.match(await page.locator("#warning").innerText(), /read-only viewer grants full write access/);
     assert.match(await page.locator("#command-label").innerText(), /File to write as root/);
@@ -70,6 +74,8 @@ try {
     assert.match(await page.locator("#signature-scope").innerText(), /Signs only this file edit\./);
     await scenario.selectOption("sudoedit-multi");
     await shot("sudoedit-multi");
+    assert(await page.locator("#edit-icon").isVisible());
+    assert(await page.locator("#command-icon").isHidden());
     assert.match(await page.locator("#title").innerText(), /Edit 2 files as UID 33 on web-01/);
     assert.match(await page.locator("#warning").innerText(), /Writes back as UID 33/);
     assert.match(await page.locator("#command-label").innerText(), /Files to write as UID 33/);

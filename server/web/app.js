@@ -818,7 +818,7 @@ function validateCommandRequest(request, expectedId) {
     if (edit.follow_symlinks !== undefined && typeof edit.follow_symlinks !== "boolean") {
       throw new Error("request mismatch");
     }
-    if (request.command !== edit.editor_argv[0]) throw new Error("request mismatch");
+    if (!validEditEntry(request.command)) throw new Error("request mismatch");
     const expectedLen = edit.editor_argv.length + 1 + edit.files.length;
     if (!Array.isArray(request.argv) || request.argv.length !== expectedLen || expectedLen > MAX_EDIT_ARGV_ITEMS) {
       throw new Error("request mismatch");
@@ -833,8 +833,25 @@ function validateCommandRequest(request, expectedId) {
   }
 }
 
-function executionDetails(context) {
+function formatEditEditor(command, editorArgv) {
+  const argv = editorArgv.map(quoteArgument).join(" ");
+  if (editorArgv[0] === command) return argv;
+  return `${quoteArgument(command)} (argv ${argv})`;
+}
+
+// SVGElement does not implement HTMLElement.prototype.hidden; toggleAttribute
+// keeps the `hidden` content attribute in sync for both HTML and SVG elements.
+function setHidden(element, hidden) {
+  if (!element) return;
+  if (typeof element.toggleAttribute === "function") element.toggleAttribute("hidden", hidden);
+  else element.hidden = hidden;
+}
+
+function executionDetails(context, cwd) {
   const lines = [];
+  if (context.edit?.files?.some(path => !path.startsWith("/")) && cwd != null) {
+    lines.push(`Working folder: ${quoteReviewString(cwd)}`);
+  }
   if (context.caller_cwd != null) lines.push(`Caller folder: ${quoteReviewString(context.caller_cwd)}`);
   if (context.cwd_optional) lines.push("If this folder is unavailable, runs in the caller's folder");
   for (const [key, label] of [["runas_euid", "Effective UID"], ["runas_gid", "GID"], ["runas_egid", "Effective GID"]]) {
@@ -907,7 +924,7 @@ function presentCommand(request, acknowledgement) {
   const editorValue = document.getElementById("editor");
   const executionElement = document.getElementById("execution");
   const scopeElement = document.getElementById("signature-scope");
-  const details = request.execution ? executionDetails(request.execution) : "";
+  const details = request.execution ? executionDetails(request.execution, request.cwd) : "";
   let warning = "";
 
   if (edit) {
@@ -923,15 +940,25 @@ function presentCommand(request, acknowledgement) {
       text("command-label", (count === 1 ? "File to write as " : "Files to write as ") + targetName);
       commandLabel.hidden = false;
     }
-    if (commandIcon) commandIcon.hidden = true;
-    if (editIcon) editIcon.hidden = false;
+    setHidden(commandIcon, true);
+    setHidden(editIcon, false);
     document.getElementById("executable").hidden = true;
     reviewLines("argv", edit.files.map(quoteArgument).join("\n"), "\n");
     if (editorLabel && editorValue) {
       document.getElementById("editor-label-text")?.replaceChildren(
         "Editor (as ", isolated(escapeReview(request.user)), ")",
       );
-      reviewLines("editor", edit.editor_argv.map(quoteArgument).join("\n"), " ");
+      if (edit.editor_argv[0] === request.command) {
+        reviewLines("editor", edit.editor_argv.map(quoteArgument).join("\n"), " ");
+      } else {
+        const parts = [isolated(quoteArgument(request.command)), " (argv "];
+        for (const [index, arg] of edit.editor_argv.entries()) {
+          if (index > 0) parts.push(" ");
+          parts.push(isolated(quoteArgument(arg)));
+        }
+        parts.push(")");
+        editorValue.replaceChildren(...parts);
+      }
       editorLabel.hidden = false;
       editorValue.hidden = false;
     }
@@ -945,8 +972,8 @@ function presentCommand(request, acknowledgement) {
       "Run as UID " + (effective ?? request.runas_uid);
     reviewTitle(title, request.host);
     if (commandLabel) commandLabel.hidden = true;
-    if (commandIcon) commandIcon.hidden = false;
-    if (editIcon) editIcon.hidden = true;
+    setHidden(commandIcon, false);
+    setHidden(editIcon, true);
     if (editorLabel) editorLabel.hidden = true;
     if (editorValue) editorValue.hidden = true;
     review("runas", effective == null ? runAsLabel(request.runas_uid) :
@@ -1246,7 +1273,7 @@ async function authentication() {
 if (typeof globalThis !== "undefined") {
   globalThis.OshiokiApprovalReview = {
     escapeReview, formatEnvironment, quoteReviewString, formatInvocation,
-    commandVersion, validateCommandRequest, executionDetails,
+    commandVersion, validateCommandRequest, executionDetails, formatEditEditor,
   };
   globalThis.OshiokiPush = {
     parseEnrollmentUrl, pushSupport, pushSubscriptionRequest, pushStatusText,

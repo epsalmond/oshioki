@@ -4189,7 +4189,8 @@ fn execution_context<'a>(
         }
         let editor_argv = argv[..sep_idx].to_vec();
         let files = argv[sep_idx + 1..].to_vec();
-        if editor_argv[0] != command
+        if command.is_empty()
+            || command.contains(['\0', '\r', '\n'])
             || editor_argv
                 .iter()
                 .chain(&files)
@@ -5558,6 +5559,28 @@ mod tests {
     }
 
     #[test]
+    fn build_request_accepts_bare_sudo_editor_name() {
+        let request = build_request(&command_context(&[
+            ("info.command", "/usr/bin/vim"),
+            ("info.cwd", "/home/caller"),
+            ("info.sudoedit", "true"),
+            ("info.sudoedit_nfiles", "1"),
+            ("argv.1", "vim"),
+            ("argv.2", "-u"),
+            ("argv.3", "NONE"),
+            ("argv.4", "--"),
+            ("argv.5", "/etc/hosts"),
+        ]))
+        .unwrap();
+        assert_eq!(request.version, EDIT_VERSION);
+        assert_eq!(request.command, "/usr/bin/vim");
+        assert_eq!(request.argv, vec!["vim", "-u", "NONE", "--", "/etc/hosts"]);
+        let edit = request.execution.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(edit.editor_argv, vec!["vim", "-u", "NONE"]);
+        assert_eq!(edit.files, vec!["/etc/hosts"]);
+    }
+
+    #[test]
     fn malformed_sudoedit_metadata_leaves_password_available() {
         let base = |extra: &[(&str, &str)]| {
             let mut items = vec![
@@ -5612,11 +5635,12 @@ mod tests {
             ("argv.2", "--"),
             ("argv.3", "/etc/sudoers"),
         ]);
-        // info.command mismatches editor_argv[0].
+        // Invalid control character in info.command for sudoedit.
         base(&[
+            ("info.command", "/usr/bin/\nvim"),
             ("info.sudoedit", "true"),
             ("info.sudoedit_nfiles", "1"),
-            ("argv.1", "/usr/bin/vim"),
+            ("argv.1", "vim"),
             ("argv.2", "--"),
             ("argv.3", "/etc/sudoers"),
         ]);
