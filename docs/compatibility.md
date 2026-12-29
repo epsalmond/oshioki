@@ -260,7 +260,7 @@ for example when `SUDO_EDITOR=vim` resolves `command` to `/usr/bin/vim` while
 keys and server database stay at their existing versions.
 
 When the hook sends a version 5 request, the terminal lists the target files
-and editor and says that the approver needs Oshioki 0.9.0 or later. If sudo
+and editor and says that the approver needs Oshioki 0.8.1 or later. If sudo
 supplies missing or malformed `sudoedit` metadata, the hook reports
 unavailable so sudo can fall back to local password authentication.
 

@@ -995,7 +995,7 @@ fn command_announcement(request: &RequestV1, raw: &[u8]) -> String {
         };
         return format!(
             "Oshioki is trying to edit as {target}: {files} ({details}) [#{code}]\n\
-             This request needs an approver that supports sudoedit (Oshioki 0.9.0 or later)."
+             This request needs an approver that supports sudoedit (Oshioki 0.8.1 or later)."
         );
     }
     if let Some(context) = &request.execution
@@ -5521,7 +5521,7 @@ mod tests {
         );
         assert!(
             notice.contains(
-                "This request needs an approver that supports sudoedit (Oshioki 0.9.0 or later)."
+                "This request needs an approver that supports sudoedit (Oshioki 0.8.1 or later)."
             ),
             "{notice}"
         );

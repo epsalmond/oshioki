@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-28
+
+### Security
+
+- Show and sign `sudoedit` requests as file edits instead of ordinary commands.
+  Approvers see the target paths written as root (or the target account), the
+  working folder for relative paths, a warning that sudo writes back from a
+  caller-owned temporary copy, and the editor running as the caller. `sudoedit`
+  requests need an approver on 0.8.1 or later; older approvers reject them and
+  leave password fallback available.
+- Run the managed phone approval server and NATS broker as root-managed system
+  services under a dedicated `oshioki` (`_oshioki` on macOS) account, with
+  root-owned binaries, configuration, and credentials (`oshioki-server --env-file`).
+  systemd socket activation (Linux) and launchd sockets (macOS) hold the
+  loopback server port across restarts and upgrades, and setup verifies
+  listener ownership before trusting the broker, `/healthz`, or Tailscale Serve.
+- Upgrade `async-nats` to 0.53.0, drop the unused `websockets` feature, and
+  ignore server-advertised reconnect URLs on every NATS client.
+- Keep the Linux sudo password fallback available when the approval hook exits
+  on a signal or abort, or when a contextual PAM helper writes more than 8 KiB
+  to stderr. Terminal error output on sudo lanes is capped by UTF-8 bytes and
+  no longer forwards third-party library logs to the terminal.
+- Treat unsigned browser denials as unavailable so the local password prompt
+  stays usable without waiting on a server confirmation lookup. Signed denials
+  from a native Mac device remain final.
+- Withdraw any live managed `NOPASSWD` sudoers rule before restoring `sudo.conf`
+  during plugin activation rollback, and stage both rollback restores and
+  helper/plugin updates via temporary files and atomic renames so an interrupted
+  upgrade cannot leave a partial non-executable PAM helper or an unguarded rule.
+
+### Added
+
+- Support `--env-file` / `OSHIOKI_ENV_FILE` and systemd/launchd socket
+  activation (`--launchd-socket` / `OSHIOKI_LAUNCHD_SOCKET`) in `oshioki-server`.
+- Add `--status` and `--uninstall` (`--purge`) modes to `oshioki-phone-setup`,
+  plus automatic migration from 0.8.0 user-level managed phone setups without
+  re-enrolling browsers.
+- Add `scripts/prototype render` to export dark-mode review screenshot galleries
+  across the Mac approval window, Ledger window, and browser prototype.
+
+### Changed
+
+- Re-running `oshioki-phone-setup` on an existing 0.8.0 managed host migrates
+  state and services to the root-managed layout while preserving enrolled
+  devices and `hook_pass` (with instructions to rotate `hook_pass`). On Linux,
+  do not configure the guarded account as Tailscale's `--operator`; on macOS,
+  run the browser approval server on a separate host (or use native Touch ID)
+  when guarding macOS sudo, because the Tailscale GUI app lets the logged-in
+  user control Tailscale Serve.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
