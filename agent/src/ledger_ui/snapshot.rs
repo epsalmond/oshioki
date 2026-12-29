@@ -138,6 +138,7 @@ fn receipt(entry: &ledger::ActivityEntry) -> view::ReceiptFacts {
         service: match receipt.lane {
             ledger::Lane::Command => view::Service::Command,
             ledger::Lane::Authentication => view::Service::Authentication,
+            ledger::Lane::WindowsUac => view::Service::WindowsUac,
         },
         pam_service: receipt.service.clone(),
         host: receipt.host.clone(),
@@ -169,6 +170,10 @@ fn receipt(entry: &ledger::ActivityEntry) -> view::ReceiptFacts {
             file_count: edit.file_count,
             editor: edit.editor.clone(),
             targets: edit.targets.clone(),
+        }),
+        uac: receipt.uac.as_ref().map(|uac| view::UacReceipt {
+            publisher: uac.publisher.clone(),
+            application: uac.application.clone(),
         }),
         agent_reason: receipt.agent_reason.clone(),
         origin: receipt
@@ -246,6 +251,7 @@ mod tests {
                                 cwd: Some("/Users/operator/projects/deployment".into()),
                             }),
                             edit: None,
+                            uac: None,
                             agent_reason: None,
                             origin: None,
                             filter: None,
@@ -367,6 +373,7 @@ mod tests {
                     recipients: vec!["local-device".into(), "remote-device".into()],
                     captured: None,
                     edit: None,
+                    uac: None,
                     agent_reason: None,
                     origin: None,
                     filter: None,

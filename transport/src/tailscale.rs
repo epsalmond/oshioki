@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use futures::{StreamExt as _, stream};
 use oshioki_protocol::{
     ActivationV1, AuthDecisionV1, DecisionV1, EnrollmentIntentV1, EnrollmentSubmissionV1,
-    OwnerSecret, ToolApprovalDecisionV1, encode_base64url,
+    OwnerSecret, ToolApprovalDecisionV1, UacDecisionV1, encode_base64url,
 };
 use reqwest::{Client, Response, Url};
 use std::{sync::Arc, time::Duration};
@@ -213,6 +213,22 @@ impl HookTransport for TailscaleTransport {
             }
             self.decision("auth", id, payload, timeout, progress, auth_decision_for)
                 .await
+        })
+    }
+
+    fn request_uac(
+        &self,
+        _: &str,
+        _: &str,
+        _: Vec<u8>,
+        _: Duration,
+        _: bool,
+        _: Progress,
+    ) -> BoxFuture<'_, DecisionStream<UacDecisionV1>> {
+        Box::pin(async {
+            Err(unavailable(
+                "Windows UAC elevation approvals require the broker transport",
+            ))
         })
     }
 
@@ -436,5 +452,29 @@ mod tests {
         ] {
             validate_origin(good).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn request_uac_fails_closed_on_direct_tailscale_transport() {
+        let transport = TailscaleTransport {
+            client: Client::builder().no_proxy().build().unwrap(),
+            base: "https://host.example.ts.net/api/v1/tailscale/sudo".into(),
+            owner: OwnerSecret([7; 32]),
+            scope: Scope::Sudo,
+        };
+        let Err(error) = transport
+            .request_uac(
+                "win-host",
+                "uac-1",
+                Vec::new(),
+                Duration::from_secs(1),
+                true,
+                Arc::new(|_| {}),
+            )
+            .await
+        else {
+            panic!("expected direct Tailscale transport to reject UAC requests");
+        };
+        assert!(error.to_string().contains("broker transport"));
     }
 }

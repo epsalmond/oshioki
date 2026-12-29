@@ -44,10 +44,12 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use oshioki_protocol::{
     AUTH_WIRE_VERSION, ApproveNativeV1, AuthApproveNativeV1, AuthDecisionV1, AuthEnvelopeV1,
     DecisionV1, DenyV1, DeviceKindV1, DevicePublicRecordV1, FilterDenyKey,
-    NativeEnrollmentSubmissionV1, OpenedAuthRequestV1, RequestEnvelopeV1, RequestV1, VERSION_V1,
-    approve_challenge, auth_challenge, build_filter_deny_v1, decode_base64url, deny_challenge,
-    device_fingerprint, encode_base64url, native_credential_id, native_enrollment_proof,
-    native_transcript_hmac_for_kind, unseal_v1_with_filter_key,
+    NativeEnrollmentSubmissionV1, OpenedAuthRequestV1, RequestEnvelopeV1, RequestV1,
+    UAC_WIRE_VERSION, UacApproveNativeV1, UacDecisionV1, UacDenyKey, UacEnvelopeV1, UacRequestV1,
+    VERSION_V1, approve_challenge, auth_challenge, build_filter_deny_v1, build_uac_deny_v1,
+    decode_base64url, deny_challenge, device_fingerprint, encode_base64url, native_credential_id,
+    native_enrollment_proof, native_transcript_hmac_for_kind, uac_approve_challenge,
+    unseal_v1_with_filter_key,
 };
 
 /// What the enrollment proof signature approves, for a backend that asks.
@@ -247,6 +249,9 @@ impl Signer for EnclaveBackend {
             ) {
                 Ok(signature) => return Ok(signature),
                 Err(ApprovalSignError::Denied) => return Err(SignError::Canceled.into()),
+                Err(ApprovalSignError::ExplicitlyDenied) => {
+                    return Err(SignError::ExplicitlyDenied.into());
+                }
                 Err(ApprovalSignError::Expired) => return Err(SignError::Expired.into()),
                 Err(ApprovalSignError::Failed(error)) => {
                     return Err(SignError::Failed(error).into());
@@ -1072,6 +1077,91 @@ impl Identity {
         }))
     }
 
+    /// Finds this device's sealed body in a Windows UAC elevation envelope and
+    /// opens it against the current wall clock.
+    pub fn open_uac_request(&self, envelope: &UacEnvelopeV1) -> Result<Option<OpenedUacRequest>> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        self.open_uac_request_at(envelope, now)
+    }
+
+    /// Opens this device's Windows UAC elevation body against a receiver-local
+    /// timestamp. Software identities are refused up front because Windows UAC
+    /// approvals require hardware assurance (`SecureEnclave` or `WebAuthn`).
+    pub fn open_uac_request_at(
+        &self,
+        envelope: &UacEnvelopeV1,
+        now: i64,
+    ) -> Result<Option<OpenedUacRequest>> {
+        if self.device_kind() != DeviceKindV1::SecureEnclave {
+            bail!("a software identity cannot answer a Windows UAC elevation request");
+        }
+        let Some(opened) = envelope
+            .open_at(&self.fingerprint(), &self.box_secret, now)
+            .context("open sealed Windows UAC body")?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(OpenedUacRequest {
+            request: opened.request,
+            raw: opened.raw_json,
+            deny_key: opened.deny_key,
+            recipients: envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.clone())
+                .collect(),
+        }))
+    }
+
+    /// Signs a native Windows UAC approval over the retained raw bytes of an
+    /// opened request using [`uac_approve_challenge`].
+    pub fn approve_uac(&self, opened: &OpenedUacRequest, reason: &str) -> Result<UacDecisionV1> {
+        self.approve_uac_with(opened, |message| self.signer.sign_der(message, reason))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn approve_uac_mac(
+        &self,
+        opened: &OpenedUacRequest,
+        prompt: MacApproval<'_>,
+    ) -> Result<UacDecisionV1> {
+        self.approve_uac_with(opened, |message| {
+            self.signer.sign_mac_approval(message, prompt)
+        })
+    }
+
+    fn approve_uac_with(
+        &self,
+        opened: &OpenedUacRequest,
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<UacDecisionV1> {
+        if self.device_kind() != DeviceKindV1::SecureEnclave {
+            bail!("a software identity cannot answer a Windows UAC elevation request");
+        }
+        let signature = sign(&uac_approve_challenge(&opened.raw))?;
+        Ok(UacDecisionV1::ApproveNative(UacApproveNativeV1 {
+            version: UAC_WIRE_VERSION,
+            request_id: opened.request.request_id.clone(),
+            device_fingerprint: self.fingerprint(),
+            signature: encode_base64url(&signature),
+        }))
+    }
+
+    /// Builds an ECDH-MAC-authenticated Windows UAC denial using the per-request
+    /// [`UacDenyKey`] derived during unseal. Does not invoke Touch ID.
+    pub fn build_uac_deny(&self, opened: &OpenedUacRequest) -> Result<UacDecisionV1> {
+        if self.device_kind() != DeviceKindV1::SecureEnclave {
+            bail!("a software identity cannot answer a Windows UAC elevation request");
+        }
+        let denial = build_uac_deny_v1(
+            &opened.deny_key,
+            &opened.raw,
+            &opened.request.request_id,
+            &self.fingerprint(),
+        )?;
+        Ok(UacDecisionV1::Deny(denial))
+    }
+
     /// The protocol assurance kind corresponding to this identity's signer.
     pub fn device_kind(&self) -> DeviceKindV1 {
         match self.signer_kind() {
@@ -1092,6 +1182,17 @@ pub struct OpenedRequest {
     /// Per-request symmetric key derived during `unseal_v1_with_filter_key`
     /// for authenticating unattended [`DecisionV1::FilterDeny`] replies.
     pub filter_key: Option<FilterDenyKey>,
+}
+
+/// A Windows UAC elevation request this device may decide on, with the exact
+/// decrypted bytes to sign, the per-request ECDH-derived deny MAC key, and the
+/// unsigned recipient list for Ledger connections.
+#[derive(Clone)]
+pub struct OpenedUacRequest {
+    pub request: UacRequestV1,
+    pub raw: Vec<u8>,
+    pub deny_key: UacDenyKey,
+    pub recipients: Vec<String>,
 }
 
 /// Builds the domain-separated manifest payload covering `generation`,
@@ -1674,6 +1775,108 @@ mod tests {
                 .open_request_at(&command_envelope, 1_000)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn opens_uac_body_approves_and_builds_verified_ecdh_mac_deny() {
+        let enclave = enclave_labelled_identity();
+        let software = identity();
+        let device = enclave.device_record("mac");
+        let request = oshioki_protocol::UacRequestV1 {
+            version: UAC_WIRE_VERSION,
+            request_type: oshioki_protocol::UAC_REQUEST_TYPE.into(),
+            request_id: "uac-1".into(),
+            nonce: encode_base64url(&[5; 16]),
+            trusted: oshioki_protocol::TrustedUacContextV1 {
+                host: "workstation-01".into(),
+                session_id: 1,
+                requesting_user: Some(r"WORKSTATION-01\alex".into()),
+                requesting_sid: Some("S-1-5-21-0-0-0-1001".into()),
+                target_admin_account: r"WORKSTATION-01\oshioki-admin".into(),
+                secure_desktop: true,
+            },
+            observed: oshioki_protocol::ObservedUacTargetV1::Available(
+                oshioki_protocol::UacTargetV1 {
+                    request_kind: oshioki_protocol::UacRequestKindV1::Exe {
+                        application_name: r"C:\Program Files\Example\setup.exe".into(),
+                        command_line: None,
+                        dll_param: None,
+                    },
+                    trust_state: oshioki_protocol::UacTrustStateV1::Trusted,
+                    binary: None,
+                    msi_package: None,
+                    caller_pid: None,
+                    caller_chain: vec![],
+                    is_shell_or_interpreter: false,
+                },
+            ),
+            issued_at: 1_000,
+            expires_at: 1_090,
+        };
+        let sealed = UacEnvelopeV1::seal(&request, &[&device]).unwrap();
+        assert!(
+            software
+                .open_uac_request_at(&sealed.envelope, 1_000)
+                .is_err()
+        );
+
+        let opened = enclave
+            .open_uac_request_at(&sealed.envelope, 1_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.raw, sealed.raw_json);
+        assert_eq!(opened.request, request);
+        assert_eq!(opened.recipients, vec![device.fingerprint.clone()]);
+
+        let UacDecisionV1::ApproveNative(approval) =
+            enclave.approve_uac(&opened, "approve UAC").unwrap()
+        else {
+            panic!("expected native UAC approval");
+        };
+        oshioki_protocol::verify_native_uac_approval_v1(
+            &approval,
+            &sealed.raw_json,
+            &device,
+            1_000,
+        )
+        .unwrap();
+
+        let UacDecisionV1::Deny(denial) = enclave.build_uac_deny(&opened).unwrap() else {
+            panic!("expected ECDH-MAC UAC denial");
+        };
+        oshioki_protocol::verify_uac_deny_v1(
+            &denial,
+            &sealed.raw_json,
+            &request.request_id,
+            &device,
+            &sealed.deny_keys[&device.fingerprint],
+        )
+        .unwrap();
+
+        assert!(software.approve_uac(&opened, "approve UAC").is_err());
+        assert!(software.build_uac_deny(&opened).is_err());
+
+        // Cross-language golden vector pinned identically in server/web/test-vectors.cjs.
+        let vec_raw =
+            br#"{"version":6,"type":"windows_uac_elevation_request","request_id":"uac-vec-1"}"#;
+        assert_eq!(
+            encode_base64url(&uac_approve_challenge(vec_raw)),
+            "ZXVXw0FgvVLT3BV3ERzAA9XbPi7mIcrkN4ypJbHBf0M"
+        );
+        let vec_deny_key = UacDenyKey::derive_from_shared(&[0x2a; 32]);
+        assert_eq!(
+            encode_base64url(vec_deny_key.as_bytes()),
+            "CTLRUmfXNNAOOCkWwck8D4uHflgwgYiufupAnD4VaVk"
+        );
+        assert_eq!(
+            encode_base64url(&oshioki_protocol::uac_deny_mac(
+                &vec_deny_key,
+                vec_raw,
+                "uac-vec-1",
+                "fVtK99-gAtnR6gm_opbLPg",
+            )),
+            "bWeYl2IeW1DbFZIIHD-r9yarXzbLHvbxk_eOv8CdewA"
         );
     }
 

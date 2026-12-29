@@ -12,13 +12,16 @@ use std::{
     fmt,
 };
 
-use oshioki_protocol::{AuthInvocationV1, OpenedAuthRequestV1, OriginRefV1};
+use oshioki_protocol::{
+    AuthInvocationV1, ObservedUacTargetV1, OpenedAuthRequestV1, OriginRefV1, UacRequestKindV1,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::{command_word::typed_command, outcome::ReceiptOutcome};
 use crate::{
-    OpenedRequest,
+    OpenedRequest, OpenedUacRequest,
+    approval_view::{uac_application_label, uac_publisher_label},
     safety_filter::{FilterEvaluation, FilterSignal, FilterVerdict},
 };
 
@@ -32,6 +35,8 @@ pub enum Lane {
     Command,
     /// A sudo login, which authorizes no particular command.
     Authentication,
+    /// A Windows UAC elevation approval.
+    WindowsUac,
 }
 
 /// How a request arrived, or how its answer left.
@@ -58,6 +63,7 @@ impl ClaimKey {
         hash.update([match lane {
             Lane::Command => 0_u8,
             Lane::Authentication => 1,
+            Lane::WindowsUac => 2,
         }]);
         // Fixed length and first, so the id needs no length of its own.
         hash.update(payload_hash);
@@ -102,6 +108,23 @@ pub struct ReceiptEdit {
     pub file_count: usize,
     pub editor: String,
     pub targets: Vec<String>,
+}
+
+/// Summary fields kept on a Windows UAC receipt.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptUac {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+}
+
+impl Drop for ReceiptUac {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.publisher.zeroize();
+        self.application.zeroize();
+    }
 }
 
 /// Safety-filter record kept on a receipt. Free-form `summary` and `feedback`
@@ -189,6 +212,9 @@ pub struct Receipt {
     pub captured: Option<CapturedCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<ReceiptEdit>,
+    /// Summary metadata for a Windows UAC receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uac: Option<ReceiptUac>,
     /// Agent-supplied reason (`OSHIOKI_REASON`), stored only when
     /// `capture_commands` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,6 +247,7 @@ impl Drop for Receipt {
             edit.editor.zeroize();
             edit.targets.zeroize();
         }
+        self.uac = None;
         self.agent_reason.zeroize();
         if let Some(origin) = &mut self.origin {
             origin.kind.zeroize();
@@ -273,6 +300,7 @@ redacted_debug!(
     Executable,
     CapturedCommand,
     ReceiptEdit,
+    ReceiptUac,
     FilterReceipt,
     Receipt,
     DeliveryEvent,
@@ -292,6 +320,7 @@ fn path_basename(path: &str) -> String {
 pub enum ClaimedRequest<'a> {
     Command(&'a OpenedRequest),
     Authentication(&'a OpenedAuthRequestV1),
+    WindowsUac(&'a OpenedUacRequest),
 }
 
 impl ClaimedRequest<'_> {
@@ -305,9 +334,13 @@ impl ClaimedRequest<'_> {
                 &opened.request.request_id,
                 payload_hash,
             ),
+            Self::WindowsUac(opened) => {
+                ClaimKey::new(Lane::WindowsUac, &opened.request.request_id, payload_hash)
+            }
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn receipt(
         self,
         key: ClaimKey,
@@ -360,6 +393,7 @@ impl ClaimedRequest<'_> {
                         cwd: Some(request.cwd.clone()),
                     }),
                     edit,
+                    uac: None,
                     agent_reason: capture.then(|| request.reason.clone()).flatten(),
                     origin: capture.then(|| request.origin.clone()).flatten(),
                     filter: filter.map(|eval| FilterReceipt::from_evaluation(eval, capture)),
@@ -398,12 +432,101 @@ impl ClaimedRequest<'_> {
                         cwd: cwd.cloned(),
                     }),
                     edit: None,
+                    uac: None,
                     agent_reason: capture
                         .then(|| opened.request.submitted.reason.clone())
                         .flatten(),
                     origin: capture
                         .then(|| opened.request.submitted.origin.clone())
                         .flatten(),
+                    filter: None,
+                }
+            }
+            Self::WindowsUac(opened) => {
+                let request = &opened.request;
+                let trusted = &request.trusted;
+                let (executable, command_line) = match &request.observed {
+                    ObservedUacTargetV1::Unavailable { .. } => (Executable::NotKnown, None),
+                    ObservedUacTargetV1::Available(target) => match &target.request_kind {
+                        UacRequestKindV1::Exe {
+                            application_name,
+                            command_line,
+                            ..
+                        } => (
+                            Executable::Resolved(application_name.clone()),
+                            command_line.clone(),
+                        ),
+                        UacRequestKindV1::Msi {
+                            path, package_name, ..
+                        } => (
+                            path.clone()
+                                .map(Executable::Resolved)
+                                .or_else(|| package_name.clone().map(Executable::AsTyped))
+                                .unwrap_or(Executable::NotKnown),
+                            None,
+                        ),
+                        UacRequestKindV1::Com {
+                            clsid,
+                            server_binary,
+                            ..
+                        } => (
+                            server_binary.clone().map_or_else(
+                                || Executable::AsTyped(clsid.clone()),
+                                Executable::Resolved,
+                            ),
+                            None,
+                        ),
+                        UacRequestKindV1::ActiveX {
+                            local_install_source,
+                        } => (
+                            local_install_source
+                                .clone()
+                                .map_or(Executable::NotKnown, Executable::Resolved),
+                            None,
+                        ),
+                        UacRequestKindV1::PackagedApp {
+                            application_name,
+                            command_line,
+                            package_family_name,
+                            ..
+                        } => (
+                            application_name
+                                .clone()
+                                .or_else(|| package_family_name.clone())
+                                .map_or(Executable::NotKnown, Executable::AsTyped),
+                            command_line.clone(),
+                        ),
+                    },
+                };
+                Receipt {
+                    key,
+                    at,
+                    lane: Lane::WindowsUac,
+                    service: None,
+                    host: trusted.host.clone(),
+                    requester: Account {
+                        name: trusted.requesting_user.clone(),
+                        uid: trusted.session_id,
+                    },
+                    target: Account {
+                        name: Some(trusted.target_admin_account.clone()),
+                        uid: 0,
+                    },
+                    outcome,
+                    transport,
+                    executable,
+                    recipients: opened.recipients.clone(),
+                    captured: (capture && command_line.is_some()).then(|| CapturedCommand {
+                        argv: command_line.into_iter().collect(),
+                        cwd: None,
+                    }),
+                    edit: None,
+                    uac: Some(ReceiptUac {
+                        publisher: Some(uac_publisher_label(&request.observed)),
+                        application: Some(uac_application_label(&request.observed)),
+                    }),
+                    agent_reason: None,
+                    origin: None,
                     filter: None,
                 }
             }

@@ -1,14 +1,25 @@
-# Approve a Windows command on your Mac
+# Approve Windows elevation on your Mac or phone
 
-On a Windows 11 x64 machine, run `osudo whoami.exe /user` as a standard
-user. Check the host, caller, program and arguments on your Mac, then use
-Touch ID. The output should identify **NT AUTHORITY\\SYSTEM**, SID
-`S-1-5-18`. Only that command and its children receive the service's rights.
-The user's group membership stays the same.
+On Windows 11 x64, Oshioki supports two elevation paths backed by the
+`OshiokiElevation` LocalSystem service:
 
-Use this for noninteractive system administration. Keep an independent
-administrator account for installation and recovery. If the Mac, network or
-service is unavailable, `osudo` refuses the request with no password fallback.
+- **CLI elevation (`osudo` → `SYSTEM`).** Run `osudo whoami.exe /user` as a
+  configured standard user. Check the host, caller, program and arguments on
+  your Mac, then use Touch ID. The command and its children receive
+  **NT AUTHORITY\\SYSTEM** (`S-1-5-18`) rights without changing the user's
+  group membership. `osudo` accepts **Mac Secure Enclave approvers only** and
+  has no password fallback if the Mac, network or service is unavailable.
+- **Desktop UAC approvals (`oshioki_uac_cp.dll` Credential Provider +
+  `OshiokiElevation`).** When Windows User Account Control prompts for
+  administrator credentials, Oshioki pushes the observed prompt context to
+  your pinned **Mac (Touch ID)** and/or **phone or browser (WebAuthn)**
+  approvers and hands a short-lived local administrator credential straight
+  to `consent.exe` on approval. Local administrator password entry remains
+  available under **More choices** when offline.
+
+Use `osudo` for noninteractive system administration and Desktop UAC for
+interactive GUI elevation. Keep an independent local administrator account
+for installation and recovery.
 
 ## Before you start
 
@@ -69,44 +80,69 @@ if ($install.ExitCode -ne 0) { throw "Installer returned $($install.ExitCode)" }
 Get-Service OshiokiElevation
 ```
 
-The MSI installs the client, automatic LocalSystem service and setup script
-in `%ProgramFiles%\Oshioki` and adds that directory to the machine PATH.
-Open a new terminal to pick up PATH. An unconfigured service rejects everyone.
+The MSI installs `osudo.exe`, the automatic `OshiokiElevation` LocalSystem
+service, `oshioki_uac_cp.dll` (the Desktop UAC Credential Provider) and the
+setup script in `%ProgramFiles%\Oshioki`, registers the Credential Provider
+CLSID, and adds `%ProgramFiles%\Oshioki` to the machine PATH. Open a new
+terminal to pick up PATH. An unconfigured service rejects both `osudo` and
+Desktop UAC requests.
 
 ## Configure and pair
 
 1. Have the [server and broker](requirements.md) operator provide an HTTPS
    origin, a TLS NATS URL, **host-role** credentials for Windows and separate
-   **agent-role** credentials for the Mac. On the Mac, follow
+   **agent-role** credentials for any Mac approver. On the Mac, follow
    [the remote agent instructions](remote-sudo.md#2-pair-the-mac) to install
    the agent and load its NATS credentials. Reuse your existing Secure Enclave
    identity and its original device label when pairing with another host.
 2. In administrator PowerShell, replace the account and endpoints below.
-   Enter the host-role username and password at the credential prompt.
+   Enter the host-role username and password at the credential prompt. Add
+   `-EnableUac` (with optional `-UacAdminAccount`, default `oshioki-admin`)
+   to provision Desktop UAC approvals alongside `osudo`.
 
    ```powershell
    $bin = Join-Path $env:ProgramFiles 'Oshioki'
-   & "$bin\setup.ps1" -AllowedUser "$env:COMPUTERNAME\alex" -Server https://sudo.example.com -Broker tls://nats.example.com:4222
+   & "$bin\setup.ps1" -AllowedUser "$env:COMPUTERNAME\alex" -Server https://sudo.example.com -Broker tls://nats.example.com:4222 -EnableUac
    & "$bin\oshioki-elevation-service.exe" enroll
+   ```
+
+   To enable or change the Desktop UAC account on an already configured host
+   without re-entering NATS credentials, run:
+
+   ```powershell
+   & "$bin\oshioki-elevation-service.exe" configure-uac oshioki-admin
    ```
 
    The allowed account must resolve to an individual local or domain user
    with an account SID beginning `S-1-5-21-`. To replace the caller or
-   credentials later, rerun setup with `-Reconfigure`. Setup stops the service,
+   credentials later, rerun setup with `-Reconfigure` (this preserves
+   `OSHIOKI_UAC_ADMIN` and `OSHIOKI_RP_ID`). Setup stops the service,
    replaces the settings atomically and starts the service. Finish any
    running commands first.
-3. In the Mac's graphical session, run `oshioki-agent pair - --label my-mac`.
-   Paste the complete private invitation at the prompt within five minutes.
-   Keep it out of command lines and logs. Use Touch ID. Check that both
-   machines say Secure Enclave. Type the three groups of four characters
-   **from the Mac** into Windows, preserving case. Press Enter to cancel.
-   A mismatch requires a new invitation. Device kind is self-reported.
-   Only pair a Mac and software you trust.
+3. Pair one or both approver kinds within five minutes (rerun `enroll` for
+   each device):
+   - **Mac (`SecureEnclave`, valid for both `osudo` and Desktop UAC):** In
+     the Mac's graphical session, run `oshioki-agent pair - --label my-mac`.
+     Paste the complete private invitation at the prompt, keeping it out of
+     command lines and logs, then use Touch ID. Check that both machines
+     report Secure Enclave.
+   - **Phone or browser (`Webauthn`, valid for Desktop UAC only):** Open the
+     private `/enroll/<id>#<secret>` link printed by `enroll` on your phone
+     or trusted browser and register a passkey. Keep the link private. Note
+     that enrolling a browser approver trusts the `oshioki-server` operator
+     for UAC prompt display; see
+     [browser approval trust](../SECURITY.md#who-you-trust-for-browser-approvals).
+
+   Type the three groups of four characters **from the Mac or phone** into
+   Windows, preserving case. Press Enter to cancel. A mismatch requires a new
+   invitation. Device kind is self-reported. Only pair a device and software
+   you trust.
 4. Wait for **Enrolled** on Windows. The server must return the exact
-   activated record over HTTPS before Windows stores the pin. The Mac can
-   report pairing before this check finishes. If confirmation fails, check
-   the origin and existing label before retrying. Avoid replacing the Mac
-   identity, which would require pairing it again on every host.
+   activated record over HTTPS before Windows stores the pin. The Mac or
+   browser can report pairing before this check finishes. If confirmation
+   fails, check the origin and existing label before retrying. Avoid
+   replacing a Mac identity, which would require pairing it again on every
+   host.
 5. Run `oshioki-agent run` on the Mac with the agent credentials loaded, or
    use [Mac autostart](mac-approvals.md#start-at-login). Use only one agent.
    Check the Windows configuration from administrator PowerShell.
@@ -115,17 +151,86 @@ Open a new terminal to pick up PATH. An unconfigured service rejects everyone.
    & "$bin\oshioki-elevation-service.exe" check
    ```
 
-   This lists the allowed SID and active pins and tests broker connectivity.
-   Complete the `osudo whoami.exe /user` test as the allowed user to verify
-   the actual prompt and command.
+   `check` prints the configured `callers:` SIDs, `uac admin:` account (when
+   enabled), active pins labeled `approver (osudo + uac):` for Secure Enclave
+   devices or `approver (uac):` for WebAuthn devices, and `approval bus:
+   connected`. Complete an `osudo whoami.exe /user` test (when a Mac is
+   pinned) and a Desktop UAC prompt as the standard user to verify the actual
+   prompts end to end.
 
-For offline pinning, [export the public record](native-agent.md#pair-without-a-server)
+For offline Mac pinning, [export the public record](native-agent.md#pair-without-a-server)
 on the trusted Mac and run
 `& "$bin\oshioki-elevation-service.exe" pin-record .\mac.json` on Windows.
 Confirm the fingerprint independently. The broker is still needed for
 requests. Offline pinning does not create server ownership.
 
+## Desktop UAC behavior
+
+### Auto-push and auto-submit
+
+When Windows opens an Over-the-Shoulder UAC credential prompt,
+`oshioki_uac_cp.dll` starts the approval request automatically without
+requiring you to click **More choices**:
+
+- Your pinned Mac and/or phone are prompted immediately for callers listed in
+  `OSHIOKI_ALLOWED_SIDS` (other local accounts receive unavailable without
+  publishing to NATS). If both are pinned, the first valid `SecureEnclave` or
+  `WebAuthn` signature wins and `consent.exe` submits the elevation
+  automatically.
+- Typing a local administrator password (under **More choices** or in the
+  active credential tile) or closing/cancelling the UAC window cancels the
+  pending request.
+- Clicking **Deny** on the Mac or phone sends an ECDH-MAC authenticated
+  denial that fails the pending Oshioki request immediately without waiting
+  for the timeout and applies a 5-second cooldown for that requesting user
+  SID to prevent rapid re-prompt spam. Pressing **Esc** on the Mac only
+  dismisses the Mac sheet locally so another enrolled device (such as your
+  phone) can still answer.
+- When offline or unreachable, the Oshioki tile reports unavailable and
+  normal local administrator password entry stays available under **More
+  choices**.
+
+### Standard users versus administrator accounts
+
+- **Standard users (recommended):** Default Windows policy
+  (`ConsentPromptBehaviorUser = 3`, Over-the-Shoulder credential prompt)
+  launches `consent.exe` in credential-collection mode, which loads
+  `oshioki_uac_cp.dll` automatically.
+- **Administrator users:** Default Windows policy
+  (`ConsentPromptBehaviorAdmin = 5`) shows a Yes/No consent dialog that does
+  not load Credential Providers. Oshioki does **not** silently mutate
+  machine-wide UAC policy. To use Oshioki UAC from an administrator account,
+  either run day-to-day as a standard user or explicitly configure Windows
+  policy to prompt administrators for credentials.
+
+### Dedicated local administrator account
+
+`configure-uac` (or `setup.ps1 -EnableUac`) provisions a dedicated local
+administrator account (`oshioki-admin` by default) and refuses built-in
+accounts (`Administrator` / RID 500, `Guest`, etc.), the invoking
+administrator's SID, any pre-existing local account not created by Oshioki,
+or any SID listed in `OSHIOKI_ALLOWED_SIDS`:
+
+- The account is hidden from the Windows sign-in screen
+  (`Winlogon\SpecialAccounts\UserList`) and denied network and Remote Desktop
+  logon rights (`SeDenyNetworkLogonRight`, `SeDenyRemoteInteractiveLogonRight`).
+- At rest — and on service startup and shutdown — the account is disabled
+  first (`UF_ACCOUNTDISABLE`) and then scrambled with a fresh 32-character
+  random password. If the startup lock fails, the service logs the failure
+  and refuses Desktop UAC requests while keeping `osudo` running.
+- On a verified approval, `OshiokiElevation` acquires a serialized lock,
+  rechecks the pin, enables the account with a one-time 32-character random
+  password, and hands it to `consent.exe` over a `SYSTEM`-only named pipe
+  under a drop-guarded lease. As soon as `consent.exe` exits (or after a
+  10-second cap), the lease performs best-effort disable-first teardown and
+  logs any failure to `service.log`.
+- Elevated GUI applications started through Oshioki UAC run under that
+  dedicated local administrator account's user profile and `HKCU` hive, not
+  the standard user's profile.
+
 ## What approval covers
+
+### CLI elevation (`osudo`)
 
 - The service gets the user SID from the local pipe. It prepares the request
   for that Windows account with a fixed working folder of System32, the
@@ -147,19 +252,41 @@ requests. Offline pinning does not create server ownership.
   to the caller. Child processes cannot stay behind in the job after it
   finishes. Cancelling cannot undo work already performed.
 
+### Desktop UAC approvals
+
+- Prompt details come from observed `Microsoft-Antimalware-UacScan` ETW
+  events correlated to the connecting `consent.exe` PID, enriched by the
+  service with Authenticode signature status (`WinVerifyTrust`), file
+  SHA-256, `Zone.Identifier` Mark-of-the-Web metadata, caller process chain,
+  and COM CLSID details where available.
+- This is **observed context, not execution enforcement**: Windows `AppInfo`
+  owns process creation after `consent.exe` authenticates the credential.
+- Approving an elevated shell (`cmd.exe`, PowerShell, Windows Terminal) or
+  an installer with open/save file dialogs grants full local administrator
+  control for that elevated window and desktop session.
+- Always keep an independent local administrator account for recovery; local
+  password entry remains available under **More choices** whenever your
+  approver or network is offline.
+
 ## If a request stalls
 
-The service allows ten seconds to connect to the broker. After publication,
-a missing Mac acknowledgement normally fails in three seconds. A signed
-denial stops the request immediately. Dismissing the Mac panel, including
-its **Deny** button, can leave a delivered request unanswered for up to 85
-seconds. Press **Ctrl+C** in Windows to abandon it. Disconnecting also
-terminates an active command's job. Up to four requests can await approval
-independently. The Mac shows one panel at a time.
+For `osudo`, the service allows ten seconds to connect to the broker. After
+publication, a missing Mac acknowledgement normally fails in three seconds.
+A signed denial stops the request immediately. Dismissing the Mac panel,
+including its **Deny** button on `osudo` requests, can leave a delivered
+request unanswered for up to 85 seconds. Press **Ctrl+C** in Windows to
+abandon it. Disconnecting also terminates an active command's job. Up to
+four `osudo` requests can await approval independently. The Mac shows one
+panel at a time.
+
+For Desktop UAC, clicking **Deny** on the Mac or phone fails the Oshioki
+prompt immediately, while pressing **Esc** on the Mac only dismisses the
+Mac prompt locally. Cancelling the Windows UAC dialog or entering a local
+administrator password under **More choices** abandons the pending request.
 
 Check the service, `check` output, Mac login session and agent connection.
 The administrator-only `%ProgramData%\Oshioki\service.log` contains service
-events and exit codes. It omits arguments and credentials.
+events and exit codes. It omits arguments, UAC paths and credentials.
 
 ## Revoke and recover
 
@@ -173,7 +300,13 @@ original enrolling host, restore its original `owner.json` if necessary and
 rerun `revoke` with the full fingerprint. This works even after Windows
 has removed the pin. You can explicitly pair a trusted shared Mac again
 without reviving any pending approvals. Revoke on every host that pinned
-a lost Mac. See [device ownership](configuration.md#device-revocation).
+a lost Mac or phone. See [device ownership](configuration.md#device-revocation).
+
+Uninstalling or downgrading the MSI removes `oshioki_uac_cp.dll` and its
+Credential Provider registry keys (`Permanent="no"`) while preserving
+`%ProgramData%\Oshioki` and the dedicated local UAC administrator account
+(which remains disabled with a scrambled password). Remove that local
+account manually only if you no longer plan to use Oshioki Desktop UAC.
 
 For updates, rollback and removal, follow [update and restore](update.md#windows).
 

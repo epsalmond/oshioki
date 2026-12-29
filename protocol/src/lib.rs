@@ -15,8 +15,10 @@ pub mod error;
 pub mod native_v1;
 pub mod nats_policy;
 pub mod socket_v1;
+pub(crate) mod strict_json;
 pub mod terminal;
 pub mod tool_v1;
+pub mod uac_v1;
 pub mod v1;
 pub mod webauthn_v1;
 
@@ -48,6 +50,16 @@ pub use tool_v1::{
     ToolContextV1, ToolDecisionActionV1, ToolDeliveryV1, ToolHarnessV1, ToolSealedBodyV1,
     parse_tool_request_at, seal_tool_request_v1, tool_approval_challenge, unseal_tool_body_v1,
     verify_tool_decision_v1,
+};
+pub use uac_v1::{
+    MAX_UAC_CALLER_CHAIN_LEN, ObservedUacTargetV1, OpenedUacRequestV1, SealedUacRequestV1,
+    TrustedUacContextV1, UAC_DENY_TYPE, UAC_ENVELOPE_TYPE, UAC_NATIVE_APPROVE_TYPE,
+    UAC_REQUEST_TYPE, UAC_WEBAUTHN_APPROVE_TYPE, UAC_WIRE_VERSION, UacApproveNativeV1,
+    UacApproveWebauthnV1, UacBinaryInfoV1, UacDecisionV1, UacDenyKey, UacDenyV1, UacEnvelopeV1,
+    UacProcessEntryV1, UacRequestKindV1, UacRequestV1, UacSignatureStatusV1, UacTargetV1,
+    UacTrustStateV1, build_uac_deny_v1, is_uac_device, parse_uac_request_at, seal_uac_v1,
+    uac_approve_challenge, uac_deny_mac, uac_recipients, verify_native_uac_approval_v1,
+    verify_uac_deny_v1, verify_webauthn_uac_approval_v1,
 };
 pub use v1::{
     ActivationV1, ApproveNativeV1, ApproveV1, DecisionV1, DenyV1, DeviceKindV1,

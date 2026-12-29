@@ -10,7 +10,7 @@
 use oshioki_agent::ledger_view::{
     Account, CapturedCommand, Change, Decision, Delivery, EditReceipt, Executable, FilterFacts,
     LedgerFacts, LedgerView, Moment, Outcome, ReceiptFacts, Refusal, Service, Settings, ThisMac,
-    Transport,
+    Transport, UacReceipt,
 };
 
 /// Where a prototype starts, or what a screenshot shows.
@@ -146,6 +146,7 @@ fn command(id: u64, ago: i64, host: &str, path: &str) -> ReceiptFacts {
         executable: Executable::Resolved(path.into()),
         captured: None,
         edit: None,
+        uac: None,
         agent_reason: None,
         origin: None,
         filter: None,
@@ -174,6 +175,46 @@ fn login(id: u64, ago: i64, host: &str, word: Option<&str>) -> ReceiptFacts {
     });
     facts.recipients = vec![MAC.into(), PHONE.into()];
     facts
+}
+
+fn windows_uac(
+    id: u64,
+    ago: i64,
+    host: &str,
+    path: &str,
+    publisher: &str,
+    application: &str,
+    outcome: Outcome,
+) -> ReceiptFacts {
+    ReceiptFacts {
+        id,
+        at: at(NOW - ago),
+        service: Service::WindowsUac,
+        pam_service: None,
+        host: host.into(),
+        requester: Account {
+            name: Some(r"WORKSTATION-01\alex".into()),
+            uid: 1,
+        },
+        target: Account {
+            name: Some(r"WORKSTATION-01\oshioki-admin".into()),
+            uid: 0,
+        },
+        outcome,
+        delivery: Delivery::Sent,
+        transport: Transport::Nats,
+        executable: Executable::Resolved(path.into()),
+        captured: None,
+        edit: None,
+        uac: Some(UacReceipt {
+            publisher: Some(publisher.into()),
+            application: Some(application.into()),
+        }),
+        agent_reason: None,
+        origin: None,
+        filter: None,
+        recipients: vec![MAC.into(), PHONE.into()],
+    }
 }
 
 fn ended(mut facts: ReceiptFacts, outcome: Outcome, delivery: Delivery) -> ReceiptFacts {
@@ -223,11 +264,29 @@ fn everyday() -> Vec<ReceiptFacts> {
     });
     vec![
         command(1, 0, "nas", "/usr/bin/systemctl"),
+        windows_uac(
+            15,
+            2 * MINUTE,
+            "workstation-01",
+            r"C:\Program Files\Example\ExampleSetup-2.4.exe",
+            "Verified: Example Software Corp.",
+            "Example Studio Installer",
+            Outcome::Signed(Decision::Approve),
+        ),
         sudoedit(13, 4 * MINUTE, "build", "/usr/bin/less", &["sudoers"]),
         ended(
             command(2, 8 * MINUTE, "nas", "/usr/bin/rm"),
             Outcome::Signed(Decision::Deny),
             Delivery::Sent,
+        ),
+        windows_uac(
+            16,
+            12 * MINUTE,
+            "workstation-01",
+            r"C:\Users\alex\Downloads\helper-setup.exe",
+            "Unsigned",
+            "helper-setup.exe",
+            Outcome::Signed(Decision::Deny),
         ),
         auto_denied,
         local,

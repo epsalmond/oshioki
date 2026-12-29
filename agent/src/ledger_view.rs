@@ -49,16 +49,19 @@ pub enum Service {
     Command,
     /// A sudo login, which authorizes no particular command.
     Authentication,
+    /// A Windows UAC elevation prompt.
+    WindowsUac,
 }
 
 impl Service {
     /// The order both viewers list service filters in.
-    pub const ALL: [Self; 2] = [Self::Command, Self::Authentication];
+    pub const ALL: [Self; 3] = [Self::Command, Self::Authentication, Self::WindowsUac];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Command => "Sudo command",
             Self::Authentication => "Sudo authentication",
+            Self::WindowsUac => "Windows UAC",
         }
     }
 }
@@ -169,6 +172,20 @@ pub struct EditReceipt {
     pub targets: Vec<String>,
 }
 
+/// Present for Windows UAC receipts.
+#[derive(Clone)]
+pub struct UacReceipt {
+    pub publisher: Option<String>,
+    pub application: Option<String>,
+}
+
+impl Drop for UacReceipt {
+    fn drop(&mut self) {
+        self.publisher.zeroize();
+        self.application.zeroize();
+    }
+}
+
 /// One request as recorded, before escaping.
 #[derive(Clone)]
 pub struct ReceiptFacts {
@@ -187,6 +204,7 @@ pub struct ReceiptFacts {
     pub executable: Executable,
     pub captured: Option<CapturedCommand>,
     pub edit: Option<EditReceipt>,
+    pub uac: Option<UacReceipt>,
     /// Agent-supplied reason (`OSHIOKI_REASON`), present only when command capture was on.
     pub agent_reason: Option<String>,
     /// Origin locator (`kind`, `target`), present only when command capture was on.
@@ -236,6 +254,7 @@ impl Drop for ReceiptFacts {
             edit.editor.zeroize();
             edit.targets.zeroize();
         }
+        self.uac = None;
         self.agent_reason.zeroize();
         if let Some((kind, target)) = &mut self.origin {
             kind.zeroize();
@@ -757,6 +776,22 @@ impl Receipt {
             } else {
                 format!("{host} · edit {} files ({editor})", edit.file_count)
             }
+        } else if service == Service::WindowsUac {
+            let program = facts
+                .uac
+                .as_ref()
+                .and_then(|uac| uac.application.as_deref())
+                .filter(|app| !app.is_empty())
+                .map_or_else(
+                    || match &facts.executable {
+                        Executable::Resolved(path) | Executable::AsTyped(path) => {
+                            program_name(path)
+                        }
+                        Executable::NotKnown => service.label().to_owned(),
+                    },
+                    escape_for_terminal,
+                );
+            format!("{host} · {program}")
         } else {
             let program = match &facts.executable {
                 Executable::Resolved(path) | Executable::AsTyped(path) => program_name(path),
@@ -764,12 +799,18 @@ impl Receipt {
             };
             format!("{host} · {program}")
         };
-        let statement = match (&facts.edit, facts.outcome) {
-            (Some(edit), Outcome::Signed(Decision::Approve)) if edit.file_count == 1 => {
+        let statement = match (&facts.edit, facts.service, facts.outcome) {
+            (Some(edit), _, Outcome::Signed(Decision::Approve)) if edit.file_count == 1 => {
                 "This Mac signed a file edit approval. Oshioki can’t tell whether the file was changed."
             }
-            (Some(_), Outcome::Signed(Decision::Approve)) => {
+            (Some(_), _, Outcome::Signed(Decision::Approve)) => {
                 "This Mac signed a file edit approval. Oshioki can’t tell whether the files were changed."
+            }
+            (_, Service::WindowsUac, Outcome::Signed(Decision::Approve)) => {
+                "This Mac signed a Windows UAC approval. Oshioki can’t tell what Windows launched afterwards."
+            }
+            (_, Service::WindowsUac, Outcome::Signed(Decision::Deny)) => {
+                "This Mac sent a denial for this Windows UAC prompt."
             }
             _ => facts.outcome.statement(),
         };
@@ -847,6 +888,7 @@ fn title(facts: &ReceiptFacts, host: &str) -> String {
             Service::Command if facts.target.uid == 0 => "Run as administrator".to_owned(),
             Service::Command => format!("Run as UID {}", facts.target.uid),
             Service::Authentication => "Authenticate sudo".to_owned(),
+            Service::WindowsUac => "Approve Windows UAC".to_owned(),
         }
     };
     // The approval window's rule: a long or odd host name appears only in its
@@ -882,6 +924,25 @@ fn command(facts: &ReceiptFacts) -> (Cow<'static, str>, String) {
         };
         return (label, value);
     }
+    if facts.service == Service::WindowsUac {
+        if let Some(captured) = facts
+            .captured
+            .as_ref()
+            .filter(|captured| !captured.argv.is_empty())
+        {
+            return (
+                Cow::Borrowed("Observed UAC target"),
+                escape_for_terminal(&captured.argv[0]),
+            );
+        }
+        return match &facts.executable {
+            Executable::Resolved(path) | Executable::AsTyped(path) => (
+                Cow::Borrowed("Observed UAC target"),
+                escape_for_terminal(path),
+            ),
+            Executable::NotKnown => (Cow::Borrowed("Observed UAC target"), NOT_KNOWN.to_owned()),
+        };
+    }
     if let Some(captured) = facts
         .captured
         .as_ref()
@@ -903,7 +964,7 @@ fn command(facts: &ReceiptFacts) -> (Cow<'static, str>, String) {
                     ),
                 )
             }
-            (Service::Command, _) => (Cow::Borrowed("Command"), line),
+            (Service::Command | Service::WindowsUac, _) => (Cow::Borrowed("Command"), line),
         };
     }
     match &facts.executable {
@@ -919,9 +980,17 @@ fn command(facts: &ReceiptFacts) -> (Cow<'static, str>, String) {
 /// The receipt's rows, in the approval window's order and then the Ledger's.
 #[allow(clippy::too_many_lines)]
 fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
+    let requester_value = if facts.service == Service::WindowsUac {
+        match &facts.requester.name {
+            Some(name) => escape_for_terminal(name),
+            None => format!("Session {}", facts.requester.uid),
+        }
+    } else {
+        account(&facts.requester)
+    };
     let mut fields = vec![
         field("Host", host),
-        field("Requested by", account(&facts.requester)),
+        field("Requested by", requester_value),
         match (&facts.edit, facts.service) {
             (Some(_), Service::Command) if facts.target.name.is_none() && facts.target.uid == 0 => {
                 field("Target account", "UID 0 · root")
@@ -931,8 +1000,23 @@ fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
             }
             (_, Service::Command) => field("Target account", account(&facts.target)),
             (_, Service::Authentication) => field("Sudo account", account(&facts.target)),
+            (_, Service::WindowsUac) => field(
+                "Elevates as",
+                match &facts.target.name {
+                    Some(name) => format!("{} (Administrator)", escape_for_terminal(name)),
+                    None => "Administrator".to_owned(),
+                },
+            ),
         },
     ];
+    if let Some(uac) = &facts.uac {
+        if let Some(publisher) = &uac.publisher {
+            fields.push(field("Publisher", escape_for_terminal(publisher)));
+        }
+        if let Some(application) = &uac.application {
+            fields.push(field("Application", escape_for_terminal(application)));
+        }
+    }
     if let Some(edit) = &facts.edit {
         let editor = facts
             .captured
@@ -990,7 +1074,9 @@ fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
             ),
         ));
     }
-    if let Some(captured) = &facts.captured {
+    if let Some(captured) = &facts.captured
+        && (facts.service != Service::WindowsUac || captured.cwd.is_some())
+    {
         fields.push(field(
             "Working folder",
             captured
@@ -1126,6 +1212,7 @@ impl Connections {
 }
 
 impl Host {
+    #[allow(clippy::too_many_lines)]
     fn new(name: &str, receipts: &[&ReceiptFacts], this_mac: &ThisMac) -> Self {
         let latest = |matches: &dyn Fn(&ReceiptFacts) -> bool| {
             receipts
@@ -1143,12 +1230,32 @@ impl Host {
             })
             .collect();
         let name = host_name(name);
+        let latest_receipt = |matches: &dyn Fn(&ReceiptFacts) -> bool| {
+            receipts
+                .iter()
+                .copied()
+                .filter(|receipt| matches(receipt))
+                .max_by_key(|receipt| receipt.at.unix)
+        };
         let listed = latest(&|receipt| !receipt.recipients.is_empty());
-        // Only a command request lists every active device. A login leaves out
-        // software-key devices, so it can never show that one is missing.
-        let command = latest(&|receipt| {
+        // Command requests list every active device on Unix, whereas sudo
+        // authentication and Windows UAC requests leave out software-key
+        // devices. On a Windows host with both `osudo` (Command) and Windows
+        // UAC, the two services can also target different hardware sets (for
+        // example a browser/phone enrolled for UAC), so a device present in
+        // the latest Windows UAC receipt is not marked missing just because a
+        // newer Command receipt omitted it.
+        let latest_command = latest_receipt(&|receipt| {
             receipt.service == Service::Command && !receipt.recipients.is_empty()
         });
+        let latest_uac = latest_receipt(&|receipt| {
+            receipt.service == Service::WindowsUac && !receipt.recipients.is_empty()
+        });
+        let has_auth = latest_receipt(&|receipt| {
+            receipt.service == Service::Authentication && !receipt.recipients.is_empty()
+        })
+        .is_some();
+        let command = latest_command.map(|receipt| receipt.at);
         let mut last_seen: BTreeMap<&str, i64> = BTreeMap::new();
         for receipt in receipts {
             for fingerprint in &receipt.recipients {
@@ -1156,14 +1263,51 @@ impl Host {
                 *at = receipt.at.unix.max(*at);
             }
         }
+        let is_not_in_latest = |fingerprint: &str, at: i64| -> bool {
+            if let Some(uac) = latest_uac {
+                let in_uac = uac.recipients.iter().any(|fp| fp == fingerprint);
+                if in_uac {
+                    return false;
+                }
+                let missing_from_uac = at < uac.at.unix;
+                let missing_from_command = match latest_command {
+                    Some(cmd) => {
+                        !cmd.recipients.iter().any(|fp| fp == fingerprint) && at < cmd.at.unix
+                    }
+                    None => true,
+                };
+                missing_from_uac && missing_from_command
+            } else {
+                command.is_some_and(|cmd| at < cmd.unix)
+            }
+        };
         let mut devices: Vec<_> = last_seen.into_iter().collect();
         devices.sort_by_key(|(fingerprint, at)| {
             (
                 *fingerprint != this_mac.fingerprint,
-                command.is_some_and(|command| *at < command.unix),
+                is_not_in_latest(fingerprint, *at),
                 *fingerprint,
             )
         });
+        let devices_note = if listed.is_some() && command.is_none() {
+            match (has_auth, latest_uac.is_some()) {
+                (true, true) => Some(
+                    "This list may be partial. Sudo authentication and Windows UAC requests leave \
+                     out devices with software keys.",
+                ),
+                (false, true) => Some(
+                    "This list may be partial. Windows UAC requests leave out devices with \
+                     software keys.",
+                ),
+                (true, false) => Some(
+                    "This list may be partial. Sudo authentication requests leave out devices \
+                     with software keys.",
+                ),
+                (false, false) => None,
+            }
+        } else {
+            None
+        };
         Self {
             services,
             devices_title: match listed {
@@ -1182,15 +1326,10 @@ impl Host {
                     } else {
                         escape_for_terminal(fingerprint)
                     },
-                    note: command
-                        .is_some_and(|command| at < command.unix)
-                        .then_some(NOT_IN_LATEST),
+                    note: is_not_in_latest(fingerprint, at).then_some(NOT_IN_LATEST),
                 })
                 .collect(),
-            devices_note: (listed.is_some() && command.is_none()).then_some(
-                "This list may be partial. Sudo authentication requests leave out devices with \
-                 software keys.",
-            ),
+            devices_note,
         }
     }
 }
@@ -1405,6 +1544,7 @@ mod tests {
             executable: Executable::Resolved("/usr/bin/systemctl".into()),
             captured: None,
             edit: None,
+            uac: None,
             agent_reason: None,
             origin: None,
             filter: None,
@@ -1808,5 +1948,79 @@ mod tests {
         );
         assert_eq!(value(multi, "Working folder"), Some("/etc/nginx"));
         assert_eq!(value(multi, "Service"), Some("Sudo file edit"));
+    }
+
+    #[test]
+    fn windows_uac_host_connections_and_receipt_copy_are_accurate() {
+        let mut uac = facts(1, NOW - 100, "workstation-01");
+        uac.service = Service::WindowsUac;
+        uac.requester = Account {
+            name: Some(r"WORKSTATION-01\alex".into()),
+            uid: 1,
+        };
+        uac.target = Account {
+            name: Some(r"WORKSTATION-01\oshioki-admin".into()),
+            uid: 0,
+        };
+        uac.executable = Executable::Resolved(r"C:\Program Files\Example\setup.exe".into());
+        uac.uac = Some(UacReceipt {
+            publisher: Some("Verified: Example Corp".into()),
+            application: Some("Example Setup".into()),
+        });
+        uac.recipients = vec!["mac".into(), "phone".into()];
+
+        // Newer Command (`osudo`) on the same Windows host only lists `mac`.
+        // `phone` is still in the latest UAC request and must NOT be marked missing.
+        let mut osudo = facts(2, NOW, "workstation-01");
+        osudo.service = Service::Command;
+        osudo.recipients = vec!["mac".into()];
+
+        // UAC-only Windows host must explain Windows UAC software-key omission,
+        // never "Sudo authentication requests...".
+        let mut uac_only = uac.clone();
+        uac_only.id = 3;
+        uac_only.at.unix = NOW - 50;
+        uac_only.host = "uac-only-host".into();
+        uac_only.recipients = vec!["mac".into(), "phone".into()];
+
+        let view = view(vec![uac, osudo, uac_only], on());
+        let workstation = view
+            .connections
+            .hosts
+            .iter()
+            .find(|h| h.name == "workstation-01")
+            .expect("workstation-01 host");
+        let phone = workstation
+            .devices
+            .iter()
+            .find(|d| d.name == "phone")
+            .expect("phone device");
+        assert_eq!(phone.note, None);
+
+        let only_host = view
+            .connections
+            .hosts
+            .iter()
+            .find(|h| h.name == "uac-only-host")
+            .expect("uac-only-host");
+        let note = only_host.devices_note.expect("partial note");
+        assert!(note.contains("Windows UAC"), "{note}");
+        assert!(!note.contains("Sudo authentication"), "{note}");
+
+        let receipt = view
+            .activity
+            .receipts
+            .iter()
+            .find(|r| r.id == 1)
+            .expect("uac receipt");
+        assert_eq!(receipt.title, "Approve Windows UAC on workstation-01");
+        assert_eq!(receipt.row_summary, "workstation-01 · Example Setup");
+        assert_eq!(value(receipt, "Service"), Some("Windows UAC"));
+        assert_eq!(value(receipt, "Publisher"), Some("Verified: Example Corp"));
+        assert_eq!(value(receipt, "Application"), Some("Example Setup"));
+        assert_eq!(
+            value(receipt, "Elevates as"),
+            Some(r"WORKSTATION-01\\oshioki-admin (Administrator)")
+        );
     }
 }

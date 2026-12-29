@@ -23,6 +23,15 @@ use crate::mac::PromptCanceller;
 // carry their own copy, with no bundle or working-directory dependency.
 static SEAL_LOGO: &[u8] = include_bytes!("../../assets/oshioki-cli.png");
 
+/// Visual mode for the approval window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptKind {
+    #[default]
+    Command,
+    FileEdit,
+    WindowsUac,
+}
+
 /// Display copy only. Keep the signing bytes separate from this data.
 pub struct ReviewText {
     pub title: String,
@@ -33,7 +42,7 @@ pub struct ReviewText {
     pub environment_label: String,
     pub environment: String,
     pub signature_scope: Cow<'static, str>,
-    pub is_file_edit: bool,
+    pub prompt_kind: PromptKind,
     pub agent_reason: String,
     pub filter_tone: String,
     pub filter_title: String,
@@ -46,6 +55,11 @@ impl ReviewText {
     fn fields(&self) -> Result<Vec<CString>> {
         // Keep field order and metadata slots aligned with Field in
         // approval_window.m. Labels and values cross the boundary separately.
+        let prompt_kind = match self.prompt_kind {
+            PromptKind::Command => "",
+            PromptKind::FileEdit => "edit",
+            PromptKind::WindowsUac => "uac",
+        };
         [
             self.title.as_str(),
             &self.command_label,
@@ -54,7 +68,7 @@ impl ReviewText {
             &self.environment_label,
             &self.environment,
             self.signature_scope.as_ref(),
-            if self.is_file_edit { "edit" } else { "" },
+            prompt_kind,
         ]
         .into_iter()
         .chain(
@@ -146,6 +160,7 @@ pub fn render_review(text: &ReviewText, path: &Path, dark: bool, ready: bool) ->
 pub(crate) enum Review {
     Authenticated,
     Denied,
+    ExplicitlyDenied,
     Expired,
     Locked,
     Interrupted,
@@ -286,6 +301,7 @@ pub(crate) fn show_review(
         )),
         5 => Review::Locked,
         6 => Review::Interrupted,
+        7 => Review::ExplicitlyDenied,
         _ => Review::Failed(anyhow!("unknown result from the approval window")),
     }
 }

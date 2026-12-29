@@ -1,0 +1,17 @@
+{
+  "expires_at": 1090,
+  "host": "win-host.example",
+  "issued_at": 1000,
+  "request_id": "uac-1",
+  "sealed": [
+    {
+      "ciphertext": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
+      "device_fingerprint": "fVtK99-gAtnR6gm_opbLPg",
+      "ephemeral_pub": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
+      "nonce": "CQkJCQkJCQkJCQkJ"
+    }
+  ],
+  "type": "windows_uac_elevation",
+  "user": "WORKGROUP\\alice",
+  "version": 6
+}

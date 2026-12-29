@@ -168,8 +168,9 @@ Review [package update behavior](docs/update.md#debian-or-ubuntu).
 ## Authentication subject upgrade
 
 The server repairs an existing `OSHIOKI` stream and durable consumer when
-adding `oshioki.auth.>` to an older command-only deployment. It cannot start
-without the stream or permission to repair it.
+adding newer lane subjects (`oshioki.auth.>`, `oshioki.tool.request`,
+`oshioki.uac.>`) to an older deployment. It cannot start without the stream
+or permission to repair it.
 
 If startup repair fails, pause requests and inspect the stream and durable:
 
@@ -178,18 +179,33 @@ nats stream info OSHIOKI
 nats consumer info OSHIOKI oshioki-server-v1
 ```
 
-The stream must cover `oshioki.request.>` and `oshioki.auth.>`; a broader
-`oshioki.>` already covers both. Preserve unrelated subjects. For a stream
-that previously held only command requests, the repair is:
+The stream must cover `oshioki.request.>`, `oshioki.auth.>`,
+`oshioki.tool.request`, and `oshioki.uac.>`; a broader `oshioki.>` already
+covers all of them. Preserve unrelated subjects. For a stream that previously
+held only command and authentication requests, the repair is:
 
 ```sh
-nats stream update OSHIOKI --subjects 'oshioki.request.>,oshioki.auth.>'
+nats stream update OSHIOKI --subjects 'oshioki.request.>,oshioki.auth.>,oshioki.tool.request,oshioki.uac.>'
 nats consumer rm OSHIOKI oshioki-server-v1
 systemctl restart oshioki-server
 ```
 
+On external NATS brokers with per-role ACLs, widen permissions for
+`oshioki.uac.>` before upgrading agents or Windows hosts:
+
+| NATS role | `oshioki.uac.>` permission |
+| --- | --- |
+| `oshioki-hook` | Publish |
+| `oshioki-agent` | Subscribe |
+| `oshioki-server` | Subscribe |
+| `oshioki-tools` | None (excluded) |
+
+When troubleshooting Windows Desktop UAC over HTTPS/reverse proxies, verify
+that `/u/:id` and `/api/v1/uac/*` (plus `/api/v1/browser/pending?v=2`) reach
+`oshioki-server` cleanly.
+
 Use the deployment's administrative NATS credentials. Deleting the durable
-can lose in-flight deliveries; perform it with requests paused. Verify both
+can lose in-flight deliveries; perform it with requests paused. Verify all
 consumer filters after restart. See the [compatibility contract](docs/compatibility.md).
 
 ## Maintain the apt repository

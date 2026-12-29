@@ -12,13 +12,15 @@ fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("service") => service::dispatch(),
         Some("check") => service::check(),
-        Some("enroll" | "pin-record" | "revoke" | "configure" | "reconfigure") => service::manage(),
+        Some(
+            "enroll" | "pin-record" | "revoke" | "configure" | "reconfigure" | "configure-uac",
+        ) => service::manage(),
         Some("--version") => {
             println!("oshioki-elevation-service {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: oshioki-elevation-service service|check|configure|enroll|pin-record FILE|revoke FINGERPRINT|--version"
+            "usage: oshioki-elevation-service service|check|configure|configure-uac [ACCOUNT]|enroll|pin-record FILE|revoke FINGERPRINT|--version"
         ),
     }
 }
@@ -32,20 +34,22 @@ mod service {
         approval::{self, Registry},
         command::{refuse_encoded, resolve_program, system_path},
         frame::{CHUNK_BYTES, ElevationRequest, Frame, read_frame, write_frame},
-        win,
+        uac_admin,
+        uac_etw::{UacEtwConsumer, UacEtwStore},
+        uac_service, win,
     };
     use std::{
         ffi::OsString,
         io::Write as _,
         path::{Path, PathBuf},
         process::Stdio,
-        sync::Arc,
+        sync::{Arc, atomic::AtomicBool},
         time::Duration,
     };
     use tokio::{
         io::{AsyncRead, AsyncReadExt as _, AsyncWrite},
         net::windows::named_pipe::NamedPipeServer,
-        sync::{Semaphore, mpsc, oneshot},
+        sync::{Mutex, Semaphore, mpsc, oneshot},
         time::timeout,
     };
     use windows_service::{
@@ -124,29 +128,74 @@ mod service {
             [verb] if verb == "configure" || verb == "reconfigure" => {
                 let settings = serde_json::from_reader(std::io::stdin().lock())
                     .map_err(|_| anyhow::anyhow!("use setup.ps1 to configure this host"))?;
-                enrollment::configure(&directory, &settings, verb == "reconfigure")
+                enrollment::configure(&directory, &settings, verb == "reconfigure")?;
+                let _ = win::configure_service_recovery(SERVICE_NAME);
+                Ok(())
             }
-            _ => bail!("expected enroll, pin-record FILE or revoke FINGERPRINT"),
+            [verb] if verb == "configure-uac" => {
+                let accounts = allowed_accounts(&directory)?;
+                enrollment::configure_uac(
+                    &directory,
+                    uac_admin::DEFAULT_UAC_ADMIN_ACCOUNT,
+                    &accounts,
+                )?;
+                let _ = win::configure_service_recovery(SERVICE_NAME);
+                println!(
+                    "Configured Windows UAC admin account '{}'",
+                    uac_admin::DEFAULT_UAC_ADMIN_ACCOUNT
+                );
+                Ok(())
+            }
+            [verb, account] if verb == "configure-uac" => {
+                let accounts = allowed_accounts(&directory)?;
+                enrollment::configure_uac(&directory, account, &accounts)?;
+                let _ = win::configure_service_recovery(SERVICE_NAME);
+                println!("Configured Windows UAC admin account '{account}'");
+                Ok(())
+            }
+            _ => bail!(
+                "expected enroll, pin-record FILE, revoke FINGERPRINT, or configure-uac [ACCOUNT]"
+            ),
         }
     }
 
     pub fn check() -> Result<()> {
         let directory = win::state_directory()?;
         let accounts = allowed_accounts(&directory)?;
-        if accounts.is_empty() {
-            bail!("configure an allowed account first");
+        let uac_admin_account = enrollment::read_uac_admin(&directory)?;
+        if accounts.is_empty() && uac_admin_account.is_none() {
+            bail!("configure an allowed account or Windows UAC admin first");
         }
-        println!("callers: {}", accounts.join(", "));
-        let approvers = Registry::load(&directory)?.approvers();
-        if approvers.is_empty() {
-            bail!("no active Touch ID device is pinned");
+        if !accounts.is_empty() {
+            println!("callers: {}", accounts.join(", "));
         }
-        for device in approvers {
+        if let Some(ref account) = uac_admin_account {
+            println!("uac admin: {account}");
+        }
+        let registry = Registry::load(&directory)?;
+        let osudo_approvers = registry.approvers();
+        let uac_approvers = registry.uac_approvers();
+        if osudo_approvers.is_empty() && uac_approvers.is_empty() {
+            bail!("no active Touch ID or WebAuthn device is pinned");
+        }
+        if uac_admin_account.is_none() && osudo_approvers.is_empty() {
+            bail!("no active Touch ID device is pinned for osudo");
+        }
+        for device in &osudo_approvers {
             println!(
-                "approver: {} {}",
+                "approver (osudo + uac): {} {}",
                 device.fingerprint,
                 oshioki_protocol::escape_for_terminal(&device.label)
             );
+        }
+        for device in &uac_approvers {
+            if !osudo_approvers.contains(device) {
+                println!(
+                    "approver (uac): {} {}",
+                    device.fingerprint,
+                    oshioki_protocol::escape_for_terminal(&device.label)
+                );
+            }
         }
         tokio::runtime::Runtime::new()?.block_on(connect(&directory))?;
         println!("approval bus: connected");
@@ -155,6 +204,31 @@ mod service {
 
     fn service_main(_arguments: Vec<OsString>) {
         let _ = run_service();
+    }
+
+    fn init_uac_health(directory: &Path) -> Arc<AtomicBool> {
+        let healthy = match enrollment::read_uac_admin(directory) {
+            Ok(Some(uac_account)) => {
+                if uac_admin::scramble_and_disable(&uac_account).is_ok() {
+                    true
+                } else {
+                    log(
+                        directory,
+                        "startup scramble/disable of UAC admin account failed; UAC lane disabled",
+                    );
+                    false
+                }
+            }
+            Ok(None) => true,
+            Err(_) => {
+                log(
+                    directory,
+                    "failed to read UAC admin config on startup; UAC lane disabled",
+                );
+                false
+            }
+        };
+        Arc::new(AtomicBool::new(healthy))
     }
 
     fn run_service() -> Result<()> {
@@ -186,21 +260,52 @@ mod service {
         // disconnected Mac is not a startup failure. Each request reconnects.
         let result = tokio::runtime::Runtime::new()?.block_on(async {
             let directory = win::state_directory()?;
+            if win::configure_service_recovery(SERVICE_NAME).is_err() {
+                log(&directory, "failed to configure service failure recovery");
+            }
             let accounts = allowed_accounts(&directory)?;
             if directory.join("devices.json").try_exists()? {
                 Registry::load(&directory)?;
             }
+            let uac_enabled_healthy = init_uac_health(&directory);
+            let etw_store = Arc::new(UacEtwStore::new());
+            let etw_consumer = if let Ok(consumer) = UacEtwConsumer::start(Arc::clone(&etw_store)) {
+                Some(Arc::new(consumer))
+            } else {
+                log(&directory, "uac ETW consumer failed to start");
+                None
+            };
             let pipe = win::create_pipe(&accounts, true)?;
+            let uac_pipe = win::create_uac_pipe(true)?;
+            let uac_admin_lock = Arc::new(Mutex::new(()));
             handle.set_service_status(status(
                 ServiceState::Running,
                 ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
                 0,
             ))?;
             log(&directory, "service started");
-            tokio::select! {
-                result = serve(pipe, directory, accounts) => result,
+            let serve_result = tokio::select! {
+                result = serve(pipe, directory.clone(), accounts.clone()) => result,
+                result = uac_service::serve_uac(
+                    uac_pipe,
+                    directory.clone(),
+                    accounts,
+                    etw_store,
+                    etw_consumer.clone(),
+                    uac_admin_lock,
+                    uac_enabled_healthy,
+                ) => result,
                 _ = stopped => Ok(()),
+            };
+            if let Ok(Some(uac_account)) = enrollment::read_uac_admin(&directory)
+                && uac_admin::scramble_and_disable(&uac_account).is_err()
+            {
+                log(
+                    &directory,
+                    "shutdown scramble/disable of UAC admin account failed",
+                );
             }
+            serve_result
         });
         handle.set_service_status(status(
             ServiceState::Stopped,

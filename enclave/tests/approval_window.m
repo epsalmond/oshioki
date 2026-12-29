@@ -368,6 +368,91 @@ static void TestSudoedit(void) {
     TestCommand(review, fileList, YES);
 }
 
+static void TestWindowsUac(void) {
+    OshiokiReview *review = [VisibleReview new];
+    NSData *logo = [NSData dataWithContentsOfFile:@"assets/oshioki-cli.png"];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:@"Executable: C:\\Users\\alex\\Downloads\\setup.exe"];
+    [lines addObject:@"Command line: \"C:\\Users\\alex\\Downloads\\setup.exe\" /install"];
+    [lines addObject:@"UAC trust state: Untrusted"];
+    for (int i = 0; i < 20; i++) {
+        [lines addObject:[NSString stringWithFormat:@"Detail line %02d: 0123456789abcdef", i]];
+    }
+    NSString *targetText = [lines componentsJoinedByString:@"\n"];
+    NSArray *fields = @[
+        @"Approve Windows UAC on workstation-01",
+        @"Observed UAC target (context only)",
+        targetText,
+        @"Unsigned application — verify source before approving",
+        @"",
+        @"",
+        @"Authenticates this Windows UAC prompt as an administrator. Windows AppInfo launches the program.",
+        @"uac",
+        @"", @"",
+        @"Requested by", @"WORKSTATION-01\\alex (S-1-5-21-0-0-0-1001)",
+        @"Elevates as", @"WORKSTATION-01\\oshioki-admin (Administrator)",
+        @"Publisher", @"Unsigned",
+        @"Application", @"setup.exe",
+        @"Origin", @"Internet (Zone 3)",
+        @"Prompt", @"Secure desktop",
+        @"",
+        @"",
+        @"",
+        @"",
+        @"",
+        @""
+    ];
+    Require(logo.length && fields.count == FieldCount, "invalid UAC fixture");
+    Require([review layout:fields width:560 maxHeight:720 logo:logo], "UAC panel did not fit");
+    Require(review.windowsUac && !review.fileEdit, "UAC panel did not enable windowsUac mode");
+    Require(!review.positiveUacShield, "unsigned/untrusted UAC fixture must not show positive shield");
+
+    // Key-window UAC Deny button must NOT draw the esc keycap and must explain
+    // that Escape only dismisses on this Mac while Deny rejects the request.
+    TestKeyPanel *panel = AttachPanel(review);
+    panel.hasFocus = YES;
+    [review windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification
+                                                            object:panel]];
+    Require(!review.denyButton.showsEscape, "UAC Deny button must not draw esc keycap");
+    Require([review.denyButton.accessibilityHelp isEqualToString:
+                @"Click Deny to reject this request, or press Escape to dismiss on this Mac."],
+            "UAC Deny button accessibilityHelp mismatch");
+
+    NSTextView *text = (NSTextView *)review.commandPane.documentView;
+    [text scrollPoint:NSMakePoint(0, NSHeight(text.frame))];
+    [review updateCommandHint];
+    Require([review.commandHint.stringValue isEqualToString:@"End of request"],
+            "UAC scroll hint did not say End of request");
+    __block ReviewResult outcome = ReviewAuthenticated;
+    review.completion = ^(ReviewReply reply) { outcome = reply.result; };
+    [review explicitDeny:review.denyButton];
+    Require(outcome == ReviewExplicitlyDenied && review.terminalReply.result == ReviewExplicitlyDenied,
+            "explicit Deny button click did not return ReviewExplicitlyDenied");
+
+    // Positive shield gating: ONLY shown when warning is empty AND Publisher is
+    // Verified AND trust state is Trusted.
+    OshiokiReview *verified = [VisibleReview new];
+    NSMutableArray *verifiedFields = [fields mutableCopy];
+    verifiedFields[FieldCommand] =
+        @"Executable: C:\\Program Files\\Example\\setup.exe\nUAC trust state: Trusted";
+    verifiedFields[FieldWarning] = @"";
+    verifiedFields[FieldFirstDetail + 7] = @"Verified: Example Corp";
+    Require([verified layout:verifiedFields width:560 maxHeight:720 logo:logo],
+            "verified UAC panel did not fit");
+    Require(verified.positiveUacShield, "verified+trusted UAC fixture should show positive shield");
+    [verified deny:nil];
+
+    OshiokiReview *untrusted = [VisibleReview new];
+    NSMutableArray *untrustedFields = [verifiedFields mutableCopy];
+    untrustedFields[FieldCommand] =
+        @"Executable: C:\\Program Files\\Example\\setup.exe\nUAC trust state: Untrusted";
+    Require([untrusted layout:untrustedFields width:560 maxHeight:720 logo:logo],
+            "untrusted UAC panel did not fit");
+    Require(!untrusted.positiveUacShield,
+            "untrusted UAC fixture must not show positive shield even if warning is empty");
+    [untrusted deny:nil];
+}
+
 static BOOL openerClicked;
 
 static void RecordOpenerClick(const void *ctx) {
@@ -467,6 +552,7 @@ int main(void) {
         TestDisclosureAfterChange();
         TestDisplayMigration();
         TestSudoedit();
+        TestWindowsUac();
         TestAgentContextFilterAndOpener();
         puts("Mac approval window checks passed");
     }

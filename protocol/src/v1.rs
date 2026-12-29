@@ -1307,6 +1307,17 @@ pub fn seal_v1_with_filter_key(
     raw_request_json: &[u8],
     device: &DevicePublicRecordV1,
 ) -> Result<(SealedDeviceBodyV1, FilterDenyKey), Error> {
+    seal_v1_with_derived_key(raw_request_json, device, FilterDenyKey::derive)
+}
+
+/// Seals `raw_request_json` to `device` with X25519 + ChaCha20-Poly1305 and
+/// derives an auxiliary per-request key from the raw X25519 shared secret
+/// without exposing the raw secret outside the AEAD helper.
+pub(crate) fn seal_v1_with_derived_key<K>(
+    raw_request_json: &[u8],
+    device: &DevicePublicRecordV1,
+    derive_key: impl FnOnce(&[u8; 32]) -> K,
+) -> Result<(SealedDeviceBodyV1, K), Error> {
     if raw_request_json.len() > MAX_REQUEST_BYTES {
         return Err(Error::InvalidRequest("request exceeds 256 KiB".into()));
     }
@@ -1314,7 +1325,7 @@ pub fn seal_v1_with_filter_key(
     let secret = StaticSecret::from(rand::random::<[u8; 32]>());
     let mut nonce = [0_u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
-    seal_v1_with_material_and_key(raw_request_json, device, &secret, nonce)
+    seal_v1_with_material_and_derived_key(raw_request_json, device, &secret, nonce, derive_key)
 }
 
 #[cfg(test)]
@@ -1324,15 +1335,23 @@ fn seal_v1_with_material(
     secret: &StaticSecret,
     nonce: [u8; 12],
 ) -> Result<SealedDeviceBodyV1, Error> {
-    seal_v1_with_material_and_key(raw_request_json, device, secret, nonce).map(|(body, _)| body)
+    seal_v1_with_material_and_derived_key(
+        raw_request_json,
+        device,
+        secret,
+        nonce,
+        FilterDenyKey::derive,
+    )
+    .map(|(body, _)| body)
 }
 
-fn seal_v1_with_material_and_key(
+fn seal_v1_with_material_and_derived_key<K>(
     raw_request_json: &[u8],
     device: &DevicePublicRecordV1,
     secret: &StaticSecret,
     nonce: [u8; 12],
-) -> Result<(SealedDeviceBodyV1, FilterDenyKey), Error> {
+    derive_key: impl FnOnce(&[u8; 32]) -> K,
+) -> Result<(SealedDeviceBodyV1, K), Error> {
     let peer: [u8; 32] = decode_exact(&device.box_public_key, 32)?
         .try_into()
         .map_err(|_| Error::Decode("box key length".into()))?;
@@ -1343,7 +1362,7 @@ fn seal_v1_with_material_and_key(
             "all-zero X25519 shared secret".into(),
         ));
     }
-    let filter_key = FilterDenyKey::derive(shared.as_bytes());
+    let aux_key = derive_key(shared.as_bytes());
     let cipher = ChaCha20Poly1305::new(shared.as_bytes().into());
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), raw_request_json)
@@ -1355,7 +1374,7 @@ fn seal_v1_with_material_and_key(
             nonce: encode_base64url(&nonce),
             ciphertext: encode_base64url(&ciphertext),
         },
-        filter_key,
+        aux_key,
     ))
 }
 
@@ -1371,6 +1390,16 @@ pub fn unseal_v1_with_filter_key(
     sealed: &SealedDeviceBodyV1,
     box_secret: &StaticSecret,
 ) -> Result<(Vec<u8>, FilterDenyKey), Error> {
+    unseal_v1_with_derived_key(sealed, box_secret, FilterDenyKey::derive)
+}
+
+/// Opens a sealed body with the device's X25519 secret and derives an
+/// auxiliary per-request key from the raw X25519 shared secret.
+pub(crate) fn unseal_v1_with_derived_key<K>(
+    sealed: &SealedDeviceBodyV1,
+    box_secret: &StaticSecret,
+    derive_key: impl FnOnce(&[u8; 32]) -> K,
+) -> Result<(Vec<u8>, K), Error> {
     let ephemeral: [u8; 32] = decode_exact(&sealed.ephemeral_pub, 32)?
         .try_into()
         .map_err(|_| Error::Decode("ephemeral key length".into()))?;
@@ -1382,7 +1411,7 @@ pub fn unseal_v1_with_filter_key(
             "all-zero X25519 shared secret".into(),
         ));
     }
-    let filter_key = FilterDenyKey::derive(shared.as_bytes());
+    let aux_key = derive_key(shared.as_bytes());
     let cipher = ChaCha20Poly1305::new(shared.as_bytes().into());
     let raw = cipher
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
@@ -1390,7 +1419,7 @@ pub fn unseal_v1_with_filter_key(
     if raw.len() > MAX_REQUEST_BYTES {
         return Err(Error::InvalidRequest("request exceeds 256 KiB".into()));
     }
-    Ok((raw, filter_key))
+    Ok((raw, aux_key))
 }
 
 pub(crate) fn decode_exact(value: &str, length: usize) -> Result<Vec<u8>, Error> {

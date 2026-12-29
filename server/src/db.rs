@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use oshioki_protocol::{
     AuthDecisionV1, AuthEnvelopeV1, DecisionV1, DeliveryV1, DeviceKindV1, DevicePublicRecordV1,
     EnrollmentStatusV1, EnrollmentSubmissionV1, RequestEnvelopeV1, ToolApprovalDecisionV1,
-    ToolApprovalEnvelopeV1, ToolDeliveryV1, native_credential_id,
+    ToolApprovalEnvelopeV1, ToolDeliveryV1, UacDecisionV1, UacEnvelopeV1, native_credential_id,
 };
 use p256::elliptic_curve::subtle::ConstantTimeEq as _;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
@@ -30,7 +30,7 @@ pub const PUSH_LEASE_SECS: i64 = 30;
 pub const PUSH_DISABLED_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 /// Schema version this binary writes after migrate. Older files snapshot,
 /// then move forward; newer files refuse to open. See `docs/compatibility.md`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub struct Store {
     connection: Mutex<Connection>,
@@ -151,7 +151,7 @@ impl Store {
         connection.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0..=4 => {
+            0..=5 => {
                 create_verified_restore_snapshot(&connection, path, version)?;
                 if version < 1 {
                     connection.execute_batch(MIGRATION_V1)?;
@@ -165,7 +165,10 @@ impl Store {
                 if version < 4 {
                     connection.execute_batch(MIGRATION_V4)?;
                 }
-                migrate_v5(&connection)?;
+                if version < 5 {
+                    migrate_v5(&connection)?;
+                }
+                migrate_v6(&connection)?;
             }
             SCHEMA_VERSION => {}
             newer => bail!("unsupported database schema version {newer}"),
@@ -203,6 +206,7 @@ impl Store {
         connection.execute_batch(MIGRATION_V3)?;
         connection.execute_batch(MIGRATION_V4)?;
         migrate_v5(&connection)?;
+        migrate_v6(&connection)?;
         connection.execute_batch(OWNERS)?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -409,7 +413,12 @@ impl Store {
 
     // The browser can recover a missed notification without downloading,
     // decrypting or acknowledging any request. Keep all reads on one snapshot.
-    pub fn browser_pending(&self, token: &[u8], now: i64) -> Result<Option<BrowserInbox>> {
+    pub fn browser_pending(
+        &self,
+        token: &[u8],
+        now: i64,
+        include_uac: bool,
+    ) -> Result<Option<BrowserInbox>> {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
         let device: Option<(String, bool)> = tx
@@ -426,7 +435,7 @@ impl Store {
         if !active {
             return Ok(Some(BrowserInbox::Revoked(fingerprint)));
         }
-        let mut statement = tx.prepare(
+        let sql = if include_uac {
             "SELECT 'request' AS lane, r.id, r.expires_at FROM requests r
                JOIN sealed_bodies b ON b.request_id=r.id
                WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
@@ -438,8 +447,26 @@ impl Store {
              SELECT 'tool', r.id, r.expires_at FROM tool_requests r
                JOIN tool_sealed_bodies b ON b.request_id=r.id
                WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
-             ORDER BY expires_at, lane, id LIMIT 128",
-        )?;
+             UNION ALL
+             SELECT 'uac', r.id, r.expires_at FROM uac_requests r
+               JOIN uac_sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             ORDER BY expires_at, lane, id LIMIT 128"
+        } else {
+            "SELECT 'request' AS lane, r.id, r.expires_at FROM requests r
+               JOIN sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             UNION ALL
+             SELECT 'auth', r.id, r.expires_at FROM auth_requests r
+               JOIN auth_sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             UNION ALL
+             SELECT 'tool', r.id, r.expires_at FROM tool_requests r
+               JOIN tool_sealed_bodies b ON b.request_id=r.id
+               WHERE b.fingerprint=?1 AND r.state='pending' AND r.expires_at>?2
+             ORDER BY expires_at, lane, id LIMIT 128"
+        };
+        let mut statement = tx.prepare(sql)?;
         let items = statement
             .query_map(params![fingerprint, now], |row| {
                 Ok(PendingRequest {
@@ -528,7 +555,8 @@ impl Store {
             let populated: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM devices UNION ALL SELECT 1 FROM enrollments
                    UNION ALL SELECT 1 FROM requests UNION ALL SELECT 1 FROM auth_requests
-                   UNION ALL SELECT 1 FROM tool_requests UNION ALL SELECT 1 FROM outbox)",
+                   UNION ALL SELECT 1 FROM tool_requests UNION ALL SELECT 1 FROM uac_requests
+                   UNION ALL SELECT 1 FROM outbox)",
                 [],
                 |row| row.get(0),
             )?;
@@ -897,7 +925,9 @@ const PUSH_ELIGIBLE: &str = "EXISTS (
         OR (p.request_kind='auth' AND EXISTS
              (SELECT 1 FROM auth_sealed_bodies b WHERE b.request_id=p.request_id AND b.fingerprint=d.fingerprint))
         OR (p.request_kind='tool' AND EXISTS
-             (SELECT 1 FROM tool_sealed_bodies b WHERE b.request_id=p.request_id AND b.fingerprint=d.fingerprint)))
+             (SELECT 1 FROM tool_sealed_bodies b WHERE b.request_id=p.request_id AND b.fingerprint=d.fingerprint))
+        OR (p.request_kind='uac' AND EXISTS
+             (SELECT 1 FROM uac_sealed_bodies b WHERE b.request_id=p.request_id AND b.fingerprint=d.fingerprint)))
 )";
 
 // Limit each sealed recipient before deduplicating shared endpoints, even
@@ -971,6 +1001,8 @@ fn abandon_ineligible_pushes(transaction: &Transaction<'_>, now: i64) -> Result<
               (SELECT 1 FROM auth_requests a WHERE a.id=p.request_id AND a.state='pending' AND a.expires_at>?1))
            OR (request_kind='tool' AND NOT EXISTS
               (SELECT 1 FROM tool_requests t WHERE t.id=p.request_id AND t.state='pending' AND t.expires_at>?1))
+           OR (request_kind='uac' AND NOT EXISTS
+              (SELECT 1 FROM uac_requests u WHERE u.id=p.request_id AND u.state='pending' AND u.expires_at>?1))
            OR NOT ({PUSH_ELIGIBLE}))"), [now])?;
     Ok(())
 }
@@ -1620,6 +1652,242 @@ impl Store {
         }))
     }
 
+    /// Stores one Windows UAC elevation envelope in its dedicated tables and
+    /// enqueues Web Push notifications and a browser delivery receipt when any
+    /// active `WebAuthn` recipient is addressed.
+    pub fn ingest_uac_request(
+        &self,
+        raw: &[u8],
+        envelope: &UacEnvelopeV1,
+        now: i64,
+    ) -> Result<InsertResult> {
+        if raw.len() > oshioki_protocol::v1::MAX_ENVELOPE_BYTES {
+            bail!("oversized UAC envelope");
+        }
+        envelope.validate_at(now).context("validate UAC envelope")?;
+        let hash = Sha256::digest(raw).to_vec();
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old_hash = transaction
+            .query_row(
+                "SELECT envelope_hash FROM uac_requests WHERE id=?1",
+                [&envelope.request_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if let Some(old_hash) = old_hash {
+            if old_hash == hash {
+                return Ok(InsertResult::Identical);
+            }
+            transaction.execute(
+                "INSERT OR IGNORE INTO tombstones(kind, object_id, payload_hash, expires_at) VALUES ('uac_request_conflict', ?1, ?2, ?3)",
+                params![
+                    envelope.request_id,
+                    hash,
+                    envelope
+                        .expires_at
+                        .min(now.saturating_add(SERVER_REQUEST_RETENTION_SECS))
+                ],
+            )?;
+            transaction.commit()?;
+            return Ok(InsertResult::Conflict);
+        }
+        transaction.execute(
+            "INSERT INTO uac_requests(id, envelope_hash, envelope_json, host, user, issued_at, expires_at, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+            params![
+                envelope.request_id,
+                hash,
+                raw,
+                envelope.host,
+                envelope.user,
+                envelope.issued_at,
+                envelope.expires_at,
+                now,
+            ],
+        )?;
+        for body in &envelope.sealed {
+            transaction.execute(
+                "INSERT INTO uac_sealed_bodies(request_id, fingerprint, body_json) VALUES (?1, ?2, ?3)",
+                params![
+                    envelope.request_id,
+                    body.device_fingerprint,
+                    serde_json::to_vec(body)?
+                ],
+            )?;
+        }
+        enqueue_push(
+            &transaction,
+            "uac",
+            &envelope.request_id,
+            now,
+            envelope
+                .sealed
+                .iter()
+                .map(|body| body.device_fingerprint.as_str()),
+        )?;
+        let has_active_browser = transaction.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM uac_sealed_bodies b
+                 JOIN devices d ON d.fingerprint=b.fingerprint
+                 WHERE b.request_id=?1 AND d.active=1
+                   AND COALESCE(json_extract(d.public_record_json, '$.kind'), 'webauthn')='webauthn'
+             )",
+            [&envelope.request_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        if has_active_browser {
+            let delivery = serde_json::to_vec(&DeliveryV1::for_request(&envelope.request_id))?;
+            transaction.execute(
+                "INSERT INTO outbox(kind, dedupe_key, subject, payload, created_at, expires_at)
+                 VALUES ('delivery', ?1, ?2, ?3, unixepoch(), ?4)",
+                params![
+                    format!("uac:{}", envelope.request_id),
+                    format!("oshioki.delivery.{}", envelope.request_id),
+                    delivery,
+                    envelope.expires_at
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(InsertResult::Inserted)
+    }
+
+    /// The sealed UAC elevation body addressed to the hardware device holding
+    /// this API token, while the request is still pending and unexpired.
+    pub fn sealed_uac_request_for_token(
+        &self,
+        request_id: &str,
+        token: &[u8],
+        now: i64,
+    ) -> Result<Option<SealedRequest>> {
+        let token_hash = Sha256::digest(token).to_vec();
+        self.lock()?
+            .query_row(
+                "SELECT CAST(b.body_json AS TEXT), r.expires_at FROM uac_requests r
+             JOIN uac_sealed_bodies b ON b.request_id=r.id
+             JOIN devices d ON d.fingerprint=b.fingerprint
+             WHERE r.id=?1 AND r.state='pending' AND r.expires_at>?2 AND d.active=1
+               AND COALESCE(json_extract(d.public_record_json, '$.kind'), 'webauthn')
+                   IN ('webauthn', 'secure-enclave')
+               AND d.api_token_hash=?3",
+                params![request_id, now, token_hash],
+                |row| {
+                    Ok(SealedRequest {
+                        body_json: row.get(0)?,
+                        expires_at: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Records the first Windows UAC decision (`ApproveWebauthn`,
+    /// `ApproveNative`, or authenticated `Deny`) and queues it on
+    /// `oshioki.verdict.<id>`.
+    pub fn queue_uac_decision(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+        decision: &UacDecisionV1,
+        now: i64,
+    ) -> Result<InsertResult> {
+        decision.validate_shape().context("validate UAC decision")?;
+        if decision.request_id() != request_id || decision.device_fingerprint() != fingerprint {
+            bail!("UAC decision does not match request or device");
+        }
+        let raw = serde_json::to_vec(decision)?;
+        let hash = Sha256::digest(&raw).to_vec();
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = transaction
+            .query_row(
+                "SELECT state, expires_at, decision_hash FROM uac_requests WHERE id=?1",
+                [request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((state, expires_at, old_hash)) = row else {
+            bail!("unknown UAC request")
+        };
+        if expires_at <= now {
+            bail!("expired UAC request");
+        }
+        let owns = transaction
+            .query_row(
+                "SELECT 1 FROM uac_sealed_bodies b JOIN devices d ON d.fingerprint=b.fingerprint
+             WHERE b.request_id=?1 AND b.fingerprint=?2 AND d.active=1
+               AND COALESCE(json_extract(d.public_record_json, '$.kind'), 'webauthn')
+                   IN ('webauthn', 'secure-enclave')",
+                params![request_id, fingerprint],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !owns {
+            bail!("device does not own UAC request");
+        }
+        if state != "pending" {
+            return Ok(if old_hash.as_deref() == Some(hash.as_slice()) {
+                InsertResult::Identical
+            } else {
+                InsertResult::Conflict
+            });
+        }
+        transaction.execute(
+            "UPDATE uac_requests SET state='resolved', decision_hash=?2, resolved_at=unixepoch() WHERE id=?1 AND state='pending'",
+            params![request_id, hash],
+        )?;
+        transaction.execute(
+            "INSERT INTO outbox(kind, dedupe_key, subject, payload, created_at)
+             VALUES ('uac_decision', ?1, ?2, ?3, unixepoch())",
+            params![request_id, format!("oshioki.verdict.{request_id}"), raw],
+        )?;
+        transaction.commit()?;
+        Ok(InsertResult::Inserted)
+    }
+
+    pub fn recorded_uac_verdict(&self, request_id: &str) -> Result<Option<Vec<u8>>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT payload FROM outbox WHERE kind='uac_decision' AND dedupe_key=?1 ORDER BY id DESC LIMIT 1",
+                [request_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn uac_request_lifecycle(
+        &self,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Option<RequestLifecycle>> {
+        let row = self
+            .lock()?
+            .query_row(
+                "SELECT state, expires_at FROM uac_requests WHERE id=?1",
+                [request_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(state, expires_at)| {
+            if state == "pending" && expires_at > now {
+                RequestLifecycle::Pending
+            } else {
+                RequestLifecycle::Gone
+            }
+        }))
+    }
+
     pub fn queue_notification(
         &self,
         request_id: &str,
@@ -1742,13 +2010,16 @@ impl Store {
                     "SELECT p.id, p.endpoint_id, s.endpoint, s.p256dh, s.auth, p.payload,
                             p.request_kind, p.request_id,
                             CASE p.request_kind WHEN 'request' THEN r.expires_at
-                                 WHEN 'auth' THEN a.expires_at ELSE t.expires_at END,
+                                 WHEN 'auth' THEN a.expires_at
+                                 WHEN 'tool' THEN t.expires_at
+                                 ELSE u.expires_at END,
                             p.attempts
                      FROM push_outbox p
                      JOIN push_endpoints s ON s.id=p.endpoint_id
                      LEFT JOIN requests r ON p.request_kind='request' AND r.id=p.request_id
                      LEFT JOIN auth_requests a ON p.request_kind='auth' AND a.id=p.request_id
                      LEFT JOIN tool_requests t ON p.request_kind='tool' AND t.id=p.request_id
+                     LEFT JOIN uac_requests u ON p.request_kind='uac' AND u.id=p.request_id
                      WHERE p.sent_at IS NULL AND p.abandoned_at IS NULL
                        AND p.available_at<=?1
                        AND (p.claimed_until IS NULL OR p.claimed_until<=?1)
@@ -1756,7 +2027,8 @@ impl Store {
                        AND {PUSH_ELIGIBLE}
                        AND ((p.request_kind='request' AND r.state='pending' AND r.expires_at>?1)
                             OR (p.request_kind='auth' AND a.state='pending' AND a.expires_at>?1)
-                            OR (p.request_kind='tool' AND t.state='pending' AND t.expires_at>?1))
+                            OR (p.request_kind='tool' AND t.state='pending' AND t.expires_at>?1)
+                            OR (p.request_kind='uac' AND u.state='pending' AND u.expires_at>?1))
                      ORDER BY p.id LIMIT 1"
                 ),
                 params![now, PUSH_MAX_ATTEMPTS],
@@ -1997,6 +2269,10 @@ impl Store {
         )?;
         connection.execute(
             "DELETE FROM tool_requests WHERE created_at < ?1",
+            [now.saturating_sub(SERVER_REQUEST_RETENTION_SECS)],
+        )?;
+        connection.execute(
+            "DELETE FROM uac_requests WHERE created_at < ?1",
             [now.saturating_sub(SERVER_REQUEST_RETENTION_SECS)],
         )?;
         connection.execute("DELETE FROM tombstones WHERE expires_at < ?1", [now])?;
@@ -2399,6 +2675,63 @@ WHERE kind='delivery' AND EXISTS (SELECT 1 FROM auth_requests a WHERE a.id=outbo
 PRAGMA user_version=5;
 ";
 
+/// Preserve the original v5 file in the verified restore snapshot. Adds
+/// dedicated Windows UAC elevation storage and widens `push_outbox.request_kind`
+/// to admit `'uac'` atomically with foreign-key protection on.
+fn migrate_v6(connection: &Connection) -> Result<()> {
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    transaction.execute_batch(MIGRATION_V6)?;
+    let violations: i64 =
+        transaction.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })?;
+    if violations != 0 {
+        bail!("schema v6 foreign key integrity check failed");
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+const MIGRATION_V6: &str = r"
+CREATE TABLE IF NOT EXISTS uac_requests (
+  id TEXT PRIMARY KEY, envelope_hash BLOB NOT NULL, envelope_json BLOB NOT NULL,
+  host TEXT NOT NULL, user TEXT NOT NULL, issued_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL, state TEXT NOT NULL, decision_hash BLOB,
+  created_at INTEGER NOT NULL, resolved_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS uac_sealed_bodies (
+  request_id TEXT NOT NULL REFERENCES uac_requests(id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL, body_json BLOB NOT NULL,
+  PRIMARY KEY(request_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS uac_requests_expiry_idx ON uac_requests(expires_at);
+CREATE INDEX IF NOT EXISTS uac_requests_created_idx ON uac_requests(created_at);
+ALTER TABLE push_outbox RENAME TO push_outbox_v5;
+CREATE TABLE push_outbox (
+  id INTEGER PRIMARY KEY,
+  request_kind TEXT NOT NULL CHECK(request_kind IN ('request','auth','tool','uac')),
+  request_id TEXT NOT NULL,
+  endpoint_id TEXT NOT NULL REFERENCES push_endpoints(id) ON DELETE CASCADE,
+  payload BLOB NOT NULL,
+  created_at INTEGER NOT NULL,
+  available_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  sent_at INTEGER,
+  abandoned_at INTEGER,
+  claim_token TEXT,
+  claimed_until INTEGER,
+  last_error TEXT,
+  UNIQUE(request_kind,request_id,endpoint_id)
+);
+INSERT INTO push_outbox(id,request_kind,request_id,endpoint_id,payload,created_at,available_at,
+                        attempts,sent_at,abandoned_at,claim_token,claimed_until,last_error)
+SELECT id,request_kind,request_id,endpoint_id,payload,created_at,available_at,
+       attempts,sent_at,abandoned_at,claim_token,claimed_until,last_error FROM push_outbox_v5;
+DROP TABLE push_outbox_v5;
+CREATE INDEX push_outbox_pending_idx ON push_outbox(sent_at,abandoned_at,available_at,id);
+PRAGMA user_version = 6;
+";
+
 const MIGRATION_V2: &str = r"
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS auth_requests (
@@ -2634,7 +2967,8 @@ pub(crate) mod tests {
             .ingest_tool_request(&serde_json::to_vec(&tool).unwrap(), &tool, 20)
             .unwrap();
         let pending = |token: &[u8], now| {
-            let Some(BrowserInbox::Active(items)) = store.browser_pending(token, now).unwrap()
+            let Some(BrowserInbox::Active(items)) =
+                store.browser_pending(token, now, false).unwrap()
             else {
                 panic!("expected an active enrollment");
             };
@@ -2642,7 +2976,12 @@ pub(crate) mod tests {
         };
         crate::tests::assert_http_golden("browser-inbox-items-v1.json", &pending(token, 21));
         assert_eq!(pending(b"second", 21), serde_json::json!([]));
-        assert!(store.browser_pending(b"unknown", 21).unwrap().is_none());
+        assert!(
+            store
+                .browser_pending(b"unknown", 21, false)
+                .unwrap()
+                .is_none()
+        );
         store
             .lock()
             .unwrap()
@@ -2656,7 +2995,7 @@ pub(crate) mod tests {
         );
         assert_eq!(pending(token, 110), serde_json::json!([]));
         assert!(store.revoke_device(&first.fingerprint, None).unwrap());
-        assert!(matches!(store.browser_pending(token, 21).unwrap(),
+        assert!(matches!(store.browser_pending(token, 21, false).unwrap(),
             Some(BrowserInbox::Revoked(fingerprint)) if fingerprint == first.fingerprint));
     }
 
@@ -4101,12 +4440,13 @@ pub(crate) mod tests {
         activate("restore", "laptop", Some(&owner)).unwrap();
         drop(store);
 
-        // The v0.6.0 startup gate and public lookup still work after rollback.
+        // The upgraded database reaches SCHEMA_VERSION while preserving device lookups,
+        // and the pre-v5 restore snapshot retains the v5 schema for rollback.
         let old = Connection::open(&path).unwrap();
         assert_eq!(
             old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            SCHEMA_VERSION
         );
         let json: String = old
             .query_row(
@@ -4415,5 +4755,363 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("does not match"), "{error:?}");
         assert!(store.active_device(&device.fingerprint).unwrap().is_none());
+    }
+
+    fn uac_envelope(fingerprint: &str, id: &str, now: i64) -> UacEnvelopeV1 {
+        UacEnvelopeV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            envelope_type: oshioki_protocol::UAC_ENVELOPE_TYPE.into(),
+            request_id: id.into(),
+            host: "win-host".into(),
+            user: "alice".into(),
+            issued_at: now - 1,
+            expires_at: now + 60,
+            sealed: vec![SealedDeviceBodyV1 {
+                device_fingerprint: fingerprint.to_owned(),
+                ephemeral_pub: encode_base64url(&[4; 32]),
+                nonce: encode_base64url(&[5; 12]),
+                ciphertext: encode_base64url(&[6; 32]),
+            }],
+        }
+    }
+
+    #[test]
+    fn v5_upgrade_snapshots_and_migrates_to_v6_with_uac_support() {
+        let path = temporary_database();
+        remove_database(&path);
+        let token = b"v5-upgrade-token";
+        let browser = device(token);
+        let (p256dh, auth) = push_material();
+        {
+            let old = Connection::open(&path).unwrap();
+            old.pragma_update(None, "foreign_keys", true).unwrap();
+            for migration in [MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4] {
+                old.execute_batch(migration).unwrap();
+            }
+            migrate_v5(&old).unwrap();
+            old.execute_batch(OWNERS).unwrap();
+            insert_device_on(&old, &browser);
+            old.execute(
+                "INSERT INTO push_endpoints(id,endpoint,p256dh,auth,created_at,updated_at)
+                 VALUES ('pe_keep','https://push.example/v5',?1,?2,20,20)",
+                params![p256dh, auth],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO push_subscriptions(id,endpoint_id,device_fingerprint,created_at,updated_at)
+                 VALUES ('ps_keep','pe_keep',?1,20,20)",
+                params![browser.fingerprint],
+            )
+            .unwrap();
+            let req = envelope(&browser.fingerprint);
+            let req_raw = serde_json::to_vec(&req).unwrap();
+            old.execute(
+                "INSERT INTO requests(id,envelope_hash,envelope_json,host,user,issued_at,expires_at,state,created_at)
+                 VALUES ('request-1',?1,?2,'host','alice',20,110,'pending',20)",
+                params![Sha256::digest(&req_raw).to_vec(), req_raw],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO sealed_bodies(request_id,fingerprint,body_json) VALUES ('request-1',?1,?2)",
+                params![browser.fingerprint, serde_json::to_vec(&req.sealed[0]).unwrap()],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO push_outbox(request_kind,request_id,endpoint_id,payload,created_at,available_at)
+                 VALUES ('request','request-1','pe_keep',x'7b7d',20,20)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        store.ready().unwrap();
+        let snapshot = restore_snapshot_path(&path, 5);
+        assert!(snapshot.exists(), "{}", snapshot.display());
+        verify_restore_snapshot(&snapshot, 5).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let preserved: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM push_outbox WHERE request_kind='request' AND request_id='request-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(preserved, 1);
+        }
+        let tables = table_names(&store);
+        assert!(tables.contains(&"uac_requests".to_owned()));
+        assert!(tables.contains(&"uac_sealed_bodies".to_owned()));
+
+        // New v6 store accepts UAC requests and UAC push rows.
+        let uac = uac_envelope(&browser.fingerprint, "uac-after-v6", 25);
+        let uac_raw = serde_json::to_vec(&uac).unwrap();
+        assert_eq!(
+            store.ingest_uac_request(&uac_raw, &uac, 25).unwrap(),
+            InsertResult::Inserted
+        );
+        let first_claim = store.claim_push(25, PUSH_LEASE_SECS).unwrap().unwrap();
+        assert_eq!(first_claim.request_kind, "request");
+        let second_claim = store.claim_push(25, PUSH_LEASE_SECS).unwrap().unwrap();
+        assert_eq!(second_claim.request_kind, "uac");
+        assert_eq!(second_claim.request_id, "uac-after-v6");
+        let payload: serde_json::Value = serde_json::from_slice(&second_claim.payload).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({"version":1,"lane":"uac","request_id":"uac-after-v6"})
+        );
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn uac_lane_ingestion_dedupe_and_inbox_versioning() {
+        let store = Store::memory().unwrap();
+        let token = b"uac-browser-token";
+        let browser = device(token);
+        store.put_device(&browser).unwrap();
+
+        let command = envelope(&browser.fingerprint);
+        let auth_env = auth_envelope(&browser.fingerprint, &command.request_id, 20);
+        let tool_env = tool_envelope(&browser.fingerprint, &command.request_id, 20);
+        let uac_env = uac_envelope(&browser.fingerprint, &command.request_id, 20);
+        store
+            .ingest_request(&serde_json::to_vec(&command).unwrap(), &command, 20)
+            .unwrap();
+        store
+            .ingest_auth_request(&serde_json::to_vec(&auth_env).unwrap(), &auth_env, 20)
+            .unwrap();
+        store
+            .ingest_tool_request(&serde_json::to_vec(&tool_env).unwrap(), &tool_env, 20)
+            .unwrap();
+        let uac_raw = serde_json::to_vec(&uac_env).unwrap();
+        assert_eq!(
+            store.ingest_uac_request(&uac_raw, &uac_env, 20).unwrap(),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            store.ingest_uac_request(&uac_raw, &uac_env, 20).unwrap(),
+            InsertResult::Identical
+        );
+        let mut conflicting = uac_env.clone();
+        conflicting.host = "other-win-host".into();
+        assert_eq!(
+            store
+                .ingest_uac_request(&serde_json::to_vec(&conflicting).unwrap(), &conflicting, 20)
+                .unwrap(),
+            InsertResult::Conflict
+        );
+
+        let Some(BrowserInbox::Active(legacy_items)) =
+            store.browser_pending(token, 21, false).unwrap()
+        else {
+            panic!("expected active legacy inbox");
+        };
+        crate::tests::assert_http_golden(
+            "browser-inbox-items-v1.json",
+            &serde_json::to_value(&legacy_items).unwrap(),
+        );
+
+        let Some(BrowserInbox::Active(v2_items)) = store.browser_pending(token, 21, true).unwrap()
+        else {
+            panic!("expected active v2 inbox");
+        };
+        assert_eq!(v2_items.len(), 4);
+        assert!(
+            v2_items
+                .iter()
+                .any(|item| item.lane == "uac" && item.request_id == "request-1")
+        );
+
+        let delivery_keys: Vec<String> = {
+            let conn = store.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT dedupe_key FROM outbox WHERE kind='delivery' ORDER BY dedupe_key")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            delivery_keys,
+            vec!["auth:request-1", "request-1", "uac:request-1"]
+        );
+    }
+
+    #[test]
+    fn uac_lane_decisions_hardware_gating_and_expiry_cleanup() {
+        let store = Store::memory().unwrap();
+        let token = b"uac-browser-token";
+        let browser = device(token);
+        let (_, mut software) = native_pair("sw-enroll", 7, b"software-token", "software");
+        software.kind = DeviceKindV1::Software;
+        store.put_device(&browser).unwrap();
+        store.put_device(&software).unwrap();
+
+        let sw_uac = uac_envelope(&software.fingerprint, "uac-sw", 20);
+        store
+            .ingest_uac_request(&serde_json::to_vec(&sw_uac).unwrap(), &sw_uac, 20)
+            .unwrap();
+        assert!(
+            store
+                .sealed_uac_request_for_token("uac-sw", b"software-token", 21)
+                .unwrap()
+                .is_none()
+        );
+        let sw_deny = UacDecisionV1::Deny(oshioki_protocol::UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-sw".into(),
+            device_fingerprint: software.fingerprint.clone(),
+            mac: encode_base64url(&[9; 32]),
+        });
+        assert!(
+            store
+                .queue_uac_decision("uac-sw", &software.fingerprint, &sw_deny, 21)
+                .is_err()
+        );
+
+        let uac_env = uac_envelope(&browser.fingerprint, "uac-1", 20);
+        store
+            .ingest_uac_request(&serde_json::to_vec(&uac_env).unwrap(), &uac_env, 20)
+            .unwrap();
+        assert!(
+            store
+                .sealed_uac_request_for_token("uac-1", token, 21)
+                .unwrap()
+                .is_some()
+        );
+        let approve = UacDecisionV1::ApproveWebauthn(oshioki_protocol::UacApproveWebauthnV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-1".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            credential_id: encode_base64url(&[1; 16]),
+            authenticator_data: encode_base64url(&[7; 37]),
+            client_data_json: encode_base64url(b"{\"type\":\"webauthn.get\"}"),
+            signature: encode_base64url(&[8; 70]),
+        });
+        let deny = UacDecisionV1::Deny(oshioki_protocol::UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-1".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            mac: encode_base64url(&[9; 32]),
+        });
+        assert_eq!(
+            store
+                .queue_uac_decision("uac-1", &browser.fingerprint, &approve, 22)
+                .unwrap(),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            store
+                .queue_uac_decision("uac-1", &browser.fingerprint, &approve, 23)
+                .unwrap(),
+            InsertResult::Identical
+        );
+        assert_eq!(
+            store
+                .queue_uac_decision("uac-1", &browser.fingerprint, &deny, 24)
+                .unwrap(),
+            InsertResult::Conflict
+        );
+        let recorded = store.recorded_uac_verdict("uac-1").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<UacDecisionV1>(&recorded).unwrap(),
+            approve
+        );
+        assert_eq!(
+            store.uac_request_lifecycle("uac-1", 25).unwrap(),
+            Some(RequestLifecycle::Gone)
+        );
+    }
+
+    #[test]
+    fn uac_lane_deny_expiry_and_retention_cleanup() {
+        let store = Store::memory().unwrap();
+        let browser = device(b"uac-browser-token");
+        store.put_device(&browser).unwrap();
+
+        let uac_deny_req = uac_envelope(&browser.fingerprint, "uac-deny", 20);
+        store
+            .ingest_uac_request(
+                &serde_json::to_vec(&uac_deny_req).unwrap(),
+                &uac_deny_req,
+                20,
+            )
+            .unwrap();
+        let deny_two = UacDecisionV1::Deny(oshioki_protocol::UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-deny".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            mac: encode_base64url(&[11; 32]),
+        });
+        assert_eq!(
+            store
+                .queue_uac_decision("uac-deny", &browser.fingerprint, &deny_two, 22)
+                .unwrap(),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            serde_json::from_slice::<UacDecisionV1>(
+                &store.recorded_uac_verdict("uac-deny").unwrap().unwrap()
+            )
+            .unwrap(),
+            deny_two
+        );
+
+        let uac_exp = uac_envelope(&browser.fingerprint, "uac-exp", 20);
+        store
+            .ingest_uac_request(&serde_json::to_vec(&uac_exp).unwrap(), &uac_exp, 20)
+            .unwrap();
+        assert_eq!(
+            store.uac_request_lifecycle("uac-exp", 80).unwrap(),
+            Some(RequestLifecycle::Gone)
+        );
+        let exp_deny = UacDecisionV1::Deny(oshioki_protocol::UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-exp".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            mac: encode_base64url(&[12; 32]),
+        });
+        assert!(
+            store
+                .queue_uac_decision("uac-exp", &browser.fingerprint, &exp_deny, 80)
+                .is_err()
+        );
+        store
+            .cleanup(20 + SERVER_REQUEST_RETENTION_SECS + 1)
+            .unwrap();
+        assert!(
+            store
+                .uac_request_lifecycle("uac-exp", 20)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .uac_request_lifecycle("uac-deny", 20)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pin_transport_refuses_database_with_uac_requests() {
+        let store = Store::memory().unwrap();
+        let browser = device(b"uac-pin-token");
+        let uac = uac_envelope(&browser.fingerprint, "uac-populated", 20);
+        store
+            .ingest_uac_request(&serde_json::to_vec(&uac).unwrap(), &uac, 20)
+            .unwrap();
+        assert!(
+            store
+                .pin_transport(Some("https://host.example.ts.net"))
+                .is_err()
+        );
     }
 }

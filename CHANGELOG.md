@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Approve Windows Desktop UAC prompts from a Mac (Touch ID) or a phone/browser
+  (WebAuthn passkey) via a new Rust `cdylib` Credential Provider
+  (`oshioki_uac_cp.dll`, `CPUS_CREDUI` + `CREDUIWIN_ENUMERATE_ADMINS` +
+  `consent.exe` only) paired with `OshiokiElevation` (`setup.ps1 -EnableUac`,
+  zero-click auto-push & auto-submit, ephemeral disabled-at-rest managed local
+  admin account, and `Microsoft-Antimalware-UacScan` ETW + Authenticode /
+  SHA-256 / `Zone.Identifier` / `.msi` / caller-chain / COM CLSID enrichment),
+  while keeping `osudo` (`SYSTEM`, Mac Secure Enclave only) unchanged.
+- Add the dedicated v6 Windows UAC protocol lane (`uac_v1`, `oshioki.uac.<host>`,
+  two-domain per-request ECDH-MAC fast-fail Deny, frozen `uac-*-v6.json`
+  goldens), SQLite schema v6 Class-2 migration (`state.pre-v5.sqlite3` snapshot,
+  `uac_requests`/`uac_sealed_bodies`, and `push_outbox` `'uac'` support),
+  browser `/u/:id` + `/api/v1/uac/*` + `/api/v1/browser/pending?v=2`, and
+  Mac approval window + Ledger UAC views.
+
 ## [0.9.1] - 2026-12-29
 
 Version 0.9.0 was never published. Its macOS release build failed a bundle

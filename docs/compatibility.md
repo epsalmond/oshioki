@@ -19,8 +19,9 @@ existing test vectors do not change.
 
 ## Windows
 
-The supported unit is the Windows x64 MSI, including `osudo.exe` and the
-LocalSystem service. Only versions with a published MSI are installation
+The supported unit is the Windows x64 MSI, including `osudo.exe`, the
+`OshiokiElevation` LocalSystem service, and `oshioki_uac_cp.dll` (the Desktop
+UAC Credential Provider). Only versions with a published MSI are installation
 targets. The experimental 0.5.2 branch requires
 [one-time migration](windows.md#prototype-migration). No release through
 0.6.3 included Windows.
@@ -33,19 +34,34 @@ the installed version's floor as the next step. Recheck the contract at
 each step. Neither install nor removal rewrites the private enrollment,
 owner secret or settings under `%ProgramData%\Oshioki`.
 
+`oshioki_uac_cp.dll` and its Credential Provider registry keys use
+`Permanent="no"` so downgrading or uninstalling the MSI removes them cleanly.
+`%ProgramData%\Oshioki` and the dedicated local UAC admin account (which stays
+disabled with a scrambled password) are preserved across upgrades, downgrades
+and removal. In Windows `config.env`, `SERVER_URL` remains canonical; the
+additive `OSHIOKI_RP_ID` and `OSHIOKI_UAC_ADMIN` keys are ignored on rollback
+to an older `OshiokiElevation` service.
+
 Windows Installer removes the previous package inside the rollback
 transaction. The replacement must load the local state, create its
-restricted pipe and report a running service before the transaction commits.
-Broker and Mac availability are per-request checks. A service stop cancels
-active requests and jobs. An earlier approval never carries over to a new
-process. Retry after the service returns. Keep administrator access for
-recovery throughout replacement.
+restricted pipes and report a running service before the transaction commits.
+Broker and approver availability are per-request checks. A service stop cancels
+active requests and jobs and scrambles/disables any configured UAC admin
+account. An earlier approval never carries over to a new process. Retry after
+the service returns. Keep administrator access for recovery throughout
+replacement.
+
+Windows Desktop UAC uses a dedicated lane (`uac_v1`, wire version 6, subject
+`oshioki.uac.<host>`, frozen goldens `uac-envelope-v6.json`,
+`uac-request-v6.json`, `uac-decision-v6.json`). Existing `osudo` (`RequestV1`,
+`SecureEnclave`-only) stays unchanged for backwards compatibility.
 
 | Requester and approver | Required result |
 | --- | --- |
-| Previous Windows requester and updated Mac | The native agent opens the sealed v1 request. The previous requester verifies the signature over its original bytes. |
-| Updated Windows requester and previous v1 Mac | Ordinary v1 command bodies omit `execution`. The target UID stays zero, representing SYSTEM. |
-| Missing Mac, expired request, disconnected caller, revoked pin or invalid signature | No new command may run. Windows has no password fallback. |
+| Previous Windows `osudo` requester and updated Mac | The native agent opens the sealed v1 request. The previous requester verifies the signature over its original bytes. |
+| Updated Windows `osudo` requester and previous v1 Mac | Ordinary v1 command bodies omit `execution`. The target UID stays zero, representing SYSTEM. |
+| Missing Mac, expired request, disconnected caller, revoked pin or invalid signature (`osudo`) | No new command may run. `osudo` has no password fallback. |
+| Updated Windows Desktop UAC (`uac_v1`, wire version 6) and updated Mac or WebAuthn browser | First valid `SecureEnclave` or `Webauthn` signature submits `consent.exe` via the short-lived local admin lease. Older agents/servers without `oshioki.uac.>` ignore or cannot serve UAC; local password entry stays available under **More choices**. |
 
 The Windows job tests an installed development service with a disposable
 signer. It checks forced startup failure, settings preservation, upgrade,
@@ -131,7 +147,7 @@ under `~/.local/share/oshioki/phone-server` migrates in place:
 - `state.sqlite3` (plus WAL/SHM and `state.pre-v*.sqlite3` snapshots),
   `vapid-private.pem`, and the JetStream store are copied into the system state
   directory via `O_NOFOLLOW`, verified with `PRAGMA integrity_check` and
-  `PRAGMA user_version <= 5`, and chowned to the service account. Re-migrating
+  `PRAGMA user_version <= 6`, and chowned to the service account. Re-migrating
   after a rollback archives any stale system `state.sqlite3` to
   `state.pre-remigrate-<timestamp>.sqlite3` before importing the newer legacy
   database.
@@ -179,8 +195,17 @@ Must keep working:
   or `box_secret_ref`).
 - An updated browser can open an enrolled request on a previous server
   without the inbox. An updated server still accepts the previous browser's
-  per-request calls. The 0.8 browser inbox must preserve the three lane names,
-  IDs and expiry times in `browser-inbox-items-v1.json`.
+  per-request calls. The browser inbox `/api/v1/browser/pending` keeps the
+  3-lane v1 response by default (preserving `browser-inbox-items-v1.json` and
+  cached 0.8.x PWAs) and includes `"uac"` when requested with `?v=2`.
+- Windows Desktop UAC (`uac_v1`, wire version 6, `oshioki.uac.<host>`) uses
+  frozen goldens `uac-envelope-v6.json`, `uac-request-v6.json`, and
+  `uac-decision-v6.json` while leaving existing `osudo` (`RequestV1`,
+  `SecureEnclave`-only) unchanged.
+- Mac Ledger rollback: `Lane::WindowsUac` receipts written into day files do
+  not corrupt `Command` or `Authentication` receipts on rollback; an older
+  agent continues reading the existing lanes and counts `WindowsUac` entries
+  under `unreadable` until retention prunes that day.
 - Direct requesters and servers from 0.8 onward use the v1 grant checks in
   `tailscale-grant-checks-v1.json`. A broker-only server cannot grant either
   scope. Setup must stop before changing the requester's configuration.
@@ -332,6 +357,15 @@ endpoint membership or reset its capability without the installation token.
 Refresh/reopen an old browser bundle before using several enrollments: cached
 older JavaScript still implements single-owner subscription replacement.
 
+Schema version 6 adds dedicated Windows Desktop UAC storage (`uac_requests`,
+`uac_sealed_bodies`) and rebuilds `push_outbox` with
+`CHECK(request_kind IN ('request','auth','tool','uac'))`. This is class 2: an
+older server cannot open a version-6 database. Before applying V6, the server
+writes `<stem>.pre-v5.sqlite3` (verified via `PRAGMA integrity_check`; versions
+0–4 likewise snapshot their original version first). Rollback stops the new
+server, restores that snapshot over the live database, and starts the previous
+server. `oshioki-phone-setup` bumps `MAX_SCHEMA_VERSION` to 6.
+
 The server refuses `user_version` newer than it writes.
 
 ## Identity-file rule
@@ -361,6 +395,12 @@ On server start, after opening the existing `OSHIOKI` stream:
 
 A missing stream is still a misconfigured deployment; the server does not
 create one.
+
+For deployments with an external NATS broker and per-role ACLs, widen the ACLs
+before upgrading agents or Windows hosts to Desktop UAC: grant `oshioki-hook`
+publish on `oshioki.uac.>`, `oshioki-agent` subscribe on `oshioki.uac.>`, and
+`oshioki-server` subscribe on `oshioki.uac.>`. Keep `oshioki-tools` barred
+from `oshioki.uac.>`.
 
 ## Release checks
 

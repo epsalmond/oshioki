@@ -22,7 +22,7 @@ pub use mock::MockTransport;
 pub use nats::NatsTransport;
 use oshioki_protocol::{
     ActivationV1, DecisionV1, EnrollmentIntentV1, EnrollmentSubmissionV1, ToolApprovalDecisionV1,
-    auth_v1::AuthDecisionV1,
+    UacDecisionV1, auth_v1::AuthDecisionV1,
 };
 
 /// A transport reports these control-plane milestones before a verdict. A
@@ -133,6 +133,19 @@ pub trait HookTransport: Send + Sync {
         has_browser_recipient: bool,
         progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
     ) -> BoxFuture<'_, DecisionStream<AuthDecisionV1>>;
+
+    /// Publishes the sealed Windows UAC elevation envelope for `host` on the
+    /// separate `oshioki.uac.<host>` lane and returns the [`UacDecisionV1`]
+    /// candidates for `request_id` until `timeout`.
+    fn request_uac(
+        &self,
+        host: &str,
+        request_id: &str,
+        payload: Vec<u8>,
+        timeout: std::time::Duration,
+        has_browser_recipient: bool,
+        progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
+    ) -> BoxFuture<'_, DecisionStream<UacDecisionV1>>;
 
     /// Publishes one browser-only tool approval request on its isolated lane
     /// and waits for the first terminal signed decision until `timeout`.

@@ -48,18 +48,22 @@ if (!$SkipBuild) {
     $flags = @()
     if (!$Development) { $flags += '--release' }
     cargo build --locked -p oshioki-windows --bins @flags
-    if ($LASTEXITCODE) { throw 'Windows build failed' }
+    if ($LASTEXITCODE) { throw 'Windows binary build failed' }
+    cargo build --locked -p oshioki-windows-uac-cp @flags
+    if ($LASTEXITCODE) { throw 'Windows Credential Provider build failed' }
 }
 foreach ($name in 'osudo','oshioki-elevation-service') {
     $reported = & "$bin\$name.exe" --version
     if ($LASTEXITCODE -or $reported -cne "$name $version") { throw "Wrong $name version: $reported" }
 }
+if (!(Test-Path -LiteralPath "$bin\oshioki_uac_cp.dll")) { throw 'Missing oshioki_uac_cp.dll' }
 
 $defines = @()
 if ($Development) {
     $product = 'OshiokiDev'
     $service = 'OshiokiElevationDev'
     $upgrade = '0891522D-CE6B-4B3F-8392-809D40FE40B8'
+    $cpClsid = '{9F4D6B2A-7C31-4E8B-A102-5E9C3D8F41A9}'
     $defines += @('-d','Development=1')
     if ($FixtureVersion) { $version = $FixtureVersion }
     if ($FixtureFloor) { $floor = $FixtureFloor }
@@ -68,6 +72,7 @@ if ($Development) {
     $product = 'Oshioki'
     $service = 'OshiokiElevation'
     $upgrade = 'F247F01E-104E-44E8-8BA0-EBA161472AC1'
+    $cpClsid = '{9F4D6B2A-7C31-4E8B-A102-5E9C3D8F41A8}'
 }
 $versionKey = ConvertTo-VersionKey $version
 $floorKey = ConvertTo-VersionKey $floor
@@ -78,6 +83,7 @@ $settings = @{
     Service = $service
     Arguments = if ($FailedStart) { 'invalid-startup-fixture' } else { 'service' }
     UpgradeCode = $upgrade
+    CpClsid = $cpClsid
     Bin = $bin
     Setup = Join-Path $PSScriptRoot 'setup.ps1'
     Version = $version

@@ -145,6 +145,7 @@ async fn a_socket_request_retried_on_nats_is_one_receipt() {
     // duplicate.
     for _ in 0..2 {
         dispatch_nats_request(
+            &format!("oshioki.request.{}", lanes.request.request_id),
             &lanes.payload,
             &lanes.identity,
             &unused,
@@ -261,6 +262,7 @@ async fn a_waiting_delivery_that_takes_over_owes_the_receipt() {
     acknowledged(&mut hook, &lanes.request).await;
     let (waiting, answers) = prompt();
     dispatch_nats_request(
+        &format!("oshioki.request.{}", lanes.request.request_id),
         &lanes.payload,
         &lanes.identity,
         &Arc::new(waiting),
@@ -433,6 +435,7 @@ async fn an_answer_sent_on_nats_alone_is_sent() {
     acknowledged(&mut hook, &lanes.request).await;
     let unused = Arc::new(prompt().0);
     dispatch_nats_request(
+        &format!("oshioki.request.{}", lanes.request.request_id),
         &lanes.payload,
         &lanes.identity,
         &unused,

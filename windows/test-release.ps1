@@ -18,7 +18,7 @@ function Invoke-Msi([string]$Action, [string]$Path, [string]$Extra = '') {
     if ($proc.ExitCode) { throw "MSI $Action failed ($($proc.ExitCode)). See $log" }
 }
 Invoke-Msi a $msi "TARGETDIR=`"$extract`""
-foreach ($name in 'osudo.exe','oshioki-elevation-service.exe','setup.ps1') {
+foreach ($name in 'osudo.exe','oshioki-elevation-service.exe','oshioki_uac_cp.dll','setup.ps1') {
     $file = @(Get-ChildItem -LiteralPath $extract -File -Recurse -Filter $name)
     $expected = if ($name -eq 'setup.ps1') { "windows\$name" } else { "target\release\$name" }
     if ($file.Count -ne 1 -or (Get-FileHash -LiteralPath $file[0].FullName).Hash -ne

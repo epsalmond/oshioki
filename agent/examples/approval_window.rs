@@ -1,7 +1,7 @@
 //! macOS manual approval window demo. --render never creates a key or window.
 
 #[cfg(any(target_os = "macos", test))]
-const SAMPLE_NAMES: [&str; 10] = [
+const SAMPLE_NAMES: [&str; 13] = [
     "short",
     "windows",
     "long",
@@ -12,6 +12,9 @@ const SAMPLE_NAMES: [&str; 10] = [
     "agent-caution",
     "agent-ok",
     "agent-checking",
+    "uac-signed",
+    "uac-unsigned-internet",
+    "uac-com",
 ];
 
 #[cfg(any(target_os = "macos", test))]
@@ -25,7 +28,7 @@ fn select_sample(names: &[std::ffi::OsString]) -> anyhow::Result<&'static str> {
                 anyhow::anyhow!("unknown sample {}", name.to_string_lossy().escape_debug())
             }),
         _ => anyhow::bail!(
-            "choose one sample: short, windows, long, escaped, sudo, sudoedit, sudoedit-long, agent-caution, agent-ok, or agent-checking"
+            "choose one sample: short, windows, long, escaped, sudo, sudoedit, sudoedit-long, agent-caution, agent-ok, agent-checking, uac-signed, uac-unsigned-internet, or uac-com"
         ),
     }
 }
@@ -47,6 +50,12 @@ mod tests {
             select_sample(&["agent-caution".into()]).unwrap(),
             "agent-caution"
         );
+        assert_eq!(select_sample(&["uac-signed".into()]).unwrap(), "uac-signed");
+        assert_eq!(
+            select_sample(&["uac-unsigned-internet".into()]).unwrap(),
+            "uac-unsigned-internet"
+        );
+        assert_eq!(select_sample(&["uac-com".into()]).unwrap(), "uac-com");
         assert!(select_sample(&["typo".into()]).is_err());
         assert!(select_sample(&["short".into(), "long".into()]).is_err());
     }
@@ -80,8 +89,11 @@ mod demo {
     use oshioki_enclave::{ApprovalSignError, EnclaveSigner, ReviewText};
     use oshioki_protocol::{
         AUTH_REQUEST_TYPE, AUTH_WIRE_VERSION, AuthInvocationV1, AuthRequestV1, EnvEntryV1,
-        RequestV1, SubmittedAuthContextV1, TrustedAuthContextV1, VERSION_V1, approve_challenge,
-        auth_challenge, encode_base64url,
+        ObservedUacTargetV1, RequestV1, SubmittedAuthContextV1, TrustedAuthContextV1,
+        TrustedUacContextV1, UAC_REQUEST_TYPE, UAC_WIRE_VERSION, UacBinaryInfoV1,
+        UacProcessEntryV1, UacRequestKindV1, UacRequestV1, UacSignatureStatusV1, UacTargetV1,
+        UacTrustStateV1, VERSION_V1, approve_challenge, auth_challenge, encode_base64url,
+        uac_approve_challenge,
     };
     use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
 
@@ -112,6 +124,7 @@ mod demo {
         samples.push(sudoedit_sample(now, nonce.clone())?);
         samples.push(sudoedit_long_sample(now, nonce.clone())?);
         samples.extend(agent_samples(now, &nonce)?);
+        samples.extend(uac_samples(now, &nonce)?);
         Ok(samples)
     }
 
@@ -515,6 +528,170 @@ mod demo {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn uac_samples(now: i64, nonce: &str) -> Result<Vec<Sample>> {
+        let trusted = TrustedUacContextV1 {
+            host: "workstation-01".into(),
+            session_id: 1,
+            requesting_user: Some(r"WORKSTATION-01\alex".into()),
+            requesting_sid: Some("S-1-5-21-0-0-0-1001".into()),
+            target_admin_account: r"WORKSTATION-01\oshioki-admin".into(),
+            secure_desktop: true,
+        };
+
+        let signed = UacRequestV1 {
+            version: UAC_WIRE_VERSION,
+            request_type: UAC_REQUEST_TYPE.into(),
+            request_id: "sample-uac-signed".into(),
+            nonce: nonce.to_owned(),
+            trusted: trusted.clone(),
+            observed: ObservedUacTargetV1::Available(UacTargetV1 {
+                request_kind: UacRequestKindV1::Exe {
+                    application_name: r"C:\Program Files\Example\ExampleSetup-2.4.exe".into(),
+                    command_line: Some(
+                        r#""C:\Program Files\Example\ExampleSetup-2.4.exe" /install /norestart"#
+                            .into(),
+                    ),
+                    dll_param: None,
+                },
+                trust_state: UacTrustStateV1::Trusted,
+                binary: Some(UacBinaryInfoV1 {
+                    path: r"C:\Program Files\Example\ExampleSetup-2.4.exe".into(),
+                    sha256: Some("0123456789abcdef".repeat(4)),
+                    signature: UacSignatureStatusV1::Verified {
+                        publisher: "Example Software Corp.".into(),
+                        issuer: Some("Example Code Signing CA".into()),
+                        thumbprint: Some("ABCDEF0123456789ABCDEF0123456789ABCDEF01".into()),
+                    },
+                    product_name: Some("Example Studio Installer".into()),
+                    file_description: Some("Installs Example Studio 2.4".into()),
+                    company_name: Some("Example Software Corp.".into()),
+                    file_version: Some("2.4.0.0".into()),
+                    zone_id: Some(0),
+                    host_url: None,
+                    referrer_url: None,
+                }),
+                msi_package: None,
+                caller_pid: Some(4120),
+                caller_chain: vec![UacProcessEntryV1 {
+                    pid: 4120,
+                    image: r"C:\Windows\explorer.exe".into(),
+                }],
+                is_shell_or_interpreter: false,
+            }),
+            issued_at: now,
+            expires_at: now + 60,
+        };
+
+        let unsigned_internet = UacRequestV1 {
+            version: UAC_WIRE_VERSION,
+            request_type: UAC_REQUEST_TYPE.into(),
+            request_id: "sample-uac-unsigned-internet".into(),
+            nonce: nonce.to_owned(),
+            trusted: trusted.clone(),
+            observed: ObservedUacTargetV1::Available(UacTargetV1 {
+                request_kind: UacRequestKindV1::Exe {
+                    application_name: r"C:\Users\alex\Downloads\helper-setup.exe".into(),
+                    command_line: Some(
+                        r#""C:\Users\alex\Downloads\helper-setup.exe" --elevate"#.into(),
+                    ),
+                    dll_param: None,
+                },
+                trust_state: UacTrustStateV1::Untrusted,
+                binary: Some(UacBinaryInfoV1 {
+                    path: r"C:\Users\alex\Downloads\helper-setup.exe".into(),
+                    sha256: Some("fedcba9876543210".repeat(4)),
+                    signature: UacSignatureStatusV1::Unsigned,
+                    product_name: None,
+                    file_description: Some("Helper Setup".into()),
+                    company_name: None,
+                    file_version: None,
+                    zone_id: Some(3),
+                    host_url: Some("https://downloads.example/releases/helper-setup.exe".into()),
+                    referrer_url: Some("https://downloads.example/releases/".into()),
+                }),
+                msi_package: None,
+                caller_pid: Some(5812),
+                caller_chain: vec![
+                    UacProcessEntryV1 {
+                        pid: 5812,
+                        image: r"C:\Program Files\Browser\browser.exe".into(),
+                    },
+                    UacProcessEntryV1 {
+                        pid: 4120,
+                        image: r"C:\Windows\explorer.exe".into(),
+                    },
+                ],
+                is_shell_or_interpreter: false,
+            }),
+            issued_at: now,
+            expires_at: now + 60,
+        };
+
+        let com = UacRequestV1 {
+            version: UAC_WIRE_VERSION,
+            request_type: UAC_REQUEST_TYPE.into(),
+            request_id: "sample-uac-com".into(),
+            nonce: nonce.to_owned(),
+            trusted,
+            observed: ObservedUacTargetV1::Available(UacTargetV1 {
+                request_kind: UacRequestKindV1::Com {
+                    clsid: "{3E5FC7F9-9A51-4367-9063-A120244FBEC7}".into(),
+                    friendly_name: Some("Network Configuration Manager".into()),
+                    server_binary: Some(r"C:\Windows\System32\netcfgx.dll".into()),
+                    requestor: Some("explorer.exe".into()),
+                },
+                trust_state: UacTrustStateV1::Trusted,
+                binary: Some(UacBinaryInfoV1 {
+                    path: r"C:\Windows\System32\netcfgx.dll".into(),
+                    sha256: Some("0011223344556677".repeat(4)),
+                    signature: UacSignatureStatusV1::Verified {
+                        publisher: "Microsoft Windows".into(),
+                        issuer: Some("Microsoft Windows Production PCA".into()),
+                        thumbprint: None,
+                    },
+                    product_name: Some("Microsoft Windows Operating System".into()),
+                    file_description: Some("Network Configuration Objects".into()),
+                    company_name: Some("Microsoft Corporation".into()),
+                    file_version: Some("10.0.26100.1".into()),
+                    zone_id: None,
+                    host_url: None,
+                    referrer_url: None,
+                }),
+                msi_package: None,
+                caller_pid: Some(4120),
+                caller_chain: vec![UacProcessEntryV1 {
+                    pid: 4120,
+                    image: r"C:\Windows\explorer.exe".into(),
+                }],
+                is_shell_or_interpreter: false,
+            }),
+            issued_at: now,
+            expires_at: now + 60,
+        };
+
+        Ok(vec![
+            Sample {
+                name: "uac-signed",
+                text: ApprovalView::windows_uac(&signed).into(),
+                challenge: uac_approve_challenge,
+                raw: signed.raw_json()?,
+            },
+            Sample {
+                name: "uac-unsigned-internet",
+                text: ApprovalView::windows_uac(&unsigned_internet).into(),
+                challenge: uac_approve_challenge,
+                raw: unsigned_internet.raw_json()?,
+            },
+            Sample {
+                name: "uac-com",
+                text: ApprovalView::windows_uac(&com).into(),
+                challenge: uac_approve_challenge,
+                raw: com.raw_json()?,
+            },
+        ])
+    }
+
     pub fn render(dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)?;
         for sample in samples(now())? {
@@ -572,6 +749,7 @@ mod demo {
                 Ok("verified against exact request bytes with further authentication UI disabled")
             }
             Err(ApprovalSignError::Denied) => Ok("denied"),
+            Err(ApprovalSignError::ExplicitlyDenied) => Ok("explicitly denied"),
             Err(ApprovalSignError::Expired) => Ok("expired"),
             Err(error) => bail!("{error:?}"),
         }

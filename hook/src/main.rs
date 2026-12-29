@@ -1822,7 +1822,8 @@ async fn try_agent_socket(
         match oshioki_protocol::decode_control_message(&frame_bytes) {
             Ok(oshioki_protocol::ControlMessageOutcome::Message(
                 oshioki_protocol::ControlMessageV1::Decision(_)
-                | oshioki_protocol::ControlMessageV1::AuthDecision(_),
+                | oshioki_protocol::ControlMessageV1::AuthDecision(_)
+                | oshioki_protocol::ControlMessageV1::UacDecision(_),
             )) => break frame_bytes,
             // An informational message (a keepalive re-ack, a delivery
             // receipt) or a kind this build does not recognize is not

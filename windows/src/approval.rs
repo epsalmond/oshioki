@@ -46,13 +46,24 @@ impl Registry {
         Ok(registry)
     }
 
-    /// Only hardware keys may approve. A software key is readable by whatever
-    /// runs as its owner, and there is no password behind this lane.
+    /// Only hardware keys may approve `osudo`. A software key is readable by
+    /// whatever runs as its owner, and there is no password behind this lane.
     pub fn approvers(&self) -> Vec<DevicePublicRecordV1> {
         self.devices
             .devices
             .iter()
             .filter(|device| device.active && device.kind == DeviceKindV1::SecureEnclave)
+            .cloned()
+            .collect()
+    }
+
+    /// Active hardware keys eligible to approve Windows Desktop UAC prompts
+    /// (`SecureEnclave` Macs and `WebAuthn` phones/browsers).
+    pub fn uac_approvers(&self) -> Vec<DevicePublicRecordV1> {
+        self.devices
+            .devices
+            .iter()
+            .filter(|device| device.active && oshioki_protocol::is_uac_device(device))
             .cloned()
             .collect()
     }

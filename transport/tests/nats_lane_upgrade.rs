@@ -16,29 +16,35 @@ use oshioki_transport::{
     nats::{NatsTransport, REQUEST_CONSUMER, REQUEST_CONSUMER_FILTERS, REQUEST_STREAM},
 };
 
-#[tokio::test]
-async fn a_legacy_stream_and_consumer_gain_authentication_and_tool_lanes() -> Result<()> {
+async fn connect_test_client() -> Result<Option<async_nats::Client>> {
     if std::env::var_os("OSHIOKI_TEST_NATS_LANE").is_none() {
         eprintln!("skipping: set OSHIOKI_TEST_NATS_LANE=1 and NATS_URL for a throwaway broker");
-        return Ok(());
+        return Ok(None);
     }
-    let url = match std::env::var("NATS_URL") {
-        Ok(url) if !url.is_empty() => url,
-        _ => {
-            eprintln!("skipping: set NATS_URL to exercise lane repair against a broker");
-            return Ok(());
-        }
+    let Ok(url) = std::env::var("NATS_URL") else {
+        eprintln!("skipping: set NATS_URL to exercise lane repair against a broker");
+        return Ok(None);
     };
-    let user = std::env::var("NATS_USER").ok();
-    let pass = std::env::var("NATS_PASS").ok();
+    if url.is_empty() {
+        eprintln!("skipping: set NATS_URL to exercise lane repair against a broker");
+        return Ok(None);
+    }
     let mut options = async_nats::ConnectOptions::new().ignore_discovered_servers();
-    if let (Some(user), Some(pass)) = (user, pass) {
+    if let (Ok(user), Ok(pass)) = (std::env::var("NATS_USER"), std::env::var("NATS_PASS")) {
         options = options.user_and_password(user, pass);
     }
     let client = options
         .connect(&url)
         .await
         .with_context(|| format!("connect to {url}"))?;
+    Ok(Some(client))
+}
+
+#[tokio::test]
+async fn a_legacy_stream_and_consumer_gain_authentication_and_tool_lanes() -> Result<()> {
+    let Some(client) = connect_test_client().await? else {
+        return Ok(());
+    };
     let jetstream = jetstream::new(client.clone());
     let _ = jetstream.delete_stream(REQUEST_STREAM).await;
     jetstream
@@ -90,6 +96,7 @@ async fn a_legacy_stream_and_consumer_gain_authentication_and_tool_lanes() -> Re
     for (subject, payload) in [
         ("oshioki.auth.compat-host", b"auth-lane".as_slice()),
         ("oshioki.tool.request", b"tool-lane".as_slice()),
+        ("oshioki.uac.compat-host", b"uac-lane".as_slice()),
     ] {
         jetstream
             .publish(subject, payload.into())
@@ -102,6 +109,7 @@ async fn a_legacy_stream_and_consumer_gain_authentication_and_tool_lanes() -> Re
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut received_auth = false;
     let mut received_tool = false;
+    let mut received_uac = false;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, inbound.next()).await {
@@ -109,15 +117,18 @@ async fn a_legacy_stream_and_consumer_gain_authentication_and_tool_lanes() -> Re
                 for message in &batch {
                     received_auth |= message.payload == b"auth-lane";
                     received_tool |= message.payload == b"tool-lane";
+                    received_uac |= message.payload == b"uac-lane";
                 }
-                if received_auth && received_tool {
+                if received_auth && received_tool && received_uac {
                     return Ok(());
                 }
             }
             Ok(Some(Err(error))) => return Err(error).context("read repaired consumer"),
-            Ok(None) => bail!("repaired consumer closed before both lane messages"),
+            Ok(None) => bail!("repaired consumer closed before all lane messages"),
             Err(_) => {
-                bail!("authentication and tool lane messages were not both delivered within 5s")
+                bail!(
+                    "authentication, tool, and UAC lane messages were not all delivered within 5s"
+                )
             }
         }
     }
@@ -125,21 +136,9 @@ async fn a_legacy_stream_and_consumer_gain_authentication_and_tool_lanes() -> Re
 
 #[tokio::test]
 async fn a_covering_wildcard_stream_is_left_alone() -> Result<()> {
-    if std::env::var_os("OSHIOKI_TEST_NATS_LANE").is_none() {
-        eprintln!("skipping: set OSHIOKI_TEST_NATS_LANE=1 and NATS_URL for a throwaway broker");
+    let Some(client) = connect_test_client().await? else {
         return Ok(());
-    }
-    let url = match std::env::var("NATS_URL") {
-        Ok(url) if !url.is_empty() => url,
-        _ => return Ok(()),
     };
-    let user = std::env::var("NATS_USER").ok();
-    let pass = std::env::var("NATS_PASS").ok();
-    let mut options = async_nats::ConnectOptions::new().ignore_discovered_servers();
-    if let (Some(user), Some(pass)) = (user, pass) {
-        options = options.user_and_password(user, pass);
-    }
-    let client = options.connect(&url).await?;
     let jetstream = jetstream::new(client.clone());
     let _ = jetstream.delete_stream(REQUEST_STREAM).await;
     jetstream
