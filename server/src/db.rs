@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use oshioki_protocol::{
     AuthDecisionV1, AuthEnvelopeV1, DecisionV1, DeliveryV1, DeviceKindV1, DevicePublicRecordV1,
     EnrollmentStatusV1, EnrollmentSubmissionV1, RequestEnvelopeV1, ToolApprovalDecisionV1,
-    ToolApprovalEnvelopeV1, ToolDeliveryV1, UacDecisionV1, UacEnvelopeV1, native_credential_id,
+    ToolApprovalEnvelopeV1, ToolDeliveryV1, UacDecisionV1, UacEnvelopeV1, VerifiedAssertionV1,
+    native_credential_id,
 };
 use p256::elliptic_curve::subtle::ConstantTimeEq as _;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
@@ -28,6 +29,9 @@ const PUSH_MEMBERSHIPS_PER_DEVICE: i64 = 4;
 pub const PUSH_MAX_ATTEMPTS: i64 = 5;
 pub const PUSH_LEASE_SECS: i64 = 30;
 pub const PUSH_DISABLED_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+/// Maximum serialized byte size for a single queued decision outbox payload.
+/// Keeps any single browser decision well below NATS's default 1 MiB limit.
+pub const MAX_DECISION_BYTES: usize = 64 * 1024;
 /// Schema version this binary writes after migrate. Older files snapshot,
 /// then move forward; newer files refuse to open. See `docs/compatibility.md`.
 pub const SCHEMA_VERSION: i64 = 6;
@@ -124,7 +128,29 @@ pub enum RequestLifecycle {
     Gone,
 }
 
-// Additive on schema 5. Old servers can still read every original table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssertionRejected {
+    Replayed,
+    SignCountRegression { asserted: u32, stored: u32 },
+}
+
+impl std::fmt::Display for AssertionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Replayed => f.write_str("replayed WebAuthn assertion"),
+            Self::SignCountRegression { asserted, stored } => {
+                write!(
+                    f,
+                    "WebAuthn sign_count did not advance (asserted {asserted}, stored {stored})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AssertionRejected {}
+
+// Additive on schema 6. Old servers can still read every original table.
 const OWNERS: &str = "
 CREATE TABLE IF NOT EXISTS enrollment_owners (
   id TEXT PRIMARY KEY REFERENCES enrollments(id), owner_hash BLOB NOT NULL
@@ -132,6 +158,18 @@ CREATE TABLE IF NOT EXISTS enrollment_owners (
 CREATE TABLE IF NOT EXISTS device_owners (
   fingerprint TEXT PRIMARY KEY REFERENCES devices(fingerprint), owner_hash BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outbox_abandoned (
+  id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+  abandoned_at INTEGER NOT NULL,
+  last_error TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS seen_assertions (
+  device_fingerprint TEXT NOT NULL,
+  assertion_hash TEXT NOT NULL,
+  seen_at INTEGER NOT NULL,
+  PRIMARY KEY (device_fingerprint, assertion_hash)
+);
+CREATE INDEX IF NOT EXISTS seen_assertions_seen_at ON seen_assertions(seen_at);
 CREATE INDEX IF NOT EXISTS pending_enrollment_expiry ON enrollments(expires_at) WHERE status='pending';";
 
 fn same_owner(stored: Option<&[u8]>, presented: Option<&[u8]>) -> bool {
@@ -636,7 +674,8 @@ impl Store {
     pub fn direct_reply(&self, kind: &str, id: &str) -> Result<Option<Vec<u8>>> {
         self.lock()?
             .query_row(
-                "SELECT payload FROM outbox WHERE kind=?1 AND dedupe_key=?2",
+                "SELECT payload FROM outbox WHERE kind=?1 AND dedupe_key=?2
+                 AND NOT EXISTS (SELECT 1 FROM outbox_abandoned a WHERE a.id=outbox.id)",
                 params![kind, id],
                 |row| row.get(0),
             )
@@ -703,6 +742,9 @@ impl Store {
         submission: &EnrollmentSubmissionV1,
         now: i64,
     ) -> Result<InsertResult> {
+        submission
+            .validate_shape()
+            .context("validate enrollment submission")?;
         let raw = serde_json::to_vec(submission)?;
         let hash = Sha256::digest(&raw).to_vec();
         let mut connection = self.lock()?;
@@ -1067,6 +1109,51 @@ fn submission_binds_device(
         && device.label == label)
 }
 
+fn check_and_record_assertion(
+    transaction: &Transaction<'_>,
+    fingerprint: &str,
+    public_record_json: &str,
+    assertion: &VerifiedAssertionV1,
+    now: i64,
+) -> Result<()> {
+    let seen = transaction
+        .query_row(
+            "SELECT 1 FROM seen_assertions WHERE device_fingerprint=?1 AND assertion_hash=?2",
+            params![fingerprint, assertion.assertion_hash],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if seen {
+        return Err(anyhow::Error::new(AssertionRejected::Replayed));
+    }
+    let mut device: DevicePublicRecordV1 =
+        serde_json::from_str(public_record_json).context("decode stored device")?;
+    if assertion.sign_count > 0
+        && device.sign_count > 0
+        && assertion.sign_count <= device.sign_count
+    {
+        return Err(anyhow::Error::new(AssertionRejected::SignCountRegression {
+            asserted: assertion.sign_count,
+            stored: device.sign_count,
+        }));
+    }
+    if assertion.sign_count > device.sign_count {
+        device.sign_count = assertion.sign_count;
+        let updated_json = serde_json::to_string(&device)?;
+        transaction.execute(
+            "UPDATE devices SET public_record_json=?2, updated_at=unixepoch() WHERE fingerprint=?1",
+            params![fingerprint, updated_json],
+        )?;
+    }
+    transaction.execute(
+        "INSERT INTO seen_assertions(device_fingerprint, assertion_hash, seen_at)
+         VALUES (?1, ?2, ?3)",
+        params![fingerprint, assertion.assertion_hash, now],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn enrollment_status(&self, id: &str, now: i64) -> Result<Option<EnrollmentView>> {
         let row = self
@@ -1326,6 +1413,9 @@ impl Store {
             bail!("tool decision request id mismatch");
         }
         let raw = serde_json::to_vec(decision)?;
+        if raw.len() > MAX_DECISION_BYTES {
+            bail!("oversized decision payload");
+        }
         let hash = Sha256::digest(&raw).to_vec();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1367,6 +1457,18 @@ impl Store {
                 InsertResult::Conflict
             });
         }
+        let tool_assertion = decision.assertion();
+        let tool_auth_data = oshioki_protocol::decode_base64url(&tool_assertion.authenticator_data)
+            .context("decode tool authenticator data")?;
+        let tool_client_data = oshioki_protocol::decode_base64url(&tool_assertion.client_data_json)
+            .context("decode tool client data")?;
+        let tool_assertion_hash =
+            oshioki_protocol::webauthn_assertion_hash(&tool_auth_data, &tool_client_data);
+        transaction.execute(
+            "INSERT OR IGNORE INTO seen_assertions(device_fingerprint, assertion_hash, seen_at)
+             VALUES (?1, ?2, ?3)",
+            params![fingerprint, tool_assertion_hash, now],
+        )?;
         transaction.execute(
             "UPDATE tool_requests SET state='resolved', decision_hash=?2, resolved_at=?3 WHERE id=?1 AND state='pending'",
             params![request_id, hash, now],
@@ -1549,9 +1651,16 @@ impl Store {
         request_id: &str,
         fingerprint: &str,
         decision: &AuthDecisionV1,
+        assertion: &VerifiedAssertionV1,
         now: i64,
     ) -> Result<InsertResult> {
+        decision
+            .validate_shape()
+            .context("validate authentication decision")?;
         let raw = serde_json::to_vec(decision)?;
+        if raw.len() > MAX_DECISION_BYTES {
+            bail!("oversized decision payload");
+        }
         let hash = Sha256::digest(&raw).to_vec();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1581,20 +1690,19 @@ impl Store {
         // first. `kind` is stored as its wire spelling inside
         // `public_record_json`; records written before native devices
         // existed carry no field and are WebAuthn, as elsewhere.
-        let owns = transaction
+        let public_record_json: Option<String> = transaction
             .query_row(
-                "SELECT 1 FROM auth_sealed_bodies b JOIN devices d ON d.fingerprint=b.fingerprint
+                "SELECT d.public_record_json FROM auth_sealed_bodies b JOIN devices d ON d.fingerprint=b.fingerprint
              WHERE b.request_id=?1 AND b.fingerprint=?2 AND d.active=1
                AND COALESCE(json_extract(d.public_record_json, '$.kind'), 'webauthn')
                    IN ('webauthn', 'secure-enclave')",
                 params![request_id, fingerprint],
-                |_| Ok(()),
+                |row| row.get(0),
             )
-            .optional()?
-            .is_some();
-        if !owns {
+            .optional()?;
+        let Some(public_record_json) = public_record_json else {
             bail!("device does not own authentication request");
-        }
+        };
         if state != "pending" {
             return Ok(if old_hash.as_deref() == Some(hash.as_slice()) {
                 InsertResult::Identical
@@ -1602,6 +1710,13 @@ impl Store {
                 InsertResult::Conflict
             });
         }
+        check_and_record_assertion(
+            &transaction,
+            fingerprint,
+            &public_record_json,
+            assertion,
+            now,
+        )?;
         transaction.execute(
             "UPDATE auth_requests SET state='resolved', decision_hash=?2, resolved_at=unixepoch() WHERE id=?1 AND state='pending'",
             params![request_id, hash],
@@ -1622,7 +1737,9 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT payload FROM outbox WHERE kind='auth_decision' AND dedupe_key=?1 ORDER BY id DESC LIMIT 1",
+                "SELECT payload FROM outbox WHERE kind='auth_decision' AND dedupe_key=?1
+                 AND NOT EXISTS (SELECT 1 FROM outbox_abandoned a WHERE a.id=outbox.id)
+                 ORDER BY id DESC LIMIT 1",
                 [request_id],
                 |row| row.get(0),
             )
@@ -1791,13 +1908,20 @@ impl Store {
         request_id: &str,
         fingerprint: &str,
         decision: &UacDecisionV1,
+        assertion: Option<&VerifiedAssertionV1>,
         now: i64,
     ) -> Result<InsertResult> {
         decision.validate_shape().context("validate UAC decision")?;
         if decision.request_id() != request_id || decision.device_fingerprint() != fingerprint {
             bail!("UAC decision does not match request or device");
         }
+        if matches!(decision, UacDecisionV1::ApproveWebauthn(_)) && assertion.is_none() {
+            bail!("WebAuthn UAC approval decision requires verified assertion");
+        }
         let raw = serde_json::to_vec(decision)?;
+        if raw.len() > MAX_DECISION_BYTES {
+            bail!("oversized decision payload");
+        }
         let hash = Sha256::digest(&raw).to_vec();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1820,26 +1944,34 @@ impl Store {
         if expires_at <= now {
             bail!("expired UAC request");
         }
-        let owns = transaction
+        let public_record_json: Option<String> = transaction
             .query_row(
-                "SELECT 1 FROM uac_sealed_bodies b JOIN devices d ON d.fingerprint=b.fingerprint
+                "SELECT d.public_record_json FROM uac_sealed_bodies b JOIN devices d ON d.fingerprint=b.fingerprint
              WHERE b.request_id=?1 AND b.fingerprint=?2 AND d.active=1
                AND COALESCE(json_extract(d.public_record_json, '$.kind'), 'webauthn')
                    IN ('webauthn', 'secure-enclave')",
                 params![request_id, fingerprint],
-                |_| Ok(()),
+                |row| row.get(0),
             )
-            .optional()?
-            .is_some();
-        if !owns {
+            .optional()?;
+        let Some(public_record_json) = public_record_json else {
             bail!("device does not own UAC request");
-        }
+        };
         if state != "pending" {
             return Ok(if old_hash.as_deref() == Some(hash.as_slice()) {
                 InsertResult::Identical
             } else {
                 InsertResult::Conflict
             });
+        }
+        if let Some(assertion) = assertion {
+            check_and_record_assertion(
+                &transaction,
+                fingerprint,
+                &public_record_json,
+                assertion,
+                now,
+            )?;
         }
         transaction.execute(
             "UPDATE uac_requests SET state='resolved', decision_hash=?2, resolved_at=unixepoch() WHERE id=?1 AND state='pending'",
@@ -1858,7 +1990,9 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT payload FROM outbox WHERE kind='uac_decision' AND dedupe_key=?1 ORDER BY id DESC LIMIT 1",
+                "SELECT payload FROM outbox WHERE kind='uac_decision' AND dedupe_key=?1
+                 AND NOT EXISTS (SELECT 1 FROM outbox_abandoned a WHERE a.id=outbox.id)
+                 ORDER BY id DESC LIMIT 1",
                 [request_id],
                 |row| row.get(0),
             )
@@ -1925,9 +2059,16 @@ impl Store {
         request_id: &str,
         fingerprint: &str,
         decision: &DecisionV1,
+        assertion: Option<&VerifiedAssertionV1>,
         now: i64,
     ) -> Result<InsertResult> {
+        if matches!(decision, DecisionV1::Approve(_)) && assertion.is_none() {
+            bail!("approval decision requires verified assertion");
+        }
         let raw = serde_json::to_vec(decision)?;
+        if raw.len() > MAX_DECISION_BYTES {
+            bail!("oversized decision payload");
+        }
         let hash = Sha256::digest(&raw).to_vec();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1950,24 +2091,32 @@ impl Store {
         if expires_at <= now {
             bail!("expired request");
         }
-        let owns = transaction
+        let public_record_json: Option<String> = transaction
             .query_row(
-                "SELECT 1 FROM sealed_bodies b JOIN devices d ON d.fingerprint=b.fingerprint
+                "SELECT d.public_record_json FROM sealed_bodies b JOIN devices d ON d.fingerprint=b.fingerprint
              WHERE b.request_id=?1 AND b.fingerprint=?2 AND d.active=1",
                 params![request_id, fingerprint],
-                |_| Ok(()),
+                |row| row.get(0),
             )
-            .optional()?
-            .is_some();
-        if !owns {
+            .optional()?;
+        let Some(public_record_json) = public_record_json else {
             bail!("device does not own request");
-        }
+        };
         if state != "pending" {
             return Ok(if old_hash.as_deref() == Some(hash.as_slice()) {
                 InsertResult::Identical
             } else {
                 InsertResult::Conflict
             });
+        }
+        if let Some(assertion) = assertion {
+            check_and_record_assertion(
+                &transaction,
+                fingerprint,
+                &public_record_json,
+                assertion,
+                now,
+            )?;
         }
         transaction.execute(
             "UPDATE requests SET state='resolved', decision_hash=?2, resolved_at=unixepoch() WHERE id=?1 AND state='pending'",
@@ -1990,7 +2139,9 @@ impl Store {
         let connection = self.lock()?;
         connection
             .query_row(
-                "SELECT payload FROM outbox WHERE kind='decision' AND dedupe_key=?1 ORDER BY id DESC LIMIT 1",
+                "SELECT payload FROM outbox WHERE kind='decision' AND dedupe_key=?1
+                 AND NOT EXISTS (SELECT 1 FROM outbox_abandoned a WHERE a.id=outbox.id)
+                 ORDER BY id DESC LIMIT 1",
                 [request_id],
                 |row| row.get(0),
             )
@@ -2185,7 +2336,11 @@ impl Store {
     fn pending_outbox_where(&self, condition: &str, limit: usize) -> Result<Vec<OutboxItem>> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(&format!(
-            "SELECT id, subject, payload FROM outbox WHERE sent_at IS NULL AND {condition} ORDER BY id LIMIT ?1",
+            "SELECT id, subject, payload FROM outbox
+             WHERE sent_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM outbox_abandoned a WHERE a.id=outbox.id)
+               AND {condition}
+             ORDER BY id LIMIT ?1",
         ))?;
         let rows = statement.query_map([i64::try_from(limit)?], |row| {
             Ok(OutboxItem {
@@ -2196,6 +2351,28 @@ impl Store {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
+    }
+
+    pub fn abandon_outbox(&self, id: i64, now: i64, error: &str) -> Result<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND sent_at IS NULL)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO outbox_abandoned(id, abandoned_at, last_error)
+             VALUES (?1, ?2, ?3)",
+            params![id, now, error],
+        )?;
+        transaction.execute("UPDATE outbox SET attempts=attempts+1 WHERE id=?1", [id])?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     pub fn request_lifecycle(
@@ -2278,6 +2455,30 @@ impl Store {
         connection.execute("DELETE FROM tombstones WHERE expires_at < ?1", [now])?;
         connection.execute(
             "DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?1",
+            [now - 86_400],
+        )?;
+        connection.execute(
+            "DELETE FROM outbox WHERE id IN (
+                 SELECT id FROM outbox_abandoned WHERE abandoned_at < ?1
+             )",
+            [now - 86_400],
+        )?;
+        // Retain seen_assertions for active zero-counter passkeys for the
+        // lifetime of the device so captured assertions cannot replay after
+        // 24h; reap rows older than 24h once the device tracks a nonzero
+        // sign_count or is no longer active.
+        connection.execute(
+            "DELETE FROM seen_assertions
+             WHERE seen_at < ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM devices d
+                   WHERE d.fingerprint = seen_assertions.device_fingerprint
+                     AND d.active = 1
+                     AND COALESCE(
+                         CAST(json_extract(d.public_record_json, '$.sign_count') AS INTEGER),
+                         0
+                     ) = 0
+               )",
             [now - 86_400],
         )?;
         connection.execute(
@@ -4049,7 +4250,7 @@ pub(crate) mod tests {
             signature: None,
         });
         store
-            .queue_decision(&stale.request_id, &browser.fingerprint, &decision, 30)
+            .queue_decision(&stale.request_id, &browser.fingerprint, &decision, None, 30)
             .unwrap();
 
         let mut live = envelope(&browser.fingerprint);
@@ -4170,13 +4371,13 @@ pub(crate) mod tests {
         });
         assert_eq!(
             store
-                .queue_decision("request-1", &device.fingerprint, &decision, 20)
+                .queue_decision("request-1", &device.fingerprint, &decision, None, 20)
                 .unwrap(),
             InsertResult::Inserted
         );
         assert_eq!(
             store
-                .queue_decision("request-1", &device.fingerprint, &decision, 20)
+                .queue_decision("request-1", &device.fingerprint, &decision, None, 20)
                 .unwrap(),
             InsertResult::Identical
         );
@@ -4199,7 +4400,7 @@ pub(crate) mod tests {
             signature: None,
         });
         store
-            .queue_decision("request-1", &device.fingerprint, &decision, 20)
+            .queue_decision("request-1", &device.fingerprint, &decision, None, 20)
             .unwrap();
         assert_eq!(
             store.recorded_verdict("request-1").unwrap(),
@@ -4236,7 +4437,7 @@ pub(crate) mod tests {
             signature: None,
         });
         store
-            .queue_decision("request-1", &device.fingerprint, &decision, 20)
+            .queue_decision("request-1", &device.fingerprint, &decision, None, 20)
             .unwrap();
         store
             .queue_notification("request-1", "https://ntfy.example/x", b"{}")
@@ -4280,7 +4481,7 @@ pub(crate) mod tests {
             let raw = serde_json::to_vec(&envelope).unwrap();
             store.ingest_request(&raw, &envelope, 20).unwrap();
             store
-                .queue_decision("request-1", &device.fingerprint, &decision, 20)
+                .queue_decision("request-1", &device.fingerprint, &decision, None, 20)
                 .unwrap();
             assert_eq!(store.pending_verdicts(10).unwrap().len(), 2);
         }
@@ -4972,7 +5173,7 @@ pub(crate) mod tests {
         });
         assert!(
             store
-                .queue_uac_decision("uac-sw", &software.fingerprint, &sw_deny, 21)
+                .queue_uac_decision("uac-sw", &software.fingerprint, &sw_deny, None, 21)
                 .is_err()
         );
 
@@ -5001,21 +5202,25 @@ pub(crate) mod tests {
             device_fingerprint: browser.fingerprint.clone(),
             mac: encode_base64url(&[9; 32]),
         });
+        let verified = VerifiedAssertionV1 {
+            sign_count: 1,
+            assertion_hash: "1".repeat(64),
+        };
         assert_eq!(
             store
-                .queue_uac_decision("uac-1", &browser.fingerprint, &approve, 22)
+                .queue_uac_decision("uac-1", &browser.fingerprint, &approve, Some(&verified), 22)
                 .unwrap(),
             InsertResult::Inserted
         );
         assert_eq!(
             store
-                .queue_uac_decision("uac-1", &browser.fingerprint, &approve, 23)
+                .queue_uac_decision("uac-1", &browser.fingerprint, &approve, Some(&verified), 23)
                 .unwrap(),
             InsertResult::Identical
         );
         assert_eq!(
             store
-                .queue_uac_decision("uac-1", &browser.fingerprint, &deny, 24)
+                .queue_uac_decision("uac-1", &browser.fingerprint, &deny, None, 24)
                 .unwrap(),
             InsertResult::Conflict
         );
@@ -5052,7 +5257,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             store
-                .queue_uac_decision("uac-deny", &browser.fingerprint, &deny_two, 22)
+                .queue_uac_decision("uac-deny", &browser.fingerprint, &deny_two, None, 22)
                 .unwrap(),
             InsertResult::Inserted
         );
@@ -5080,7 +5285,7 @@ pub(crate) mod tests {
         });
         assert!(
             store
-                .queue_uac_decision("uac-exp", &browser.fingerprint, &exp_deny, 80)
+                .queue_uac_decision("uac-exp", &browser.fingerprint, &exp_deny, None, 80)
                 .is_err()
         );
         store
@@ -5112,6 +5317,467 @@ pub(crate) mod tests {
             store
                 .pin_transport(Some("https://host.example.ts.net"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn submit_enrollment_rejects_invalid_shape() {
+        let store = Store::memory().unwrap();
+        let browser = device(b"token");
+        pending_enrollment(&store, "enroll-bad", 300);
+        let EnrollmentSubmissionV1::Webauthn(mut submission) =
+            browser_submission("enroll-bad", &browser)
+        else {
+            unreachable!();
+        };
+        submission.credential_id = encode_base64url(&vec![1; 1025]);
+        assert!(
+            store
+                .submit_enrollment(
+                    "enroll-bad",
+                    &EnrollmentSubmissionV1::Webauthn(submission),
+                    100
+                )
+                .is_err()
+        );
+        assert!(store.pending_verdicts(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn queue_decision_enforces_max_decision_bytes() {
+        let store = Store::memory().unwrap();
+        let browser = device(b"token");
+        store.put_device(&browser).unwrap();
+        let env = envelope(&browser.fingerprint);
+        let raw = serde_json::to_vec(&env).unwrap();
+        store.ingest_request(&raw, &env, 20).unwrap();
+
+        let oversized = DecisionV1::Deny(DenyV1 {
+            version: VERSION_V1,
+            request_id: "request-1".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            signature: Some("a".repeat(MAX_DECISION_BYTES + 1)),
+        });
+        assert!(
+            store
+                .queue_decision("request-1", &browser.fingerprint, &oversized, None, 20)
+                .is_err()
+        );
+        assert_eq!(
+            store.request_lifecycle("request-1", 20).unwrap(),
+            Some(RequestLifecycle::Pending)
+        );
+        assert!(store.recorded_verdict("request-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn abandoned_outbox_rows_are_excluded_from_drain_and_reaped_after_24h() {
+        let path = temporary_database();
+        let store = Store::open(&path).unwrap();
+        let browser = device(b"token");
+        store.put_device(&browser).unwrap();
+
+        let env = envelope(&browser.fingerprint);
+        store
+            .ingest_request(&serde_json::to_vec(&env).unwrap(), &env, 20)
+            .unwrap();
+        let decision = DecisionV1::Deny(DenyV1 {
+            version: VERSION_V1,
+            request_id: "request-1".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            signature: None,
+        });
+        store
+            .queue_decision("request-1", &browser.fingerprint, &decision, None, 20)
+            .unwrap();
+
+        let uac_env = uac_envelope(&browser.fingerprint, "uac-abandon-1", 20);
+        store
+            .ingest_uac_request(&serde_json::to_vec(&uac_env).unwrap(), &uac_env, 20)
+            .unwrap();
+        let uac_deny = UacDecisionV1::Deny(oshioki_protocol::UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-abandon-1".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            mac: encode_base64url(&[9; 32]),
+        });
+        store
+            .queue_uac_decision("uac-abandon-1", &browser.fingerprint, &uac_deny, None, 20)
+            .unwrap();
+
+        let pending = store.pending_verdicts(10).unwrap();
+        let verdict_row = pending
+            .iter()
+            .find(|item| item.subject == "oshioki.verdict.request-1")
+            .unwrap();
+        let uac_row = pending
+            .iter()
+            .find(|item| item.subject == "oshioki.verdict.uac-abandon-1")
+            .unwrap();
+        assert!(
+            store
+                .abandon_outbox(verdict_row.id, 1_000, "max payload exceeded")
+                .unwrap()
+        );
+        assert!(
+            store
+                .abandon_outbox(uac_row.id, 1_000, "max payload exceeded")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .pending_verdicts(10)
+                .unwrap()
+                .iter()
+                .any(|item| item.id == verdict_row.id || item.id == uac_row.id)
+        );
+        assert!(store.recorded_verdict("request-1").unwrap().is_none());
+        assert!(
+            store
+                .recorded_uac_verdict("uac-abandon-1")
+                .unwrap()
+                .is_none()
+        );
+
+        // Additive only: user_version stays SCHEMA_VERSION (6).
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let count_row = || -> (i64, i64) {
+            (
+                conn.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE id IN (?1, ?2)",
+                    params![verdict_row.id, uac_row.id],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM outbox_abandoned WHERE id IN (?1, ?2)",
+                    params![verdict_row.id, uac_row.id],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(count_row(), (2, 2));
+
+        // Kept until 24h after abandonment, then deleted with FK cascade.
+        store.cleanup(1_000 + 86_400).unwrap();
+        assert_eq!(count_row(), (2, 2));
+        store.cleanup(1_000 + 86_401).unwrap();
+        assert_eq!(count_row(), (0, 0));
+
+        drop(conn);
+        drop(store);
+        remove_database(&path);
+    }
+
+    fn ingest_command_for(store: &Store, browser: &DevicePublicRecordV1, id: &str) -> DecisionV1 {
+        let mut env = envelope(&browser.fingerprint);
+        env.request_id = id.into();
+        env.issued_at = 1_000;
+        env.expires_at = 1_090;
+        store
+            .ingest_request(&serde_json::to_vec(&env).unwrap(), &env, 1_000)
+            .unwrap();
+        DecisionV1::Approve(oshioki_protocol::ApproveV1 {
+            version: VERSION_V1,
+            request_id: id.into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            credential_id: browser.credential_id.clone(),
+            authenticator_data: encode_base64url(&[0; 37]),
+            client_data_json: encode_base64url(b"{}"),
+            signature: encode_base64url(&[0; 64]),
+        })
+    }
+
+    #[test]
+    fn seen_assertions_retains_zero_counter_and_records_tool_lane() {
+        let path = temporary_database();
+        let store = Store::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let seen_count = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM seen_assertions", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // Zero-counter passkey retains seen_assertions past 24h while active,
+        // and reaps after revocation.
+        let mut zero_dev = device(b"token-zero-counter");
+        zero_dev.sign_count = 0;
+        store.put_device(&zero_dev).unwrap();
+        let cmd_z = ingest_command_for(&store, &zero_dev, "cmd-zero-keep");
+        let zero_a = VerifiedAssertionV1 {
+            sign_count: 0,
+            assertion_hash: "a".repeat(64),
+        };
+        store
+            .queue_decision(
+                "cmd-zero-keep",
+                &zero_dev.fingerprint,
+                &cmd_z,
+                Some(&zero_a),
+                1_000,
+            )
+            .unwrap();
+        store.cleanup(1_000 + 86_401).unwrap();
+        assert_eq!(seen_count(), 1);
+        store
+            .set_device_active(&zero_dev.fingerprint, false)
+            .unwrap();
+        store.cleanup(1_000 + 86_401).unwrap();
+        assert_eq!(seen_count(), 0);
+
+        // Tool-lane decision also populates seen_assertions so its assertion
+        // cannot be replayed onto the command lane.
+        let browser = device(b"token-tool-replay");
+        store.put_device(&browser).unwrap();
+        let tool_env = oshioki_protocol::ToolApprovalEnvelopeV1 {
+            message_type: oshioki_protocol::TOOL_ENVELOPE_TYPE.into(),
+            version: oshioki_protocol::TOOL_WIRE_VERSION,
+            request_id: "tool-replay-1".into(),
+            issued_at: 1_000,
+            expires_at: 1_060,
+            sealed: vec![oshioki_protocol::ToolSealedBodyV1 {
+                device_fingerprint: browser.fingerprint.clone(),
+                ephemeral_pub: encode_base64url(&[1; 32]),
+                nonce: encode_base64url(&[2; 12]),
+                ciphertext: encode_base64url(&[3; 32]),
+            }],
+        };
+        let tool_env_raw = serde_json::to_vec(&tool_env).unwrap();
+        store
+            .ingest_tool_request(&tool_env_raw, &tool_env, 1_000)
+            .unwrap();
+        let tool_auth = encode_base64url(&[9; 37]);
+        let tool_client = encode_base64url(b"{\"type\":\"webauthn.get\"}");
+        let tool_hash =
+            oshioki_protocol::webauthn_assertion_hash(&[9; 37], b"{\"type\":\"webauthn.get\"}");
+        let tool_dec = oshioki_protocol::ToolApprovalDecisionV1::Approve(
+            oshioki_protocol::ToolApprovalWebauthnV1 {
+                version: oshioki_protocol::TOOL_WIRE_VERSION,
+                request_id: "tool-replay-1".into(),
+                device_fingerprint: browser.fingerprint.clone(),
+                credential_id: browser.credential_id.clone(),
+                authenticator_data: tool_auth,
+                client_data_json: tool_client,
+                signature: encode_base64url(&[4; 64]),
+            },
+        );
+        assert_eq!(
+            store
+                .queue_tool_decision("tool-replay-1", &browser.fingerprint, &tool_dec, 1_000)
+                .unwrap(),
+            InsertResult::Inserted
+        );
+        let cmd_t = ingest_command_for(&store, &browser, "cmd-after-tool");
+        let err = store
+            .queue_decision(
+                "cmd-after-tool",
+                &browser.fingerprint,
+                &cmd_t,
+                Some(&VerifiedAssertionV1 {
+                    sign_count: 2,
+                    assertion_hash: tool_hash,
+                }),
+                1_000,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AssertionRejected>(),
+            Some(&AssertionRejected::Replayed)
+        );
+
+        drop(conn);
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn sign_count_enforces_monotonic_nonzero_updates_while_allowing_zero() {
+        let store = Store::memory().unwrap();
+        let browser = device(b"token-counter");
+        store.put_device(&browser).unwrap();
+
+        let cmd1 = ingest_command_for(&store, &browser, "cmd-count-1");
+        let count_5 = VerifiedAssertionV1 {
+            sign_count: 5,
+            assertion_hash: "b".repeat(64),
+        };
+        assert_eq!(
+            store
+                .queue_decision(
+                    "cmd-count-1",
+                    &browser.fingerprint,
+                    &cmd1,
+                    Some(&count_5),
+                    1_000,
+                )
+                .unwrap(),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            store
+                .active_device(&browser.fingerprint)
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            5
+        );
+
+        let cmd2 = ingest_command_for(&store, &browser, "cmd-count-2");
+        for stale_count in [5_u32, 4_u32] {
+            let err = store
+                .queue_decision(
+                    "cmd-count-2",
+                    &browser.fingerprint,
+                    &cmd2,
+                    Some(&VerifiedAssertionV1 {
+                        sign_count: stale_count,
+                        assertion_hash: format!("{stale_count:064x}"),
+                    }),
+                    1_000,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<AssertionRejected>(),
+                Some(&AssertionRejected::SignCountRegression {
+                    asserted: stale_count,
+                    stored: 5,
+                })
+            );
+            assert_eq!(
+                store.request_lifecycle("cmd-count-2", 1_000).unwrap(),
+                Some(RequestLifecycle::Pending)
+            );
+        }
+
+        // Zero sign_count is still accepted without lowering the stored nonzero counter.
+        let zero_c = VerifiedAssertionV1 {
+            sign_count: 0,
+            assertion_hash: "c".repeat(64),
+        };
+        assert_eq!(
+            store
+                .queue_decision(
+                    "cmd-count-2",
+                    &browser.fingerprint,
+                    &cmd2,
+                    Some(&zero_c),
+                    1_000,
+                )
+                .unwrap(),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            store
+                .active_device(&browser.fingerprint)
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            5
+        );
+    }
+
+    #[test]
+    fn uac_decision_enforces_assertion_replay_and_monotonic_sign_count() {
+        let store = Store::memory().unwrap();
+        let mut browser = device(b"token-uac-counter");
+        browser.sign_count = 5;
+        store.put_device(&browser).unwrap();
+
+        let cmd = ingest_command_for(&store, &browser, "cmd-uac-seed");
+        let zero_c = VerifiedAssertionV1 {
+            sign_count: 0,
+            assertion_hash: "c".repeat(64),
+        };
+        store
+            .queue_decision(
+                "cmd-uac-seed",
+                &browser.fingerprint,
+                &cmd,
+                Some(&zero_c),
+                1_000,
+            )
+            .unwrap();
+
+        let uac_req = uac_envelope(&browser.fingerprint, "uac-count-1", 1_000);
+        store
+            .ingest_uac_request(&serde_json::to_vec(&uac_req).unwrap(), &uac_req, 1_000)
+            .unwrap();
+        let uac_approve = UacDecisionV1::ApproveWebauthn(oshioki_protocol::UacApproveWebauthnV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-count-1".into(),
+            device_fingerprint: browser.fingerprint.clone(),
+            credential_id: browser.credential_id.clone(),
+            authenticator_data: encode_base64url(&[7; 37]),
+            client_data_json: encode_base64url(b"{\"type\":\"webauthn.get\"}"),
+            signature: encode_base64url(&[8; 70]),
+        });
+        // Replaying zero_c onto UAC is rejected.
+        let err = store
+            .queue_uac_decision(
+                "uac-count-1",
+                &browser.fingerprint,
+                &uac_approve,
+                Some(&zero_c),
+                1_000,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AssertionRejected>(),
+            Some(&AssertionRejected::Replayed)
+        );
+        // Non-advancing nonzero counter is rejected.
+        let err = store
+            .queue_uac_decision(
+                "uac-count-1",
+                &browser.fingerprint,
+                &uac_approve,
+                Some(&VerifiedAssertionV1 {
+                    sign_count: 5,
+                    assertion_hash: "d".repeat(64),
+                }),
+                1_000,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AssertionRejected>(),
+            Some(&AssertionRejected::SignCountRegression {
+                asserted: 5,
+                stored: 5,
+            })
+        );
+        assert_eq!(
+            store.uac_request_lifecycle("uac-count-1", 1_000).unwrap(),
+            Some(RequestLifecycle::Pending)
+        );
+        // Advancing nonzero counter succeeds and updates stored sign_count.
+        assert_eq!(
+            store
+                .queue_uac_decision(
+                    "uac-count-1",
+                    &browser.fingerprint,
+                    &uac_approve,
+                    Some(&VerifiedAssertionV1 {
+                        sign_count: 6,
+                        assertion_hash: "e".repeat(64),
+                    }),
+                    1_000,
+                )
+                .unwrap(),
+            InsertResult::Inserted
+        );
+        assert_eq!(
+            store
+                .active_device(&browser.fingerprint)
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            6
         );
     }
 }

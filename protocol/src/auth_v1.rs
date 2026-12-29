@@ -10,7 +10,6 @@
 //! by the caller or a host resolver; it is authenticated as part of the
 //! request but is not a claim about the final sudo execution payload.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::{Signature, signature::Verifier as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,11 +18,12 @@ use x25519_dalek::StaticSecret;
 use crate::{
     Error,
     v1::{
-        DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1, HookConfigV1, MAX_DEVICES,
-        MAX_REQUEST_BYTES, OriginRefV1, SealedDeviceBodyV1, decode_base64url, decode_exact,
-        valid_fingerprint, valid_id, validate_reason, validate_request_timing,
+        DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1, HookConfigV1,
+        MAX_CREDENTIAL_ID_BYTES, MAX_DEVICES, MAX_REQUEST_BYTES, MAX_SIGNATURE_BYTES, OriginRefV1,
+        SealedDeviceBodyV1, decode_base64url, decode_exact, valid_fingerprint, valid_id,
+        validate_reason, validate_request_timing,
     },
-    webauthn_v1::{AssertionOutcomeV1, cose_p256_verifying_key},
+    webauthn_v1::{AssertionOutcomeV1, VerifiedAssertionV1, verify_webauthn_assertion_fields},
 };
 
 /// Wire version reserved for contextual sudo authentication.
@@ -439,17 +439,18 @@ pub struct AuthApproveWebauthnV1 {
 
 impl AuthApproveWebauthnV1 {
     pub fn validate_shape(&self) -> Result<(), Error> {
+        let credential_id = decode_base64url(&self.credential_id)?;
         let authenticator_data = decode_base64url(&self.authenticator_data)?;
         let client_data = decode_base64url(&self.client_data_json)?;
         let signature = decode_base64url(&self.signature)?;
         if self.version != AUTH_WIRE_VERSION
             || !valid_id(&self.request_id)
             || !valid_fingerprint(&self.device_fingerprint)
-            || decode_base64url(&self.credential_id)?.is_empty()
+            || !(1..=MAX_CREDENTIAL_ID_BYTES).contains(&credential_id.len())
             || !(37..=1024).contains(&authenticator_data.len())
             || client_data.is_empty()
             || client_data.len() > 16 * 1024
-            || !(8..=256).contains(&signature.len())
+            || !(8..=MAX_SIGNATURE_BYTES).contains(&signature.len())
         {
             return Err(Error::BadVerdict(
                 "invalid WebAuthn authentication approval shape".into(),
@@ -530,16 +531,6 @@ pub fn verify_native_authentication_v1(
         .map_err(|_| Error::InvalidSignature)
 }
 
-#[derive(Deserialize)]
-struct ClientData {
-    #[serde(rename = "type")]
-    type_: String,
-    challenge: String,
-    origin: String,
-    #[serde(rename = "crossOrigin", default)]
-    cross_origin: bool,
-}
-
 /// Verifies a `WebAuthn` hardware assertion against a pinned `WebAuthn` device.
 pub fn verify_webauthn_authentication_v1(
     approval: &AuthApproveWebauthnV1,
@@ -549,69 +540,48 @@ pub fn verify_webauthn_authentication_v1(
     now: i64,
 ) -> Result<AssertionOutcomeV1, Error> {
     let request = parse_auth_request_at(raw_auth_request_json, now)?;
-    config.validate()?;
     approval.validate_shape()?;
-    device.validate()?;
-    if device.kind != DeviceKindV1::Webauthn
-        || approval.device_fingerprint != device.fingerprint
-        || approval.credential_id != device.credential_id
-        || approval.request_id != request.request_id
-    {
+    if approval.request_id != request.request_id {
         return Err(Error::BadVerdict(
             "WebAuthn authentication does not match a pinned hardware device or request".into(),
         ));
     }
+    let challenge = auth_challenge(raw_auth_request_json);
+    verify_webauthn_assertion_fields(
+        &approval.device_fingerprint,
+        &approval.credential_id,
+        &approval.authenticator_data,
+        &approval.client_data_json,
+        &approval.signature,
+        Some(&challenge),
+        device,
+        config,
+    )
+    .map(|(outcome, _)| outcome)
+}
 
-    let client_data_json = decode_base64url(&approval.client_data_json)?;
-    let client_data: ClientData =
-        serde_json::from_slice(&client_data_json).map_err(|_| Error::MalformedClientData)?;
-    if client_data.type_ != "webauthn.get" {
-        return Err(Error::UnexpectedCredentialType);
-    }
-    if client_data.origin != config.origin || client_data.cross_origin {
-        return Err(Error::BadOrigin);
-    }
-    let expected_challenge = URL_SAFE_NO_PAD.encode(auth_challenge(raw_auth_request_json));
-    if client_data.challenge != expected_challenge {
-        return Err(Error::BadChallenge);
-    }
-
-    let authenticator_data = decode_base64url(&approval.authenticator_data)?;
-    if authenticator_data.len() < 37 {
-        return Err(Error::MalformedAuthenticatorData);
-    }
-    let expected_rp_hash: [u8; 32] = Sha256::digest(config.rp_id.as_bytes()).into();
-    if authenticator_data[..32] != expected_rp_hash {
-        return Err(Error::BadRpId);
-    }
-    let flags = authenticator_data[32];
-    if flags & 0x01 == 0 {
-        return Err(Error::MissingUserPresence);
-    }
-    if flags & 0x04 == 0 {
-        return Err(Error::MissingUserVerification);
-    }
-
-    let credential_public_key = decode_base64url(&device.credential_public_key)?;
-    let verifying_key = cose_p256_verifying_key(&credential_public_key)?;
-    let mut signed = authenticator_data.clone();
-    signed.extend_from_slice(&Sha256::digest(&client_data_json));
-    let signature = Signature::from_der(&decode_base64url(&approval.signature)?)
-        .map_err(|_| Error::InvalidSignature)?;
-    verifying_key
-        .verify(&signed, &signature)
-        .map_err(|_| Error::InvalidSignature)?;
-
-    let observed_sign_count = u32::from_be_bytes(
-        authenticator_data[33..37]
-            .try_into()
-            .map_err(|_| Error::MalformedAuthenticatorData)?,
-    );
-    Ok(AssertionOutcomeV1 {
-        observed_sign_count,
-        counter_regressed: observed_sign_count > 0
-            && device.sign_count > 0
-            && observed_sign_count <= device.sign_count,
+/// Verifies a `WebAuthn` authentication assertion without knowing the sealed
+/// request plaintext, checking device binding, origin, RP ID, UP+UV flags,
+/// 32-byte base64url challenge format, and P-256 signature.
+pub fn verify_webauthn_auth_assertion_v1(
+    approval: &AuthApproveWebauthnV1,
+    device: &DevicePublicRecordV1,
+    config: &HookConfigV1,
+) -> Result<VerifiedAssertionV1, Error> {
+    approval.validate_shape()?;
+    let (outcome, assertion_hash) = verify_webauthn_assertion_fields(
+        &approval.device_fingerprint,
+        &approval.credential_id,
+        &approval.authenticator_data,
+        &approval.client_data_json,
+        &approval.signature,
+        None,
+        device,
+        config,
+    )?;
+    Ok(VerifiedAssertionV1 {
+        sign_count: outcome.observed_sign_count,
+        assertion_hash,
     })
 }
 
@@ -642,6 +612,7 @@ mod tests {
         ApproveNativeV1, DecisionV1, RequestEnvelopeV1, RequestV1, VERSION_V1, approve_challenge,
         device_fingerprint, encode_base64url, seal_v1,
     };
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use p256::{
         ecdsa::{SigningKey, signature::Signer as _},
         elliptic_curve::Generate as _,
@@ -1268,5 +1239,64 @@ mod tests {
     fn challenge_is_domain_separated_from_command_approval() {
         let raw = auth_request().raw_json().unwrap();
         assert_ne!(auth_challenge(&raw), approve_challenge(&raw));
+    }
+
+    #[test]
+    fn webauthn_auth_shape_caps_credential_id_and_partial_verifier_enforces_assertion() {
+        let key = signing_key();
+        let (device, config) = webauthn_fixture(&key);
+        let raw = auth_request().raw_json().unwrap();
+        let valid = webauthn_approval(
+            &key,
+            &raw,
+            &device,
+            &config,
+            "webauthn.get",
+            [5; 32],
+            &config.origin,
+            &config.rp_id,
+            0x05,
+        );
+        let verified = verify_webauthn_auth_assertion_v1(&valid, &device, &config).unwrap();
+        assert_eq!(verified.sign_count, 0);
+        assert!(crate::valid_sha256_hex(&verified.assertion_hash));
+
+        // Credential ID capped at 1024 decoded bytes.
+        let mut max_cred = valid.clone();
+        max_cred.credential_id = encode_base64url(&vec![1; MAX_CREDENTIAL_ID_BYTES]);
+        max_cred.validate_shape().unwrap();
+        let mut oversized_cred = valid.clone();
+        oversized_cred.credential_id = encode_base64url(&vec![1; MAX_CREDENTIAL_ID_BYTES + 1]);
+        assert!(oversized_cred.validate_shape().is_err());
+
+        // Non-32-byte challenge or forged signature must fail partial verification.
+        let mut bad_sig = valid.clone();
+        bad_sig.signature = encode_base64url(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+        assert!(matches!(
+            verify_webauthn_auth_assertion_v1(&bad_sig, &device, &config),
+            Err(Error::InvalidSignature)
+        ));
+
+        let short_challenge_client = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
+            URL_SAFE_NO_PAD.encode([1_u8; 16]),
+            config.origin,
+        );
+        let mut auth_data = Sha256::digest(config.rp_id.as_bytes()).to_vec();
+        auth_data.push(0x05);
+        auth_data.extend_from_slice(&0_u32.to_be_bytes());
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(&Sha256::digest(short_challenge_client.as_bytes()));
+        let sig: Signature = key.sign(&signed);
+        let bad_challenge = AuthApproveWebauthnV1 {
+            authenticator_data: encode_base64url(&auth_data),
+            client_data_json: encode_base64url(short_challenge_client.as_bytes()),
+            signature: encode_base64url(sig.to_der().as_bytes()),
+            ..valid
+        };
+        assert!(matches!(
+            verify_webauthn_auth_assertion_v1(&bad_challenge, &device, &config),
+            Err(Error::BadChallenge)
+        ));
     }
 }

@@ -27,13 +27,17 @@ use crate::{
     Error,
     strict_json::strict_json_value,
     v1::{
-        DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1, HookConfigV1, MAX_DEVICES,
-        MAX_ENVELOPE_BYTES, MAX_REQUEST_BYTES, MAX_REQUEST_ISSUANCE_SKEW_SECS,
-        MAX_REQUEST_LIFETIME_SECS, SealedDeviceBodyV1, decode_base64url, decode_exact,
-        encode_base64url, seal_v1_with_derived_key, unseal_v1_with_derived_key, valid_fingerprint,
-        valid_id, validate_request_timing,
+        DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1, HookConfigV1,
+        MAX_CREDENTIAL_ID_BYTES, MAX_DEVICES, MAX_ENVELOPE_BYTES, MAX_REQUEST_BYTES,
+        MAX_REQUEST_ISSUANCE_SKEW_SECS, MAX_REQUEST_LIFETIME_SECS, MAX_SIGNATURE_BYTES,
+        SealedDeviceBodyV1, decode_base64url, decode_exact, encode_base64url,
+        seal_v1_with_derived_key, unseal_v1_with_derived_key, valid_fingerprint, valid_id,
+        validate_request_timing,
     },
-    webauthn_v1::{AssertionOutcomeV1, cose_p256_verifying_key},
+    webauthn_v1::{
+        AssertionOutcomeV1, VerifiedAssertionV1, cose_p256_verifying_key,
+        verify_webauthn_assertion_fields,
+    },
 };
 
 /// Wire version reserved for Windows UAC elevation approvals.
@@ -783,7 +787,7 @@ impl UacApproveNativeV1 {
         if self.version != UAC_WIRE_VERSION
             || !valid_id(&self.request_id)
             || !valid_fingerprint(&self.device_fingerprint)
-            || !(8..=256).contains(&decode_base64url(&self.signature)?.len())
+            || !(8..=MAX_SIGNATURE_BYTES).contains(&decode_base64url(&self.signature)?.len())
         {
             return Err(Error::BadVerdict(
                 "invalid native UAC approval shape".into(),
@@ -807,17 +811,18 @@ pub struct UacApproveWebauthnV1 {
 
 impl UacApproveWebauthnV1 {
     pub fn validate_shape(&self) -> Result<(), Error> {
+        let credential_id = decode_base64url(&self.credential_id)?;
         let authenticator_data = decode_base64url(&self.authenticator_data)?;
         let client_data = decode_base64url(&self.client_data_json)?;
         let signature = decode_base64url(&self.signature)?;
         if self.version != UAC_WIRE_VERSION
             || !valid_id(&self.request_id)
             || !valid_fingerprint(&self.device_fingerprint)
-            || decode_base64url(&self.credential_id)?.is_empty()
+            || !(1..=MAX_CREDENTIAL_ID_BYTES).contains(&credential_id.len())
             || !(37..=1024).contains(&authenticator_data.len())
             || client_data.is_empty()
             || client_data.len() > 16 * 1024
-            || !(8..=256).contains(&signature.len())
+            || !(8..=MAX_SIGNATURE_BYTES).contains(&signature.len())
         {
             return Err(Error::BadVerdict(
                 "invalid WebAuthn UAC approval shape".into(),
@@ -1063,6 +1068,31 @@ pub fn verify_webauthn_uac_approval_v1(
         counter_regressed: observed_sign_count > 0
             && device.sign_count > 0
             && observed_sign_count <= device.sign_count,
+    })
+}
+
+/// Verifies a `WebAuthn` UAC approval assertion without knowing the sealed
+/// request plaintext, checking device binding, origin, RP ID, UP+UV flags,
+/// 32-byte base64url challenge format, and P-256 signature.
+pub fn verify_uac_webauthn_assertion_v1(
+    approval: &UacApproveWebauthnV1,
+    device: &DevicePublicRecordV1,
+    config: &HookConfigV1,
+) -> Result<VerifiedAssertionV1, Error> {
+    approval.validate_shape()?;
+    let (outcome, assertion_hash) = verify_webauthn_assertion_fields(
+        &approval.device_fingerprint,
+        &approval.credential_id,
+        &approval.authenticator_data,
+        &approval.client_data_json,
+        &approval.signature,
+        None,
+        device,
+        config,
+    )?;
+    Ok(VerifiedAssertionV1 {
+        sign_count: outcome.observed_sign_count,
+        assertion_hash,
     })
 }
 
@@ -1857,5 +1887,64 @@ mod tests {
         let raw_with_unknown = serde_json::to_vec(&value).unwrap();
         let parsed = parse_uac_request_at(&raw_with_unknown, NOW).unwrap();
         assert_eq!(parsed, unavailable);
+    }
+
+    #[test]
+    fn uac_webauthn_shape_caps_credential_id_and_partial_verifier_enforces_assertion() {
+        let key = signing_key();
+        let (device, config) = webauthn_fixture(&key, &[5; 32]);
+        let valid = webauthn_approval(
+            &key,
+            &device,
+            "webauthn.get",
+            [7; 32],
+            &config.origin,
+            &config.rp_id,
+            0x05,
+            3,
+            false,
+        );
+        let verified = verify_uac_webauthn_assertion_v1(&valid, &device, &config).unwrap();
+        assert_eq!(verified.sign_count, 3);
+        assert!(crate::valid_sha256_hex(&verified.assertion_hash));
+
+        // Credential ID capped at 1024 decoded bytes.
+        let mut max_cred = valid.clone();
+        max_cred.credential_id = encode_base64url(&vec![1; MAX_CREDENTIAL_ID_BYTES]);
+        max_cred.validate_shape().unwrap();
+        let mut oversized_cred = valid.clone();
+        oversized_cred.credential_id = encode_base64url(&vec![1; MAX_CREDENTIAL_ID_BYTES + 1]);
+        assert!(oversized_cred.validate_shape().is_err());
+
+        // Forged signature is rejected.
+        let mut bad_sig = valid.clone();
+        bad_sig.signature = encode_base64url(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+        assert!(matches!(
+            verify_uac_webauthn_assertion_v1(&bad_sig, &device, &config),
+            Err(Error::InvalidSignature)
+        ));
+
+        // Non-32-byte challenge is rejected.
+        let short_challenge_client = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
+            URL_SAFE_NO_PAD.encode([1_u8; 16]),
+            config.origin,
+        );
+        let mut auth_data = Sha256::digest(config.rp_id.as_bytes()).to_vec();
+        auth_data.push(0x05);
+        auth_data.extend_from_slice(&3_u32.to_be_bytes());
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(&Sha256::digest(short_challenge_client.as_bytes()));
+        let sig: Signature = key.sign(&signed);
+        let bad_challenge = UacApproveWebauthnV1 {
+            authenticator_data: encode_base64url(&auth_data),
+            client_data_json: encode_base64url(short_challenge_client.as_bytes()),
+            signature: encode_base64url(sig.to_der().as_bytes()),
+            ..valid
+        };
+        assert!(matches!(
+            verify_uac_webauthn_assertion_v1(&bad_challenge, &device, &config),
+            Err(Error::BadChallenge)
+        ));
     }
 }

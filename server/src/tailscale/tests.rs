@@ -2,7 +2,7 @@
 //! simulated part of attribution is what the daemon knows about each address.
 use super::*;
 use crate::tests::{
-    auth_envelope, command_envelope, health_state, test_device, webauthn_assertion,
+    auth_envelope, command_envelope, health_state, test_device, webauthn_assertion_for,
 };
 use axum::{body::to_bytes, http::Request, middleware};
 use oshioki_protocol::{
@@ -263,7 +263,12 @@ async fn concurrent_command_and_auth_only_receive_their_own_browser_decision() {
     let command_reply = tokio::spawn(reply::<DecisionV1>(response));
     let response = fixture.host("auth", &auth_envelope(ID, &fingerprint)).await;
     let auth_reply = tokio::spawn(reply::<AuthDecisionV1>(response));
-    let approval = webauthn_assertion(ID, &fingerprint);
+    let approval = webauthn_assertion_for(
+        ID,
+        &fingerprint,
+        &fixture.state.origin,
+        &fixture.state.rp_id,
+    );
     let result = fixture
         .post(
             4,

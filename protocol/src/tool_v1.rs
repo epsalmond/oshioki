@@ -15,10 +15,10 @@ use crate::{
     Error,
     strict_json::strict_json_value,
     v1::{
-        DeviceKindV1, DevicePublicRecordV1, HookConfigV1, MAX_DEVICES, MAX_ENVELOPE_BYTES,
-        MAX_REQUEST_BYTES, MAX_REQUEST_ISSUANCE_SKEW_SECS, MAX_REQUEST_LIFETIME_SECS,
-        SealedDeviceBodyV1, decode_base64url, decode_exact, seal_v1, unseal_v1, valid_fingerprint,
-        valid_id, validate_request_timing,
+        DeviceKindV1, DevicePublicRecordV1, HookConfigV1, MAX_CREDENTIAL_ID_BYTES, MAX_DEVICES,
+        MAX_ENVELOPE_BYTES, MAX_REQUEST_BYTES, MAX_REQUEST_ISSUANCE_SKEW_SECS,
+        MAX_REQUEST_LIFETIME_SECS, MAX_SIGNATURE_BYTES, SealedDeviceBodyV1, decode_base64url,
+        decode_exact, seal_v1, unseal_v1, valid_fingerprint, valid_id, validate_request_timing,
     },
     webauthn_v1::{AssertionOutcomeV1, cose_p256_verifying_key},
 };
@@ -417,17 +417,18 @@ pub struct ToolApprovalWebauthnV1 {
 
 impl ToolApprovalWebauthnV1 {
     pub fn validate_shape(&self) -> Result<(), Error> {
+        let credential_id = decode_base64url(&self.credential_id)?;
         let auth_data = decode_base64url(&self.authenticator_data)?;
         let client_data = decode_base64url(&self.client_data_json)?;
         let signature = decode_base64url(&self.signature)?;
         if self.version != TOOL_WIRE_VERSION
             || !valid_id(&self.request_id)
             || !valid_fingerprint(&self.device_fingerprint)
-            || decode_base64url(&self.credential_id)?.is_empty()
+            || !(1..=MAX_CREDENTIAL_ID_BYTES).contains(&credential_id.len())
             || !(37..=1024).contains(&auth_data.len())
             || client_data.is_empty()
             || client_data.len() > 16 * 1024
-            || !(8..=256).contains(&signature.len())
+            || !(8..=MAX_SIGNATURE_BYTES).contains(&signature.len())
         {
             return Err(Error::BadVerdict(
                 "invalid tool WebAuthn decision shape".into(),
@@ -852,5 +853,20 @@ mod tests {
         future["issued_at"] = Value::from(1021);
         future["expires_at"] = Value::from(1090);
         assert!(parse_tool_request_at(&serde_json::to_vec(&future).unwrap(), 990).is_err());
+    }
+
+    #[test]
+    fn tool_webauthn_shape_caps_credential_id() {
+        let raw = request_json(r#"{"command":"echo hello"}"#);
+        let (device, signing, _) = webauthn_device();
+        let ToolApprovalDecisionV1::Approve(mut assertion) =
+            signed_decision(&raw, ToolDecisionActionV1::Approve, &device, &signing)
+        else {
+            unreachable!()
+        };
+        assertion.credential_id = crate::encode_base64url(&vec![1; MAX_CREDENTIAL_ID_BYTES]);
+        assertion.validate_shape().unwrap();
+        assertion.credential_id = crate::encode_base64url(&vec![1; MAX_CREDENTIAL_ID_BYTES + 1]);
+        assert!(assertion.validate_shape().is_err());
     }
 }

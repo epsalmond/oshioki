@@ -20,7 +20,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use clap::Parser;
-use db::{InsertResult, RequestLifecycle, Store};
+use db::{AssertionRejected, InsertResult, RequestLifecycle, Store};
 use env_file::ServerEnv;
 use futures::StreamExt as _;
 use oshioki_protocol::{
@@ -29,7 +29,7 @@ use oshioki_protocol::{
     RequestEnvelopeV1, SealedDeviceBodyV1, TOOL_APPROVAL_SUBJECT, TOOL_ENVELOPE_TYPE,
     ToolAcknowledgementV1, ToolApprovalDecisionV1, ToolApprovalEnvelopeV1, ToolSealedBodyV1,
     UAC_ENVELOPE_TYPE, UacApproveWebauthnV1, UacDecisionV1, UacDenyV1, UacEnvelopeV1,
-    verify_tool_decision_v1,
+    VerifiedAssertionV1, verify_tool_decision_v1,
 };
 use oshioki_transport::{Ack, JetStreamMessage, NatsTransport, ServerTransport};
 use p256::{
@@ -800,10 +800,14 @@ async fn enrollment_consumer(state: AppState) -> Result<()> {
                 // hook's cryptographic check is what admits a device, and
                 // first-wins keeps a later forgery from displacing it.
                 Ok(submission) => {
-                    match state.store.submit_enrollment(submission.enrollment_id(), &submission, now()) {
-                        Err(error) => warn!(%error, "invalid enrollment submission"),
-                        Ok(InsertResult::Conflict) => warn!(enrollment_id=%submission.enrollment_id(), "conflicting enrollment submission"),
-                        Ok(_) => {}
+                    if let Err(error) = submission.validate_shape() {
+                        warn!(%error, "invalid enrollment submission");
+                    } else {
+                        match state.store.submit_enrollment(submission.enrollment_id(), &submission, now()) {
+                            Err(error) => warn!(%error, "invalid enrollment submission"),
+                            Ok(InsertResult::Conflict) => warn!(enrollment_id=%submission.enrollment_id(), "conflicting enrollment submission"),
+                            Ok(_) => {}
+                        }
                     }
                 }
                 Err(error) => warn!(%error, "invalid enrollment submission"),
@@ -877,6 +881,27 @@ async fn verdict_worker(state: AppState) {
                     // surfaces here as a publish failure, preserving the
                     // observable contract.
                     if let Err(error) = state.transport.publish(item.subject, item.payload).await {
+                        if oshioki_transport::is_permanent_publish_error(&error) {
+                            error!(
+                                %error,
+                                outbox_id = item.id,
+                                "abandoning outbox row after permanent publish error"
+                            );
+                            if let Err(abandon_error) =
+                                state
+                                    .store
+                                    .abandon_outbox(item.id, now(), &error.to_string())
+                            {
+                                warn!(
+                                    error = %abandon_error,
+                                    outbox_id = item.id,
+                                    "outbox abandon failed"
+                                );
+                                healthy = false;
+                                break;
+                            }
+                            continue;
+                        }
                         warn!(%error, outbox_id=item.id, "outbox publish failed");
                         healthy = false;
                         break;
@@ -1666,8 +1691,38 @@ async fn approve_request(
     if approval.request_id != id {
         return Err(ApiError(StatusCode::CONFLICT));
     }
+    let device = state
+        .store
+        .active_device(&approval.device_fingerprint)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED))?;
+    let config = oshioki_protocol::HookConfigV1 {
+        version: oshioki_protocol::VERSION_V1,
+        origin: state.origin.as_str().to_owned(),
+        rp_id: state.rp_id.as_str().to_owned(),
+        server_base_url: state.origin.as_str().to_owned(),
+    };
+    let verified = match oshioki_protocol::verify_approval_assertion_v1(&approval, &device, &config)
+    {
+        Ok(verified) => verified,
+        Err(error) => {
+            warn!(
+                request_id = %id,
+                device = %approval.device_fingerprint,
+                %error,
+                "rejected WebAuthn approval assertion"
+            );
+            return Err(ApiError(StatusCode::FORBIDDEN));
+        }
+    };
     let fingerprint = approval.device_fingerprint.clone();
-    queue_decision(&state, &id, &fingerprint, &DecisionV1::Approve(approval))
+    queue_decision(
+        &state,
+        &id,
+        &fingerprint,
+        &DecisionV1::Approve(approval),
+        Some(&verified),
+    )
 }
 
 /// Relays an explicit browser liveness acknowledgement. The server does not
@@ -1714,7 +1769,7 @@ async fn deny_request(
         return Err(ApiError(StatusCode::CONFLICT));
     }
     let fingerprint = denial.device_fingerprint.clone();
-    queue_decision(&state, &id, &fingerprint, &DecisionV1::Deny(denial))
+    queue_decision(&state, &id, &fingerprint, &DecisionV1::Deny(denial), None)
 }
 fn authorize_request(
     state: &AppState,
@@ -1764,10 +1819,23 @@ fn queue_decision(
     id: &str,
     fingerprint: &str,
     decision: &DecisionV1,
+    assertion: Option<&VerifiedAssertionV1>,
 ) -> Result<StatusCode, ApiError> {
-    match state.store.queue_decision(id, fingerprint, decision, now()) {
+    match state
+        .store
+        .queue_decision(id, fingerprint, decision, assertion, now())
+    {
         Ok(InsertResult::Inserted | InsertResult::Identical) => Ok(StatusCode::ACCEPTED),
         Ok(InsertResult::Conflict) => Err(ApiError(StatusCode::GONE)),
+        Err(error) if error.downcast_ref::<AssertionRejected>().is_some() => {
+            warn!(
+                request_id = %id,
+                device = %fingerprint,
+                %error,
+                "rejected WebAuthn approval assertion"
+            );
+            Err(ApiError(StatusCode::FORBIDDEN))
+        }
         Err(error) if error.to_string().contains("expired") => Err(ApiError(StatusCode::GONE)),
         Err(error) if error.to_string().contains("unknown") => Err(ApiError(StatusCode::NOT_FOUND)),
         Err(_) => Err(ApiError(StatusCode::CONFLICT)),
@@ -1830,9 +1898,11 @@ async fn acknowledge_auth_request(
 ///
 /// This is the only decision route on the lane. There is no denial
 /// counterpart and there must never be one: cancelling in the browser sends
-/// nothing, and the host then asks for a password. The server verifies no
-/// signature here, exactly as it verifies none for a command approval — the
-/// hook checks the assertion against its own pinned registry.
+/// nothing, and the host then asks for a password. The server verifies the
+/// device's `WebAuthn` assertion (device binding, origin, RP ID, UP+UV flags,
+/// 32-byte challenge format, and P-256 signature) without learning the sealed
+/// request plaintext; the host still binds the challenge digest to its exact
+/// plaintext request against its own pinned registry.
 async fn authenticate_webauthn(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1846,15 +1916,49 @@ async fn authenticate_webauthn(
     if approval.request_id != id {
         return Err(ApiError(StatusCode::CONFLICT));
     }
+    let device = state
+        .store
+        .active_device(&approval.device_fingerprint)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED))?;
+    let config = oshioki_protocol::HookConfigV1 {
+        version: oshioki_protocol::VERSION_V1,
+        origin: state.origin.as_str().to_owned(),
+        rp_id: state.rp_id.as_str().to_owned(),
+        server_base_url: state.origin.as_str().to_owned(),
+    };
+    let verified =
+        match oshioki_protocol::verify_webauthn_auth_assertion_v1(&approval, &device, &config) {
+            Ok(verified) => verified,
+            Err(error) => {
+                warn!(
+                    request_id = %id,
+                    device = %approval.device_fingerprint,
+                    %error,
+                    "rejected WebAuthn authentication assertion"
+                );
+                return Err(ApiError(StatusCode::FORBIDDEN));
+            }
+        };
     let fingerprint = approval.device_fingerprint.clone();
     match state.store.queue_auth_decision(
         &id,
         &fingerprint,
         &AuthDecisionV1::AuthenticateWebauthn(approval),
+        &verified,
         now(),
     ) {
         Ok(InsertResult::Inserted | InsertResult::Identical) => Ok(StatusCode::ACCEPTED),
         Ok(InsertResult::Conflict) => Err(ApiError(StatusCode::GONE)),
+        Err(error) if error.downcast_ref::<AssertionRejected>().is_some() => {
+            warn!(
+                request_id = %id,
+                device = %fingerprint,
+                %error,
+                "rejected WebAuthn authentication assertion"
+            );
+            Err(ApiError(StatusCode::FORBIDDEN))
+        }
         Err(error) if error.to_string().contains("expired") => Err(ApiError(StatusCode::GONE)),
         Err(error) if error.to_string().contains("unknown") => Err(ApiError(StatusCode::NOT_FOUND)),
         Err(_) => Err(ApiError(StatusCode::CONFLICT)),
@@ -1986,12 +2090,37 @@ async fn approve_uac_webauthn(
     if approval.request_id != id {
         return Err(ApiError(StatusCode::CONFLICT));
     }
+    let device = state
+        .store
+        .active_device(&approval.device_fingerprint)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED))?;
+    let config = oshioki_protocol::HookConfigV1 {
+        version: oshioki_protocol::VERSION_V1,
+        origin: state.origin.as_str().to_owned(),
+        rp_id: state.rp_id.as_str().to_owned(),
+        server_base_url: state.origin.as_str().to_owned(),
+    };
+    let verified =
+        match oshioki_protocol::verify_uac_webauthn_assertion_v1(&approval, &device, &config) {
+            Ok(verified) => verified,
+            Err(error) => {
+                warn!(
+                    request_id = %id,
+                    device = %approval.device_fingerprint,
+                    %error,
+                    "rejected WebAuthn UAC approval assertion"
+                );
+                return Err(ApiError(StatusCode::FORBIDDEN));
+            }
+        };
     let fingerprint = approval.device_fingerprint.clone();
     queue_uac_decision(
         &state,
         &id,
         &fingerprint,
         &UacDecisionV1::ApproveWebauthn(approval),
+        Some(&verified),
     )
 }
 
@@ -2009,7 +2138,13 @@ async fn deny_uac_request(
         return Err(ApiError(StatusCode::CONFLICT));
     }
     let fingerprint = denial.device_fingerprint.clone();
-    queue_uac_decision(&state, &id, &fingerprint, &UacDecisionV1::Deny(denial))
+    queue_uac_decision(
+        &state,
+        &id,
+        &fingerprint,
+        &UacDecisionV1::Deny(denial),
+        None,
+    )
 }
 
 async fn recorded_uac_verdict(
@@ -2064,13 +2199,23 @@ fn queue_uac_decision(
     id: &str,
     fingerprint: &str,
     decision: &UacDecisionV1,
+    assertion: Option<&VerifiedAssertionV1>,
 ) -> Result<StatusCode, ApiError> {
     match state
         .store
-        .queue_uac_decision(id, fingerprint, decision, now())
+        .queue_uac_decision(id, fingerprint, decision, assertion, now())
     {
         Ok(InsertResult::Inserted | InsertResult::Identical) => Ok(StatusCode::ACCEPTED),
         Ok(InsertResult::Conflict) => Err(ApiError(StatusCode::GONE)),
+        Err(error) if error.downcast_ref::<AssertionRejected>().is_some() => {
+            warn!(
+                request_id = %id,
+                device = %fingerprint,
+                %error,
+                "rejected WebAuthn UAC approval assertion"
+            );
+            Err(ApiError(StatusCode::FORBIDDEN))
+        }
         Err(error) if error.to_string().contains("expired") => Err(ApiError(StatusCode::GONE)),
         Err(error) if error.to_string().contains("unknown") => Err(ApiError(StatusCode::NOT_FOUND)),
         Err(_) => Err(ApiError(StatusCode::CONFLICT)),
@@ -3266,7 +3411,7 @@ mod tests {
             signature: None,
         });
         store
-            .queue_decision("req-1", &device.fingerprint, &decision, now())
+            .queue_decision("req-1", &device.fingerprint, &decision, None, now())
             .unwrap();
         let transport = oshioki_transport::MockTransport::new();
         let state = AppState {
@@ -3795,15 +3940,109 @@ mod tests {
     }
 
     pub(crate) fn webauthn_assertion(id: &str, fingerprint: &str) -> AuthApproveWebauthnV1 {
+        webauthn_assertion_for(id, fingerprint, "https://sudo.test", "sudo.test")
+    }
+
+    pub(crate) fn webauthn_assertion_for(
+        id: &str,
+        fingerprint: &str,
+        origin: &str,
+        rp_id: &str,
+    ) -> AuthApproveWebauthnV1 {
+        webauthn_assertion_with_count(id, fingerprint, origin, rp_id, 1)
+    }
+
+    fn webauthn_assertion_with_count(
+        id: &str,
+        fingerprint: &str,
+        origin: &str,
+        rp_id: &str,
+        sign_count: u32,
+    ) -> AuthApproveWebauthnV1 {
+        use p256::ecdsa::{SigningKey, signature::Signer as _};
+        let signing = SigningKey::from_slice(&[2; 32]).unwrap();
+        let challenge = sha2::Sha256::digest(id.as_bytes());
+        let client_data = serde_json::to_vec(&json!({
+            "type": "webauthn.get",
+            "challenge": oshioki_protocol::encode_base64url(&challenge),
+            "origin": origin,
+            "crossOrigin": false,
+        }))
+        .unwrap();
+        let mut authenticator_data = sha2::Sha256::digest(rp_id.as_bytes()).to_vec();
+        authenticator_data.push(0x05);
+        authenticator_data.extend_from_slice(&sign_count.to_be_bytes());
+        let mut signed = authenticator_data.clone();
+        signed.extend_from_slice(&sha2::Sha256::digest(&client_data));
+        let signature: p256::ecdsa::Signature = signing.sign(&signed);
         AuthApproveWebauthnV1 {
             version: oshioki_protocol::AUTH_WIRE_VERSION,
             request_id: id.into(),
             device_fingerprint: fingerprint.to_owned(),
             credential_id: oshioki_protocol::encode_base64url(&[1; 16]),
-            authenticator_data: oshioki_protocol::encode_base64url(&[7; 37]),
-            client_data_json: oshioki_protocol::encode_base64url(b"{\"type\":\"webauthn.get\"}"),
-            signature: oshioki_protocol::encode_base64url(&[8; 70]),
+            authenticator_data: oshioki_protocol::encode_base64url(&authenticator_data),
+            client_data_json: oshioki_protocol::encode_base64url(&client_data),
+            signature: oshioki_protocol::encode_base64url(signature.to_der().as_bytes()),
         }
+    }
+
+    fn signed_command_approval_with_count(
+        id: &str,
+        fingerprint: &str,
+        origin: &str,
+        rp_id: &str,
+        sign_count: u32,
+    ) -> ApproveV1 {
+        let assertion = webauthn_assertion_with_count(id, fingerprint, origin, rp_id, sign_count);
+        ApproveV1 {
+            version: oshioki_protocol::VERSION_V1,
+            request_id: assertion.request_id,
+            device_fingerprint: assertion.device_fingerprint,
+            credential_id: assertion.credential_id,
+            authenticator_data: assertion.authenticator_data,
+            client_data_json: assertion.client_data_json,
+            signature: assertion.signature,
+        }
+    }
+
+    fn signed_uac_approval_with_count(
+        id: &str,
+        fingerprint: &str,
+        origin: &str,
+        rp_id: &str,
+        sign_count: u32,
+    ) -> UacApproveWebauthnV1 {
+        let assertion = webauthn_assertion_with_count(id, fingerprint, origin, rp_id, sign_count);
+        UacApproveWebauthnV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: assertion.request_id,
+            device_fingerprint: assertion.device_fingerprint,
+            credential_id: assertion.credential_id,
+            authenticator_data: assertion.authenticator_data,
+            client_data_json: assertion.client_data_json,
+            signature: assertion.signature,
+        }
+    }
+
+    fn auth_assertion_count(id: &str, fingerprint: &str, count: u32) -> AuthApproveWebauthnV1 {
+        webauthn_assertion_with_count(id, fingerprint, "https://sudo.test", "sudo.test", count)
+    }
+
+    fn cmd_approval_count(id: &str, fingerprint: &str, count: u32) -> ApproveV1 {
+        signed_command_approval_with_count(id, fingerprint, "https://sudo.test", "sudo.test", count)
+    }
+
+    fn uac_approval_count(id: &str, fingerprint: &str, count: u32) -> UacApproveWebauthnV1 {
+        signed_uac_approval_with_count(id, fingerprint, "https://sudo.test", "sudo.test", count)
+    }
+
+    fn signed_command_approval(
+        id: &str,
+        fingerprint: &str,
+        origin: &str,
+        rp_id: &str,
+    ) -> ApproveV1 {
+        signed_command_approval_with_count(id, fingerprint, origin, rp_id, 1)
     }
 
     fn bearer(token: &str) -> HeaderMap {
@@ -4807,15 +5046,7 @@ mod tests {
             .layer(middleware::from_fn(security_headers))
             .with_state(state);
 
-        let approval = UacApproveWebauthnV1 {
-            version: oshioki_protocol::UAC_WIRE_VERSION,
-            request_id: "uac-approve-1".into(),
-            device_fingerprint: device.fingerprint.clone(),
-            credential_id: oshioki_protocol::encode_base64url(&[1; 16]),
-            authenticator_data: oshioki_protocol::encode_base64url(&[7; 37]),
-            client_data_json: oshioki_protocol::encode_base64url(b"{\"type\":\"webauthn.get\"}"),
-            signature: oshioki_protocol::encode_base64url(&[8; 70]),
-        };
+        let approval = uac_approval_count("uac-approve-1", &device.fingerprint, 1);
         let mut wrong_fp = approval.clone();
         wrong_fp.device_fingerprint = oshioki_protocol::encode_base64url(&[0; 16]);
         assert_eq!(
@@ -5055,6 +5286,600 @@ mod tests {
         assert!(!ntfy_json.to_string().contains("win-box"));
         assert!(!ntfy_json.to_string().contains("alice"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verdict_worker_abandons_permanent_publish_error_and_drains_subsequent_rows() {
+        let (dir, state, transport, _token) = auth_test_state("permanent-outbox-error");
+        let device = test_device();
+        let first = command_envelope("req-poison", &device.fingerprint);
+        let second = command_envelope("req-healthy", &device.fingerprint);
+        state
+            .store
+            .ingest_request(&serde_json::to_vec(&first).unwrap(), &first, now())
+            .unwrap();
+        state
+            .store
+            .ingest_request(&serde_json::to_vec(&second).unwrap(), &second, now())
+            .unwrap();
+        // Drop the delivery receipts so only the two decisions remain.
+        for item in state.store.pending_verdicts(16).unwrap() {
+            state.store.mark_outbox_sent(item.id).unwrap();
+        }
+        let d1 = DecisionV1::Deny(DenyV1 {
+            version: oshioki_protocol::VERSION_V1,
+            request_id: "req-poison".into(),
+            device_fingerprint: device.fingerprint.clone(),
+            signature: None,
+        });
+        let d2 = DecisionV1::Deny(DenyV1 {
+            version: oshioki_protocol::VERSION_V1,
+            request_id: "req-healthy".into(),
+            device_fingerprint: device.fingerprint.clone(),
+            signature: None,
+        });
+        state
+            .store
+            .queue_decision("req-poison", &device.fingerprint, &d1, None, now())
+            .unwrap();
+        state
+            .store
+            .queue_decision("req-healthy", &device.fingerprint, &d2, None, now())
+            .unwrap();
+
+        // First publish fails permanently; second succeeds.
+        transport.push_publish_outcome(Err(anyhow::Error::new(
+            oshioki_transport::PermanentPublishError("max payload exceeded".into()),
+        )));
+        transport.push_publish_outcome(Ok(()));
+
+        let worker = tokio::spawn(verdict_worker(state.clone()));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state.store.pending_verdicts(8).unwrap().is_empty()
+                    && state.outbox_last_ok.load(Ordering::Relaxed) > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("verdict worker never recovered after permanent publish error");
+        worker.abort();
+
+        assert_eq!(
+            transport
+                .published()
+                .iter()
+                .map(|(subject, _)| subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["oshioki.verdict.req-healthy"]
+        );
+        assert!(
+            state
+                .store
+                .recorded_verdict("req-poison")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .recorded_verdict("req-healthy")
+                .unwrap()
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn forged_webauthn_assertions_are_rejected_without_resolving_requests() {
+        let (dir, state, _transport, token) = auth_test_state("forged-assertions");
+        let device = test_device();
+        let command = command_envelope("cmd-forged", &device.fingerprint);
+        state
+            .store
+            .ingest_request(&serde_json::to_vec(&command).unwrap(), &command, now())
+            .unwrap();
+        let auth = auth_envelope("auth-forged", &device.fingerprint);
+        state
+            .store
+            .ingest_auth_request(&serde_json::to_vec(&auth).unwrap(), &auth, now())
+            .unwrap();
+
+        // Command approval with shape-valid but forged signature is rejected with 403
+        // and leaves the request pending for a legitimate approval.
+        let valid_cmd = signed_command_approval(
+            "cmd-forged",
+            &device.fingerprint,
+            "https://sudo.test",
+            "sudo.test",
+        );
+        let mut forged_cmd = valid_cmd.clone();
+        forged_cmd.signature =
+            oshioki_protocol::encode_base64url(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+        assert_eq!(
+            approve_request(
+                State(state.clone()),
+                Path("cmd-forged".into()),
+                bearer(&token),
+                Json(forged_cmd),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            state.store.request_lifecycle("cmd-forged", now()).unwrap(),
+            Some(RequestLifecycle::Pending)
+        );
+        assert!(
+            state
+                .store
+                .recorded_verdict("cmd-forged")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            approve_request(
+                State(state.clone()),
+                Path("cmd-forged".into()),
+                bearer(&token),
+                Json(valid_cmd),
+            )
+            .await
+            .unwrap(),
+            StatusCode::ACCEPTED
+        );
+
+        // Authentication assertion with shape-valid but forged signature is rejected with 403
+        // and leaves the request pending for a legitimate assertion.
+        let valid_auth = auth_assertion_count("auth-forged", &device.fingerprint, 2);
+        let mut forged_auth = valid_auth.clone();
+        forged_auth.signature =
+            oshioki_protocol::encode_base64url(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+        assert_eq!(
+            authenticate_webauthn(
+                State(state.clone()),
+                Path("auth-forged".into()),
+                bearer(&token),
+                Json(forged_auth),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            state
+                .store
+                .auth_request_lifecycle("auth-forged", now())
+                .unwrap(),
+            Some(RequestLifecycle::Pending)
+        );
+        assert!(
+            state
+                .store
+                .recorded_auth_verdict("auth-forged")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            authenticate_webauthn(
+                State(state),
+                Path("auth-forged".into()),
+                bearer(&token),
+                Json(valid_auth),
+            )
+            .await
+            .unwrap(),
+            StatusCode::ACCEPTED
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uac_webauthn_forged_replayed_and_regressed_assertions_return_403() {
+        let (dir, state, _transport, token) = auth_test_state("uac-assertions");
+        let device = test_device();
+        let b = || bearer(&token);
+        let p = |id: &str| Path(id.to_owned());
+        for id in ["uac-1", "uac-2"] {
+            let env = uac_envelope(id, &device.fingerprint);
+            state
+                .store
+                .ingest_uac_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+                .unwrap();
+        }
+
+        // Forged UAC assertion returns 403 and leaves the request pending.
+        let valid_uac1 = uac_approval_count("uac-1", &device.fingerprint, 3);
+        let mut forged = valid_uac1.clone();
+        forged.signature = oshioki_protocol::encode_base64url(&[0x30, 0x06, 2, 1, 1, 2, 1, 1]);
+        assert_eq!(
+            approve_uac_webauthn(State(state.clone()), p("uac-1"), b(), Json(forged))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            state.store.uac_request_lifecycle("uac-1", now()).unwrap(),
+            Some(RequestLifecycle::Pending)
+        );
+        assert!(state.store.recorded_uac_verdict("uac-1").unwrap().is_none());
+
+        // Legitimate UAC assertion succeeds and advances stored sign_count.
+        assert_eq!(
+            approve_uac_webauthn(
+                State(state.clone()),
+                p("uac-1"),
+                b(),
+                Json(valid_uac1.clone())
+            )
+            .await
+            .unwrap(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            state
+                .store
+                .active_device(&device.fingerprint)
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            3
+        );
+
+        // Replaying uac-1's assertion or reusing a non-advancing sign_count returns 403.
+        let mut replayed = valid_uac1;
+        replayed.request_id = "uac-2".into();
+        for bad in [
+            replayed,
+            uac_approval_count("uac-2", &device.fingerprint, 3),
+        ] {
+            assert_eq!(
+                approve_uac_webauthn(State(state.clone()), p("uac-2"), b(), Json(bad))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                state.store.uac_request_lifecycle("uac-2", now()).unwrap(),
+                Some(RequestLifecycle::Pending)
+            );
+        }
+
+        // Advancing sign_count succeeds.
+        let uac2 = uac_approval_count("uac-2", &device.fingerprint, 4);
+        assert_eq!(
+            approve_uac_webauthn(State(state.clone()), p("uac-2"), b(), Json(uac2))
+                .await
+                .unwrap(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            state
+                .store
+                .active_device(&device.fingerprint)
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            4
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replayed_webauthn_assertions_return_403_across_lanes() {
+        let (dir, state, _transport, token) = auth_test_state("assertion-replay");
+        let device = test_device();
+        let b = || bearer(&token);
+        let p = |id: &str| Path(id.to_owned());
+        for id in ["cmd-1", "cmd-2"] {
+            let env = command_envelope(id, &device.fingerprint);
+            state
+                .store
+                .ingest_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+                .unwrap();
+        }
+        for id in ["auth-1", "auth-2"] {
+            let env = auth_envelope(id, &device.fingerprint);
+            state
+                .store
+                .ingest_auth_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+                .unwrap();
+        }
+        let uac_env = uac_envelope("uac-1", &device.fingerprint);
+        state
+            .store
+            .ingest_uac_request(&serde_json::to_vec(&uac_env).unwrap(), &uac_env, now())
+            .unwrap();
+
+        let cmd1 = cmd_approval_count("cmd-1", &device.fingerprint, 0);
+        assert_eq!(
+            approve_request(State(state.clone()), p("cmd-1"), b(), Json(cmd1.clone()))
+                .await
+                .unwrap(),
+            StatusCode::ACCEPTED
+        );
+
+        // Replaying the exact assertion onto cmd-2, auth-1, or uac-1 returns 403 without resolving them.
+        let mut replayed_cmd = cmd1.clone();
+        replayed_cmd.request_id = "cmd-2".into();
+        assert_eq!(
+            approve_request(State(state.clone()), p("cmd-2"), b(), Json(replayed_cmd))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let replayed_auth = AuthApproveWebauthnV1 {
+            version: oshioki_protocol::AUTH_WIRE_VERSION,
+            request_id: "auth-1".into(),
+            device_fingerprint: cmd1.device_fingerprint.clone(),
+            credential_id: cmd1.credential_id.clone(),
+            authenticator_data: cmd1.authenticator_data.clone(),
+            client_data_json: cmd1.client_data_json.clone(),
+            signature: cmd1.signature.clone(),
+        };
+        assert_eq!(
+            authenticate_webauthn(State(state.clone()), p("auth-1"), b(), Json(replayed_auth))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let replayed_uac = UacApproveWebauthnV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-1".into(),
+            device_fingerprint: cmd1.device_fingerprint,
+            credential_id: cmd1.credential_id,
+            authenticator_data: cmd1.authenticator_data,
+            client_data_json: cmd1.client_data_json,
+            signature: cmd1.signature,
+        };
+        assert_eq!(
+            approve_uac_webauthn(State(state.clone()), p("uac-1"), b(), Json(replayed_uac))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            state.store.uac_request_lifecycle("uac-1", now()).unwrap(),
+            Some(RequestLifecycle::Pending)
+        );
+
+        // Distinct zero-counter assertions succeed, while replaying auth-1 onto auth-2 fails.
+        let cmd2 = cmd_approval_count("cmd-2", &device.fingerprint, 0);
+        assert_eq!(
+            approve_request(State(state.clone()), p("cmd-2"), b(), Json(cmd2))
+                .await
+                .unwrap(),
+            StatusCode::ACCEPTED
+        );
+        let auth1 = auth_assertion_count("auth-1", &device.fingerprint, 0);
+        assert_eq!(
+            authenticate_webauthn(State(state.clone()), p("auth-1"), b(), Json(auth1.clone()))
+                .await
+                .unwrap(),
+            StatusCode::ACCEPTED
+        );
+        let mut replayed_auth2 = auth1;
+        replayed_auth2.request_id = "auth-2".into();
+        assert_eq!(
+            authenticate_webauthn(State(state.clone()), p("auth-2"), b(), Json(replayed_auth2))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_advancing_nonzero_sign_count_returns_403() {
+        let (dir, state, _transport, token) = auth_test_state("assertion-sign-count");
+        let device = test_device();
+        for id in ["auth-1", "auth-2"] {
+            let env = auth_envelope(id, &device.fingerprint);
+            state
+                .store
+                .ingest_auth_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+                .unwrap();
+        }
+
+        assert_eq!(
+            authenticate_webauthn(
+                State(state.clone()),
+                Path("auth-1".into()),
+                bearer(&token),
+                Json(auth_assertion_count("auth-1", &device.fingerprint, 10)),
+            )
+            .await
+            .unwrap(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            state
+                .store
+                .active_device(&device.fingerprint)
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            10
+        );
+
+        for regressed_count in [10_u32, 9_u32] {
+            let regressed = auth_assertion_count("auth-2", &device.fingerprint, regressed_count);
+            assert_eq!(
+                authenticate_webauthn(
+                    State(state.clone()),
+                    Path("auth-2".into()),
+                    bearer(&token),
+                    Json(regressed),
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                state.store.auth_request_lifecycle("auth-2", now()).unwrap(),
+                Some(RequestLifecycle::Pending)
+            );
+        }
+
+        assert_eq!(
+            authenticate_webauthn(
+                State(state.clone()),
+                Path("auth-2".into()),
+                bearer(&token),
+                Json(auth_assertion_count("auth-2", &device.fingerprint, 11)),
+            )
+            .await
+            .unwrap(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            state
+                .store
+                .active_device(&device.fingerprint)
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            11
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LogCaptureGuard(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for LogCaptureGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCaptureGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            LogCaptureGuard(Arc::clone(&self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_webauthn_assertions_log_warning_without_bearer_token() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let (dir, state, _transport, token) = auth_test_state("warn-on-403");
+        let device = test_device();
+        for id in ["cmd-warn-1", "cmd-warn-2"] {
+            let env = command_envelope(id, &device.fingerprint);
+            state
+                .store
+                .ingest_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+                .unwrap();
+        }
+        let auth_env = auth_envelope("auth-warn-1", &device.fingerprint);
+        state
+            .store
+            .ingest_auth_request(&serde_json::to_vec(&auth_env).unwrap(), &auth_env, now())
+            .unwrap();
+        let uac_env = uac_envelope("uac-warn-1", &device.fingerprint);
+        state
+            .store
+            .ingest_uac_request(&serde_json::to_vec(&uac_env).unwrap(), &uac_env, now())
+            .unwrap();
+
+        let captured = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(captured.clone())
+            .finish();
+
+        async {
+            let s = &state;
+            let b = || bearer(&token);
+            let valid = cmd_approval_count("cmd-warn-1", &device.fingerprint, 5);
+            let bad = oshioki_protocol::encode_base64url(&[0x30, 0x06, 2, 1, 1, 2, 1, 1]);
+            let mut forged = valid.clone();
+            forged.signature.clone_from(&bad);
+            let p = |id: &str| Path(id.to_owned());
+            assert_eq!(
+                approve_request(State(s.clone()), p("cmd-warn-1"), b(), Json(forged))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                approve_request(State(s.clone()), p("cmd-warn-1"), b(), Json(valid.clone()))
+                    .await
+                    .unwrap(),
+                StatusCode::ACCEPTED
+            );
+            let mut replayed = valid;
+            replayed.request_id = "cmd-warn-2".into();
+            assert_eq!(
+                approve_request(State(s.clone()), p("cmd-warn-2"), b(), Json(replayed))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            let regressed = auth_assertion_count("auth-warn-1", &device.fingerprint, 5);
+            assert_eq!(
+                authenticate_webauthn(State(s.clone()), p("auth-warn-1"), b(), Json(regressed))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            let mut forged_uac = uac_approval_count("uac-warn-1", &device.fingerprint, 6);
+            forged_uac.signature = bad;
+            assert_eq!(
+                approve_uac_webauthn(State(s.clone()), p("uac-warn-1"), b(), Json(forged_uac))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("WARN"), "expected WARN log lines:\n{logs}");
+        for needle in [
+            "cmd-warn-1",
+            "cmd-warn-2",
+            "auth-warn-1",
+            "uac-warn-1",
+            device.fingerprint.as_str(),
+            "replayed WebAuthn assertion",
+            "sign_count did not advance",
+        ] {
+            assert!(logs.contains(needle), "missing {needle}:\n{logs}");
+        }
+        assert!(
+            !logs.contains(&token),
+            "bearer token must never be logged:\n{logs}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

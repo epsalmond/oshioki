@@ -53,6 +53,8 @@ struct MockState {
     revoked: Vec<String>,
     /// Every activation payload.
     activations: Vec<ActivationV1>,
+    /// Optional outcomes for upcoming `ServerTransport::publish` calls.
+    publish_outcomes: VecDeque<Result<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +97,11 @@ impl MockTransport {
     /// Queues one request-stream message for the next `requests` batch.
     pub fn push_request(&self, stub: JetStreamMessageStub) {
         self.lock().server_requests.push_back(stub);
+    }
+
+    /// Queues one outcome for the next `ServerTransport::publish` call.
+    pub fn push_publish_outcome(&self, outcome: Result<()>) {
+        self.lock().publish_outcomes.push_back(outcome);
     }
 
     /// Everything published so far, in order: subject and payload.
@@ -329,8 +336,16 @@ impl ServerTransport for MockTransport {
     }
 
     fn publish(&self, subject: String, payload: Vec<u8>) -> BoxFuture<'_, ()> {
-        self.lock().published.push((subject, payload));
-        Box::pin(async { Ok(()) })
+        let outcome = {
+            let mut state = self.lock();
+            if let Some(Err(error)) = state.publish_outcomes.pop_front() {
+                Err(error)
+            } else {
+                state.published.push((subject, payload));
+                Ok(())
+            }
+        };
+        Box::pin(async move { outcome })
     }
 }
 
