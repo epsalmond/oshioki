@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Retry `launchctl bootstrap` briefly after `launchctl bootout` in
+  `oshioki-laptop-setup`, `scripts/mac/install-agent`, and
+  `oshioki-browser-service` so macOS upgrades no longer abort with
+  `Bootstrap failed: 5: Input/output error` when `launchd` is still finishing
+  asynchronous service teardown (#228).
+
 ## [0.10.1] - 2026-12-29
 
 Version 0.10.0 was never published. Its macOS release build failed because
