@@ -190,7 +190,7 @@ case "$1" in
     fi
     if [ -d /run/systemd/system ] && phone_server_uses_packaged_binary; then
       cleanup_verified_phone_serve_route || exit 1
-      for phone_unit in oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service; do
+      for phone_unit in oshioki-phone-server.socket oshioki-phone-server.service oshioki-phone-server-nats.service; do
         if systemctl is-active -q "$phone_unit" 2>/dev/null; then
           systemctl stop "$phone_unit" || {
             echo "oshioki: cannot stop $phone_unit; refusing to remove a running phone server" >&2

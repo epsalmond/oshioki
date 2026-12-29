@@ -688,7 +688,7 @@ POSTINST_FIXTURE="$CASE_ROOT/postinst" INSTALLER_OVERRIDE="$CASE_ROOT/stub-insta
 grep -Fq 'warning: upgraded but failed to restart oshioki-phone-server.service' "$CASE_ROOT/log" ||
   fail "postinst did not warn on phone unit restart failure"
 
-# prerm stops active managed phone units (server, then socket, then NATS) ONLY
+# prerm stops active managed phone units (socket, then server, then NATS) ONLY
 # when oshioki-phone-server.service executes /usr/sbin/oshioki-server, removes
 # an exact verified Tailscale Serve route first, refuses if Serve cleanup fails,
 # and leaves /opt source installs untouched.
@@ -705,9 +705,9 @@ PRERM_FIXTURE="$CASE_ROOT/prerm" SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
 stop_server="$(grep -nx 'systemctl stop oshioki-phone-server.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
 stop_socket="$(grep -nx 'systemctl stop oshioki-phone-server.socket' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
 stop_nats="$(grep -nx 'systemctl stop oshioki-phone-server-nats.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
-[ -n "$stop_server" ] && [ -n "$stop_socket" ] && [ -n "$stop_nats" ] || fail "prerm did not stop service, socket, and NATS"
-[ "$stop_server" -lt "$stop_socket" ] || fail "prerm stopped socket before phone server"
-[ "$stop_socket" -lt "$stop_nats" ] || fail "prerm stopped NATS before phone server socket"
+[ -n "$stop_server" ] && [ -n "$stop_socket" ] && [ -n "$stop_nats" ] || fail "prerm did not stop socket, service, and NATS"
+[ "$stop_socket" -lt "$stop_server" ] || fail "prerm did not stop phone server socket before phone server"
+[ "$stop_server" -lt "$stop_nats" ] || fail "prerm stopped NATS before phone server"
 if PRERM_FIXTURE="$CASE_ROOT/prerm" SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" \
    PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" \
    ACTIVE_UNITS="oshioki-phone-server.service" \
@@ -850,12 +850,17 @@ POSTRM_FIXTURE="$CASE_ROOT/postrm" PHONE_ETC_OVERRIDE="$CASE_ROOT/phone-etc" PHO
   SYSTEMD_DIR_OVERRIDE="$CASE_ROOT/systemd" UNIT_LOG="$CASE_ROOT/units.log" \
   ACTIVE_UNITS="oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service" \
   run_postrm_purge
-for unit in oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service; do
+for unit in oshioki-phone-server.socket oshioki-phone-server.service oshioki-phone-server-nats.service; do
   stop_line="$(grep -nx "systemctl stop $unit" "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
   disable_line="$(grep -nx "systemctl disable $unit" "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
   [ -n "$stop_line" ] && [ -n "$disable_line" ] && [ "$stop_line" -lt "$disable_line" ] ||
     fail "postrm purge did not stop $unit before disabling it"
 done
+purge_stop_socket="$(grep -nx 'systemctl stop oshioki-phone-server.socket' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+purge_stop_server="$(grep -nx 'systemctl stop oshioki-phone-server.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+purge_stop_nats="$(grep -nx 'systemctl stop oshioki-phone-server-nats.service' "$CASE_ROOT/units.log" | head -1 | cut -d: -f1)"
+[ "$purge_stop_socket" -lt "$purge_stop_server" ] || fail "postrm purge did not stop phone server socket before phone server"
+[ "$purge_stop_server" -lt "$purge_stop_nats" ] || fail "postrm purge stopped NATS before phone server"
 [ ! -e "$CASE_ROOT/phone-etc" ] || fail "postrm purge left phone-etc behind"
 [ ! -e "$CASE_ROOT/phone-opt" ] || fail "postrm purge left phone-opt behind"
 [ ! -e "$CASE_ROOT/systemd/oshioki-phone-server.service" ] || fail "postrm purge left phone server unit"

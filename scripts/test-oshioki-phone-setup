@@ -1342,6 +1342,17 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         ts_path.chmod(0o755)
         return ts_path
 
+    def _install_trusted_nats(
+        self,
+        layout: phone.SystemLayout,
+        content: bytes = b"#!/bin/sh\necho ok\n",
+    ) -> tuple[Path, str]:
+        nats_path = layout.root_dir / "usr" / "bin" / "nats-server"
+        nats_path.parent.mkdir(parents=True, exist_ok=True)
+        nats_path.write_bytes(content)
+        nats_path.chmod(0o755)
+        return nats_path, hashlib.sha256(content).hexdigest()
+
     def _stage_managed(
         self,
         *,
@@ -1380,10 +1391,11 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
     def test_linux_root_managed_layout_modes_and_hardened_systemd_units(self) -> None:
         layout = phone._system_layout("Linux", root=self.sys_root)
         self._install_trusted_tailscale(layout)
-        # Put binaries in a non-trusted (group-writable) dir so Linux copies them into bin_dir.
+        # Linux requires a root-trusted nats-server; put oshioki-server in a non-trusted
+        # (group-writable) dir so Linux copies oshioki-server into bin_dir.
+        nats_bin, _ = self._install_trusted_nats(layout, b"#!/bin/sh\n# nats\n")
         untrusted = self.root / "user-build"
         untrusted.mkdir(mode=0o775)
-        nats_bin, _ = self._make_fake_binary("user-build/nats-server", b"#!/bin/sh\n# nats\n")
         server_bin, _ = self._make_fake_binary("user-build/oshioki-server", b"#!/bin/sh\n# server\n")
         staging, staging_sha, nats_sha, server_sha = self._stage_managed(
             nats_bin=nats_bin, server_bin=server_bin,
@@ -1410,7 +1422,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
                 layout=layout, root_uid=self.uid, root_gid=self.gid,
             )
 
-        self.assertEqual(result["nats_bin"], str(layout.bin_dir / "nats-server"))
+        self.assertEqual(result["nats_bin"], str(nats_bin))
         self.assertEqual(result["server_bin"], str(layout.bin_dir / "oshioki-server"))
         self.assertEqual(stat.S_IMODE(layout.etc_dir.stat().st_mode), 0o750)
         self.assertEqual(stat.S_IMODE((layout.etc_dir / "credentials.json").stat().st_mode), 0o600)
@@ -1421,7 +1433,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(layout.state_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((layout.state_dir / "server").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((layout.state_dir / "nats" / "store").stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((layout.bin_dir / "nats-server").stat().st_mode), 0o755)
+        self.assertFalse((layout.bin_dir / "nats-server").exists())
         self.assertEqual(stat.S_IMODE((layout.bin_dir / "oshioki-server").stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE(layout.nats_unit_path.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(layout.server_unit_path.stat().st_mode), 0o644)
@@ -1445,6 +1457,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         srv_idx = next(i for i, c in enumerate(cmds) if c[1:] == ["enable", "--now", "oshioki-phone-server.service"])
         self.assertLess(sock_idx, srv_idx)
         for directive in (
+            "StartLimitIntervalSec=0",
             "User=oshioki",
             "Group=oshioki",
             "ExecReload=/bin/kill -HUP $MAINPID",
@@ -1463,10 +1476,12 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
             "WantedBy=multi-user.target",
         ):
             self.assertIn(directive, nats_unit)
+        self.assertIn("StartLimitIntervalSec=0", nats_unit.split("[Service]", 1)[0])
         for directive in (
             "Requires=oshioki-phone-server.socket",
             "After=network-online.target oshioki-phone-server-nats.service oshioki-phone-server.socket tailscaled.service",
             "Wants=network-online.target oshioki-phone-server-nats.service",
+            "StartLimitIntervalSec=0",
             "User=oshioki",
             "Group=oshioki",
             f"ExecStart={layout.bin_dir / 'oshioki-server'} --env-file {layout.etc_dir / 'server.env'}",
@@ -1486,6 +1501,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
             "WantedBy=multi-user.target",
         ):
             self.assertIn(directive, server_unit)
+        self.assertIn("StartLimitIntervalSec=0", server_unit.split("[Service]", 1)[0])
         # Zero secrets in unit files.
         creds = json.loads((layout.etc_dir / "credentials.json").read_text(encoding="utf-8"))
         for secret in (creds["hook_pass"], creds["server_pass"], "tools-pass-123"):
@@ -1704,7 +1720,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
 
     def test_root_setup_aborts_before_sending_nats_credentials_or_healthz_to_squatter(self) -> None:
         layout = phone._system_layout("Linux", root=self.sys_root)
-        nats_bin, _ = self._make_fake_binary("bin/nats-server")
+        nats_bin, _ = self._install_trusted_nats(layout)
         server_bin, _ = self._make_fake_binary("bin/oshioki-server")
         ts_bin, _ = self._make_fake_binary("bin/tailscale")
         staging, staging_sha, nats_sha, server_sha = self._stage_managed(
@@ -1813,7 +1829,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
 
         layout = phone._system_layout("Linux", root=self.sys_root)
         self._install_trusted_tailscale(layout)
-        nats_bin, _ = self._make_fake_binary("bin/nats-server")
+        nats_bin, _ = self._install_trusted_nats(layout)
         server_bin, _ = self._make_fake_binary("bin/oshioki-server")
         ts_bin, _ = self._make_fake_binary("bin/tailscale")
         expected_serve = phone._expected_serve("phone.example", 18444, 18443)
@@ -1921,7 +1937,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
 
         layout = phone._system_layout("Linux", root=self.sys_root)
         self._install_trusted_tailscale(layout)
-        nats_bin, _ = self._make_fake_binary("bin/nats-server")
+        nats_bin, _ = self._install_trusted_nats(layout)
         server_bin, _ = self._make_fake_binary("bin/oshioki-server")
         ts_bin, _ = self._make_fake_binary("bin/tailscale")
         expected_serve = phone._expected_serve("phone.example", 18444, 18443)
@@ -1962,8 +1978,12 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         self.assertIn("systemctl --user enable --now oshioki-phone-server-nats.service oshioki-phone-server.service", msg)
         self.assertFalse((self.user_state / phone.MIGRATED_MARKER).exists())
         self.assertFalse((layout.etc_dir / "runtime.json").exists())
-        self.assertTrue(any(cmd[-3:] == ["disable", "--now", "oshioki-phone-server-nats.service"] for cmd in root_cmds))
-        self.assertTrue(any(cmd[-3:] == ["disable", "--now", "oshioki-phone-server.socket"] for cmd in root_cmds))
+        sys_cmds = [cmd for cmd in root_cmds if "--user" not in cmd]
+        stop_sock_idx = next(i for i, cmd in enumerate(sys_cmds) if cmd[-3:] == ["disable", "--now", "oshioki-phone-server.socket"])
+        stop_srv_idx = next(i for i, cmd in enumerate(sys_cmds) if cmd[-3:] == ["disable", "--now", "oshioki-phone-server.service"])
+        stop_nats_idx = next(i for i, cmd in enumerate(sys_cmds) if cmd[-3:] == ["disable", "--now", "oshioki-phone-server-nats.service"])
+        self.assertLess(stop_sock_idx, stop_srv_idx)
+        self.assertLess(stop_srv_idx, stop_nats_idx)
 
     def test_status_mode_is_read_only_for_non_root_and_root(self) -> None:
         layout = phone._system_layout("Linux", root=self.sys_root)
@@ -2024,6 +2044,11 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         self.assertFalse(layout.nats_unit_path.exists())
         self.assertFalse(layout.server_unit_path.exists())
         self.assertFalse(layout.server_socket_path.exists())
+        stop_sock_idx = next(i for i, cmd in enumerate(cmds) if cmd[-3:] == ["disable", "--now", "oshioki-phone-server.socket"])
+        stop_srv_idx = next(i for i, cmd in enumerate(cmds) if cmd[-3:] == ["disable", "--now", "oshioki-phone-server.service"])
+        stop_nats_idx = next(i for i, cmd in enumerate(cmds) if cmd[-3:] == ["disable", "--now", "oshioki-phone-server-nats.service"])
+        self.assertLess(stop_sock_idx, stop_srv_idx)
+        self.assertLess(stop_srv_idx, stop_nats_idx)
         self.assertTrue((layout.state_dir / "server" / "state.sqlite3").exists())
         self.assertFalse((layout.etc_dir / "runtime.json").exists())
         self.assertFalse(any("serve" in cmd for cmd in cmds))
@@ -2259,13 +2284,14 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         self.assertFalse((outside / "stream.dat").exists())
 
     def test_binary_replacement_triggers_service_restart_on_linux_and_darwin(self) -> None:
-        # Linux: replacing copied binary at same path triggers systemctl restart (not just reload / enable --now).
+        # Linux: replacing copied oshioki-server binary at same path triggers systemctl restart
+        # (while root-trusted nats-server runs in place and reloads on nats.conf change).
         linux_layout = phone._system_layout("Linux", root=self.sys_root / "linux")
         linux_layout.root_dir.mkdir(mode=0o755)
         self._install_trusted_tailscale(linux_layout)
+        nats_bin, _ = self._install_trusted_nats(linux_layout, b"#!/bin/sh\n# nats v1\n")
         untrusted = self.root / "upgrade-bin"
         untrusted.mkdir(mode=0o775)
-        nats_bin, _ = self._make_fake_binary("upgrade-bin/nats-server", b"#!/bin/sh\n# nats v1\n")
         server_bin, _ = self._make_fake_binary("upgrade-bin/oshioki-server", b"#!/bin/sh\n# server v1\n")
         expected = phone._expected_serve("phone.example", 18444, 18443)
         completed = subprocess.CompletedProcess([], 0, b"", b"")
@@ -2314,19 +2340,18 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         self.assertFalse(any(cmd[1:] == ["restart", "oshioki-phone-server-nats.service"] for cmd in noop_cmds))
         self.assertFalse(any(cmd[1:] == ["restart", "oshioki-phone-server.service"] for cmd in noop_cmds))
 
-        # Replace binary bytes at same paths (and also change nats.conf): must restart BOTH units!
-        nats_bin.write_bytes(b"#!/bin/sh\n# nats v2\n")
+        # Replace copied oshioki-server bytes at same path (and change nats.conf):
+        # copied server restarts while root-trusted nats-server reloads config via SIGHUP!
         server_bin.write_bytes(b"#!/bin/sh\n# server v2\n")
         upgrade_cmds = run_linux_setup(requester_pass="tools-pass-456")
-        self.assertTrue(any(cmd[1:] == ["restart", "oshioki-phone-server-nats.service"] for cmd in upgrade_cmds))
+        self.assertTrue(any(cmd[1:] == ["reload", "oshioki-phone-server-nats.service"] for cmd in upgrade_cmds))
         self.assertTrue(any(cmd[1:] == ["restart", "oshioki-phone-server.service"] for cmd in upgrade_cmds))
-        self.assertFalse(any(cmd[1:] == ["reload", "oshioki-phone-server-nats.service"] for cmd in upgrade_cmds))
 
         # macOS: replacing binary bytes (even when nats.conf ALSO changes) must bootout+bootstrap, not just SIGHUP!
         mac_layout = phone._system_layout("Darwin", root=self.sys_root / "darwin")
         mac_layout.root_dir.mkdir(mode=0o755)
         self._install_trusted_tailscale(mac_layout)
-        nats_bin.write_bytes(b"#!/bin/sh\n# mac nats v1\n")
+        nats_bin, _ = self._make_fake_binary("upgrade-bin/nats-server", b"#!/bin/sh\n# mac nats v1\n")
         server_bin.write_bytes(b"#!/bin/sh\n# mac server v1\n")
 
         def run_darwin_setup(requester_pass: str = "tools-pass-123") -> list[list[str]]:
@@ -2462,7 +2487,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
 
         # Valid manifest entry -> user-planted evil server in staging MUST be rejected!
         manifest.write_text(f"{pkg_sha}  oshioki-server\n", encoding="utf-8")
-        nats_bin, nats_sha = self._make_fake_binary("usr/bin/nats-server", b"#!/bin/sh\n# nats\n")
+        nats_bin, nats_sha = self._install_trusted_nats(layout, b"#!/bin/sh\n# nats\n")
         evil_server, evil_sha = self._make_fake_binary("evil/oshioki-server", b"#!/bin/sh\n# evil\n")
         staging, staging_sha, _, _ = self._stage_managed(
             nats_bin=nats_bin, server_bin=evil_server, tailscale_bin=self.sys_root / "usr" / "bin" / "tailscale",
@@ -2654,14 +2679,15 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         self.assertFalse(any("tailscale" in cmd[0].lower() for cmd in root_cmds))
 
     def test_h2_managed_mode_ignores_env_overrides_for_server_and_nats(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
         evil_server, _ = self._make_fake_binary("evil/oshioki-server", b"#!/bin/sh\n# evil server\n")
         evil_nats, _ = self._make_fake_binary("evil/nats-server", b"#!/bin/sh\n# evil nats\n")
         good_server, _ = self._make_fake_binary("good/oshioki-server", b"#!/bin/sh\n# good server\n")
-        good_nats, _ = self._make_fake_binary("good/nats-server", b"#!/bin/sh\n# good nats\n")
+        good_nats, _ = self._install_trusted_nats(layout, b"#!/bin/sh\n# good nats\n")
         good_script, _ = self._make_fake_binary("good/oshioki-phone-setup", b"#!/bin/sh\n# script\n")
         ts_bin, _ = self._make_fake_binary("good/tailscale", b"#!/bin/sh\n# ts\n")
 
-        # When env vars point to evil binaries, managed _local_mode must ignore them and use trusted candidates / PATH.
+        # When env vars point to evil binaries, managed _local_mode must ignore them and use fixed system paths.
         args = phone._parser().parse_args([
             "--check", "--state-dir", str(self.user_state), "--config-dir", str(self.config),
             "--tailscale-bin", str(ts_bin),
@@ -2678,10 +2704,10 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
             phone.NATS_ENV: str(evil_nats),
             "OSHIOKI_SERVER_BIN": str(evil_server),
             "OSHIOKI_NATS_BIN": str(evil_nats),
-            "PATH": str(good_server.parent),
+            "PATH": f"{evil_nats.parent}:{good_server.parent}",
         }), \
              mock.patch.object(phone, "_platform", return_value="Linux"), \
-             mock.patch.object(phone, "_system_layout", return_value=phone._system_layout("Linux", root=self.sys_root)), \
+             mock.patch.object(phone, "_system_layout", return_value=layout), \
              mock.patch.object(phone, "_script_path", return_value=good_script), \
              mock.patch.object(phone, "_hash_regular_file", side_effect=record_hash), \
              mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
@@ -2727,6 +2753,92 @@ tcp4       0      0  127.0.0.1.18443        *.*                    LISTEN      1
                 phone._wait_loopback_listener_uid(
                     18443, 350, "Oshioki server", attempts=1, delay=0, allow_pid1=True, platform="Darwin",
                 )
+
+    def test_n1_linux_managed_mode_refuses_untrusted_nats_and_ignores_path(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        self._install_trusted_tailscale(layout)
+        planted_dir = self.root / "user-path"
+        planted_dir.mkdir(mode=0o755)
+        planted_nats, planted_nats_sha = self._make_fake_binary("user-path/nats-server", b"#!/bin/sh\n# user nats\n")
+        good_server, good_server_sha = self._make_fake_binary("usr-server/oshioki-server", b"#!/bin/sh\n# server\n")
+        good_script, _ = self._make_fake_binary("usr-server/oshioki-phone-setup", b"#!/bin/sh\n# script\n")
+        ts_bin, _ = self._make_fake_binary("usr-server/tailscale", b"#!/bin/sh\n# ts\n")
+
+        # 1. Linux managed _local_mode MUST ignore nats-server planted in user PATH.
+        args = phone._parser().parse_args([
+            "--check", "--state-dir", str(self.user_state), "--config-dir", str(self.config),
+            "--tailscale-bin", str(ts_bin), "--server-bin", str(good_server),
+        ])
+        with mock.patch.dict(os.environ, {"PATH": str(planted_dir)}), \
+             mock.patch.object(phone, "_platform", return_value="Linux"), \
+             mock.patch.object(phone, "_system_layout", return_value=layout), \
+             mock.patch.object(phone, "_script_path", return_value=good_script), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_serve_config", return_value={}), \
+             mock.patch.object(phone, "_check_https_listener"):
+            with self.assertRaisesRegex(phone.SetupError, "nats-server is required"):
+                phone._local_mode(args, self.config)
+
+        # 2. Root _apply_managed_setup on Linux MUST refuse a non-root-trusted nats-server
+        #    (even when passed explicitly in staging) before touching services.
+        staging, staging_sha, _, _ = self._stage_managed(
+            nats_bin=planted_nats, server_bin=good_server,
+        )
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_run", side_effect=AssertionError("must refuse untrusted nats-server before running commands")):
+            with self.assertRaisesRegex(phone.SetupError, "root-trusted"):
+                phone._apply_managed_setup(
+                    staging, self.config, staging_sha, planted_nats_sha, good_server_sha,
+                    expected_nats_src=str(planted_nats), expected_server_src=str(good_server),
+                    layout=layout, root_uid=self.uid, root_gid=self.gid,
+                )
+
+        # Even inside sys_root, a nats-server owned by a non-root UID (root_uid != file owner)
+        # MUST be refused on Linux.
+        sys_nats = layout.root_dir / "usr" / "bin" / "nats-server"
+        sys_nats.parent.mkdir(parents=True, exist_ok=True)
+        sys_nats.write_bytes(b"#!/bin/sh\n# wrong owner nats\n")
+        sys_nats.chmod(0o755)
+        sys_nats_sha = hashlib.sha256(sys_nats.read_bytes()).hexdigest()
+        staging2, staging2_sha, _, _ = self._stage_managed(
+            nats_bin=sys_nats, server_bin=good_server,
+        )
+        # File is owned by self.uid, while root_uid is self.uid + 1 -> fails _is_root_trusted_binary.
+        self.assertFalse(phone._is_root_trusted_binary(sys_nats, root_uid=self.uid + 1, stop_at=layout.root_dir))
+        with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+             mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+             mock.patch.object(phone, "_ensure_system_directory"), \
+             mock.patch.object(phone, "_validate_trusted_ancestors"):
+            with self.assertRaisesRegex(phone.SetupError, "root-trusted"):
+                phone._apply_managed_setup(
+                    staging2, self.config, staging2_sha, sys_nats_sha, good_server_sha,
+                    expected_nats_src=str(sys_nats), expected_server_src=str(good_server),
+                    layout=layout, root_uid=self.uid + 1, root_gid=self.gid,
+                )
+
+    def test_n9_rejects_unicode_line_separators_and_splits_on_lf_only(self) -> None:
+        # Unicode line/paragraph separators and NEL/VT/FF must be rejected in env updates.
+        for bad_val in (
+            "abc\u2028INJECTED=1",
+            "abc\u2029INJECTED=1",
+            "abc\x85INJECTED=1",
+            "abc\x0bINJECTED=1",
+            "abc\x0cINJECTED=1",
+        ):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(phone.SetupError):
+                    phone._validate_env_update("NATS_PASS", bad_val)
+                with self.assertRaises(phone.SetupError):
+                    phone._update_env_bytes(b"NATS_USER=hook\n", {"NATS_PASS": bad_val})
+
+        # Existing lines containing \u2028 or \u2029 must NOT be split into fake KEY=VALUE lines!
+        original = "OTHER=before\u2028NATS_PASS=spoofed\u2029TAIL=1\nNATS_PASS=old\n".encode("utf-8")
+        updated = phone._update_env_bytes(original, {"NATS_PASS": "fresh-pass"}).decode("utf-8")
+        self.assertEqual(
+            updated,
+            "OTHER=before\u2028NATS_PASS=spoofed\u2029TAIL=1\nNATS_PASS=fresh-pass\n",
+        )
 
 
 if __name__ == "__main__":

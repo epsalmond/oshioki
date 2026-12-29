@@ -119,8 +119,8 @@ case "$1" in
     # executable, while leaving unit files and state intact until purge.
     if phone_server_uses_packaged_binary; then
       if [ -d /run/systemd/system ]; then
-        systemctl disable oshioki-phone-server.service >/dev/null 2>&1 || true
         systemctl disable oshioki-phone-server.socket >/dev/null 2>&1 || true
+        systemctl disable oshioki-phone-server.service >/dev/null 2>&1 || true
       fi
       rm -f "$SYSTEMD_DIR/multi-user.target.wants/oshioki-phone-server.service"
       rm -f "$SYSTEMD_DIR/sockets.target.wants/oshioki-phone-server.socket"
@@ -131,7 +131,7 @@ case "$1" in
     deb-systemd-helper unmask oshioki-server.service >/dev/null || true
     deb-systemd-helper purge oshioki-sudo-reconcile.path >/dev/null || true
     deb-systemd-helper unmask oshioki-sudo-reconcile.path >/dev/null || true
-    for phone_unit in oshioki-phone-server.service oshioki-phone-server.socket oshioki-phone-server-nats.service; do
+    for phone_unit in oshioki-phone-server.socket oshioki-phone-server.service oshioki-phone-server-nats.service; do
       if [ -d /run/systemd/system ]; then
         systemctl stop "$phone_unit" >/dev/null 2>&1 || true
         systemctl disable "$phone_unit" >/dev/null 2>&1 || true

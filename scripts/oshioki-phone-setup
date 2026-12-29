@@ -172,6 +172,9 @@ def _validate_secret_value(value: Any, name: str) -> str:
     return value
 
 
+DISALLOWED_LINE_SEPARATORS = frozenset({"\r", "\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"})
+
+
 def _validate_env_update(key: Any, value: Any) -> None:
     if not isinstance(key, str) or not ENV_KEY_RE.fullmatch(key):
         fail("invalid environment variable key")
@@ -179,8 +182,8 @@ def _validate_env_update(key: Any, value: Any) -> None:
         return
     if not isinstance(value, str):
         fail(f"invalid environment variable value for {key}")
-    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
-        fail(f"environment variable value for {key} contains disallowed control characters")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch in DISALLOWED_LINE_SEPARATORS for ch in value):
+        fail(f"environment variable value for {key} contains disallowed control or line-separator characters")
 
 
 def _root_trusted_tailscale(layout: SystemLayout, *, root_uid: int = 0) -> Path | None:
@@ -773,18 +776,36 @@ def _system_tool(name: str, fixed_paths: Iterable[str], env_override: str | None
     return name
 
 
-def _binary(value: str | None, env_name: str | None, candidates: Iterable[Path], description: str) -> Path:
+def _binary(
+    value: str | None,
+    env_name: str | None,
+    candidates: Iterable[Path],
+    description: str,
+    *,
+    allow_path_lookup: bool = True,
+) -> Path:
     selected = value or (os.environ.get(env_name) if env_name else None)
     if selected:
         path = Path(selected)
         if not path.is_absolute():
-            found = shutil.which(selected)
-            path = Path(found) if found else path
+            if allow_path_lookup:
+                found = shutil.which(selected)
+                path = Path(found) if found else path
+            else:
+                fail(f"{description} path must be absolute: {selected}")
     else:
-        path = next((candidate for candidate in candidates if candidate.exists()), Path(description))
-        if path == Path(description):
+        found_candidate = next((candidate for candidate in candidates if candidate.exists()), None)
+        if found_candidate is not None:
+            path = found_candidate
+        elif allow_path_lookup:
             found = shutil.which(description)
-            path = Path(found) if found else path
+            path = Path(found) if found else None
+        else:
+            path = None
+        if path is None:
+            if description == "nats-server":
+                fail("nats-server is required; install it with `brew install nats-server` or your distro package manager")
+            fail(f"{description} executable not found")
     # Package managers commonly install command shims as symlinks (notably
     # Homebrew's opt prefix). Validate the resolved target, but retain the
     # lexical path so a later package upgrade follows the stable shim.
@@ -2398,6 +2419,7 @@ def _render_systemd_nats_unit(layout: SystemLayout, nats_bin: Path) -> str:
         "Description=Oshioki phone server NATS broker",
         "After=network-online.target",
         "Wants=network-online.target",
+        "StartLimitIntervalSec=0",
         "",
         "[Service]",
         "Type=simple",
@@ -2450,6 +2472,7 @@ def _render_systemd_server_unit(layout: SystemLayout, server_bin: Path) -> str:
         f"Requires={LINUX_SERVER_SOCKET}",
         f"After=network-online.target {LINUX_NATS_UNIT} {LINUX_SERVER_SOCKET} tailscaled.service",
         f"Wants=network-online.target {LINUX_NATS_UNIT}",
+        "StartLimitIntervalSec=0",
         "",
         "[Service]",
         "Type=simple",
@@ -2807,19 +2830,20 @@ def _stop_system_services(layout: SystemLayout, *, remove_units: bool = False) -
         return
 
     systemctl = _system_tool("systemctl", ("/usr/bin/systemctl", "/bin/systemctl"), "OSHIOKI_PHONE_SETUP_SYSTEMCTL")
-    # Stop & disable server service, then server socket, then NATS.
-    _run([systemctl, "disable", "--now", LINUX_SERVER_UNIT], timeout=30)
-    if remove_units and layout.server_unit_path.exists():
-        _regular_or_absent(layout.server_unit_path, f"systemd unit {LINUX_SERVER_UNIT}")
-        if not _is_owned_system_unit(layout.server_unit_path, "server"):
-            fail(f"refusing to remove an unexpected systemd unit: {layout.server_unit_path}")
-        layout.server_unit_path.unlink(missing_ok=True)
+    # Stop & disable server socket BEFORE server service (prevents a local
+    # connect between the two from re-activating the service), then NATS.
     _run([systemctl, "disable", "--now", LINUX_SERVER_SOCKET], timeout=30)
     if remove_units and layout.server_socket_path is not None and layout.server_socket_path.exists():
         _regular_or_absent(layout.server_socket_path, f"systemd socket {LINUX_SERVER_SOCKET}")
         if not _is_owned_system_socket(layout.server_socket_path):
             fail(f"refusing to remove an unexpected systemd socket unit: {layout.server_socket_path}")
         layout.server_socket_path.unlink(missing_ok=True)
+    _run([systemctl, "disable", "--now", LINUX_SERVER_UNIT], timeout=30)
+    if remove_units and layout.server_unit_path.exists():
+        _regular_or_absent(layout.server_unit_path, f"systemd unit {LINUX_SERVER_UNIT}")
+        if not _is_owned_system_unit(layout.server_unit_path, "server"):
+            fail(f"refusing to remove an unexpected systemd unit: {layout.server_unit_path}")
+        layout.server_unit_path.unlink(missing_ok=True)
     _run([systemctl, "disable", "--now", LINUX_NATS_UNIT], timeout=30)
     if remove_units and layout.nats_unit_path.exists():
         _regular_or_absent(layout.nats_unit_path, f"systemd unit {LINUX_NATS_UNIT}")
@@ -3583,10 +3607,16 @@ def _read_registry(path: Path) -> dict[str, Any] | None:
 def _update_env_bytes(original: bytes | None, updates: dict[str, str | None]) -> bytes:
     for key, value in updates.items():
         _validate_env_update(key, value)
-    try:
-        lines = original.decode("utf-8").splitlines() if original is not None else []
-    except UnicodeError as exc:
-        fail(f"configuration file is not valid UTF-8: {exc}")
+    if original is not None:
+        try:
+            text = original.decode("utf-8")
+        except UnicodeError as exc:
+            fail(f"configuration file is not valid UTF-8: {exc}")
+        if text.endswith("\n"):
+            text = text[:-1]
+        lines = text.split("\n") if text else []
+    else:
+        lines = []
     seen: set[str] = set()
     output: list[str] = []
     for line in lines:
@@ -3612,9 +3642,12 @@ def _preserve_paired_broker(original: bytes | None, updates: dict[str, str | Non
     if not original:
         return
     try:
-        lines = original.decode("utf-8").splitlines()
+        text = original.decode("utf-8")
     except UnicodeError:
         fail("cannot verify the existing approval broker configuration")
+    if text.endswith("\n"):
+        text = text[:-1]
+    lines = text.split("\n") if text else []
     keys = {"NATS_URL", "NATS_USER", "NATS_PASS"}
     existing = {}
     for line in lines:
@@ -3979,6 +4012,12 @@ def _apply_managed_setup(
         # Verify binary bytes (and require SHA256SUMS match when present) BEFORE
         # stopping any legacy user services or mutating state.
         nats_src = Path(value["nats_bin"])
+        if active_layout.platform == "Linux" and not _is_root_trusted_binary(
+            nats_src,
+            root_uid=root_uid,
+            stop_at=active_layout.root_dir,
+        ):
+            fail(f"nats-server must be a root-trusted system binary on Linux: {nats_src}")
         _, actual_nats_sha = _hash_regular_file(nats_src, "nats-server binary")
         if actual_nats_sha != expected_nats_sha256:
             fail("nats-server binary checksum mismatch; run setup again")
@@ -4771,16 +4810,27 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
     # In managed mode, ignore environment binary overrides and ./target/*
     # build trees; prefer fixed trusted system paths first unless the operator
     # explicitly passes --nats-bin / --server-bin on the command line.
-    nats_bin = _binary(
-        args.nats_bin,
-        None,
-        [
+    if platform == "Linux":
+        nats_candidates = [
             layout.root_dir / "usr" / "bin" / "nats-server",
             layout.root_dir / "usr" / "sbin" / "nats-server",
             layout.root_dir / "usr" / "local" / "bin" / "nats-server",
+            layout.root_dir / "usr" / "local" / "sbin" / "nats-server",
+        ]
+    else:
+        nats_candidates = [
+            layout.root_dir / "usr" / "bin" / "nats-server",
+            layout.root_dir / "usr" / "sbin" / "nats-server",
+            layout.root_dir / "usr" / "local" / "bin" / "nats-server",
+            layout.root_dir / "usr" / "local" / "sbin" / "nats-server",
             layout.root_dir / "opt" / "homebrew" / "bin" / "nats-server",
-        ],
+        ]
+    nats_bin = _binary(
+        args.nats_bin,
+        None,
+        nats_candidates,
         "nats-server",
+        allow_path_lookup=(platform != "Linux"),
     )
     server_bin = _binary(
         args.server_bin,

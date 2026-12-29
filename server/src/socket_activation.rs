@@ -3,12 +3,14 @@
 //!
 //! This module is the sole place in `oshioki-server` that uses `unsafe` code:
 //! adopting a pre-bound listening file descriptor from PID 1 requires POSIX
-//! socket inspection (`getsockopt`, `getsockname`, `fcntl`), `FromRawFd`, and
-//! on macOS `launch_activate_socket` + `libc::free`.
+//! socket inspection (`getsockopt`, `getsockname`, `getpeername`, `fcntl`),
+//! `FromRawFd`, and on macOS `launch_activate_socket` + `libc::free`.
 //!
 //! Every adopted descriptor is validated before use:
 //! - `SO_TYPE == SOCK_STREAM`
-//! - `SO_ACCEPTCONN != 0` (already listening)
+//! - `SO_ACCEPTCONN != 0` on Linux (already listening), or `getpeername`
+//!   failing with `ENOTCONN` plus a non-zero configured/bound port on macOS
+//!   (XNU does not support `SO_ACCEPTCONN`)
 //! - `getsockname` IP and port match the configured `OSHIOKI_LISTEN` address
 //! - `FD_CLOEXEC` and `O_NONBLOCK` are enabled before wrapping in Tokio.
 //!
@@ -192,14 +194,31 @@ fn validate_and_adopt_listener(fd: RawFd, expected_addr: SocketAddr) -> Result<T
         );
     }
 
-    let accept_conn = getsockopt_int(fd, libc::SO_ACCEPTCONN)
-        .context("inspect listening state (SO_ACCEPTCONN)")?;
-    if accept_conn == 0 {
-        bail!("file descriptor {fd} is not a listening socket");
+    #[cfg(target_os = "linux")]
+    {
+        let accept_conn = getsockopt_int(fd, libc::SO_ACCEPTCONN)
+            .context("inspect listening state (SO_ACCEPTCONN)")?;
+        if accept_conn == 0 {
+            bail!("file descriptor {fd} is not a listening socket");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if expected_addr.port() == 0 {
+            bail!("activated socket requires a non-zero configured port");
+        }
+        // XNU does not support `SO_ACCEPTCONN` (returns `ENOPROTOOPT`).
+        // Verify the TCP socket is not connected (`getpeername` must fail with
+        // `ENOTCONN`) and that `getsockname` matches the configured port below.
+        ensure_not_connected_peer(fd)?;
     }
 
     let actual_addr = getsockname_addr(fd).context("inspect bound address (getsockname)")?;
-    if actual_addr.ip() != expected_addr.ip() || actual_addr.port() != expected_addr.port() {
+    if actual_addr.port() == 0
+        || actual_addr.ip() != expected_addr.ip()
+        || actual_addr.port() != expected_addr.port()
+    {
         bail!(
             "activated socket bound to {actual_addr} does not match configured OSHIOKI_LISTEN {expected_addr}"
         );
@@ -233,6 +252,30 @@ fn getsockopt_int(fd: RawFd, optname: libc::c_int) -> Result<libc::c_int> {
         return Err(io::Error::last_os_error().into());
     }
     Ok(val)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_not_connected_peer(fd: RawFd) -> Result<()> {
+    // SAFETY: `sockaddr_storage` is a plain C POD struct; all-zero is valid.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_storage>())
+        .expect("sockaddr_storage size fits in socklen_t");
+    // SAFETY: `storage` and `len` are valid writable buffers for `getpeername`.
+    let rc = unsafe {
+        libc::getpeername(
+            fd,
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        bail!("file descriptor {fd} is a connected socket, not a listening socket");
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOTCONN) {
+        return Err(err).context("inspect peer state (getpeername)");
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -415,7 +458,8 @@ mod tests {
             .to_string();
         assert!(err.contains("SOCK_STREAM"), "unexpected error: {err}");
 
-        // Connected (non-listening) TCP socket: SO_ACCEPTCONN == 0.
+        // Connected (non-listening) TCP socket: rejected by SO_ACCEPTCONN == 0
+        // on Linux and by getpeername() == 0 on macOS.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client = std::net::TcpStream::connect(addr).unwrap();
@@ -427,6 +471,60 @@ mod tests {
             err.contains("not a listening socket"),
             "unexpected error: {err}"
         );
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::OwnedFd;
+
+            // Unbound non-listening TCP socket: SO_ACCEPTCONN == 0.
+            let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(raw_fd >= 0, "socket() failed");
+            let unbound = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let err = validate_and_adopt_listener(unbound.as_raw_fd(), addr)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("not a listening socket"),
+                "unexpected error for unbound TCP socket: {err}"
+            );
+
+            // Bound (but never listen()ed) TCP socket: SO_ACCEPTCONN == 0.
+            let raw_bound_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(raw_bound_fd >= 0, "socket() failed");
+            let bound = unsafe { OwnedFd::from_raw_fd(raw_bound_fd) };
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::sa_family_t::try_from(libc::AF_INET).unwrap();
+            sin.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+            sin.sin_port = 0;
+            let bind_rc = unsafe {
+                libc::bind(
+                    bound.as_raw_fd(),
+                    (&raw const sin).cast::<libc::sockaddr>(),
+                    libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).unwrap(),
+                )
+            };
+            assert_eq!(bind_rc, 0, "bind() failed: {}", io::Error::last_os_error());
+            let bound_addr = getsockname_addr(bound.as_raw_fd()).unwrap();
+            let err = validate_and_adopt_listener(bound.as_raw_fd(), bound_addr)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("not a listening socket"),
+                "unexpected error for bound non-listening TCP socket: {err}"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let zero_port = SocketAddr::new(addr.ip(), 0);
+            let err = validate_and_adopt_listener(listener.as_raw_fd(), zero_port)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("non-zero"),
+                "unexpected error for zero port: {err}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

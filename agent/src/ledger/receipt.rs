@@ -242,11 +242,7 @@ impl ClaimedRequest<'_> {
                     .and_then(|ctx| ctx.edit.as_ref())
                     .map(|edit| ReceiptEdit {
                         file_count: edit.files.len(),
-                        editor: edit
-                            .editor_argv
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| request.command.clone()),
+                        editor: request.command.clone(),
                         targets: if capture {
                             edit.files.clone()
                         } else {
