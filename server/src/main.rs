@@ -5777,28 +5777,63 @@ mod tests {
     #[derive(Clone, Default)]
     struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
 
-    struct LogCaptureGuard(Arc<std::sync::Mutex<Vec<u8>>>);
+    std::thread_local! {
+        static THREAD_LOG_CAPTURE: std::cell::RefCell<Option<LogCapture>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
-    impl Write for LogCaptureGuard {
+    struct ThreadLogWriter;
+
+    impl Write for ThreadLogWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
+            THREAD_LOG_CAPTURE.with(|slot| {
+                if let Some(capture) = slot.borrow().as_ref() {
+                    capture.0.lock().unwrap().extend_from_slice(buf);
+                }
+            });
             Ok(buf.len())
         }
+
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
 
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-        type Writer = LogCaptureGuard;
+    struct ThreadLogMakeWriter;
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLogMakeWriter {
+        type Writer = ThreadLogWriter;
+
         fn make_writer(&'a self) -> Self::Writer {
-            LogCaptureGuard(Arc::clone(&self.0))
+            ThreadLogWriter
         }
+    }
+
+    struct ThreadLogGuard;
+
+    impl Drop for ThreadLogGuard {
+        fn drop(&mut self) {
+            THREAD_LOG_CAPTURE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    fn init_test_log_subscriber() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(ThreadLogMakeWriter)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
     }
 
     #[tokio::test]
     async fn rejected_webauthn_assertions_log_warning_without_bearer_token() {
-        use tracing::instrument::WithSubscriber as _;
+        init_test_log_subscriber();
 
         let (dir, state, _transport, token) = auth_test_state("warn-on-403");
         let device = test_device();
@@ -5821,13 +5856,12 @@ mod tests {
             .unwrap();
 
         let captured = LogCapture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(captured.clone())
-            .finish();
+        THREAD_LOG_CAPTURE.with(|slot| {
+            *slot.borrow_mut() = Some(captured.clone());
+        });
+        let guard = ThreadLogGuard;
 
-        async {
+        {
             let s = &state;
             let b = || bearer(&token);
             let valid = cmd_approval_count("cmd-warn-1", &device.fingerprint, 5);
@@ -5875,8 +5909,7 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
         }
-        .with_subscriber(subscriber)
-        .await;
+        drop(guard);
 
         let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(logs.contains("WARN"), "expected WARN log lines:\n{logs}");

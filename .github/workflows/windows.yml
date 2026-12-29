@@ -113,14 +113,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows
-          path: candidate-windows
+          path: ${{ runner.temp }}/candidate-windows
       - name: Verify downloaded MSI hash
         env:
           VERSION: ${{ needs.build.outputs.version }}
           MSI_SHA256: ${{ needs.build.outputs.msi_sha256 }}
         run: |
           if ($env:MSI_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw "Invalid expected MSI SHA-256: $env:MSI_SHA256" }
-          $msi = Join-Path 'candidate-windows' "oshioki-windows-x64-$env:VERSION.msi"
+          $msi = Join-Path (Join-Path $env:RUNNER_TEMP 'candidate-windows') "oshioki-windows-x64-$env:VERSION.msi"
           if (!(Test-Path -LiteralPath $msi -PathType Leaf) -or ((Get-Item -LiteralPath $msi).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Unexpected downloaded MSI: $msi"
           }
@@ -134,4 +134,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
-        run: ./windows/test-release.ps1 -HostedRunner -MsiPath "candidate-windows\oshioki-windows-x64-$env:VERSION.msi" -SkipPayloadMatch
+        run: ./windows/test-release.ps1 -HostedRunner -MsiPath "$env:RUNNER_TEMP\candidate-windows\oshioki-windows-x64-$env:VERSION.msi" -SkipPayloadMatch

@@ -263,17 +263,26 @@ def install(lane, record):
 def interrupted_refresh(new):
     # Fail publication of the rule in both the forward and rollback paths.
     # This leaves a real root-only pending record from the packaged installer.
-    with tempfile.TemporaryDirectory() as tmp:
-        shim = Path(tmp) / "mv"
-        shim.write_text(f"""#!/bin/sh
+    # install-oshioki-hook hardcodes PATH to system directories, so divert
+    # /usr/bin/mv inside this disposable container and restore via os.replace.
+    mv = Path("/usr/bin/mv")
+    mv_real = Path("/usr/bin/mv.oshioki-test-real")
+    mv_shim = Path("/usr/bin/mv.oshioki-test-shim")
+    mv_shim.write_text(f"""#!/bin/sh
 for arg do
     if [ "$arg" = "{RULE}" ]; then exit 1; fi
 done
-exec /usr/bin/mv "$@"
+exec "{mv_real}" "$@"
 """)
-        shim.chmod(0o755)
-        result = subprocess.run(["dpkg", "-i", new], capture_output=True, text=True,
-                                env={**os.environ, "PATH": tmp + ":" + os.environ["PATH"]})
+    mv_shim.chmod(0o755)
+    os.replace(mv, mv_real)
+    try:
+        os.replace(mv_shim, mv)
+        result = subprocess.run(["dpkg", "-i", new], capture_output=True, text=True)
+    finally:
+        os.replace(mv_real, mv)
+        if mv_shim.exists():
+            mv_shim.unlink()
     if RULE.exists() or not PENDING.is_file() or PENDING.read_text() != "plugin=active\nmanaged_user=fixture\n":
         raise RuntimeError(f"did not interrupt rule publication: {result.stderr}")
     command = f"{SHARE}/install-oshioki-hook --restore-refresh"
