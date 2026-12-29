@@ -857,6 +857,157 @@ def scenario_14():
             close_terminal(window)
 
 
+def scenario_15():
+    """Covering any part of the approval panel pauses Touch ID and never signs."""
+    def command_point(pid):
+        def find():
+            for item in elements(pid):
+                if item.get("AXDescription") == "Command" and "point" in item:
+                    return item["point"].split(",")
+            return None
+        return until(find, "approval command pane point not found")
+
+    def sensor_point(pid):
+        def find():
+            for item in elements(pid):
+                if item.get("AXDescription") == "Touch ID" and "point" in item:
+                    return item["point"].split(",")
+            return None
+        return until(find, "approval Touch ID sensor point not found")
+
+    with agent() as pid:
+        # 1. Partial opaque overlay over the command pane only (Touch ID sensor
+        #    left uncovered) pauses approval; uncovering resumes and signs cleanly.
+        after = len(ui_events())
+        process, marker = request("15-partial-cover")
+        showing(pid, "Oshioki approval")
+        touch1 = prompt("signature", after)
+        cx, cy = command_point(pid)
+        sx, sy = sensor_point(pid)
+        assert abs(float(cy) - float(sy)) > 50, "command pane and sensor should be vertically separated"
+        ready = WORK / "15-partial-ready"
+        cover = spawn(DRIVER, "cover-rect", cx, cy, "240", "70", "opaque", ready, name="15-partial-overlay")
+        until(ready.is_file, "partial overlay did not become visible")
+        touch_result(touch1, "cancel", seconds=3)
+        showing(pid, "Touch ID paused", seconds=3)
+        showing(pid, "Bring the request back into view.", seconds=3)
+        screen("15-partial-paused")
+        after_pause = len(ui_events())
+        time.sleep(1.2)
+        assert not [e for e in ui_events()[after_pause:] if e[2:] == ["signature", "prompt"]], \
+            "approval re-armed while command pane was covered"
+        assert process.poll() is None and not marker.exists(), "covered approval signed"
+        stop(cover)
+        touch2 = prompt("signature", after_pause, seconds=6)
+        showing(pid, "Use Touch ID to approve", seconds=3)
+        answer(touch2, "yes")
+        touch_result(touch2, "yes")
+        assert process.wait(timeout=8) == 0 and marker.is_file(), "uncovered approval did not succeed"
+
+        # 2. Non-opaque click-through overlay with spoofed command text over
+        #    the panel pauses approval; uncovering resumes and signs cleanly.
+        after = len(ui_events())
+        process, marker = request("15-nonopaque-spoof")
+        showing(pid, "Oshioki approval")
+        touch1 = prompt("signature", after)
+        cx, cy = command_point(pid)
+        ready = WORK / "15-nonopaque-ready"
+        spoof = spawn(DRIVER, "cover-rect", cx, cy, "300", "90", "nonopaque", ready, "/usr/bin/true",
+                      name="15-nonopaque-overlay")
+        until(ready.is_file, "non-opaque spoof overlay did not become visible")
+        touch_result(touch1, "cancel", seconds=3)
+        showing(pid, "Touch ID paused", seconds=3)
+        screen("15-nonopaque-paused")
+        after_pause = len(ui_events())
+        time.sleep(1.2)
+        assert not [e for e in ui_events()[after_pause:] if e[2:] == ["signature", "prompt"]], \
+            "approval re-armed under non-opaque overlay"
+        assert process.poll() is None and not marker.exists(), "spoofed overlay approval signed"
+        stop(spoof)
+        touch2 = prompt("signature", after_pause, seconds=6)
+        answer(touch2, "yes")
+        touch_result(touch2, "yes")
+        assert process.wait(timeout=8) == 0 and marker.is_file(), "approval did not succeed after removing spoof overlay"
+
+        # 3. Full-display overlay (tint-screen) over an armed approval pauses it
+        #    (no full-display carve-out for approvals, unlike history unlock).
+        after = len(ui_events())
+        process, marker = request("15-tint-armed")
+        showing(pid, "Oshioki approval")
+        touch1 = prompt("signature", after)
+        ready = WORK / "15-tint-armed-ready"
+        tint = spawn(DRIVER, "tint-screen", ready, name="15-tint-armed")
+        until(ready.is_file, "tint-screen overlay did not become visible")
+        touch_result(touch1, "cancel", seconds=3)
+        showing(pid, "Touch ID paused", seconds=3)
+        screen("15-tint-paused")
+        assert process.poll() is None and not marker.exists(), "approval signed under full-display tint"
+        stop(tint)
+        press(pid, "Deny")
+        assert process.wait(timeout=8) != 0 and not marker.exists()
+
+        # 4. Pre-existing full-display overlay keeps embedded approval paused
+        #    without falling back to the unchecked system Touch ID sheet (even
+        #    past the 2s initial visibility window), and approves cleanly once
+        #    dismissed.
+        ready = WORK / "15-tint-before-ready"
+        tint = spawn(DRIVER, "tint-screen", ready, name="15-tint-before")
+        until(ready.is_file, "pre-existing tint-screen did not become visible")
+        after = len(ui_events())
+        process, marker = request("15-tint-before")
+        showing(pid, "Oshioki approval")
+        showing(pid, "Touch ID paused", seconds=4)
+        showing(pid, "Bring the request back into view.", seconds=4)
+        screen("15-tint-before-paused")
+        time.sleep(2.6)
+        processes = command("/bin/ps", "-axww", "-o", "command=")
+        assert f"{DRIVER} touch-panel approval " not in processes, \
+            "pre-existing overlay fell back to the unchecked system Touch ID sheet"
+        assert not [e for e in ui_events()[after:] if e[2:] == ["signature", "prompt"]], \
+            "pre-existing overlay armed Touch ID while covered"
+        assert "Oshioki approval" in text(pid) and "Touch ID paused" in text(pid), \
+            "covered-from-start approval panel closed or left paused state"
+        assert process.poll() is None and not marker.exists(), \
+            "covered-from-start approval signed"
+        stop(tint)
+        touch = prompt("signature", after, seconds=6)
+        showing(pid, "Use Touch ID to approve", seconds=3)
+        answer(touch, "yes")
+        touch_result(touch, "yes")
+        assert process.wait(timeout=8) == 0 and marker.is_file(), \
+            "approval did not succeed after dismissing pre-existing overlay"
+
+        # 5. Non-WindowServer overlay at kCGCursorWindowLevelKey over the
+        #    approval panel is blocked (pauses approval, does not sign);
+        #    uncovering resumes and approves cleanly.
+        after = len(ui_events())
+        process, marker = request("15-cursor-level")
+        showing(pid, "Oshioki approval")
+        touch1 = prompt("signature", after)
+        cx, cy = command_point(pid)
+        ready = WORK / "15-cursor-ready"
+        cursor_cover = spawn(DRIVER, "cover-rect", cx, cy, "64", "64", "cursor", ready,
+                             name="15-cursor-overlay")
+        until(ready.is_file, "cursor-level overlay did not become visible")
+        touch_result(touch1, "cancel", seconds=3)
+        showing(pid, "Touch ID paused", seconds=3)
+        showing(pid, "Bring the request back into view.", seconds=3)
+        screen("15-cursor-paused")
+        after_pause = len(ui_events())
+        time.sleep(1.2)
+        assert not [e for e in ui_events()[after_pause:] if e[2:] == ["signature", "prompt"]], \
+            "approval re-armed under non-WindowServer cursor-level overlay"
+        assert process.poll() is None and not marker.exists(), \
+            "cursor-level overlay approval signed"
+        stop(cursor_cover)
+        touch2 = prompt("signature", after_pause, seconds=6)
+        showing(pid, "Use Touch ID to approve", seconds=3)
+        answer(touch2, "yes")
+        touch_result(touch2, "yes")
+        assert process.wait(timeout=8) == 0 and marker.is_file(), \
+            "approval did not succeed after removing cursor-level overlay"
+
+
 def seed_history(pid, label):
     unlock_window(pid, opening=True)
     record(pid)
@@ -1201,10 +1352,10 @@ if __name__ == "__main__":
     scenarios = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4,
                  5: scenario_5, 6: scenario_6, 7: scenario_7, 8: scenario_8,
                  9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12, 13: scenario_13,
-                 14: scenario_14,
+                 14: scenario_14, 15: scenario_15,
                  "7-lock": scenario_7_lock}
     selected = [int(value) if value.isdecimal() else value for value in sys.argv[4:]]
-    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 7]
+    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 7]
     failed = False
     for number in selected:
         prepare_desktop(0)

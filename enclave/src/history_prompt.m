@@ -21,40 +21,10 @@ typedef struct {
     CFErrorRef error;
 } HistoryReply;
 
-typedef NS_ENUM(int32_t, SensorCoverage) { SensorCovered, SensorClear, SensorUnderOverlay };
-
-// AppKit occlusion tells us whether any of the window is visible. Check the
-// sensor's own rectangle against windows in front of it, off the AppKit thread.
-static SensorCoverage SensorCoverageForWindow(CGWindowID window, CGRect sensor, CGRect display) {
-    @autoreleasepool {
-        @try {
-            NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-                kCGWindowListOptionOnScreenAboveWindow | kCGWindowListOptionIncludingWindow |
-                kCGWindowListExcludeDesktopElements, window));
-            SensorCoverage coverage = SensorClear;
-            for (NSDictionary *entry in windows) {
-                if ([entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == window) return coverage;
-                if ([entry[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
-                NSInteger level = [entry[(__bridge NSString *)kCGWindowLayer] integerValue];
-                // The mouse pointer is composited above every window.
-                if (level == CGWindowLevelForKey(kCGCursorWindowLevelKey)) continue;
-                CGRect bounds;
-                if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds],
-                                                            &bounds) || !CGRectIntersectsRect(sensor, bounds)) continue;
-                // The Dock and brightness or color tools keep see-through
-                // surfaces over the whole display. A window declared opaque
-                // ends our occlusion state, and AppKit hit-tests one that takes
-                // clicks. Solid drawing in a click-through window passes: this
-                // touch only opens history and can sign nothing.
-                if (!CGRectContainsRect(bounds, display)) return SensorCovered;
-                coverage = SensorUnderOverlay;
-            }
-        } @catch (NSException *exception) {
-            (void)exception;
-        }
-        return SensorCovered;
-    }
-}
+// AppKit occlusion only reports whether any part of the window is visible.
+// History unlock uses OshiokiWindowCoverageForRect with full-display overlay
+// tolerance (for brightness/color tint tools), then confirms hit-testing at the
+// sensor center; this touch only opens history and can sign nothing.
 
 @interface OshiokiHistoryPrompt : NSObject {
 @public
@@ -177,15 +147,17 @@ static void CancelFromView(void *state) {
     }
     CGRect display = CGDisplayBounds(self.display.unsignedIntValue);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        SensorCoverage coverage = SensorCoverageForWindow(window, rect, display);
+        OshiokiWindowCoverage coverage = OshiokiWindowCoverageForRect(window, rect, display, YES);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.closed) return;
             @try {
                 CGRect currentRect;
                 CGWindowID currentWindow;
-                BOOL visible = coverage != SensorCovered && [self sensorRect:&currentRect windowNumber:&currentWindow] &&
+                BOOL visible = (coverage == OshiokiWindowClear ||
+                                coverage == OshiokiWindowUnderFullDisplayOverlay) &&
+                    [self sensorRect:&currentRect windowNumber:&currentWindow] &&
                     currentWindow == window && CGRectEqualToRect(currentRect, rect);
-                if (visible && coverage == SensorUnderOverlay) {
+                if (visible && coverage == OshiokiWindowUnderFullDisplayOverlay) {
                     NSRect sensor = [self.window convertRectToScreen:[self.sensor convertRect:self.sensor.bounds toView:nil]];
                     NSInteger front = [NSWindow windowNumberAtPoint:NSMakePoint(NSMidX(sensor), NSMidY(sensor))
                                belowWindowWithWindowNumber:0];
