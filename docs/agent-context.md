@@ -19,9 +19,9 @@ Install the lightweight agent skill stub on any host where coding agents run
 oshioki skill setup
 ```
 
-During interactive `oshioki-laptop-setup` or `oshioki-phone-setup` runs, the
-installer offers to install the stub automatically (pass `--install-skill` or
-`--no-skill` to control it non-interactively).
+During interactive `oshioki-laptop-setup` or `oshioki approvals install` runs,
+the installer offers to install the stub automatically (pass `--install-skill`
+or `--no-skill` to control it non-interactively).
 
 The stub lives at `~/.agents/skills/oshioki/SKILL.md` and tells agents to run
 `oshioki __internal skill` (or `/usr/local/sbin/oshioki __internal skill` when
