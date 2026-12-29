@@ -80,6 +80,7 @@ GNUPGHOME="$TEST_ROOT/gnupg" gpg --batch --armor --export-secret-keys "$SIGNING_
 
 # Build a disposable source policy and tags. No production key participates.
 python3 - "$ROOT" "$TEST_ROOT" "$SIGNING_FINGERPRINT" <<'PYFIXTURE'
+import hashlib
 import json
 import pathlib
 import runpy
@@ -102,28 +103,95 @@ for version in ("0.4.1", "0.4.2"):
     (assets / f"oshioki-macos-arm64-{version}.tar.gz").write_bytes(b"disposable archive fixture")
     provenance = str(root / "scripts/release-provenance")
     params = [str(test / "signing-key.asc"), fingerprint, str(identity)]
-    sign = [provenance, "sign", *params, str(assets)]
+    deb_name = f"oshioki_{version}_amd64.deb"
+    mac_name = f"oshioki-macos-arm64-{version}.tar.gz"
     msi = assets / f"oshioki-windows-x64-{version}.msi"
-    missing = subprocess.run(sign, capture_output=True, text=True)
+    names = [deb_name, mac_name, msi.name]
+    provenance_file = assets / "RELEASE-PROVENANCE.json.asc"
+
+    missing_flags = [
+        "--expect-sha256", f"{deb_name}={hashlib.sha256((assets / deb_name).read_bytes()).hexdigest()}",
+        "--expect-sha256", f"{mac_name}={hashlib.sha256((assets / mac_name).read_bytes()).hexdigest()}",
+        "--expect-sha256", f"{msi.name}={'0' * 64}",
+    ]
+    missing = subprocess.run([provenance, "sign", *missing_flags, *params, str(assets)],
+                             capture_output=True, text=True)
     if not missing.returncode or msi.name not in missing.stderr:
         raise AssertionError("release signing must require the Windows installer")
     msi.write_bytes(b"disposable MSI fixture")
-    incomplete = subprocess.run(sign, capture_output=True, text=True)
+    expected_hashes = {name: hashlib.sha256((assets / name).read_bytes()).hexdigest() for name in names}
+    expect_flags = [arg for name in names for arg in ("--expect-sha256", f"{name}={expected_hashes[name]}")]
+    incomplete = subprocess.run([provenance, "sign", *expect_flags, *params, str(assets)],
+                                capture_output=True, text=True)
     if not incomplete.returncode or "SHA256SUMS" not in incomplete.stderr:
         raise AssertionError("release signing accepted an incomplete checksum list")
-    names = [f"oshioki_{version}_amd64.deb", f"oshioki-macos-arm64-{version}.tar.gz", msi.name]
     sums = subprocess.check_output(["sha256sum", *names], cwd=assets)
     (assets / "SHA256SUMS").write_bytes(sums)
     (test / "assets" / f"SHA256SUMS-{version}").write_bytes(sums)
-    subprocess.run(sign, check=True)
-    verify = [provenance, "verify", *params, str(assets / "RELEASE-PROVENANCE.json.asc"),
+
+    # Signing without --expect-sha256 must fail closed.
+    no_expect = subprocess.run([provenance, "sign", *params, str(assets)],
+                               capture_output=True, text=True)
+    if not no_expect.returncode or "--expect-sha256" not in no_expect.stderr or provenance_file.exists():
+        raise AssertionError("release signing must require --expect-sha256")
+
+    # Hash mismatch against builder job output must fail before signing.
+    wrong_flags = [
+        arg
+        for name in names
+        for arg in ("--expect-sha256", f"{name}={'0' * 64 if name == msi.name else expected_hashes[name]}")
+    ]
+    mismatch = subprocess.run([provenance, "sign", *wrong_flags, *params, str(assets)],
+                              capture_output=True, text=True)
+    if not mismatch.returncode or "expected sha256 mismatch" not in mismatch.stderr or provenance_file.exists():
+        raise AssertionError("release signing accepted a mismatched expected hash")
+
+    # Missing expected artifact in --expect-sha256 must fail.
+    omitted_flags = [arg for name in names[:-1] for arg in ("--expect-sha256", f"{name}={expected_hashes[name]}")]
+    missing_expect = subprocess.run([provenance, "sign", *omitted_flags, *params, str(assets)],
+                                    capture_output=True, text=True)
+    if (not missing_expect.returncode or "missing expected sha256" not in missing_expect.stderr
+            or msi.name not in missing_expect.stderr or provenance_file.exists()):
+        raise AssertionError("release signing accepted an incomplete expected hash set")
+
+    # Extra unexpected artifact in --expect-sha256 must fail.
+    extra_expect = subprocess.run(
+        [provenance, "sign", *expect_flags, "--expect-sha256", f"unexpected.bin={'0' * 64}", *params, str(assets)],
+        capture_output=True, text=True)
+    if (not extra_expect.returncode or "unexpected expected sha256" not in extra_expect.stderr
+            or "unexpected.bin" not in extra_expect.stderr or provenance_file.exists()):
+        raise AssertionError("release signing accepted an unexpected artifact in --expect-sha256")
+
+    # Extra unexpected file in the artifacts directory must fail.
+    extra_file = assets / "unexpected.bin"
+    extra_file.write_bytes(b"unexpected artifact")
+    extra_dir_entry = subprocess.run([provenance, "sign", *expect_flags, *params, str(assets)],
+                                     capture_output=True, text=True)
+    extra_file.unlink()
+    if (not extra_dir_entry.returncode or "unexpected files in artifacts directory" not in extra_dir_entry.stderr
+            or "unexpected.bin" not in extra_dir_entry.stderr or provenance_file.exists()):
+        raise AssertionError("release signing accepted an unexpected file in artifacts directory")
+
+    subprocess.run([provenance, "sign", *expect_flags, *params, str(assets)], check=True)
+
+    # Confirm signed JSON schema stays unchanged.
+    clearsigned_lines = provenance_file.read_text().splitlines()
+    start = clearsigned_lines.index("") + 1
+    end = clearsigned_lines.index("-----BEGIN PGP SIGNATURE-----")
+    signed_manifest = json.loads("\n".join(clearsigned_lines[start:end]))
+    if set(signed_manifest) != {"schema_version", "tag", "version", "source_commit", "tag_object", "repository", "sha256"}:
+        raise AssertionError(f"unexpected provenance manifest schema keys: {sorted(signed_manifest)}")
+    if set(signed_manifest["sha256"]) != set(names) | {"SHA256SUMS"}:
+        raise AssertionError(f"unexpected provenance sha256 keys: {sorted(signed_manifest['sha256'])}")
+
+    verify = [provenance, "verify", *params, str(provenance_file),
               str(msi), str(assets / "SHA256SUMS")]
     subprocess.run(verify, check=True)
     msi.write_bytes(b"modified MSI")
     tamper = subprocess.run(verify, capture_output=True, text=True)
     if not tamper.returncode or "provenance package hash mismatch" not in tamper.stderr:
         raise AssertionError("modified MSI passed verification")
-    shutil.copy(assets / "RELEASE-PROVENANCE.json.asc", test / "assets" / f"PROVENANCE-{version}.asc")
+    shutil.copy(provenance_file, test / "assets" / f"PROVENANCE-{version}.asc")
 releases = json.loads((test / "releases.json").read_text())
 for release in releases:
     if release["tag_name"] in ("v0.4.1", "v0.4.2"):

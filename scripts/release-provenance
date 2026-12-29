@@ -10,6 +10,13 @@ import sys
 import tempfile
 
 
+USAGE = (
+    "usage: release-provenance sign --expect-sha256 NAME=HEX ... "
+    "KEY_FILE FINGERPRINT IDENTITY_JSON ARTIFACTS_DIR | "
+    "verify KEY_FILE FINGERPRINT IDENTITY_JSON SIGNED_MANIFEST PACKAGE CHECKSUMS"
+)
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -25,12 +32,57 @@ def package_names(version):
             f"oshioki-windows-x64-{version}.msi")
 
 
+def parse_expected_sha256(items):
+    expected = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        require(sep == "=" and name and "/" not in name and "\\" not in name and name not in (".", ".."),
+                f"invalid --expect-sha256 entry: {item}")
+        require(re.fullmatch(r"[0-9a-f]{64}", value), f"invalid expected sha256 for {name}: {value}")
+        require(name not in expected, f"duplicate expected sha256 for {name}")
+        expected[name] = value
+    return expected
+
+
+def parse_args(argv):
+    if not argv:
+        raise ValueError(USAGE)
+    mode = argv[0]
+    require(mode in ("sign", "verify"), "mode must be sign or verify")
+    expected_items = []
+    positional = []
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--expect-sha256":
+            require(mode == "sign", "--expect-sha256 is only valid in sign mode")
+            require(index + 1 < len(argv), "--expect-sha256 requires a NAME=HEX value")
+            expected_items.append(argv[index + 1])
+            index += 2
+        elif arg.startswith("--expect-sha256="):
+            require(mode == "sign", "--expect-sha256 is only valid in sign mode")
+            expected_items.append(arg.split("=", 1)[1])
+            index += 1
+        elif arg.startswith("-"):
+            raise ValueError(f"unknown option: {arg}")
+        else:
+            positional.append(arg)
+            index += 1
+    require(len(positional) >= 4, USAGE)
+    if mode == "sign":
+        require(bool(expected_items), "sign requires --expect-sha256 NAME=HEX for each release package")
+        expected = parse_expected_sha256(expected_items)
+    else:
+        expected = None
+    return mode, positional[0], positional[1], positional[2], positional[3:], expected
+
+
 def run_gpg(home, *args):
     return subprocess.run(["gpg", "--homedir", str(home), "--batch", "--no-auto-key-retrieve",
                            *args], check=True, capture_output=True, text=True)
 
 
-def process(mode, key, fingerprint, identity_path, *paths):
+def process(mode, key, fingerprint, identity_path, *paths, expected_hashes=None):
     require(mode in ("sign", "verify"), "mode must be sign or verify")
     require(re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", fingerprint), "full fingerprint required")
     fingerprint = fingerprint.upper()
@@ -46,9 +98,30 @@ def process(mode, key, fingerprint, identity_path, *paths):
         if mode == "sign":
             require(len(paths) == 1, "sign requires an artifacts directory")
             assets = pathlib.Path(paths[0])
+            require(not assets.is_symlink() and assets.is_dir(), "artifacts path must be a directory")
             version = identity["version"]
-            hashes = {name: digest(assets / name) for name in package_names(version)}
+            output = assets / "RELEASE-PROVENANCE.json.asc"
+            require(not output.exists() and not output.is_symlink(),
+                    "provenance already exists; release assets are immutable")
+            expected_packages = package_names(version)
+            expected_package_set = set(expected_packages)
+            require(expected_hashes is not None, "sign requires --expect-sha256 NAME=HEX for each release package")
+            missing_expected = sorted(expected_package_set - set(expected_hashes))
+            require(not missing_expected, f"missing expected sha256 for {', '.join(missing_expected)}")
+            extra_expected = sorted(set(expected_hashes) - expected_package_set)
+            require(not extra_expected, f"unexpected expected sha256 for {', '.join(extra_expected)}")
+            for name in expected_packages:
+                path = assets / name
+                require(not path.is_symlink() and path.is_file(), f"missing or non-regular release package: {name}")
             checksums = assets / "SHA256SUMS"
+            require(not checksums.is_symlink() and checksums.is_file(), "missing or non-regular SHA256SUMS")
+            actual_entries = {entry.name for entry in assets.iterdir()}
+            extra_entries = sorted(actual_entries - (expected_package_set | {"SHA256SUMS"}))
+            require(not extra_entries, f"unexpected files in artifacts directory: {', '.join(extra_entries)}")
+            hashes = {name: digest(assets / name) for name in expected_packages}
+            for name, value in hashes.items():
+                require(value == expected_hashes[name],
+                        f"expected sha256 mismatch for {name}: expected {expected_hashes[name]}, got {value}")
             expected = [f"{value}  {name}" for name, value in hashes.items()]
             require(sorted(checksums.read_text().splitlines()) == sorted(expected),
                     "SHA256SUMS must list each release package and its hash exactly once")
@@ -56,11 +129,10 @@ def process(mode, key, fingerprint, identity_path, *paths):
             manifest = {**identity, "repository": "epsalmond/oshioki", "sha256": hashes}
             unsigned = home / "provenance.json"
             unsigned.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
-            output = assets / "RELEASE-PROVENANCE.json.asc"
-            require(not output.exists(), "provenance already exists; release assets are immutable")
             run_gpg(home, "--local-user", fingerprint, "--digest-algo", "SHA256", "--armor",
                     "--output", str(output), "--clearsign", str(unsigned))
         else:
+            require(expected_hashes is None, "--expect-sha256 is only valid in sign mode")
             require(len(paths) == 3, "verify requires signed manifest, package and checksum files")
             signed, package, checksums = map(pathlib.Path, paths)
             unsigned = home / "provenance.json"
@@ -78,9 +150,8 @@ def process(mode, key, fingerprint, identity_path, *paths):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) < 6:
-            raise ValueError("usage: release-provenance sign|verify KEY_FILE FINGERPRINT IDENTITY_JSON ARTIFACTS_DIR|SIGNED_MANIFEST PACKAGE CHECKSUMS")
-        process(*sys.argv[1:])
+        mode, key, fingerprint, identity_path, paths, expected_hashes = parse_args(sys.argv[1:])
+        process(mode, key, fingerprint, identity_path, *paths, expected_hashes=expected_hashes)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         print(f"release-provenance: {error}", file=sys.stderr)
         sys.exit(1)

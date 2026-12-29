@@ -60,6 +60,8 @@ jobs:
     needs: gate
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_apt_repository }}
     runs-on: ubuntu-24.04
+    outputs:
+      deb_sha256: ${{ steps.package.outputs.deb_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,23 +80,40 @@ jobs:
       - run: rustup show active-toolchain
       # The oshioki-pam workspace member links libpam.
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libpam0g-dev
-      - run: packaging/build-release-deb "${{ needs.gate.outputs.version }}"
+      - env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: packaging/build-release-deb "$VERSION"
       - name: Verify the packaged browser helper
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
         run: |
           verify="$(mktemp -d)"
-          dpkg-deb --extract "oshioki_${{ needs.gate.outputs.version }}_amd64.deb" "$verify"
+          trap 'rm -rf "$verify"' EXIT
+          dpkg-deb --extract "oshioki_${VERSION}_amd64.deb" "$verify"
           scripts/test-browser-relay-package "$verify/usr/bin/oshioki-browser-relay" \
             "$verify/usr/share/oshioki/SHA256SUMS" --with-installers
-      - run: sudo apt-get install --yes --no-install-recommends nats-server
-      - run: scripts/test-browser-relay
-      - name: Stage verified source identity with package
-        if: github.event_name == 'push'
-        run: cp "$RUNNER_TEMP/build-deb-source.json" build-deb-source.json
+      - id: package
+        name: Record package SHA-256 and stage verified source identity
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          pkg="oshioki_${VERSION}_amd64.deb"
+          if [ ! -f "$pkg" ] || [ -L "$pkg" ]; then
+            echo "expected regular non-symlink package: $pkg" >&2
+            exit 1
+          fi
+          hash="$(sha256sum "$pkg" | awk '{print $1}')"
+          [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid deb sha256: $hash" >&2; exit 1; }
+          echo "deb_sha256=$hash" >>"$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            cp "$RUNNER_TEMP/build-deb-source.json" build-deb-source.json
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: deb
+          if-no-files-found: error
           path: |
-            oshioki_*_amd64.deb
+            oshioki_${{ needs.gate.outputs.version }}_amd64.deb
             build-deb-source.json
 
   build-windows:
@@ -111,6 +130,8 @@ jobs:
     needs: gate
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_apt_repository }}
     runs-on: macos-15
+    outputs:
+      mac_sha256: ${{ steps.package.outputs.mac_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -131,17 +152,22 @@ jobs:
       # COPYFILE_DISABLE keeps bsdtar from writing ._ AppleDouble members for
       # extended attributes. Inside Oshioki.app those would be unsealed
       # contents and `codesign --verify` on the poured bundle would fail.
-      - run: |
-          COPYFILE_DISABLE=1 tar -czf "oshioki-macos-arm64-${{ needs.gate.outputs.version }}.tar.gz" -C dist \
+      - env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          COPYFILE_DISABLE=1 tar -czf "oshioki-macos-arm64-${VERSION}.tar.gz" -C dist \
             oshioki oshioki.dylib liboshioki_pam.dylib oshioki-agent oshioki-server oshioki-browser-relay install-oshioki-hook oshioki-laptop-setup oshioki-phone-setup oshioki-google-login-setup oshioki-browser-service manifest.json SHA256SUMS Oshioki.app
-          tar -tzf "oshioki-macos-arm64-${{ needs.gate.outputs.version }}.tar.gz" | sort
+          tar -tzf "oshioki-macos-arm64-${VERSION}.tar.gz" | sort
       # What the tar step produced is what a brew user actually pours, so the
       # bundle is checked after the round trip rather than only in the
       # staging directory: a tar that dropped the _CodeSignature seal or an
       # AppleDouble member that unsealed it would otherwise ship.
-      - run: |
+      - env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
           verify="$(mktemp -d)"
-          tar -xzf "oshioki-macos-arm64-${{ needs.gate.outputs.version }}.tar.gz" -C "$verify"
+          trap 'rm -rf "$verify"' EXIT
+          tar -xzf "oshioki-macos-arm64-${VERSION}.tar.gz" -C "$verify"
           scripts/test-browser-relay-package "$verify/oshioki-browser-relay" "$verify/SHA256SUMS" --with-installers
           cd "$verify"
           codesign --verify --strict --verbose=1 oshioki-browser-relay
@@ -152,17 +178,52 @@ jobs:
           test "$(wc -l < agent-sums)" -eq 2
           shasum -a 256 -c agent-sums
           file Oshioki.app/Contents/MacOS/oshioki-agent | grep -q 'arm64'
-      - run: brew install nats-server
-      - run: scripts/test-browser-relay
-      - name: Stage verified source identity with package
-        if: github.event_name == 'push'
-        run: cp "$RUNNER_TEMP/build-mac-source.json" build-mac-source.json
+      - id: package
+        name: Record package SHA-256 and stage verified source identity
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          pkg="oshioki-macos-arm64-${VERSION}.tar.gz"
+          if [ ! -f "$pkg" ] || [ -L "$pkg" ]; then
+            echo "expected regular non-symlink package: $pkg" >&2
+            exit 1
+          fi
+          hash="$(shasum -a 256 "$pkg" | awk '{print $1}')"
+          [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid mac sha256: $hash" >&2; exit 1; }
+          echo "mac_sha256=$hash" >>"$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            cp "$RUNNER_TEMP/build-mac-source.json" build-mac-source.json
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: mac
+          if-no-files-found: error
           path: |
-            oshioki-macos-arm64-*.tar.gz
+            oshioki-macos-arm64-${{ needs.gate.outputs.version }}.tar.gz
             build-mac-source.json
+
+  test-mac:
+    needs: [gate, build-mac]
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_apt_repository }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify exact source before testing
+        if: github.event_name == 'push'
+        env:
+          SOURCE_COMMIT: ${{ needs.gate.outputs.source_commit }}
+          TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
+        run: scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/test-mac-source.json"
+      - run: rustup show active-toolchain
+      - run: brew install nats-server
+      - run: scripts/test-browser-relay
 
   compat:
     needs: [gate, build-deb]
@@ -209,6 +270,7 @@ jobs:
           tag="$(head -n1 <<< "$tags")"
           echo "OSHIOKI_COMPAT_PREV_TAG=$tag" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
+      - run: scripts/test-browser-relay
       - run: scripts/test-nats-lane-upgrade
       - run: |
           # As in compat.yml, let the test see that there is no managed sudo rule.
@@ -224,12 +286,26 @@ jobs:
         with:
           name: deb
           path: candidate
-      - run: scripts/test-upgrade-packages "candidate/oshioki_${{ needs.gate.outputs.version }}_amd64.deb"
+      - name: Verify downloaded Debian package hash
         env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          DEB_SHA256: ${{ needs.build-deb.outputs.deb_sha256 }}
+        run: |
+          [[ "$DEB_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid expected deb sha256: $DEB_SHA256" >&2; exit 1; }
+          deb="candidate/oshioki_${VERSION}_amd64.deb"
+          if [ ! -f "$deb" ] || [ -L "$deb" ]; then
+            echo "expected regular non-symlink package: $deb" >&2
+            exit 1
+          fi
+          actual="$(sha256sum "$deb" | awk '{print $1}')"
+          [[ "$actual" == "$DEB_SHA256" ]] || { echo "downloaded deb hash mismatch: expected $DEB_SHA256, got $actual" >&2; exit 1; }
+      - env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: scripts/test-upgrade-packages "candidate/oshioki_${VERSION}_amd64.deb"
 
   release:
-    needs: [gate, build-deb, build-mac, build-windows, compat]
+    needs: [gate, build-deb, build-mac, test-mac, build-windows, compat]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -250,33 +326,101 @@ jobs:
         run: scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/release-source.json"
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-          merge-multiple: true
+          name: deb
+          path: artifacts-deb
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac
+          path: artifacts-mac
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: artifacts-windows
       - name: Bind packages to verified source
         env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          DEB_SHA256: ${{ needs.build-deb.outputs.deb_sha256 }}
+          MAC_SHA256: ${{ needs.build-mac.outputs.mac_sha256 }}
+          MSI_SHA256: ${{ needs.build-windows.outputs.msi_sha256 }}
           APT_SIGNING_PRIVATE_KEY: ${{ secrets.APT_SIGNING_PRIVATE_KEY }}
           APT_SIGNING_KEY_FINGERPRINT: ${{ vars.APT_SIGNING_KEY_FINGERPRINT }}
         run: |
-          cmp "$RUNNER_TEMP/release-source.json" artifacts/build-deb-source.json
-          cmp "$RUNNER_TEMP/release-source.json" artifacts/build-mac-source.json
-          cmp "$RUNNER_TEMP/release-source.json" artifacts/build-windows-source.json
+          check_artifact_dir() {
+            local dir="$1"
+            local pkg="$2"
+            local src="$3"
+            local expected_hash="$4"
+            if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+              echo "expected non-symlink directory: $dir" >&2
+              return 1
+            fi
+            [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid expected sha256 for $pkg: $expected_hash" >&2; return 1; }
+            local count actual_entries expected_entries
+            count="$(find "$dir" -mindepth 1 -printf 'x' | wc -c)"
+            [ "$count" -eq 2 ] || { echo "expected 2 entries in $dir, found $count" >&2; return 1; }
+            actual_entries="$(find "$dir" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
+            expected_entries="$(printf '%s\n%s\n' "$pkg" "$src" | LC_ALL=C sort)"
+            if [ "$actual_entries" != "$expected_entries" ]; then
+              echo "unexpected contents in $dir:" >&2
+              printf '%s\n' "$actual_entries" >&2
+              return 1
+            fi
+            if [ ! -f "$dir/$pkg" ] || [ -L "$dir/$pkg" ]; then
+              echo "expected regular non-symlink file: $dir/$pkg" >&2
+              return 1
+            fi
+            if [ ! -f "$dir/$src" ] || [ -L "$dir/$src" ]; then
+              echo "expected regular non-symlink file: $dir/$src" >&2
+              return 1
+            fi
+            cmp "$RUNNER_TEMP/release-source.json" "$dir/$src" || return 1
+            local actual_hash
+            actual_hash="$(sha256sum "$dir/$pkg" | awk '{print $1}')"
+            if [ "$actual_hash" != "$expected_hash" ]; then
+              echo "hash mismatch for $pkg: expected $expected_hash, got $actual_hash" >&2
+              return 1
+            fi
+          }
+
+          deb="oshioki_${VERSION}_amd64.deb"
+          mac="oshioki-macos-arm64-${VERSION}.tar.gz"
+          msi="oshioki-windows-x64-${VERSION}.msi"
+
+          check_artifact_dir artifacts-deb "$deb" build-deb-source.json "$DEB_SHA256"
+          check_artifact_dir artifacts-mac "$mac" build-mac-source.json "$MAC_SHA256"
+          check_artifact_dir artifacts-windows "$msi" build-windows-source.json "$MSI_SHA256"
+
+          rm -rf artifacts
+          mkdir -p artifacts
+          cp "artifacts-deb/$deb" "artifacts/$deb"
+          cp "artifacts-mac/$mac" "artifacts/$mac"
+          cp "artifacts-windows/$msi" "artifacts/$msi"
+
           test -n "$APT_SIGNING_PRIVATE_KEY"
           test -n "$APT_SIGNING_KEY_FINGERPRINT"
           umask 077
           key="$RUNNER_TEMP/oshioki-provenance-key.asc"
           trap 'rm -f "$key"' EXIT
           printf '%s' "$APT_SIGNING_PRIVATE_KEY" >"$key"
-          (cd artifacts && sha256sum oshioki_*_amd64.deb oshioki-macos-arm64-*.tar.gz oshioki-windows-x64-*.msi > SHA256SUMS)
-          scripts/release-provenance sign "$key" "$APT_SIGNING_KEY_FINGERPRINT" \
+          (cd artifacts && sha256sum "$deb" "$mac" "$msi" > SHA256SUMS)
+          scripts/release-provenance sign \
+            --expect-sha256 "${deb}=${DEB_SHA256}" \
+            --expect-sha256 "${mac}=${MAC_SHA256}" \
+            --expect-sha256 "${msi}=${MSI_SHA256}" \
+            "$key" "$APT_SIGNING_KEY_FINGERPRINT" \
             "$RUNNER_TEMP/release-source.json" artifacts
-      - run: |
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
           gh release create "${GITHUB_REF#refs/tags/}" \
             --title "Oshioki ${GITHUB_REF#refs/tags/}" \
             --notes "See CHANGELOG.md for what is in this release." \
-            artifacts/oshioki_*_amd64.deb "artifacts/oshioki-macos-arm64-${{ needs.gate.outputs.version }}.tar.gz" \
-            "artifacts/oshioki-windows-x64-${{ needs.gate.outputs.version }}.msi" artifacts/SHA256SUMS artifacts/RELEASE-PROVENANCE.json.asc
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            "artifacts/oshioki_${VERSION}_amd64.deb" \
+            "artifacts/oshioki-macos-arm64-${VERSION}.tar.gz" \
+            "artifacts/oshioki-windows-x64-${VERSION}.msi" \
+            artifacts/SHA256SUMS \
+            artifacts/RELEASE-PROVENANCE.json.asc
 
   apt-repository:
     needs: [gate, release]
