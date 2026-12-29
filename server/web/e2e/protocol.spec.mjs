@@ -744,7 +744,7 @@ test("inbox removes only a confirmed revoked enrollment and keeps keys on a gene
   const profile = await virtualProfile(browser, []);
   const { context, page } = profile;
   const [first, second] = [await enroll(profile), await enroll(profile)];
-  const endpoint = `${origin}/api/v1/browser/pending`;
+  const endpoint = url => url.origin === origin && url.pathname === "/api/v1/browser/pending";
   await page.route(endpoint, route => route.fulfill({
     status: 401, contentType: "application/json", body: JSON.stringify({ error: "request rejected" }),
   }));

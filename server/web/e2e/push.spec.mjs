@@ -77,7 +77,8 @@ async function mockedPushBrowser(page, { fresh = false } = {}) {
     const originalFetch = window.fetch.bind(window);
     window.fetch = async (input, init = {}) => {
       const url = String(input);
-      if (url.endsWith("/api/v1/browser/pending")) {
+      const pathname = new URL(url, window.location.origin).pathname;
+      if (pathname === "/api/v1/browser/pending") {
         return Response.json({ version: 1, requests: [] });
       }
       if (url.endsWith("/api/v1/push/config")) return new Response(JSON.stringify({
