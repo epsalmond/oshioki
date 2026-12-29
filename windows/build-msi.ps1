@@ -86,6 +86,7 @@ $settings = @{
     CpClsid = $cpClsid
     Bin = $bin
     Setup = Join-Path $PSScriptRoot 'setup.ps1'
+    Verify = Join-Path $PSScriptRoot 'verify-msi.ps1'
     Version = $version
     VersionKey = $versionKey
     Floor = $floor

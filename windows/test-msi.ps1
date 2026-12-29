@@ -43,6 +43,7 @@ function Assert-Installation([string]$Version) {
     } else {
         if ($product.Count -ne 1 -or $product[0].DisplayVersion -cne $Version -or
             (Get-Service $service).Status -ne 'Running' -or
+            !(Test-Path -LiteralPath (Join-Path $bin 'verify-msi.ps1')) -or
             !(Test-Path -LiteralPath (Join-Path $bin 'oshioki_uac_cp.dll')) -or
             !(Test-Path $cpKey) -or !(Test-Path $clsidKey)) { throw "Expected running $Version with Credential Provider" }
         $v = [version]$Version

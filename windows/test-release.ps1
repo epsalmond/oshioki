@@ -3,28 +3,37 @@
 # Administrative extraction is safe alongside an existing installation.
 # Service and PATH tests belong on a fresh, disposable hosted runner.
 [CmdletBinding()]
-param([switch]$HostedRunner)
+param(
+    [switch]$HostedRunner,
+    [string]$MsiPath,
+    [switch]$SkipPayloadMatch
+)
 $ErrorActionPreference = 'Stop'
+$msi = if ($MsiPath) { (Resolve-Path -LiteralPath $MsiPath).Path } else { $null }
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
 if ($LASTEXITCODE) { throw 'Could not read version' }
 $version = ($metadata.packages | Where-Object name -eq 'oshioki-windows').version
 $out = Join-Path $PWD 'target\windows-msi\release'
-$msi = Join-Path $out "oshioki-windows-x64-$version.msi"
+New-Item -ItemType Directory -Path $out -Force | Out-Null
+if (!$msi) { $msi = Join-Path $out "oshioki-windows-x64-$version.msi" }
+if (!(Test-Path -LiteralPath $msi -PathType Leaf)) { throw "Missing release MSI at $msi" }
 $extract = Join-Path $out ([guid]::NewGuid().ToString('N'))
 function Invoke-Msi([string]$Action, [string]$Path, [string]$Extra = '') {
     $log = Join-Path $out "$([guid]::NewGuid()).log"
     $proc = Start-Process "$env:SystemRoot\System32\msiexec.exe" -Wait -PassThru -ArgumentList "/$Action `"$Path`" $Extra /qn /norestart /l*v `"$log`""
     if ($proc.ExitCode) { throw "MSI $Action failed ($($proc.ExitCode)). See $log" }
 }
-Invoke-Msi a $msi "TARGETDIR=`"$extract`""
-foreach ($name in 'osudo.exe','oshioki-elevation-service.exe','oshioki_uac_cp.dll','setup.ps1') {
-    $file = @(Get-ChildItem -LiteralPath $extract -File -Recurse -Filter $name)
-    $expected = if ($name -eq 'setup.ps1') { "windows\$name" } else { "target\release\$name" }
-    if ($file.Count -ne 1 -or (Get-FileHash -LiteralPath $file[0].FullName).Hash -ne
-        (Get-FileHash -LiteralPath $expected).Hash) { throw "Wrong MSI contents for $name" }
+if (!$SkipPayloadMatch) {
+    Invoke-Msi a $msi "TARGETDIR=`"$extract`""
+    foreach ($name in 'osudo.exe','oshioki-elevation-service.exe','oshioki_uac_cp.dll','setup.ps1','verify-msi.ps1') {
+        $file = @(Get-ChildItem -LiteralPath $extract -File -Recurse -Filter $name)
+        $expected = if ($name -in 'setup.ps1','verify-msi.ps1') { "windows\$name" } else { "target\release\$name" }
+        if ($file.Count -ne 1 -or (Get-FileHash -LiteralPath $file[0].FullName).Hash -ne
+            (Get-FileHash -LiteralPath $expected).Hash) { throw "Wrong MSI contents for $name" }
+    }
+    Write-Host "Verified release MSI payload at $msi"
 }
-Write-Host "Verified release MSI payload at $msi"
 if (!$HostedRunner) { return }
 $bin = Join-Path $env:ProgramFiles 'Oshioki'
 $state = Join-Path $env:ProgramData 'Oshioki'

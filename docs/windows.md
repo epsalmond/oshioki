@@ -51,40 +51,95 @@ Windows may show **Unknown publisher**. Verify the signed manifest before
 elevating, and stop if verification fails or your organization requires a
 trusted Windows publisher.
 
-Use a trusted checkout of Oshioki and Git for Windows or GnuPG with
-`gpgv.exe`. In a regular PowerShell session opened in the download folder,
-replace `X.Y.Z` with the numeric version and adjust the checkout path.
+Use a trusted checkout of Oshioki and an administrator-owned installation of
+Git for Windows or GnuPG with `gpgv.exe` under `%ProgramFiles%` (or pass an
+administrator-owned `-GpgvPath`). To check a download without installing, run
+`verify-msi.ps1` in a regular PowerShell session in the download folder without
+`-Install`. For installation, verify and install in the same elevated step
+below so the file cannot change between verification and `msiexec.exe`.
 
-```powershell
-$version = 'X.Y.Z'
-& C:\src\oshioki\windows\verify-msi.ps1 -Version $version
-```
-
-The verifier downloads the public keyring, checks the signature against
-the pinned primary fingerprint, checks the project and version, and compares
-the MSI with both the signed hash and the checksum list. Compare the
-reported commit with the intended release. Do not run a verifier supplied
-by an untrusted download alongside the package.
+The verifier refuses symlinks or junctions on the release files, downloads the
+public keyring, checks the signature against the pinned primary fingerprint,
+checks the project and version, and compares the MSI with both the signed hash
+and the checksum list. Compare the reported commit with the intended release.
+Do not run a verifier supplied by an untrusted download alongside the package.
 
 ## Install
 
-Open an administrator PowerShell session in that same folder. For a machine
+Open an administrator PowerShell session in the download folder. For a machine
 running the earlier experimental service, read [Prototype migration](#prototype-migration)
-first. For the new installation, substitute the verified version below.
+first. Replace `X.Y.Z` with the numeric version and adjust the checkout path.
+
+Do not execute a user-writable checkout copy of `windows\verify-msi.ps1`
+directly in an elevated session. For a first install, copy `verify-msi.ps1`
+into a brand-new administrator-only directory (replacing the ACL completely so
+no pre-existing user entry can survive), compare its SHA-256 hash against the
+SHA-256 of `windows/verify-msi.ps1` from a trusted source (such as the release
+notes or a verified copy on another machine — do not run `git` against a
+user-writable checkout in the elevated session), and re-check that exact hash
+immediately before executing the staged copy:
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $version = 'X.Y.Z'
-$msi = (Resolve-Path ".\oshioki-windows-x64-$version.msi").Path
-$install = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /passive /norestart" -Wait -PassThru
-if ($install.ExitCode -ne 0) { throw "Installer returned $($install.ExitCode)" }
+$expectedVerifierSha256 = 'REPLACE_WITH_TRUSTED_VERIFY_MSI_PS1_SHA256'
+
+$programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+$stage = Join-Path $programData ("OshiokiFirstInstall-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+try {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetOwner([System.Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+        [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $none = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        ([System.Security.Principal.SecurityIdentifier]'S-1-5-18'), $full, $inherit, $none, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        ([System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'), $full, $inherit, $none, $allow)))
+    Set-Acl -LiteralPath $stage -AclObject $acl
+
+    $src = Get-Item -LiteralPath C:\src\oshioki\windows\verify-msi.ps1 -Force
+    if ($src.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point: $($src.FullName)"
+    }
+    $verifier = Join-Path $stage 'verify-msi.ps1'
+    if (Test-Path -LiteralPath $verifier) { throw "Unexpected existing file: $verifier" }
+    Copy-Item -LiteralPath $src.FullName -Destination $verifier
+
+    $actual = (Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash
+    if ($actual -cne $expectedVerifierSha256.ToUpperInvariant()) {
+        throw "verify-msi.ps1 hash mismatch: got $actual"
+    }
+    & $verifier -Version $version -Install
+    if ($LASTEXITCODE -ne 0) { throw "Verification or install failed ($LASTEXITCODE)" }
+} finally {
+    if (Test-Path -LiteralPath $stage) {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
+}
 Get-Service OshiokiElevation
 ```
 
+With `-Install`, `verify-msi.ps1` creates a per-run subfolder inside the
+persistent administrator-only `%ProgramData%\OshiokiStaging` directory, copies
+the MSI, checksums and signed provenance into it, verifies those staged copies
+with a trusted `gpgv.exe`, runs
+`msiexec.exe /i "<staged-msi>" /passive /norestart` only after verification
+succeeds (treating exit code `3010` as a reboot-required success), and removes
+the per-run subfolder afterward while leaving the administrator-only
+`%ProgramData%\OshiokiStaging` directory in place.
+
 The MSI installs `osudo.exe`, the automatic `OshiokiElevation` LocalSystem
-service, `oshioki_uac_cp.dll` (the Desktop UAC Credential Provider) and the
-setup script in `%ProgramFiles%\Oshioki`, registers the Credential Provider
-CLSID, and adds `%ProgramFiles%\Oshioki` to the machine PATH. Open a new
-terminal to pick up PATH. An unconfigured service rejects both `osudo` and
+service, `oshioki_uac_cp.dll` (the Desktop UAC Credential Provider), the
+setup script, and the verifier (`verify-msi.ps1`) in `%ProgramFiles%\Oshioki`,
+registers the Credential Provider CLSID, and adds `%ProgramFiles%\Oshioki` to
+the machine PATH. All subsequent upgrades and rollbacks can run the installed
+administrator-owned `%ProgramFiles%\Oshioki\verify-msi.ps1` directly. Open a
+new terminal to pick up PATH. An unconfigured service rejects both `osudo` and
 Desktop UAC requests.
 
 ## Configure and pair
