@@ -62,14 +62,20 @@ DARWIN_SERVICE_GROUP = "_oshioki"
 
 LINUX_NATS_UNIT = "oshioki-phone-server-nats.service"
 LINUX_SERVER_UNIT = "oshioki-phone-server.service"
+LINUX_SERVER_SOCKET = "oshioki-phone-server.socket"
 DARWIN_NATS_LABEL = "com.oshioki.phone-server.nats"
 DARWIN_SERVER_LABEL = "com.oshioki.phone-server.server"
 DARWIN_NATS_PLIST = f"{DARWIN_NATS_LABEL}.plist"
 DARWIN_SERVER_PLIST = f"{DARWIN_SERVER_LABEL}.plist"
+DARWIN_LAUNCHD_SOCKET = "Listeners"
 
 MIGRATED_MARKER = "MIGRATED-TO-SYSTEM"
 SNAPSHOT_NAME_RE = re.compile(r"^state\.pre-v[0-9]+(?:\.[A-Za-z0-9_.-]+)?\.sqlite3$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SECRET_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,512}$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ALLOWED_NOLOGIN_SHELLS = frozenset({"/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"})
+USER_SERVE_CLEANUP_PREFIX = "OSHIOKI_USER_SERVE_CLEANUP "
 
 
 class SetupError(Exception):
@@ -94,6 +100,7 @@ class SystemLayout(NamedTuple):
     log_dir: Path | None
     nats_unit_path: Path
     server_unit_path: Path
+    server_socket_path: Path | None
 
 
 def _system_layout(platform: str | None = None, *, root: Path = Path("/")) -> SystemLayout:
@@ -116,6 +123,7 @@ def _system_layout(platform: str | None = None, *, root: Path = Path("/")) -> Sy
             log_dir=log_dir,
             nats_unit_path=unit_dir / DARWIN_NATS_PLIST,
             server_unit_path=unit_dir / DARWIN_SERVER_PLIST,
+            server_socket_path=None,
         )
     unit_dir = root / "etc" / "systemd" / "system"
     return SystemLayout(
@@ -132,7 +140,65 @@ def _system_layout(platform: str | None = None, *, root: Path = Path("/")) -> Sy
         log_dir=None,
         nats_unit_path=unit_dir / LINUX_NATS_UNIT,
         server_unit_path=unit_dir / LINUX_SERVER_UNIT,
+        server_socket_path=unit_dir / LINUX_SERVER_SOCKET,
     )
+
+
+class _ListenerRow(tuple):
+    """4-tuple (address, port, owners, uids) carrying verified per-PID ownership metadata."""
+
+    pid_owners: tuple[tuple[str, int, frozenset[int]], ...]
+    socket_uid: int | None
+
+    def __new__(
+        cls,
+        address: str,
+        port: int,
+        owners: set[str],
+        uids: set[int],
+        *,
+        pid_owners: tuple[tuple[str, int, frozenset[int]], ...] = (),
+        socket_uid: int | None = None,
+    ) -> _ListenerRow:
+        obj = super().__new__(cls, (address, port, owners, uids))
+        obj.pid_owners = pid_owners
+        obj.socket_uid = socket_uid
+        return obj
+
+
+def _validate_secret_value(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not SECRET_VALUE_RE.fullmatch(value):
+        fail(f"invalid secret value for {name}")
+    return value
+
+
+def _validate_env_update(key: Any, value: Any) -> None:
+    if not isinstance(key, str) or not ENV_KEY_RE.fullmatch(key):
+        fail("invalid environment variable key")
+    if value is None:
+        return
+    if not isinstance(value, str):
+        fail(f"invalid environment variable value for {key}")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+        fail(f"environment variable value for {key} contains disallowed control characters")
+
+
+def _root_trusted_tailscale(layout: SystemLayout, *, root_uid: int = 0) -> Path | None:
+    """Locate tailscale ONLY from fixed, root-trusted system paths; never consult PATH/env/staging."""
+    if layout.platform == "Darwin":
+        candidates = (
+            layout.root_dir / "Applications" / "Tailscale.app" / "Contents" / "MacOS" / "Tailscale",
+            layout.root_dir / "usr" / "local" / "bin" / "tailscale",
+        )
+    else:
+        candidates = (
+            layout.root_dir / "usr" / "bin" / "tailscale",
+            layout.root_dir / "usr" / "sbin" / "tailscale",
+        )
+    for candidate in candidates:
+        if _is_root_trusted_binary(candidate, root_uid=root_uid, stop_at=layout.root_dir):
+            return candidate
+    return None
 
 
 def _no_symlink(path: Path, description: str) -> None:
@@ -556,11 +622,22 @@ def _verify_checksums_if_present(
     digest: str,
     *,
     script_real: Path | None = None,
+    root_dir: Path = Path("/"),
 ) -> Path | None:
-    """Verify binary_real against a sibling or packaged SHA256SUMS manifest when present."""
+    """Verify binary_real against a sibling or packaged SHA256SUMS manifest when present.
+
+    If any candidate SHA256SUMS manifest exists, an explicit matching entry for
+    ``binary_real.name`` is REQUIRED (missing entries and symlinks fail closed).
+    """
     candidates: list[Path] = [binary_real.parent / "SHA256SUMS"]
-    if str(binary_real.parent) in ("/usr/sbin", "/usr/share/oshioki"):
-        candidates.append(Path("/usr/share/oshioki/SHA256SUMS"))
+    packaged_parents = {
+        Path("/usr/sbin"),
+        Path("/usr/share/oshioki"),
+        root_dir / "usr" / "sbin",
+        root_dir / "usr" / "share" / "oshioki",
+    }
+    if binary_real.parent in packaged_parents:
+        candidates.append(root_dir / "usr" / "share" / "oshioki" / "SHA256SUMS")
     if script_real is not None:
         candidates.append(script_real.parent / "SHA256SUMS")
         candidates.append(script_real.parent.parent / "libexec" / "SHA256SUMS")
@@ -569,13 +646,18 @@ def _verify_checksums_if_present(
         if manifest in seen:
             continue
         seen.add(manifest)
-        if manifest.is_symlink() or not manifest.is_file():
+        if manifest.is_symlink():
+            fail(f"refusing symlink SHA256SUMS manifest: {manifest}")
+        if not manifest.exists():
             continue
+        if not manifest.is_file():
+            fail(f"refusing non-regular SHA256SUMS manifest: {manifest}")
         try:
             raw, _ = _hash_regular_file(manifest, "SHA256SUMS manifest", max_bytes=1024 * 1024)
             lines = raw.decode("utf-8").splitlines()
         except (SetupError, UnicodeError):
             fail(f"invalid SHA256SUMS manifest: {manifest}")
+        found_entry = False
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -585,9 +667,12 @@ def _verify_checksums_if_present(
                 continue
             expected_hex, raw_name = match.group(1).lower(), match.group(2).strip()
             if Path(raw_name).name == binary_real.name:
+                found_entry = True
                 if expected_hex != digest.lower():
                     fail(f"{binary_real.name} checksum does not match {manifest}")
                 return manifest
+        if not found_entry:
+            fail(f"{binary_real.name} is missing from {manifest}")
     return None
 
 
@@ -688,8 +773,8 @@ def _system_tool(name: str, fixed_paths: Iterable[str], env_override: str | None
     return name
 
 
-def _binary(value: str | None, env_name: str, candidates: Iterable[Path], description: str) -> Path:
-    selected = value or os.environ.get(env_name)
+def _binary(value: str | None, env_name: str | None, candidates: Iterable[Path], description: str) -> Path:
+    selected = value or (os.environ.get(env_name) if env_name else None)
     if selected:
         path = Path(selected)
         if not path.is_absolute():
@@ -1280,7 +1365,7 @@ def _parse_ss_listeners_with_uids(
         address, port = _socket_endpoint(f"{host}:{raw_port}")
         rest = columns[5].strip() if len(columns) == 6 else ""
         owners: set[str] = set()
-        pids: list[int] = []
+        pids: list[tuple[str, int]] = []
         tail = rest
         # Strip the entire users:(...)) segment first so attacker-controlled
         # process comm strings (which can contain quotes, spaces, commas, or
@@ -1300,10 +1385,12 @@ def _parse_ss_listeners_with_uids(
                     fail("ss returned malformed TCP listener process data")
                 pos = field.end()
                 owners.add(field.group(1))
-                pids.append(int(field.group(2)))
+                pids.append((field.group(1), int(field.group(2))))
             if pos != len(users_body) or not pids:
                 fail("ss returned malformed TCP listener process data")
         uids: set[int] = set()
+        socket_uid: int | None = None
+        pid_owners: list[tuple[str, int, frozenset[int]]] = []
         if require_uid:
             ino_match = re.search(r"(?:^|\s)ino:([0-9]+)(?:\s|$)", tail)
             if ino_match is None:
@@ -1319,14 +1406,24 @@ def _parse_ss_listeners_with_uids(
                 uids.add(socket_uid)
             # Confirm every listed PID's real/effective UID via /proc/<pid>/status
             # and fail closed if any lookup fails.
-            for pid in pids:
+            for comm, pid in pids:
                 pid_uids = _proc_pid_uids(pid)
                 if not pid_uids:
                     fail(f"could not verify UID for TCP listener PID {pid} via /proc/{pid}/status")
                 uids.update(pid_uids)
+                pid_owners.append((comm, pid, frozenset(pid_uids)))
             if not uids:
                 fail("ss returned TCP listener without verifiable UID ownership")
-        listeners.append((address, port, owners, uids))
+        listeners.append(
+            _ListenerRow(
+                address,
+                port,
+                owners,
+                uids,
+                pid_owners=tuple(pid_owners),
+                socket_uid=socket_uid,
+            )
+        )
     return listeners
 
 
@@ -1369,7 +1466,8 @@ def _parse_lsof_listeners_with_uids(
             fail("lsof returned incomplete process UID data")
         address, port = _socket_endpoint(value)
         uids = {uid} if uid is not None else set()
-        listeners.append((address, port, {command}, uids))
+        pid_owners = ((command, int(pid), frozenset(uids)),) if uid is not None else ()
+        listeners.append(_ListenerRow(address, port, {command}, uids, pid_owners=pid_owners))
         current_has_endpoint = True
 
     for line in lines:
@@ -1591,15 +1689,20 @@ def _port_listeners_with_uids(
         for (address, listener_port, _owners), matching_lsof in zip(inventory, inventory_matches):
             owners: set[str] = set()
             uids: set[int] = set()
-            # Transfer process ownership and UID only across a unique one-to-one
-            # correspondence. Duplicate netstat rows or lsof candidates stay
-            # ownerless, so one visible descriptor cannot label another socket.
-            if len(matching_lsof) == 1:
-                lsof_index = matching_lsof[0]
-                if lsof_matches[lsof_index] and len(lsof_matches[lsof_index]) == 1:
-                    owners = set(listeners[lsof_index][2])
-                    uids = set(listeners[lsof_index][3])
-            corroborated.append((address, listener_port, owners, uids))
+            pid_owners: list[tuple[str, int, frozenset[int]]] = []
+            # Transfer process ownership and UID only when every matching lsof
+            # entry maps uniquely to this single netstat socket row. Duplicate
+            # netstat rows stay ownerless so one visible descriptor cannot label
+            # another socket, while shared descriptors for one socket (e.g.
+            # launchd PID 1 + oshioki-server) carry all owners together.
+            if matching_lsof and all(lsof_matches[idx] and len(lsof_matches[idx]) == 1 for idx in matching_lsof):
+                for lsof_index in matching_lsof:
+                    owners.update(listeners[lsof_index][2])
+                    uids.update(listeners[lsof_index][3])
+                    pid_owners.extend(getattr(listeners[lsof_index], "pid_owners", ()))
+            corroborated.append(
+                _ListenerRow(address, listener_port, owners, uids, pid_owners=tuple(pid_owners))
+            )
         return corroborated
     fail(f"cannot inspect TCP listeners on unsupported platform {platform}; use --server-url")
 
@@ -1612,13 +1715,43 @@ def _port_listeners(port: int) -> list[tuple[str, int, set[str]]]:
     ]
 
 
+def _is_tailscale_https_listener(
+    owners: set[str],
+    uids: set[int],
+    *,
+    platform: str,
+    require_uid: int | None,
+    invoking_uid: int | None = None,
+) -> bool:
+    if platform == "Darwin":
+        if not owners or not owners.issubset({"tailscaled", "Tailscale", "IPNExtension"}):
+            return False
+        if require_uid is None:
+            return True
+        if "tailscaled" in owners:
+            return uids == {require_uid}
+        if not uids:
+            return False
+        if invoking_uid is not None:
+            return uids.issubset({require_uid, invoking_uid})
+        return uids == {require_uid}
+    if owners != {"tailscaled"}:
+        return False
+    if require_uid is not None:
+        return uids == {require_uid}
+    return True
+
+
 def _check_https_listener(
     port: int,
     tailscale_ips: set[str],
     existing_owned_route: bool,
     *,
     require_uid: int | None = None,
+    platform: str | None = None,
+    invoking_uid: int | None = None,
 ) -> None:
+    resolved_platform = platform or _platform()
     collisions: list[str] = []
     if require_uid is not None:
         listeners_with_uids = _port_listeners_with_uids(port, extended=True)
@@ -1628,8 +1761,13 @@ def _check_https_listener(
             if (
                 existing_owned_route
                 and address in tailscale_ips
-                and owners == {"tailscaled"}
-                and uids == {require_uid}
+                and _is_tailscale_https_listener(
+                    owners,
+                    uids,
+                    platform=resolved_platform,
+                    require_uid=require_uid,
+                    invoking_uid=invoking_uid,
+                )
             ):
                 continue
             owner = ",".join(sorted(owners)) if owners else "owner unavailable"
@@ -1639,7 +1777,16 @@ def _check_https_listener(
         for address, listener_port, owners in _port_listeners(port):
             if listener_port != port:
                 continue
-            if existing_owned_route and address in tailscale_ips and owners == {"tailscaled"}:
+            if (
+                existing_owned_route
+                and address in tailscale_ips
+                and _is_tailscale_https_listener(
+                    owners,
+                    set(),
+                    platform=resolved_platform,
+                    require_uid=None,
+                )
+            ):
                 continue
             owner = ",".join(sorted(owners)) if owners else "owner unavailable"
             collisions.append(f"{address}:{listener_port} ({owner})")
@@ -1651,8 +1798,17 @@ def _check_https_listener(
         )
 
 
-def _verify_tailscale_https_listener(port: int, tailscale_ips: set[str], *, attempts: int = 20, delay: float = 0.25) -> None:
-    """Confirm that https_port is listening exclusively as tailscaled (UID 0) on node Tailscale IPs."""
+def _verify_tailscale_https_listener(
+    port: int,
+    tailscale_ips: set[str],
+    *,
+    attempts: int = 20,
+    delay: float = 0.25,
+    platform: str | None = None,
+    invoking_uid: int | None = None,
+) -> None:
+    """Confirm that https_port is listening exclusively as Tailscale on node Tailscale IPs."""
+    resolved_platform = platform or _platform()
     last_error = "no listener yet"
     for attempt in range(attempts):
         listeners = _port_listeners_with_uids(port, extended=True)
@@ -1660,7 +1816,13 @@ def _verify_tailscale_https_listener(port: int, tailscale_ips: set[str], *, atte
         if matching:
             bad: list[str] = []
             for address, listener_port, owners, uids in matching:
-                if address not in tailscale_ips or owners != {"tailscaled"} or uids != {0}:
+                if address not in tailscale_ips or not _is_tailscale_https_listener(
+                    owners,
+                    uids,
+                    platform=resolved_platform,
+                    require_uid=0,
+                    invoking_uid=invoking_uid,
+                ):
                     owner = ",".join(sorted(owners)) if owners else "owner unavailable"
                     uid_text = ",".join(str(u) for u in sorted(uids)) if uids else "uid unavailable"
                     bad.append(f"{address}:{listener_port} ({owner}, uid={uid_text})")
@@ -1675,14 +1837,55 @@ def _verify_tailscale_https_listener(port: int, tailscale_ips: set[str], *, atte
     fail(f"Tailscale Serve did not expose a verified tailscaled (UID 0) listener on port {port}: {last_error}")
 
 
-def _check_port_free_or_owned_by_uid(port: int, expected_uid: int, description: str) -> None:
+def _is_allowed_loopback_listener(
+    entry: tuple[str, int, set[str], set[int]],
+    expected_uid: int,
+    *,
+    allow_pid1: bool = False,
+    platform: str | None = None,
+) -> bool:
+    address, _port, _owners, uids = entry
+    if address != "127.0.0.1":
+        return False
+    if uids == {expected_uid}:
+        return True
+    if not allow_pid1:
+        return False
+    pid_owners = getattr(entry, "pid_owners", ())
+    if not pid_owners:
+        return False
+    socket_uid = getattr(entry, "socket_uid", None)
+    if socket_uid is not None and socket_uid not in (0, expected_uid):
+        return False
+    if not uids or not uids.issubset({0, expected_uid}):
+        return False
+    resolved_platform = platform or _platform()
+    pid1_comm = "launchd" if resolved_platform == "Darwin" else "systemd"
+    for comm, pid, p_uids in pid_owners:
+        if pid == 1 and comm == pid1_comm and p_uids == frozenset({0}):
+            continue
+        if p_uids == frozenset({expected_uid}):
+            continue
+        return False
+    return True
+
+
+def _check_port_free_or_owned_by_uid(
+    port: int,
+    expected_uid: int,
+    description: str,
+    *,
+    allow_pid1: bool = False,
+    platform: str | None = None,
+) -> None:
     """Before starting a managed service, ensure no foreign-UID or non-loopback listener holds its port."""
     listeners = _port_listeners_with_uids(port, extended=True)
     bad: list[str] = []
-    for address, listener_port, owners, uids in listeners:
+    for entry in listeners:
+        address, listener_port, owners, uids = entry
         if listener_port != port:
             continue
-        if address == "127.0.0.1" and uids == {expected_uid}:
+        if _is_allowed_loopback_listener(entry, expected_uid, allow_pid1=allow_pid1, platform=platform):
             continue
         owner = ",".join(sorted(owners)) if owners else "owner unavailable"
         uid_text = ",".join(str(u) for u in sorted(uids)) if uids else "uid unavailable"
@@ -1701,14 +1904,17 @@ def _wait_loopback_listener_uid(
     *,
     attempts: int = 40,
     delay: float = 0.25,
+    allow_pid1: bool = False,
+    platform: str | None = None,
 ) -> None:
-    """Wait until 127.0.0.1:<port> is listening exclusively under expected_uid; fail immediately on foreign squatters."""
+    """Wait until 127.0.0.1:<port> is listening exclusively under expected_uid (or PID 1 when socket-activated)."""
     for attempt in range(attempts):
         listeners = [entry for entry in _port_listeners_with_uids(port, extended=True) if entry[1] == port]
         if listeners:
             bad: list[str] = []
-            for address, listener_port, owners, uids in listeners:
-                if address != "127.0.0.1" or uids != {expected_uid}:
+            for entry in listeners:
+                address, listener_port, owners, uids = entry
+                if not _is_allowed_loopback_listener(entry, expected_uid, allow_pid1=allow_pid1, platform=platform):
                     owner = ",".join(sorted(owners)) if owners else "owner unavailable"
                     uid_text = ",".join(str(u) for u in sorted(uids)) if uids else "uid unavailable"
                     bad.append(f"{address}:{listener_port} ({owner}, uid={uid_text})")
@@ -1730,8 +1936,10 @@ def _credentials(state: Path, *, expected_uid: int | None = None, write_uid: int
         if not isinstance(value, dict) or set(value) != {"version", "hook_user", "hook_pass", "server_user", "server_pass"} or value.get("version") != VERSION:
             fail(f"invalid phone setup credentials: {path}")
         result = {key: value[key] for key in ("hook_user", "hook_pass", "server_user", "server_pass")}
-        if any(not isinstance(item, str) or not item for item in result.values()) or result["hook_user"] != "oshioki-hook" or result["server_user"] != "oshioki-server":
+        if result["hook_user"] != "oshioki-hook" or result["server_user"] != "oshioki-server":
             fail(f"invalid phone setup credentials: {path}")
+        _validate_secret_value(result["hook_pass"], "hook_pass")
+        _validate_secret_value(result["server_pass"], "server_pass")
         return result
     result = {
         "hook_user": "oshioki-hook",
@@ -1754,6 +1962,7 @@ def _read_requester(path: Path, port: int) -> dict[str, str]:
     values = _parse_nats_env(path)
     if values["NATS_URL"] != f"nats://127.0.0.1:{port}" or values["NATS_USER"] != "oshioki-tools":
         fail("unexpected tool requester configuration. Keep the original broker and account")
+    _validate_secret_value(values["NATS_PASS"], "requester_pass")
     return values
 
 
@@ -1890,6 +2099,7 @@ def _render_server_env(
     rp_id: str,
     state_dir: Path,
     credentials: dict[str, str],
+    platform: str = "Linux",
 ) -> bytes:
     entries = [
         ("NATS_URL", f"nats://127.0.0.1:{nats_port}"),
@@ -1902,8 +2112,11 @@ def _render_server_env(
         ("OSHIOKI_VAPID_SUBJECT", origin),
         ("RUST_LOG", "info"),
     ]
+    if platform == "Darwin":
+        entries.append(("OSHIOKI_LAUNCHD_SOCKET", DARWIN_LAUNCHD_SOCKET))
     for key, value in entries:
-        if not value or "\n" in value or "\r" in value:
+        _validate_env_update(key, value)
+        if not value:
             fail(f"invalid server environment value for {key}")
     return "".join(f"{key}={value}\n" for key, value in entries).encode()
 
@@ -1919,6 +2132,7 @@ def _write_server_env(
     credentials: dict[str, str],
     root_uid: int,
     service_gid: int,
+    platform: str = "Linux",
 ) -> tuple[Path, bool]:
     path = etc_dir / "server.env"
     data = _render_server_env(
@@ -1928,6 +2142,7 @@ def _write_server_env(
         rp_id=rp_id,
         state_dir=state_dir,
         credentials=credentials,
+        platform=platform,
     )
     _regular_or_absent(path, "system server environment file")
     changed = True
@@ -2028,6 +2243,32 @@ def _effective_https_port(args: argparse.Namespace, old_runtime: dict[str, Any] 
     return DEFAULT_HTTPS_PORT
 
 
+def _validate_service_account(layout: SystemLayout, pw: Any, gr: Any) -> None:
+    """Verify a pre-existing or newly created service account is a real system/nologin account."""
+    uid = pw.pw_uid
+    gid = gr.gr_gid
+    if uid <= 0 or gid <= 0:
+        fail(f"refusing root UID/GID for service account {layout.service_user}:{layout.service_group}")
+    if layout.platform == "Darwin":
+        if uid >= 500:
+            fail(
+                f"refusing non-system UID {uid} for macOS service account {layout.service_user}; "
+                "expected a system account with UID < 500"
+            )
+    else:
+        if uid >= 1000:
+            fail(
+                f"refusing non-system UID {uid} for service account {layout.service_user}; "
+                "expected a system account with UID < 1000"
+            )
+    shell = getattr(pw, "pw_shell", "")
+    if shell not in ALLOWED_NOLOGIN_SHELLS:
+        fail(
+            f"refusing login shell {shell!r} for service account {layout.service_user}; "
+            "expected a nologin/false shell"
+        )
+
+
 def _ensure_service_account(layout: SystemLayout) -> tuple[int, int]:
     """Ensure the single dedicated unprivileged service account exists and return (uid, gid)."""
     user = layout.service_user
@@ -2057,8 +2298,7 @@ def _ensure_service_account(layout: SystemLayout) -> tuple[int, int]:
                 gr = grp.getgrnam(group)
             except KeyError:
                 fail(f"service account {user}:{group} was not found after creation")
-        if pw.pw_uid == 0 or gr.gr_gid == 0:
-            fail(f"refusing root UID/GID for service account {user}:{group}")
+        _validate_service_account(layout, pw, gr)
         return pw.pw_uid, gr.gr_gid
 
     # macOS: create hidden daemon user/group _oshioki:_oshioki in UID/GID range 300..499.
@@ -2127,8 +2367,7 @@ def _ensure_service_account(layout: SystemLayout) -> tuple[int, int]:
         except KeyError:
             fail(f"macOS service account {user}:{group} was not found after creation")
 
-    if pw_entry.pw_uid == 0 or gr_entry.gr_gid == 0:
-        fail(f"refusing root UID/GID for service account {user}:{group}")
+    _validate_service_account(layout, pw_entry, gr_entry)
     return pw_entry.pw_uid, gr_entry.gr_gid
 
 
@@ -2187,13 +2426,29 @@ def _render_systemd_nats_unit(layout: SystemLayout, nats_bin: Path) -> str:
     ])
 
 
+def _render_systemd_server_socket(server_port: int) -> str:
+    return "\n".join([
+        "[Unit]",
+        "Description=Oshioki managed phone approval server socket",
+        "",
+        "[Socket]",
+        f"ListenStream=127.0.0.1:{server_port}",
+        "ReusePort=no",
+        "",
+        "[Install]",
+        "WantedBy=sockets.target",
+        "",
+    ])
+
+
 def _render_systemd_server_unit(layout: SystemLayout, server_bin: Path) -> str:
     server_env = layout.etc_dir / "server.env"
     server_state = layout.state_dir / "server"
     return "\n".join([
         "[Unit]",
         "Description=Oshioki phone approval server",
-        f"After=network-online.target {LINUX_NATS_UNIT} tailscaled.service",
+        f"Requires={LINUX_SERVER_SOCKET}",
+        f"After=network-online.target {LINUX_NATS_UNIT} {LINUX_SERVER_SOCKET} tailscaled.service",
         f"Wants=network-online.target {LINUX_NATS_UNIT}",
         "",
         "[Service]",
@@ -2223,7 +2478,13 @@ def _render_systemd_server_unit(layout: SystemLayout, server_bin: Path) -> str:
     ])
 
 
-def _render_launchdaemon_plist(layout: SystemLayout, role: str, binary: Path) -> dict[str, Any]:
+def _render_launchdaemon_plist(
+    layout: SystemLayout,
+    role: str,
+    binary: Path,
+    *,
+    server_port: int = DEFAULT_SERVER_PORT,
+) -> dict[str, Any]:
     assert layout.log_dir is not None
     if role == "nats":
         label = DARWIN_NATS_LABEL
@@ -2234,7 +2495,7 @@ def _render_launchdaemon_plist(layout: SystemLayout, role: str, binary: Path) ->
         program_args = [str(binary), "--env-file", str(layout.etc_dir / "server.env")]
         log = layout.log_dir / "server.log"
     # Zero secrets in plist: launchctl print system is world-readable on macOS.
-    return {
+    plist: dict[str, Any] = {
         "Label": label,
         "UserName": layout.service_user,
         "GroupName": layout.service_group,
@@ -2245,6 +2506,16 @@ def _render_launchdaemon_plist(layout: SystemLayout, role: str, binary: Path) ->
         "StandardOutPath": str(log),
         "StandardErrorPath": str(log),
     }
+    if role == "server":
+        plist["Sockets"] = {
+            DARWIN_LAUNCHD_SOCKET: {
+                "SockFamily": "IPv4",
+                "SockNodeName": "127.0.0.1",
+                "SockServiceName": str(server_port),
+                "SockType": "stream",
+            }
+        }
+    return plist
 
 
 def _is_owned_system_unit(path: Path, role: str) -> bool:
@@ -2265,6 +2536,18 @@ def _is_owned_system_unit(path: Path, role: str) -> bool:
     )
 
 
+def _is_owned_system_socket(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    lines = text.splitlines()
+    return (
+        "Description=Oshioki managed phone approval server socket" in lines
+        and any(line.startswith("ListenStream=127.0.0.1:") for line in lines)
+    )
+
+
 def _is_owned_launchdaemon(path: Path, role: str) -> bool:
     try:
         data = plistlib.loads(path.read_bytes())
@@ -2279,6 +2562,32 @@ def _is_owned_launchdaemon(path: Path, role: str) -> bool:
     if role == "nats":
         return len(program_args) == 3 and program_args[1] == "-c"
     return len(program_args) == 3 and program_args[1] == "--env-file"
+
+
+def _write_system_systemd_socket(
+    layout: SystemLayout,
+    server_port: int,
+    *,
+    root_uid: int,
+    root_gid: int,
+) -> bool:
+    assert layout.server_socket_path is not None
+    path = layout.server_socket_path
+    _regular_or_absent(path, f"systemd socket {path.name}")
+    text = _render_systemd_server_socket(server_port)
+    if path.exists():
+        if not _is_owned_system_socket(path):
+            fail(f"refusing to replace an unexpected systemd socket unit: {path}")
+        if path.read_text(encoding="utf-8") == text:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                _chown_fd(fd, root_uid, root_gid)
+                os.fchmod(fd, 0o644)
+            finally:
+                os.close(fd)
+            return False
+    _atomic_write_owned(path, text.encode(), mode=0o644, uid=root_uid, gid=root_gid, create_parent=False)
+    return True
 
 
 def _write_system_systemd_unit(
@@ -2314,10 +2623,11 @@ def _write_system_launchdaemon(
     *,
     root_uid: int,
     root_gid: int,
+    server_port: int = DEFAULT_SERVER_PORT,
 ) -> bool:
     path = layout.nats_unit_path if role == "nats" else layout.server_unit_path
     _regular_or_absent(path, f"LaunchDaemon plist {path.name}")
-    value = _render_launchdaemon_plist(layout, role, binary)
+    value = _render_launchdaemon_plist(layout, role, binary, server_port=server_port)
     payload = plistlib.dumps(value, fmt=plistlib.FMT_XML)
     if path.exists():
         if not _is_owned_launchdaemon(path, role):
@@ -2344,6 +2654,7 @@ def _ensure_system_services(
     root_gid: int,
     service_uid: int,
     service_gid: int,
+    server_port: int = DEFAULT_SERVER_PORT,
     nats_config_changed: bool = False,
     server_env_changed: bool = False,
     nats_bin_changed: bool = False,
@@ -2390,7 +2701,14 @@ def _ensure_system_services(
             binary = nats_bin if role == "nats" else server_bin
             label = DARWIN_NATS_LABEL if role == "nats" else DARWIN_SERVER_LABEL
             plist_path = layout.nats_unit_path if role == "nats" else layout.server_unit_path
-            changed = _write_system_launchdaemon(layout, role, binary, root_uid=root_uid, root_gid=root_gid)
+            changed = _write_system_launchdaemon(
+                layout,
+                role,
+                binary,
+                root_uid=root_uid,
+                root_gid=root_gid,
+                server_port=server_port,
+            )
             bin_changed = nats_bin_changed if role == "nats" else server_bin_changed
             needs_reload = changed or bin_changed or (role == "server" and server_env_changed)
             if needs_reload:
@@ -2431,6 +2749,14 @@ def _ensure_system_services(
         stop_at=layout.root_dir,
     )
     changed_map: dict[str, bool] = {}
+    socket_changed = False
+    if "server" in roles:
+        socket_changed = _write_system_systemd_socket(
+            layout,
+            server_port,
+            root_uid=root_uid,
+            root_gid=root_gid,
+        )
     for role in roles:
         binary = nats_bin if role == "nats" else server_bin
         changed_map[role] = _write_system_systemd_unit(layout, role, binary, root_uid=root_uid, root_gid=root_gid)
@@ -2439,12 +2765,22 @@ def _ensure_system_services(
     if reload_result.returncode != 0:
         fail("could not reload systemd manager")
     for role in roles:
+        if role == "server":
+            # Enable & start the .socket unit BEFORE the .service unit so PID 1
+            # continuously holds 127.0.0.1:<server_port> across crashes and restarts.
+            sock_enable = _run([systemctl, "enable", "--now", LINUX_SERVER_SOCKET], timeout=30)
+            if sock_enable.returncode != 0:
+                fail(f"could not start system socket {LINUX_SERVER_SOCKET}")
+            if socket_changed:
+                sock_restart = _run([systemctl, "restart", LINUX_SERVER_SOCKET], timeout=30)
+                if sock_restart.returncode != 0:
+                    fail(f"could not restart system socket {LINUX_SERVER_SOCKET}")
         unit = LINUX_NATS_UNIT if role == "nats" else LINUX_SERVER_UNIT
         bin_changed = nats_bin_changed if role == "nats" else server_bin_changed
         enable_result = _run([systemctl, "enable", "--now", unit], timeout=30)
         if enable_result.returncode != 0:
             fail(f"could not start system service {unit}")
-        if changed_map[role] or bin_changed or (role == "server" and server_env_changed):
+        if changed_map[role] or bin_changed or (role == "server" and (server_env_changed or socket_changed)):
             restart_result = _run([systemctl, "restart", unit], timeout=30)
             if restart_result.returncode != 0:
                 fail(f"could not restart system service {unit}")
@@ -2455,7 +2791,7 @@ def _ensure_system_services(
 
 
 def _stop_system_services(layout: SystemLayout, *, remove_units: bool = False) -> None:
-    """Stop and disable managed system services (server before nats)."""
+    """Stop and disable managed system services (server + socket before nats)."""
     if layout.platform == "Darwin":
         launchctl = _system_tool("launchctl", ("/bin/launchctl",), "OSHIOKI_PHONE_SETUP_LAUNCHCTL")
         for role, label, path in (
@@ -2471,16 +2807,25 @@ def _stop_system_services(layout: SystemLayout, *, remove_units: bool = False) -
         return
 
     systemctl = _system_tool("systemctl", ("/usr/bin/systemctl", "/bin/systemctl"), "OSHIOKI_PHONE_SETUP_SYSTEMCTL")
-    for role, unit, path in (
-        ("server", LINUX_SERVER_UNIT, layout.server_unit_path),
-        ("nats", LINUX_NATS_UNIT, layout.nats_unit_path),
-    ):
-        _run([systemctl, "disable", "--now", unit], timeout=30)
-        if remove_units and path.exists():
-            _regular_or_absent(path, f"systemd unit {unit}")
-            if not _is_owned_system_unit(path, role):
-                fail(f"refusing to remove an unexpected systemd unit: {path}")
-            path.unlink(missing_ok=True)
+    # Stop & disable server service, then server socket, then NATS.
+    _run([systemctl, "disable", "--now", LINUX_SERVER_UNIT], timeout=30)
+    if remove_units and layout.server_unit_path.exists():
+        _regular_or_absent(layout.server_unit_path, f"systemd unit {LINUX_SERVER_UNIT}")
+        if not _is_owned_system_unit(layout.server_unit_path, "server"):
+            fail(f"refusing to remove an unexpected systemd unit: {layout.server_unit_path}")
+        layout.server_unit_path.unlink(missing_ok=True)
+    _run([systemctl, "disable", "--now", LINUX_SERVER_SOCKET], timeout=30)
+    if remove_units and layout.server_socket_path is not None and layout.server_socket_path.exists():
+        _regular_or_absent(layout.server_socket_path, f"systemd socket {LINUX_SERVER_SOCKET}")
+        if not _is_owned_system_socket(layout.server_socket_path):
+            fail(f"refusing to remove an unexpected systemd socket unit: {layout.server_socket_path}")
+        layout.server_socket_path.unlink(missing_ok=True)
+    _run([systemctl, "disable", "--now", LINUX_NATS_UNIT], timeout=30)
+    if remove_units and layout.nats_unit_path.exists():
+        _regular_or_absent(layout.nats_unit_path, f"systemd unit {LINUX_NATS_UNIT}")
+        if not _is_owned_system_unit(layout.nats_unit_path, "nats"):
+            fail(f"refusing to remove an unexpected systemd unit: {layout.nats_unit_path}")
+        layout.nats_unit_path.unlink(missing_ok=True)
     if remove_units:
         _run([systemctl, "daemon-reload"], timeout=30)
 
@@ -2900,12 +3245,10 @@ def _validate_legacy_state_preflight(user_state: Path, invoking_uid: int) -> dic
         or creds.get("version") != VERSION
         or creds.get("hook_user") != "oshioki-hook"
         or creds.get("server_user") != "oshioki-server"
-        or not isinstance(creds.get("hook_pass"), str)
-        or not creds["hook_pass"]
-        or not isinstance(creds.get("server_pass"), str)
-        or not creds["server_pass"]
     ):
         fail("invalid legacy phone setup credentials")
+    _validate_secret_value(creds.get("hook_pass"), "hook_pass")
+    _validate_secret_value(creds.get("server_pass"), "server_pass")
 
     server_dir = user_state / "server"
     if server_dir.exists() or server_dir.is_symlink():
@@ -2928,22 +3271,70 @@ def _validate_legacy_state_preflight(user_state: Path, invoking_uid: int) -> dic
     return legacy_runtime
 
 
-def _stop_and_archive_legacy_user_services(platform: str, ts: str) -> list[tuple[Path, Path]]:
-    """Stop, disable, and rename aside 0.8.0 user-level units/LaunchAgents before sudo migration."""
-    renamed: list[tuple[Path, Path]] = []
+def _stop_invoking_user_legacy_services(
+    platform: str,
+    invoking_uid: int,
+    *,
+    nats_port: int,
+    server_port: int,
+) -> None:
+    """Stop and disable the invoking user's legacy 0.8.0 user services from the root phase.
+
+    Called AFTER sudo approval succeeds (so phone-only accounts can still
+    approve the migration) and BEFORE copying legacy state or starting the new
+    system services and socket.
+    """
     if platform == "Darwin":
         launchctl = _system_tool("launchctl", ("/bin/launchctl",), "OSHIOKI_PHONE_SETUP_LAUNCHCTL")
+        domain = f"gui/{invoking_uid}"
+        for label in (DARWIN_SERVER_LABEL, DARWIN_NATS_LABEL):
+            _run([launchctl, "bootout", f"{domain}/{label}"], timeout=15)
+        return
+
+    systemctl = _system_tool("systemctl", ("/usr/bin/systemctl", "/bin/systemctl"), "OSHIOKI_PHONE_SETUP_SYSTEMCTL")
+    invoking_user: str | None = None
+    try:
+        invoking_user = pwd.getpwuid(invoking_uid).pw_name
+    except KeyError:
+        invoking_user = None
+    runuser = _system_tool("runuser", ("/usr/sbin/runuser", "/sbin/runuser"))
+    for unit in (LINUX_SERVER_UNIT, LINUX_NATS_UNIT):
+        if invoking_user and os.path.isfile(runuser) and os.access(runuser, os.X_OK):
+            runtime_dir = f"/run/user/{invoking_uid}"
+            _run(
+                [
+                    runuser,
+                    "-u",
+                    invoking_user,
+                    "--",
+                    "/usr/bin/env",
+                    f"XDG_RUNTIME_DIR={runtime_dir}",
+                    f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus",
+                    systemctl,
+                    "--user",
+                    "disable",
+                    "--now",
+                    unit,
+                ],
+                timeout=30,
+            )
+        elif invoking_user:
+            _run(
+                [systemctl, f"--machine={invoking_user}@.host", "--user", "disable", "--now", unit],
+                timeout=30,
+            )
+
+
+def _archive_legacy_user_units(platform: str, ts: str) -> list[tuple[Path, Path]]:
+    """Rename aside 0.8.0 user-level unit/plist files in the unprivileged post-step after migration succeeds."""
+    renamed: list[tuple[Path, Path]] = []
+    if platform == "Darwin":
         agent_dir = Path.home() / "Library" / "LaunchAgents"
-        domain = f"gui/{os.getuid()}"
-        for label, filename in (
-            (DARWIN_SERVER_LABEL, DARWIN_SERVER_PLIST),
-            (DARWIN_NATS_LABEL, DARWIN_NATS_PLIST),
-        ):
+        for filename in (DARWIN_SERVER_PLIST, DARWIN_NATS_PLIST):
             plist_path = agent_dir / filename
             if plist_path.is_symlink():
                 fail(f"refusing symlink legacy LaunchAgent plist: {plist_path}")
             if plist_path.exists():
-                _run([launchctl, "bootout", f"{domain}/{label}"], timeout=15)
                 archived = agent_dir / f"{filename}.migrated-{ts}"
                 plist_path.rename(archived)
                 renamed.append((archived, plist_path))
@@ -2956,11 +3347,6 @@ def _stop_and_archive_legacy_user_services(platform: str, ts: str) -> list[tuple
         if unit_path.is_symlink():
             fail(f"refusing symlink legacy systemd user unit: {unit_path}")
         if unit_path.exists():
-            stop_result = _run([systemctl, "--user", "disable", "--now", unit], timeout=30)
-            if stop_result.returncode != 0:
-                active_check = _run([systemctl, "--user", "is-active", unit], timeout=10)
-                if active_check.returncode == 0:
-                    fail(f"could not stop legacy user service {unit} before migration")
             archived = unit_dir / f"{unit}.migrated-{ts}"
             unit_path.rename(archived)
             renamed.append((archived, unit_path))
@@ -2969,22 +3355,16 @@ def _stop_and_archive_legacy_user_services(platform: str, ts: str) -> list[tuple
     return renamed
 
 
-def _legacy_reenable_commands(renamed: list[tuple[Path, Path]], platform: str) -> str:
-    """Format exact shell commands to restore and re-enable legacy user services after a failed migration."""
-    if not renamed:
-        return ""
+def _legacy_reenable_commands(platform: str, invoking_uid: int) -> str:
+    """Format exact shell commands to re-enable legacy user services after a failed migration."""
     lines = ["To restore your previous user-level phone services:"]
-    # Restore nats first, then server.
-    for archived, original in reversed(renamed):
-        lines.append(f"  mv {shlex.quote(str(archived))} {shlex.quote(str(original))}")
     if platform == "Darwin":
-        domain = f"gui/{os.getuid()}"
-        for _archived, original in reversed(renamed):
-            lines.append(f"  launchctl bootstrap {domain} {shlex.quote(str(original))}")
+        domain = f"gui/{invoking_uid}"
+        for filename in (DARWIN_NATS_PLIST, DARWIN_SERVER_PLIST):
+            lines.append(f"  launchctl bootstrap {domain} ~/Library/LaunchAgents/{filename}")
     else:
-        units = " ".join(original.name for _archived, original in reversed(renamed))
         lines.append("  systemctl --user daemon-reload")
-        lines.append(f"  systemctl --user enable --now {units}")
+        lines.append(f"  systemctl --user enable --now {LINUX_NATS_UNIT} {LINUX_SERVER_UNIT}")
     return "\n".join(lines)
 
 
@@ -3015,12 +3395,10 @@ def _migrate_legacy_state(
         or legacy_creds.get("version") != VERSION
         or legacy_creds.get("hook_user") != "oshioki-hook"
         or legacy_creds.get("server_user") != "oshioki-server"
-        or not isinstance(legacy_creds.get("hook_pass"), str)
-        or not legacy_creds["hook_pass"]
-        or not isinstance(legacy_creds.get("server_pass"), str)
-        or not legacy_creds["server_pass"]
     ):
         fail("invalid legacy phone setup credentials")
+    _validate_secret_value(legacy_creds.get("hook_pass"), "hook_pass")
+    _validate_secret_value(legacy_creds.get("server_pass"), "server_pass")
 
     legacy_state_fd = -1
     try:
@@ -3061,6 +3439,30 @@ def _migrate_legacy_state(
                 )
                 with os.scandir(server_src_fd) as it:
                     present_names = {entry.name for entry in it}
+                # Re-migration after rollback: archive any stale system DB and
+                # clear stale WAL/SHM sidecars before importing the newer legacy DB.
+                if "state.sqlite3" in present_names:
+                    try:
+                        stale_meta = os.stat("state.sqlite3", dir_fd=server_dst_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        stale_meta = None
+                    if stale_meta is not None:
+                        if stat.S_ISLNK(stale_meta.st_mode) or not stat.S_ISREG(stale_meta.st_mode):
+                            fail(f"refusing non-regular existing database: {target_server_dir / 'state.sqlite3'}")
+                        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                        archive_name = f"state.pre-remigrate-{ts}.sqlite3"
+                        os.replace(
+                            "state.sqlite3",
+                            archive_name,
+                            src_dir_fd=server_dst_fd,
+                            dst_dir_fd=server_dst_fd,
+                        )
+                    for stale_sidecar in ("state.sqlite3-wal", "state.sqlite3-shm"):
+                        try:
+                            os.unlink(stale_sidecar, dir_fd=server_dst_fd)
+                        except FileNotFoundError:
+                            pass
+                    os.fsync(server_dst_fd)
                 fixed_names = ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm", "vapid-private.pem"]
                 snapshot_names = sorted(name for name in present_names if SNAPSHOT_NAME_RE.fullmatch(name))
                 for name in fixed_names + snapshot_names:
@@ -3179,6 +3581,8 @@ def _read_registry(path: Path) -> dict[str, Any] | None:
 
 
 def _update_env_bytes(original: bytes | None, updates: dict[str, str | None]) -> bytes:
+    for key, value in updates.items():
+        _validate_env_update(key, value)
     try:
         lines = original.decode("utf-8").splitlines() if original is not None else []
     except UnicodeError as exc:
@@ -3380,6 +3784,23 @@ def _install_config(staging: Path, config_dir: Path, expected: str) -> None:
     )
 
 
+def _validate_tailscale_ips(raw_ips: Any) -> set[str]:
+    if not isinstance(raw_ips, list) or not raw_ips:
+        fail("managed setup staging must contain a non-empty tailscale_ips list")
+    tailscale_ips: set[str] = set()
+    try:
+        for raw_ip in raw_ips:
+            if not isinstance(raw_ip, str):
+                fail("managed setup staging contained an invalid tailscale IP")
+            address = ipaddress.ip_address(raw_ip)
+            if address.is_loopback or address.is_unspecified or address.is_multicast:
+                fail("managed setup staging contained an invalid tailscale IP")
+            tailscale_ips.add(address.compressed)
+    except ValueError:
+        fail("managed setup staging contained an invalid tailscale IP")
+    return tailscale_ips
+
+
 def _apply_managed_setup(
     staging: Path,
     config_dir: Path,
@@ -3387,6 +3808,8 @@ def _apply_managed_setup(
     expected_nats_sha256: str,
     expected_server_sha256: str,
     *,
+    expected_nats_src: str | None = None,
+    expected_server_src: str | None = None,
     layout: SystemLayout | None = None,
     root_uid: int = 0,
     root_gid: int = 0,
@@ -3398,12 +3821,11 @@ def _apply_managed_setup(
         "nonce",
         "origin",
         "rp_id",
+        "tailscale_ips",
         "nats_port",
         "server_port",
         "https_port",
         "https_port_explicit",
-        "tailscale_bin",
-        "tailscale_sha256",
         "nats_bin",
         "server_bin",
         "nats_sha256",
@@ -3417,7 +3839,7 @@ def _apply_managed_setup(
         fail("managed setup staging file has unknown or missing fields")
     if value["nats_sha256"] != expected_nats_sha256 or value["server_sha256"] != expected_server_sha256:
         fail("managed setup binary checksum mismatch against approved command")
-    for key in ("nats_sha256", "server_sha256", "tailscale_sha256"):
+    for key in ("nats_sha256", "server_sha256"):
         if not isinstance(value[key], str) or not SHA256_HEX_RE.fullmatch(value[key]):
             fail(f"managed setup staging has invalid {key}")
     for key in ("nats_port", "server_port", "https_port"):
@@ -3428,11 +3850,20 @@ def _apply_managed_setup(
     https_port = _port(value["https_port"], "HTTPS port")
     if not isinstance(value["https_port_explicit"], bool) or not isinstance(value["server_only"], bool):
         fail("managed setup staging has invalid boolean flags")
-    for key in ("origin", "rp_id", "tailscale_bin", "nats_bin", "server_bin", "requester_user", "requester_pass"):
+    for key in ("origin", "rp_id", "nats_bin", "server_bin", "requester_user", "requester_pass"):
         if not isinstance(value[key], str) or not value[key] or "\n" in value[key] or "\r" in value[key]:
             fail(f"managed setup staging value is invalid: {key}")
     if value["requester_user"] != "oshioki-tools":
         fail("managed setup staging has unexpected requester_user")
+    _validate_secret_value(value["requester_pass"], "requester_pass")
+    if expected_nats_src is not None and value["nats_bin"] != expected_nats_src:
+        fail("managed setup nats-server path mismatch against approved command")
+    if expected_server_src is not None and value["server_bin"] != expected_server_src:
+        fail("managed setup oshioki-server path mismatch against approved command")
+    staged_ips = _validate_tailscale_ips(value["tailscale_ips"])
+    staged_origin, staged_rp_id, _ = _origin_parts(value["origin"])
+    if staged_origin != value["origin"] or staged_rp_id != value["rp_id"]:
+        fail("managed setup staging origin and RP ID do not match")
     legacy_raw = value["legacy_state_dir"]
     if legacy_raw is not None and (not isinstance(legacy_raw, str) or not legacy_raw or "\n" in legacy_raw or "\r" in legacy_raw):
         fail("managed setup staging has invalid legacy_state_dir")
@@ -3440,27 +3871,26 @@ def _apply_managed_setup(
     active_layout = layout or _system_layout()
     invoking_uid = int(os.environ.get("SUDO_UID", os.getuid()))
 
-    # Verify tailscale binary bytes before running it as root.
-    tailscale_src = Path(value["tailscale_bin"])
-    _ts_bytes, actual_ts_sha = _hash_regular_file(tailscale_src, "tailscale executable")
-    if actual_ts_sha != value["tailscale_sha256"]:
-        fail("tailscale executable checksum mismatch; run setup again")
-    tailscale_temp_dir: tempfile.TemporaryDirectory[str] | None = None
-    tailscale_exec = tailscale_src
-    if not _is_root_trusted_binary(tailscale_src, root_uid=root_uid, stop_at=active_layout.root_dir):
-        # Copy into a root-owned 0700 temp directory to avoid executing from a user-writable path.
-        tailscale_temp_dir = tempfile.TemporaryDirectory(prefix="oshioki-tailscale-")
-        os.chmod(tailscale_temp_dir.name, 0o700)
-        tailscale_exec = Path(tailscale_temp_dir.name) / "tailscale"
-        _atomic_write_owned(tailscale_exec, _ts_bytes, mode=0o700, uid=root_uid, gid=root_gid, create_parent=False)
+    # Root NEVER runs a user-supplied tailscale binary. Locate tailscale ONLY
+    # from fixed, root-trusted system paths; when none exists (e.g., macOS
+    # Homebrew user-owned tailscale), Tailscale Serve CLI calls stay in the
+    # unprivileged user phase while root independently verifies the resulting
+    # HTTPS listener owner and HTTPS /healthz.
+    tailscale_exec = _root_trusted_tailscale(active_layout, root_uid=root_uid)
 
     route_added = False
     migrating = False
+    stopped_legacy = False
     started_services = False
     expected_serve: dict[str, Any] | None = None
     try:
-        # Query Tailscale status directly as root so DNS/IPs are not trusted from unprivileged input.
-        dns, _ts_origin, tailscale_ips = _tailscale_status(tailscale_exec)
+        if tailscale_exec is not None:
+            # Query Tailscale status directly as root so DNS/IPs are not trusted from unprivileged input.
+            dns, _ts_origin, tailscale_ips = _tailscale_status(tailscale_exec)
+        else:
+            dns = staged_rp_id
+            tailscale_ips = staged_ips
+
         service_uid, service_gid = _ensure_service_account(active_layout)
 
         # Prepare root-owned config & service-owned state directories.
@@ -3546,6 +3976,43 @@ def _apply_managed_setup(
             stop_at=active_layout.root_dir,
         )
 
+        # Verify binary bytes (and require SHA256SUMS match when present) BEFORE
+        # stopping any legacy user services or mutating state.
+        nats_src = Path(value["nats_bin"])
+        _, actual_nats_sha = _hash_regular_file(nats_src, "nats-server binary")
+        if actual_nats_sha != expected_nats_sha256:
+            fail("nats-server binary checksum mismatch; run setup again")
+
+        pkg_server = active_layout.root_dir / "usr" / "sbin" / "oshioki-server"
+        pkg_manifest = active_layout.root_dir / "usr" / "share" / "oshioki" / "SHA256SUMS"
+        if active_layout.platform == "Linux" and (pkg_server.exists() or pkg_server.is_symlink()) and (pkg_manifest.exists() or pkg_manifest.is_symlink()):
+            if not _is_root_trusted_binary(pkg_server, root_uid=root_uid, stop_at=active_layout.root_dir):
+                fail(f"packaged oshioki-server is not a root-trusted binary: {pkg_server}")
+            # On Debian/Linux with packaged binary + manifest, root selects
+            # /usr/sbin/oshioki-server directly and requires a manifest match.
+            server_src = pkg_server
+            _, actual_server_sha = _hash_regular_file(server_src, "oshioki-server binary")
+            verified_manifest = _verify_checksums_if_present(
+                server_src,
+                actual_server_sha,
+                root_dir=active_layout.root_dir,
+            )
+            if verified_manifest is None:
+                fail(f"oshioki-server requires a verified SHA256SUMS manifest entry in {pkg_manifest}")
+            if actual_server_sha != expected_server_sha256:
+                fail("oshioki-server binary checksum mismatch against packaged /usr/sbin/oshioki-server; run setup again")
+        else:
+            server_src = Path(value["server_bin"])
+            _, actual_server_sha = _hash_regular_file(server_src, "oshioki-server binary")
+            if actual_server_sha != expected_server_sha256:
+                fail("oshioki-server binary checksum mismatch; run setup again")
+            _verify_checksums_if_present(
+                server_src,
+                actual_server_sha,
+                script_real=_script_path().resolve(strict=True),
+                root_dir=active_layout.root_dir,
+            )
+
         # Check existing system runtime or perform 0.8.0 -> system migration.
         old_runtime = _existing_runtime(active_layout.etc_dir, expected_uid=root_uid)
         if old_runtime is not None and not value["https_port_explicit"]:
@@ -3572,6 +4039,15 @@ def _apply_managed_setup(
                 "origin": origin,
                 "rp_id": rp_id,
             })
+            # Stop invoking user's legacy services NOW (after sudo succeeded) so
+            # phone-only accounts can approve migration, and ports/DB flush cleanly.
+            _stop_invoking_user_legacy_services(
+                active_layout.platform,
+                invoking_uid,
+                nats_port=nats_port,
+                server_port=server_port,
+            )
+            stopped_legacy = True
             credentials = _migrate_legacy_state(
                 legacy_dir,
                 active_layout,
@@ -3589,17 +4065,6 @@ def _apply_managed_setup(
             )
         else:
             credentials = _credentials(active_layout.etc_dir, expected_uid=root_uid, write_uid=root_uid, write_gid=root_gid)
-
-        # Verify binary bytes (and SHA256SUMS for oshioki-server when present) and install root-owned copies if needed.
-        nats_src = Path(value["nats_bin"])
-        server_src = Path(value["server_bin"])
-        _, actual_nats_sha = _hash_regular_file(nats_src, "nats-server binary")
-        if actual_nats_sha != expected_nats_sha256:
-            fail("nats-server binary checksum mismatch; run setup again")
-        _, actual_server_sha = _hash_regular_file(server_src, "oshioki-server binary")
-        if actual_server_sha != expected_server_sha256:
-            fail("oshioki-server binary checksum mismatch; run setup again")
-        _verify_checksums_if_present(server_src, actual_server_sha, script_real=_script_path().resolve(strict=True))
 
         nats_bin_changed = False
         if _should_copy_binary(active_layout.platform, nats_src, root_uid=root_uid, stop_at=active_layout.root_dir):
@@ -3627,14 +4092,44 @@ def _apply_managed_setup(
         else:
             server_managed = server_src
 
-        # Check Serve route & HTTPS listener ownership (UID 0 tailscaled) before starting services.
+        # Check Serve route & HTTPS listener ownership before starting services.
         expected_serve = _expected_serve(rp_id, https_port, server_port)
-        existing_owned_route = _check_serve_route(tailscale_exec, expected_serve)
-        _check_https_listener(https_port, tailscale_ips, existing_owned_route, require_uid=0)
+        if tailscale_exec is not None:
+            existing_owned_route = _check_serve_route(tailscale_exec, expected_serve)
+            _check_https_listener(
+                https_port,
+                tailscale_ips,
+                existing_owned_route,
+                require_uid=0,
+                platform=active_layout.platform,
+                invoking_uid=invoking_uid,
+            )
+        else:
+            existing_owned_route = True
+            _check_https_listener(
+                https_port,
+                tailscale_ips,
+                existing_owned_route=True,
+                require_uid=0,
+                platform=active_layout.platform,
+                invoking_uid=invoking_uid,
+            )
 
         # Ensure no foreign-UID squatter holds nats_port or server_port before starting services.
-        _check_port_free_or_owned_by_uid(nats_port, service_uid, "NATS broker")
-        _check_port_free_or_owned_by_uid(server_port, service_uid, "Oshioki server")
+        _check_port_free_or_owned_by_uid(
+            nats_port,
+            service_uid,
+            "NATS broker",
+            allow_pid1=False,
+            platform=active_layout.platform,
+        )
+        _check_port_free_or_owned_by_uid(
+            server_port,
+            service_uid,
+            "Oshioki server",
+            allow_pid1=True,
+            platform=active_layout.platform,
+        )
 
         requester = {
             "NATS_URL": f"nats://127.0.0.1:{nats_port}",
@@ -3660,6 +4155,7 @@ def _apply_managed_setup(
             credentials=credentials,
             root_uid=root_uid,
             service_gid=service_gid,
+            platform=active_layout.platform,
         )
 
         # Start NATS, verify its listener UID BEFORE sending server_pass, then initialize JetStream.
@@ -3673,15 +4169,23 @@ def _apply_managed_setup(
             root_gid=root_gid,
             service_uid=service_uid,
             service_gid=service_gid,
+            server_port=server_port,
             nats_config_changed=nats_conf_changed,
             nats_bin_changed=nats_bin_changed,
         )
-        _wait_loopback_listener_uid(nats_port, service_uid, "NATS broker")
+        _wait_loopback_listener_uid(
+            nats_port,
+            service_uid,
+            "NATS broker",
+            allow_pid1=False,
+            platform=active_layout.platform,
+        )
         nats_url = f"nats://127.0.0.1:{nats_port}"
         _wait_nats(nats_url, credentials["server_user"], credentials["server_pass"], ensure_stream=True)
         _wait_nats(nats_url, requester["NATS_USER"], requester["NATS_PASS"], ensure_stream=False)
 
-        # Start oshioki-server, verify its listener UID BEFORE trusting /healthz or configuring Serve.
+        # Start oshioki-server (+ systemd .socket / launchd Sockets), verify its
+        # listener owner (service UID and/or PID 1) BEFORE trusting /healthz or Serve.
         _ensure_system_services(
             active_layout,
             nats_bin=nats_managed,
@@ -3691,25 +4195,44 @@ def _apply_managed_setup(
             root_gid=root_gid,
             service_uid=service_uid,
             service_gid=service_gid,
+            server_port=server_port,
             server_env_changed=server_env_changed,
             server_bin_changed=server_bin_changed,
         )
-        _wait_loopback_listener_uid(server_port, service_uid, "Oshioki server")
+        _wait_loopback_listener_uid(
+            server_port,
+            service_uid,
+            "Oshioki server",
+            allow_pid1=True,
+            platform=active_layout.platform,
+        )
         local_url = f"http://127.0.0.1:{server_port}"
         _wait_health(local_url, origin, rp_id, tls=False)
 
-        if not existing_owned_route:
+        if tailscale_exec is not None and not existing_owned_route:
             if _check_serve_route(tailscale_exec, expected_serve):
                 existing_owned_route = True
             else:
-                _check_https_listener(https_port, tailscale_ips, existing_owned_route=False, require_uid=0)
+                _check_https_listener(
+                    https_port,
+                    tailscale_ips,
+                    existing_owned_route=False,
+                    require_uid=0,
+                    platform=active_layout.platform,
+                    invoking_uid=invoking_uid,
+                )
                 result = _run([str(tailscale_exec), "serve", "--bg", f"--https={https_port}", local_url], timeout=30)
                 if result.returncode != 0:
                     fail("could not configure Tailscale Serve; no hook configuration was changed")
                 route_added = True
                 if not _check_serve_route(tailscale_exec, expected_serve):
                     fail("Tailscale Serve did not report the owned route after configuration; no hook configuration was changed")
-        _verify_tailscale_https_listener(https_port, tailscale_ips)
+        _verify_tailscale_https_listener(
+            https_port,
+            tailscale_ips,
+            platform=active_layout.platform,
+            invoking_uid=invoking_uid,
+        )
         health = _wait_health(origin, origin, rp_id, tls=True)
 
         # Persist runtime.json after services and Serve are verified healthy.
@@ -3747,7 +4270,7 @@ def _apply_managed_setup(
         }
     except SetupError as exc:
         cleanup_notes: list[str] = []
-        if route_added and expected_serve is not None:
+        if route_added and tailscale_exec is not None and expected_serve is not None:
             try:
                 _remove_added_route(tailscale_exec, expected_serve, https_port)
             except SetupError as cleanup:
@@ -3757,12 +4280,14 @@ def _apply_managed_setup(
                 _stop_system_services(active_layout, remove_units=True)
             except SetupError as cleanup:
                 cleanup_notes.append(f"Could not stop newly started system services: {cleanup}")
+        message = str(exc)
         if cleanup_notes:
-            raise SetupError(f"{exc}. {'; '.join(cleanup_notes)}") from exc
+            message = f"{message}. {'; '.join(cleanup_notes)}"
+        if stopped_legacy:
+            message = f"{message}\n{_legacy_reenable_commands(active_layout.platform, invoking_uid)}"
+        if message != str(exc):
+            raise SetupError(message) from exc
         raise
-    finally:
-        if tailscale_temp_dir is not None:
-            tailscale_temp_dir.cleanup()
 
 
 def _safe_rmtree_if_exists(path: Path, description: str) -> None:
@@ -3781,42 +4306,27 @@ def _apply_uninstall(
     layout: SystemLayout | None = None,
     root_uid: int = 0,
 ) -> None:
-    """Root-only uninstall of managed phone server system units/plists and verified Serve route."""
+    """Root-only uninstall of managed phone server system units/sockets/plists and verified Serve route."""
     value = _read_verified_staging(staging, expected_staging_sha256)
-    required = {"version", "nonce", "purge", "tailscale_bin", "tailscale_sha256"}
+    required = {"version", "nonce", "purge"}
     if set(value) != required:
         fail("uninstall staging file has unknown or missing fields")
     if not isinstance(value["purge"], bool):
         fail("uninstall staging file has invalid purge flag")
-    ts_raw = value["tailscale_bin"]
-    ts_sha = value["tailscale_sha256"]
-    if ts_raw is not None:
-        if not isinstance(ts_raw, str) or not ts_raw or not isinstance(ts_sha, str) or not SHA256_HEX_RE.fullmatch(ts_sha):
-            fail("uninstall staging file has invalid tailscale metadata")
 
     active_layout = layout or _system_layout()
     old_runtime = _existing_runtime(active_layout.etc_dir, expected_uid=root_uid) if active_layout.etc_dir.exists() else None
 
-    # Stop & remove managed system units/plists (never touching /etc/oshioki/).
-    _stop_system_services(active_layout, remove_units=True)
-
-    # Remove ONLY our exact verified Tailscale Serve route; never touch unrelated Serve routes.
-    if old_runtime is not None and ts_raw is not None:
-        ts_src = Path(ts_raw)
-        ts_bytes, actual_ts_sha = _hash_regular_file(ts_src, "tailscale executable")
-        if actual_ts_sha != ts_sha:
-            fail("tailscale executable checksum mismatch during uninstall")
-        ts_temp: tempfile.TemporaryDirectory[str] | None = None
-        ts_exec = ts_src
-        if not _is_root_trusted_binary(ts_src, root_uid=root_uid, stop_at=active_layout.root_dir):
-            ts_temp = tempfile.TemporaryDirectory(prefix="oshioki-tailscale-")
-            os.chmod(ts_temp.name, 0o700)
-            ts_exec = Path(ts_temp.name) / "tailscale"
-            _atomic_write_owned(ts_exec, ts_bytes, mode=0o700, uid=root_uid, gid=_root_gid(active_layout.platform), create_parent=False)
-        try:
-            _canon, rp_id, parsed_port = _origin_parts(old_runtime["origin"])
-            https_port = parsed_port or 443
-            expected = _expected_serve(rp_id, https_port, old_runtime["server_port"])
+    # Remove ONLY our exact verified Tailscale Serve route BEFORE stopping
+    # services/socket so no live Serve route is left pointing at a free port.
+    # Root NEVER runs a user-supplied tailscale binary; if no root-trusted
+    # tailscale exists, emit the non-secret route tuple for unprivileged cleanup.
+    ts_exec = _root_trusted_tailscale(active_layout, root_uid=root_uid)
+    if old_runtime is not None:
+        _canon, rp_id, parsed_port = _origin_parts(old_runtime["origin"])
+        https_port = parsed_port or 443
+        expected = _expected_serve(rp_id, https_port, old_runtime["server_port"])
+        if ts_exec is not None:
             current = _serve_config(ts_exec)
             if _serve_empty(current):
                 pass
@@ -3827,9 +4337,11 @@ def _apply_uninstall(
                     "Note: Tailscale Serve holds a different route; leaving it untouched.",
                     file=sys.stderr,
                 )
-        finally:
-            if ts_temp is not None:
-                ts_temp.cleanup()
+        else:
+            print(f"{USER_SERVE_CLEANUP_PREFIX}{rp_id} {https_port} {old_runtime['server_port']}")
+
+    # Stop & remove managed system units/sockets/plists (never touching /etc/oshioki/).
+    _stop_system_services(active_layout, remove_units=True)
 
     if value["purge"]:
         _safe_rmtree_if_exists(active_layout.etc_dir, "phone server config directory")
@@ -3839,6 +4351,12 @@ def _apply_uninstall(
             _safe_rmtree_if_exists(active_layout.log_dir, "phone server log directory")
         print("Managed phone server units, configuration, binaries, and state were purged.")
     else:
+        # Remove runtime.json on non-purge uninstall so a subsequent re-run
+        # after rolling back to 0.8.0 treats legacy state as a fresh migration,
+        # while preserving state.sqlite3 and other state/config files.
+        runtime_path = active_layout.etc_dir / "runtime.json"
+        if runtime_path.exists() and not runtime_path.is_symlink():
+            runtime_path.unlink(missing_ok=True)
         print(
             f"Managed phone server services were stopped and removed. "
             f"State and config were preserved under {active_layout.state_dir} and {active_layout.etc_dir}."
@@ -3867,7 +4385,7 @@ _INSTALL_BOOTSTRAP = f"'oshioki-phone-setup: install configuration'; exec({_INST
 
 _MANAGED_BOOTSTRAP = """
 import hashlib, os, stat, sys
-_, expected, staging_digest, nats_digest, server_digest, script, *args = sys.argv
+_, expected, staging_digest, nats_src, nats_digest, server_src, server_digest, script, *args = sys.argv
 fd = os.open(script, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 with os.fdopen(fd, "rb") as stream:
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -3875,7 +4393,7 @@ with os.fdopen(fd, "rb") as stream:
     source = stream.read(1024 * 1024 + 1)
 if len(source) > 1024 * 1024 or hashlib.sha256(source).hexdigest() != expected:
     sys.exit("setup script checksum mismatch; run setup again")
-sys.argv = [script, "--apply-managed-setup", "--staging-sha256", staging_digest, "--nats-sha256", nats_digest, "--server-sha256", server_digest, *args]
+sys.argv = [script, "--apply-managed-setup", "--staging-sha256", staging_digest, "--nats-src", nats_src, "--nats-sha256", nats_digest, "--server-src", server_src, "--server-sha256", server_digest, *args]
 exec(compile(source, "<oshioki-phone-setup>", "exec"), {"__name__": "__main__", "__file__": script})
 """
 _MANAGED_BOOTSTRAP = f"'oshioki-phone-setup: configure managed phone server'; exec({_MANAGED_BOOTSTRAP!r})"
@@ -3930,12 +4448,14 @@ def _sudo_managed_setup(
     config_dir: Path,
     args: argparse.Namespace,
     staging_digest: str,
+    nats_src: str,
     nats_digest: str,
+    server_src: str,
     server_digest: str,
 ) -> bytes:
     result = _run([
         args.sudo_bin, "/usr/bin/python3", "-I", "-S", "-c", _MANAGED_BOOTSTRAP,
-        args.setup_digest, staging_digest, nats_digest, server_digest,
+        args.setup_digest, staging_digest, nats_src, nats_digest, server_src, server_digest,
         str(args.setup_path), "--staging", str(staging), "--config-dir", str(config_dir),
     ], timeout=90)
     if result.stdout:
@@ -3948,13 +4468,15 @@ def _sudo_managed_setup(
     return result.stdout
 
 
-def _sudo_uninstall(staging: Path, args: argparse.Namespace, staging_digest: str) -> None:
+def _sudo_uninstall(staging: Path, args: argparse.Namespace, staging_digest: str) -> bytes:
     result = _run([
         args.sudo_bin, "/usr/bin/python3", "-I", "-S", "-c", _UNINSTALL_BOOTSTRAP,
         args.setup_digest, staging_digest, str(args.setup_path), "--staging", str(staging),
     ], timeout=60)
     if result.stdout:
-        sys.stdout.write(result.stdout.decode("utf-8", "replace"))
+        for line in result.stdout.decode("utf-8", "replace").splitlines(keepends=True):
+            if not line.startswith(USER_SERVE_CLEANUP_PREFIX):
+                sys.stdout.write(line)
     if result.stderr:
         sys.stderr.write(result.stderr.decode("utf-8", "replace"))
     if result.returncode != 0:
@@ -3962,6 +4484,7 @@ def _sudo_uninstall(staging: Path, args: argparse.Namespace, staging_digest: str
         if detail:
             fail(f"sudo could not uninstall the managed phone server: {detail}")
         fail("sudo could not uninstall the managed phone server")
+    return result.stdout
 
 
 def _staging_file(state: Path, payload: dict[str, Any], *, filename: str = ".config-staging.json") -> tuple[Path, str]:
@@ -4069,7 +4592,13 @@ def _status_mode(args: argparse.Namespace, *, layout: SystemLayout | None = None
     print(f"Managed config dir: {active_layout.etc_dir}")
     print(f"Managed state dir: {active_layout.state_dir}")
     print(f"Managed binary dir: {active_layout.bin_dir}")
-    print(f"Service definitions: {active_layout.nats_unit_path}, {active_layout.server_unit_path}")
+    if active_layout.server_socket_path is not None:
+        print(
+            f"Service definitions: {active_layout.nats_unit_path}, "
+            f"{active_layout.server_socket_path}, {active_layout.server_unit_path}"
+        )
+    else:
+        print(f"Service definitions: {active_layout.nats_unit_path}, {active_layout.server_unit_path}")
     if active_layout.log_dir is not None:
         print(f"Managed logs dir: {active_layout.log_dir}")
     print(f"User requester config: {user_state / 'requester.env'} ({'present' if (user_state / 'requester.env').is_file() else 'absent'})")
@@ -4106,6 +4635,11 @@ def _status_mode(args: argparse.Namespace, *, layout: SystemLayout | None = None
             enabled = _run([systemctl, "is-enabled", unit], timeout=10).stdout.decode("utf-8", "replace").strip() or "unknown"
             binary = _extract_unit_binary(active_layout, role) or "unknown"
             print(f"Service ({role}): {unit} [{present}, active={active}, enabled={enabled}] binary={binary}")
+        if active_layout.server_socket_path is not None:
+            sock_present = "present" if active_layout.server_socket_path.is_file() else "absent"
+            sock_active = _run([systemctl, "is-active", LINUX_SERVER_SOCKET], timeout=10).stdout.decode("utf-8", "replace").strip() or "unknown"
+            sock_enabled = _run([systemctl, "is-enabled", LINUX_SERVER_SOCKET], timeout=10).stdout.decode("utf-8", "replace").strip() or "unknown"
+            print(f"Socket (server): {LINUX_SERVER_SOCKET} [{sock_present}, active={sock_active}, enabled={sock_enabled}]")
 
     # Migration state.
     marker = user_state / MIGRATED_MARKER
@@ -4144,19 +4678,41 @@ def _status_mode(args: argparse.Namespace, *, layout: SystemLayout | None = None
     # Listener ownership checks.
     if is_root:
         if service_uid is not None:
-            for label, port in (("NATS", nats_port), ("server", server_port)):
+            for label, port, allow_pid1 in (("NATS", nats_port, False), ("server", server_port, True)):
                 try:
-                    _wait_loopback_listener_uid(port, service_uid, label, attempts=1, delay=0)
-                    print(f"Listener check ({label} 127.0.0.1:{port}): OK (sole owner uid={service_uid})")
+                    _wait_loopback_listener_uid(
+                        port,
+                        service_uid,
+                        label,
+                        attempts=1,
+                        delay=0,
+                        allow_pid1=allow_pid1,
+                        platform=active_layout.platform,
+                    )
+                    owner_desc = f"uid={service_uid} / PID 1 socket" if allow_pid1 else f"sole owner uid={service_uid}"
+                    print(f"Listener check ({label} 127.0.0.1:{port}): OK ({owner_desc})")
                 except SetupError as exc:
                     print(f"Listener check ({label} 127.0.0.1:{port}): WARN ({exc})")
-        try:
-            tailscale = _binary(args.tailscale_bin, TAILSCALE_ENV, [], "tailscale")
-            _dns, _orig, ips = _tailscale_status(tailscale)
-            _verify_tailscale_https_listener(https_port, ips, attempts=1, delay=0)
-            print(f"Listener check (HTTPS port {https_port}): OK (sole owner tailscaled uid=0)")
-        except SetupError as exc:
-            print(f"Listener check (HTTPS port {https_port}): WARN ({exc})")
+        # Root --status NEVER executes a user-chosen tailscale binary (flag/env/PATH).
+        trusted_ts = _root_trusted_tailscale(active_layout, root_uid=root_uid)
+        if trusted_ts is not None:
+            try:
+                _dns, _orig, ips = _tailscale_status(trusted_ts)
+                _verify_tailscale_https_listener(
+                    https_port,
+                    ips,
+                    attempts=1,
+                    delay=0,
+                    platform=active_layout.platform,
+                )
+                print(f"Listener check (HTTPS port {https_port}): OK (sole owner tailscaled uid=0)")
+            except SetupError as exc:
+                print(f"Listener check (HTTPS port {https_port}): WARN ({exc})")
+        else:
+            print(
+                f"Listener check (HTTPS port {https_port}): skipped tailscale CLI query "
+                "(no root-trusted tailscale binary installed)"
+            )
     else:
         print("Listener UID verification: skipped as non-root (run with sudo oshioki-phone-setup --status for full listener UID checks)")
 
@@ -4165,58 +4721,87 @@ def _uninstall_mode(args: argparse.Namespace) -> None:
     if args.direct or args.server_url or args.nats_config or args.server_only or args.check:
         fail("--uninstall cannot be combined with setup or --check options")
     _prepare_install(args)
-    tailscale_bin: str | None = None
-    tailscale_sha256: str | None = None
-    try:
-        ts_path = _binary(args.tailscale_bin, TAILSCALE_ENV, [], "tailscale").resolve(strict=True)
-        _, tailscale_sha256 = _hash_regular_file(ts_path, "tailscale executable")
-        tailscale_bin = str(ts_path)
-    except SetupError:
-        tailscale_bin = None
-        tailscale_sha256 = None
-
     user_state = _owned_directory(_default_user_state_dir(args), "phone setup state", 0o700)
     staging, digest = _staging_file(
         user_state,
-        {
-            "purge": bool(args.purge),
-            "tailscale_bin": tailscale_bin,
-            "tailscale_sha256": tailscale_sha256,
-        },
+        {"purge": bool(args.purge)},
         filename=".uninstall-staging.json",
     )
     try:
-        _sudo_uninstall(staging, args, digest)
+        stdout_bytes = _sudo_uninstall(staging, args, digest)
     finally:
         try:
             staging.unlink()
         except OSError:
             pass
 
+    # If root had no root-trusted tailscale binary (e.g., macOS Homebrew), remove
+    # ONLY the exact verified Serve route from the unprivileged user phase.
+    for line in stdout_bytes.decode("utf-8", "replace").splitlines():
+        if line.startswith(USER_SERVE_CLEANUP_PREFIX):
+            parts = line[len(USER_SERVE_CLEANUP_PREFIX) :].split()
+            if len(parts) == 3 and parts[1].isdecimal() and parts[2].isdecimal():
+                rp_id, https_port, server_port = parts[0], int(parts[1]), int(parts[2])
+                try:
+                    ts_bin = _binary(args.tailscale_bin, TAILSCALE_ENV, [], "tailscale")
+                    expected = _expected_serve(rp_id, https_port, server_port)
+                    current = _serve_config(ts_bin)
+                    if _serve_empty(current):
+                        pass
+                    elif _canonical(current) == _canonical(expected):
+                        _remove_added_route(ts_bin, expected, https_port)
+                    else:
+                        print(
+                            "Note: Tailscale Serve holds a different route; leaving it untouched.",
+                            file=sys.stderr,
+                        )
+                except SetupError as exc:
+                    print(
+                        f"Note: could not remove Tailscale Serve route on port {https_port} automatically ({exc}). "
+                        f"Inspect with `tailscale serve status`.",
+                        file=sys.stderr,
+                    )
+
 
 def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
+    platform = _platform()
+    layout = _system_layout(platform)
     tailscale = _binary(args.tailscale_bin, TAILSCALE_ENV, [], "tailscale")
-    nats_bin = _binary(args.nats_bin, NATS_ENV, [], "nats-server")
     script = _script_path()
+    # In managed mode, ignore environment binary overrides and ./target/*
+    # build trees; prefer fixed trusted system paths first unless the operator
+    # explicitly passes --nats-bin / --server-bin on the command line.
+    nats_bin = _binary(
+        args.nats_bin,
+        None,
+        [
+            layout.root_dir / "usr" / "bin" / "nats-server",
+            layout.root_dir / "usr" / "sbin" / "nats-server",
+            layout.root_dir / "usr" / "local" / "bin" / "nats-server",
+            layout.root_dir / "opt" / "homebrew" / "bin" / "nats-server",
+        ],
+        "nats-server",
+    )
     server_bin = _binary(
         args.server_bin,
-        SERVER_ENV,
+        None,
         [
+            layout.root_dir / "usr" / "sbin" / "oshioki-server",
+            layout.root_dir / "usr" / "local" / "sbin" / "oshioki-server",
             script.parent / "oshioki-server",
-            script.parent.parent / "target" / "release" / "oshioki-server",
-            script.parent.parent / "target" / "debug" / "oshioki-server",
-            Path("/usr/local/sbin/oshioki-server"),
-            Path("/usr/sbin/oshioki-server"),
         ],
         "oshioki-server",
     )
-    tailscale_real = tailscale.resolve(strict=True)
     nats_real = nats_bin.resolve(strict=True)
     server_real = server_bin.resolve(strict=True)
-    _, tailscale_sha256 = _hash_regular_file(tailscale_real, "tailscale executable")
     _, nats_sha256 = _hash_regular_file(nats_real, "nats-server binary")
     _, server_sha256 = _hash_regular_file(server_real, "oshioki-server binary")
-    _verify_checksums_if_present(server_real, server_sha256, script_real=script.resolve(strict=True))
+    _verify_checksums_if_present(
+        server_real,
+        server_sha256,
+        script_real=script.resolve(strict=True),
+        root_dir=layout.root_dir,
+    )
 
     dns, _origin, tailscale_ips = _tailscale_status(tailscale)
     user_state = _default_user_state_dir(args)
@@ -4254,15 +4839,12 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
     else:
         fail("Tailscale Serve already has another route; refusing to replace it (remove it or choose an external server)")
 
-    platform = _platform()
-    layout = _system_layout(platform)
-
     if args.check:
         hidden_note = False
         if existing_owned_route and platform == "Linux" and _hidden_serve_sockets(https_port, tailscale_ips):
             hidden_note = True
         else:
-            _check_https_listener(https_port, tailscale_ips, existing_owned_route)
+            _check_https_listener(https_port, tailscale_ips, existing_owned_route, platform=platform)
         print(f"Would run root-managed Oshioki server at {origin} through Tailscale Serve (RP ID {rp_id}).")
         print(f"Service account: {layout.service_user}:{layout.service_group}; config: {layout.etc_dir}; state: {layout.state_dir}")
         print("Tailscale Serve is already owned by this setup." if existing_owned_route else "Tailscale Serve is empty and can be configured.")
@@ -4277,24 +4859,39 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
         return
 
     # Unprivileged preparation before sudo: root never creates or chowns files in $HOME.
+    # Leave any legacy 0.8.0 user services RUNNING during sudo so phone-only
+    # accounts can still approve the migration prompt on their phone!
     user_state = _owned_directory(user_state, "phone setup state", 0o700)
     requester = _requester_credentials(user_state, args.nats_port)
-
-    renamed_legacy: list[tuple[Path, Path]] = []
     if legacy_runtime is not None:
         _validate_legacy_state_preflight(user_state, os.getuid())
-        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        renamed_legacy = _stop_and_archive_legacy_user_services(platform, ts)
+
+    # If no root-trusted tailscale binary exists (e.g., macOS Homebrew),
+    # configure Tailscale Serve in the unprivileged user phase so root NEVER
+    # executes a user-owned tailscale binary; root independently verifies the
+    # resulting HTTPS listener owner and HTTPS /healthz.
+    user_route_added = False
+    if _root_trusted_tailscale(layout) is None and not existing_owned_route:
+        local_url = f"http://127.0.0.1:{args.server_port}"
+        res = _run([str(tailscale), "serve", "--bg", f"--https={https_port}", local_url], timeout=30)
+        if res.returncode != 0:
+            fail("could not configure Tailscale Serve; no hook configuration was changed")
+        user_route_added = True
+        if not _check_serve_route(tailscale, expected):
+            try:
+                _remove_added_route(tailscale, expected, https_port)
+            except SetupError:
+                pass
+            fail("Tailscale Serve did not report the owned route after configuration; no hook configuration was changed")
 
     staging_payload: dict[str, Any] = {
         "origin": origin,
         "rp_id": rp_id,
+        "tailscale_ips": sorted(tailscale_ips),
         "nats_port": args.nats_port,
         "server_port": args.server_port,
         "https_port": https_port,
         "https_port_explicit": args.https_port is not None,
-        "tailscale_bin": str(tailscale_real),
-        "tailscale_sha256": tailscale_sha256,
         "nats_bin": str(nats_real),
         "server_bin": str(server_real),
         "nats_sha256": nats_sha256,
@@ -4306,11 +4903,22 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
     }
     staging, staging_digest = _staging_file(user_state, staging_payload, filename=".setup-staging.json")
     try:
-        _sudo_managed_setup(staging, config_dir, args, staging_digest, nats_sha256, server_sha256)
+        _sudo_managed_setup(
+            staging,
+            config_dir,
+            args,
+            staging_digest,
+            str(nats_real),
+            nats_sha256,
+            str(server_real),
+            server_sha256,
+        )
     except SetupError as exc:
-        if renamed_legacy:
-            restore = _legacy_reenable_commands(renamed_legacy, platform)
-            raise SetupError(f"{exc}\n{restore}") from exc
+        if user_route_added:
+            try:
+                _remove_added_route(tailscale, expected, https_port)
+            except SetupError as cleanup:
+                raise SetupError(f"{exc}. Check Tailscale Serve port {https_port}: {cleanup}") from exc
         raise
     finally:
         try:
@@ -4319,19 +4927,24 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
             pass
 
     if legacy_runtime is not None:
+        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        _archive_legacy_user_units(platform, ts)
         marker_text = (
             f"migrated_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
             f"etc_dir={layout.etc_dir}\n"
             f"state_dir={layout.state_dir}\n"
         )
         _atomic_write(migrated_marker, marker_text.encode(), 0o600)
+        nats_service_name = DARWIN_NATS_LABEL if platform == "Darwin" else LINUX_NATS_UNIT
         print(f"Migrated legacy 0.8.0 user-level phone server state from {user_state} to {layout.state_dir}.")
         print(f"Legacy files in {user_state} were kept intact as a rollback backup.")
         print("Rotated internal server_pass automatically.")
         print(
             "Security notice: hook_pass was preserved so existing paired sudo hooks and rollback stay intact. "
             "Because hook_pass was previously readable by your user account under 0.8.0, rotate it when ready "
-            "following docs/phone-enrollment.md (Rotate an existing host's NATS credentials)."
+            f"by updating {layout.etc_dir / 'credentials.json'}, {layout.etc_dir / 'nats.conf'} (and restarting "
+            f"{nats_service_name}), and /etc/oshioki/config.env (+ install.env if present), following "
+            "docs/phone-enrollment.md (Rotate an existing host's NATS credentials)."
         )
 
     if args.server_only:
@@ -4371,7 +4984,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--staging", help=argparse.SUPPRESS)
     parser.add_argument("--staging-sha256", help=argparse.SUPPRESS)
+    parser.add_argument("--nats-src", help=argparse.SUPPRESS)
     parser.add_argument("--nats-sha256", help=argparse.SUPPRESS)
+    parser.add_argument("--server-src", help=argparse.SUPPRESS)
     parser.add_argument("--server-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--role", help=argparse.SUPPRESS)
     return parser
@@ -4397,14 +5012,26 @@ def main(argv: list[str] | None = None) -> int:
             _install_config(Path(args.staging), Path(args.config_dir), args.staging_sha256)
             return 0
         if args.apply_managed_setup:
-            if not args.staging or not args.staging_sha256 or not args.nats_sha256 or not args.server_sha256:
-                fail("--apply-managed-setup requires --staging, --staging-sha256, --nats-sha256, and --server-sha256")
+            if (
+                not args.staging
+                or not args.staging_sha256
+                or not args.nats_src
+                or not args.nats_sha256
+                or not args.server_src
+                or not args.server_sha256
+            ):
+                fail(
+                    "--apply-managed-setup requires --staging, --staging-sha256, "
+                    "--nats-src, --nats-sha256, --server-src, and --server-sha256"
+                )
             _apply_managed_setup(
                 Path(args.staging),
                 Path(args.config_dir),
                 args.staging_sha256,
                 args.nats_sha256,
                 args.server_sha256,
+                expected_nats_src=args.nats_src,
+                expected_server_src=args.server_src,
             )
             return 0
         if args.apply_uninstall:
