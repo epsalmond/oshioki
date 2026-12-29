@@ -11,14 +11,21 @@ on:
       publish:
         type: boolean
         default: false
+    outputs:
+      msi_sha256:
+        description: SHA-256 of the built Windows x64 MSI
+        value: ${{ jobs.build.outputs.msi_sha256 }}
 
 permissions:
   contents: read
 
 jobs:
-  x64:
+  build:
     runs-on: windows-2025
     timeout-minutes: 40
+    outputs:
+      msi_sha256: ${{ steps.package.outputs.msi_sha256 }}
+      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,34 +44,94 @@ jobs:
         run: python -X utf8 scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/build-windows-source.json"
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: ${{ !inputs.publish && !inputs.version }}
         with:
-          shared-key: windows-msvc
+          shared-key: windows-msvc-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked -p oshioki-windows -p oshioki-windows-uac-cp
-      - run: cargo clippy --locked -p oshioki-windows -p oshioki-windows-uac-cp --all-targets -- -D warnings
-      - name: Test service isolation, decisions, failed upgrade and rollback
-        run: ./windows/test-msi.ps1
       - name: Build the x64 MSI
         env:
           VERSION: ${{ inputs.version }}
         run: ./windows/build-msi.ps1 -ExpectedVersion $env:VERSION
-      - name: Verify release payload and test published upgrade paths
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./windows/test-release.ps1 -HostedRunner
-      - name: Stage the package and verified source identity
-        if: inputs.version
+      - name: Verify release MSI payload
+        run: ./windows/test-release.ps1
+      - id: package
+        name: Stage the package and record SHA-256
         env:
           VERSION: ${{ inputs.version }}
           PUBLISH: ${{ inputs.publish }}
         run: |
-          Copy-Item "target/windows-msi/release/oshioki-windows-x64-$env:VERSION.msi" .
-          if ($env:PUBLISH -eq 'true') { Copy-Item "$env:RUNNER_TEMP/build-windows-source.json" . }
+          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Could not read workspace version' }
+          $version = ($metadata.packages | Where-Object name -eq 'oshioki-windows').version
+          if (!$version -or ($env:VERSION -and $version -cne $env:VERSION)) { throw 'Expected the workspace release version' }
+          $name = "oshioki-windows-x64-$version.msi"
+          Copy-Item -LiteralPath (Join-Path 'target\windows-msi\release' $name) -Destination $name
+          if (!(Test-Path -LiteralPath $name -PathType Leaf) -or ((Get-Item -LiteralPath $name).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected staged MSI: $name"
+          }
+          $hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cnotmatch '^[0-9a-f]{64}$') { throw "Invalid MSI SHA-256: $hash" }
+          if ($env:PUBLISH -eq 'true') {
+            Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'build-windows-source.json') -Destination 'build-windows-source.json'
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "msi_sha256=$hash" -Encoding utf8NoBOM
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$version" -Encoding utf8NoBOM
       - uses: actions/upload-artifact@v4
-        if: inputs.version
         with:
           name: windows
           if-no-files-found: error
           path: |
-            oshioki-windows-x64-*.msi
+            oshioki-windows-x64-${{ steps.package.outputs.version }}.msi
             build-windows-source.json
+
+  test:
+    needs: [build]
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify exact source before testing
+        if: inputs.publish
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          TAG_OBJECT: ${{ inputs.tag_object }}
+        run: python -X utf8 scripts/verify-release-tag "${GITHUB_REF#refs/tags/}" "$SOURCE_COMMIT" "$TAG_OBJECT" >"$RUNNER_TEMP/test-windows-source.json"
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: ${{ !inputs.publish && !inputs.version }}
+        with:
+          shared-key: windows-msvc-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: ${{ runner.temp }}/candidate-windows
+      - name: Verify downloaded MSI hash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          MSI_SHA256: ${{ needs.build.outputs.msi_sha256 }}
+        run: |
+          if ($env:MSI_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw "Invalid expected MSI SHA-256: $env:MSI_SHA256" }
+          $msi = Join-Path (Join-Path $env:RUNNER_TEMP 'candidate-windows') "oshioki-windows-x64-$env:VERSION.msi"
+          if (!(Test-Path -LiteralPath $msi -PathType Leaf) -or ((Get-Item -LiteralPath $msi).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected downloaded MSI: $msi"
+          }
+          $actual = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -cne $env:MSI_SHA256) { throw "Downloaded MSI hash mismatch: expected $env:MSI_SHA256, got $actual" }
+      - run: cargo test --locked -p oshioki-windows -p oshioki-windows-uac-cp
+      - run: cargo clippy --locked -p oshioki-windows -p oshioki-windows-uac-cp --all-targets -- -D warnings
+      - name: Test service isolation, decisions, failed upgrade and rollback
+        run: ./windows/test-msi.ps1
+      - name: Test release MSI install and published upgrade paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: ./windows/test-release.ps1 -HostedRunner -MsiPath "$env:RUNNER_TEMP\candidate-windows\oshioki-windows-x64-$env:VERSION.msi" -SkipPayloadMatch

@@ -8,9 +8,11 @@ from pathlib import Path
 import plistlib
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -34,6 +36,8 @@ LOCAL_PREPARATION = SOURCE.split("# Scenario E:", 1)[1].split("reset_sudo_ticket
 LOCAL_PREPARATION = "# Scenario E:" + LOCAL_PREPARATION
 DARWIN_AUTOSTART = SETUP_SOURCE.split("start_agent() {", 1)[1]
 DARWIN_AUTOSTART = DARWIN_AUTOSTART.split("  Darwin)\n", 1)[1].split("  Linux)\n", 1)[0].rsplit("    ;;", 1)[0]
+NATS_PROBE = re.search(r'(nats_probe\(\) \{.*?\n\})', SETUP_SOURCE, re.S).group(1)
+ADHOC_NOTE_FN = re.search(r'(note_adhoc_mac_signing\(\) \{.*?\n\})', SETUP_SOURCE, re.S).group(1)
 PLUTIL = re.search(r'cat > "\$TEST_ROOT/fake-bin/plutil" <<\x27SH\x27\n(.*?)\nSH',
                   SOURCE, re.S).group(1)
 
@@ -145,6 +149,53 @@ fi
                     else:
                         self.assertFalse(any(key.startswith("NATS_") for key in configured), configured)
                         self.assertNotIn("agent connected to its NATS bus", result.stderr)
+
+    def test_adhoc_mac_signing_note(self):
+        cases = [
+            ("adhoc", "Darwin", "Signature=adhoc\nTeamIdentifier=not set\n", 0, True),
+            ("missing-team", "Darwin", "Format=Mach-O thin (arm64)\n", 0, True),
+            ("unsigned", "Darwin", "/path/oshioki-agent: code object is not signed at all\n", 1, True),
+            ("codesign-other-error", "Darwin", "Permission denied\n", 1, False),
+            ("developer-id", "Darwin", "Authority=Developer ID Application: Example\nTeamIdentifier=ABCDE12345\n", 0, False),
+            ("codesign-absent", "Darwin", None, 0, False),
+            ("linux", "Linux", "Signature=adhoc\nTeamIdentifier=not set\n", 0, False),
+        ]
+        for label, os_name, cs_output, cs_rc, expect_note in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="oshioki-adhoc-note-", dir="/tmp") as tmp:
+                root = Path(tmp)
+                agent = root / "oshioki-agent"
+                agent.write_text("#!/bin/sh\n")
+                agent.chmod(0o755)
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                uname = fake_bin / "uname"
+                uname.write_text(f"#!/bin/sh\necho {os_name}\n")
+                uname.chmod(0o755)
+                if cs_output is not None:
+                    codesign = fake_bin / "codesign"
+                    codesign.write_text(f"#!/bin/sh\ncat <<'EOF' >&2\n{cs_output}EOF\nexit {cs_rc}\n")
+                    codesign.chmod(0o755)
+                script = ('set -euo pipefail\ninfo() { echo "oshioki-laptop-setup: $*" >&2; }\n'
+                          + ADHOC_NOTE_FN + '\nnote_adhoc_mac_signing\n')
+                path = f"{fake_bin}:/usr/bin:/bin" if cs_output is not None else f"{fake_bin}"
+                if cs_output is None:
+                    # Ensure real codesign cannot be found on macOS hosts either.
+                    for tool in ("sed", "grep", "head"):
+                        for directory in ("/usr/bin", "/bin"):
+                            src = Path(directory) / tool
+                            if src.exists():
+                                (fake_bin / tool).symlink_to(src)
+                                break
+                result = subprocess.run(["/bin/bash", "-c", script],
+                                        env=dict(PATH=path, AGENT_BIN=str(agent)),
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if expect_note:
+                    self.assertIn("lacks the hardened runtime and signing entitlements", result.stderr)
+                    self.assertIn("docs/native-agent.md", result.stderr)
+                    self.assertNotIn("isolate the Secure Enclave", result.stderr)
+                else:
+                    self.assertNotIn("hardened runtime", result.stderr)
 
     def test_symlinked_temp_parent_keeps_exact_keg_checks(self):
         # Model Darwin's /tmp -> /private/tmp on every host. Spaces also catch
@@ -526,6 +577,237 @@ time.sleep(60)
                             os.waitpid(-1, 0)
                         except ChildProcessError:
                             break
+
+
+class NatsProbeTests(unittest.TestCase):
+    def _descendant_pids(self, root_pid):
+        """Return all live descendant PIDs of root_pid (excluding root_pid)."""
+        children = {}
+        if Path("/proc").is_dir():
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                try:
+                    stat_text = (entry / "stat").read_text()
+                except OSError:
+                    continue
+                rparen = stat_text.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat_text[rparen + 2:].split()
+                if len(fields) < 2:
+                    continue
+                ppid = int(fields[1])
+                children.setdefault(ppid, []).append(pid)
+        else:
+            rows = subprocess.run(
+                ["ps", "-axo", "pid=,ppid="],
+                capture_output=True, text=True, timeout=2, check=True,
+            ).stdout.splitlines()
+            for row in rows:
+                parts = row.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
+        descendants = []
+        queue = list(children.get(root_pid, []))
+        while queue:
+            pid = queue.pop()
+            descendants.append(pid)
+            queue.extend(children.get(pid, []))
+        return descendants
+
+    def _run_probe(self, url, user, password, *, stall_event=None, reply_line=b"PONG\r\n",
+                   on_connected=None, extra_env=None, cwd=None):
+        """Run the real nats_probe function against a mock loopback NATS server."""
+        connected = threading.Event()
+        received = {}
+        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_sock.bind(("127.0.0.1", 0))
+        port = server_sock.getsockname()[1]
+        server_sock.listen(1)
+        server_sock.settimeout(5)
+
+        def serve():
+            try:
+                conn, _ = server_sock.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(5)
+                connected.set()
+                if stall_event is not None:
+                    stall_event.wait(timeout=5)
+                conn.sendall(b'INFO {"auth_required":true,"max_payload":1048576}\r\n')
+                buf = b""
+                while buf.count(b"\r\n") < 2:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                received["raw"] = buf
+                conn.sendall(reply_line)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="oshioki-nats-probe-", dir="/tmp") as tmp:
+                tmp_path = Path(tmp)
+                creds_file = tmp_path / "creds"
+                # Store credentials in a private file read by bash so neither
+                # the test harness argv nor environment carries the canary.
+                creds_file.write_bytes(
+                    f"nats://127.0.0.1:{port}\0{user}\0{password}".encode("utf-8")
+                    if url is None else f"{url}\0{user}\0{password}".encode("utf-8")
+                )
+                creds_file.chmod(0o600)
+                script_file = tmp_path / "run.sh"
+                script_file.write_text(
+                    "set -euo pipefail\n"
+                    "info() { echo \"$*\" >&2; }\n"
+                    + NATS_PROBE + "\n"
+                    "exec 3< \"$1\"\n"
+                    "IFS= read -r -d '' PROBE_URL <&3 || true\n"
+                    "IFS= read -r -d '' PROBE_USER <&3 || true\n"
+                    "IFS= read -r -d '' PROBE_PASS <&3 || true\n"
+                    "exec 3<&-\n"
+                    "nats_probe \"$PROBE_URL\" \"$PROBE_USER\" \"$PROBE_PASS\"\n"
+                )
+                env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+                if extra_env:
+                    env.update(extra_env)
+                proc = subprocess.Popen(
+                    ["bash", str(script_file), str(creds_file)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=cwd,
+                    env=env,
+                )
+                try:
+                    if on_connected is not None:
+                        self.assertTrue(connected.wait(timeout=4), "nats_probe did not connect")
+                        on_connected(proc.pid)
+                    stdout, stderr = proc.communicate(timeout=8)
+                finally:
+                    if stall_event is not None:
+                        stall_event.set()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=4)
+        finally:
+            server_sock.close()
+            thread.join(timeout=4)
+        return proc.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace"), received
+
+    def test_nats_probe_keeps_credentials_out_of_child_argv_and_env(self):
+        canary_user = "canary-nats-user-4a3b2c"
+        canary_pass = "canary-nats-secret-9f8e7d6c"
+        release = threading.Event()
+        observed = {"python_seen": False, "cmdlines": [], "environs": []}
+
+        def inspect_children(bash_pid):
+            try:
+                descendants = self._descendant_pids(bash_pid)
+                self.assertTrue(descendants, "expected at least one child process during probe stall")
+                for pid in descendants:
+                    if Path(f"/proc/{pid}/cmdline").is_file():
+                        try:
+                            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+                            environ = Path(f"/proc/{pid}/environ").read_bytes()
+                        except OSError:
+                            continue
+                        observed["cmdlines"].append(cmdline)
+                        observed["environs"].append(environ)
+                        if b"python" in cmdline.split(b"\0", 1)[0]:
+                            observed["python_seen"] = True
+                    else:
+                        ps = subprocess.run(
+                            ["ps", "-p", str(pid), "-o", "args="],
+                            capture_output=True, text=True, timeout=2,
+                        )
+                        if ps.returncode == 0:
+                            args_bytes = ps.stdout.encode("utf-8", "replace")
+                            observed["cmdlines"].append(args_bytes)
+                            if b"python" in args_bytes:
+                                observed["python_seen"] = True
+            finally:
+                release.set()
+
+        rc, stdout, stderr, received = self._run_probe(
+            None, canary_user, canary_pass,
+            stall_event=release, reply_line=b"PONG\r\n",
+            on_connected=inspect_children,
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertTrue(observed["python_seen"], f"did not observe python3 child in {observed['cmdlines']}")
+        for cmdline in observed["cmdlines"]:
+            self.assertNotIn(canary_pass.encode(), cmdline, "NATS password leaked into child argv")
+            self.assertNotIn(canary_user.encode(), cmdline, "NATS user leaked into child argv")
+            self.assertNotIn(b"nats://127.0.0.1:", cmdline, "NATS URL leaked into child argv")
+        for environ in observed["environs"]:
+            self.assertNotIn(canary_pass.encode(), environ, "NATS password leaked into child environ")
+        self.assertNotIn(canary_pass, stdout)
+        self.assertNotIn(canary_pass, stderr)
+        connect_line = received["raw"].split(b"\r\n", 1)[0].decode("utf-8")
+        self.assertTrue(connect_line.startswith("CONNECT "), connect_line)
+        payload = json.loads(connect_line[len("CONNECT "):])
+        self.assertEqual(payload["user"], canary_user)
+        self.assertEqual(payload["pass"], canary_pass)
+
+    def test_nats_probe_success_and_err_never_echo_password(self):
+        canary_user = "probe-user"
+        canary_pass = "canary-p@ss 'quoted' $HOME `id` \\ line1\nline2"
+
+        rc, stdout, stderr, received = self._run_probe(
+            None, canary_user, canary_pass, reply_line=b"PONG\r\n",
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertNotIn(canary_pass, stdout)
+        self.assertNotIn(canary_pass, stderr)
+        connect_line = received["raw"].split(b"\r\n", 1)[0].decode("utf-8")
+        payload = json.loads(connect_line[len("CONNECT "):])
+        self.assertEqual(payload["user"], canary_user)
+        self.assertEqual(payload["pass"], canary_pass)
+
+        # Standard NATS -ERR rejection must fail without echoing the canary.
+        rc, stdout, stderr, _ = self._run_probe(
+            None, canary_user, canary_pass,
+            reply_line=b"-ERR 'Authorization Violation'\r\n",
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("server rejected the connection", stderr)
+        self.assertIn("Authorization Violation", stderr)
+        self.assertNotIn(canary_pass, stdout)
+        self.assertNotIn(canary_pass, stderr)
+
+        # Even if a server echoes the password in -ERR, redact it.
+        simple_canary = "canary-echoed-secret-xyz"
+        rc, stdout, stderr, _ = self._run_probe(
+            None, canary_user, simple_canary,
+            reply_line=f"-ERR 'rejected {simple_canary}'\r\n".encode("utf-8"),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("server rejected the connection", stderr)
+        self.assertNotIn(simple_canary, stdout)
+        self.assertNotIn(simple_canary, stderr)
+
+    def test_nats_probe_ignores_cwd_and_pythonpath(self):
+        with tempfile.TemporaryDirectory(prefix="oshioki-nats-py-", dir="/tmp") as tmp:
+            tmp_path = Path(tmp)
+            marker = tmp_path / "pwned"
+            (tmp_path / "json.py").write_text(
+                f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\nraise SystemExit(99)\n"
+            )
+            rc, stdout, stderr, _ = self._run_probe(
+                None, "probe-user", "probe-pass",
+                reply_line=b"PONG\r\n",
+                cwd=str(tmp_path),
+                extra_env={"PYTHONPATH": str(tmp_path)},
+            )
+            self.assertEqual(rc, 0, stderr)
+            self.assertFalse(marker.exists(), "nats_probe imported json.py from CWD or PYTHONPATH")
 
 
 if __name__ == "__main__":

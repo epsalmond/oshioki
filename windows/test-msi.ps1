@@ -33,6 +33,27 @@ function Get-StateHashes {
         (Get-FileHash -LiteralPath (Join-Path $state $name)).Hash
     }
 }
+function Assert-ServiceRecovery {
+    $deadline = (Get-Date).AddSeconds(5)
+    while ($true) {
+        $failure = (& "$env:SystemRoot\System32\sc.exe" qfailure $service | Out-String)
+        $failureCode = $LASTEXITCODE
+        $flag = (& "$env:SystemRoot\System32\sc.exe" qfailureflag $service | Out-String)
+        $flagCode = $LASTEXITCODE
+        if ($failureCode -eq 0 -and $flagCode -eq 0 -and
+            $failure -match 'RESET_PERIOD.*:\s*86400' -and
+            $failure -match 'RESTART -- Delay = 5000 milliseconds' -and
+            $failure -match 'RESTART -- Delay = 10000 milliseconds' -and
+            $failure -match 'RESTART -- Delay = 30000 milliseconds' -and
+            $flag -match 'FAILURE_ACTIONS_ON_NONCRASH_FAILURES\s*:\s*TRUE') {
+            return
+        }
+        if ((Get-Date) -ge $deadline) {
+            throw "Unexpected service recovery configuration:`n$failure`n$flag"
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
 function Assert-Installation([string]$Version) {
     $product = @(Get-DevProduct)
     if (!$Version) {
@@ -43,11 +64,13 @@ function Assert-Installation([string]$Version) {
     } else {
         if ($product.Count -ne 1 -or $product[0].DisplayVersion -cne $Version -or
             (Get-Service $service).Status -ne 'Running' -or
+            !(Test-Path -LiteralPath (Join-Path $bin 'verify-msi.ps1')) -or
             !(Test-Path -LiteralPath (Join-Path $bin 'oshioki_uac_cp.dll')) -or
             !(Test-Path $cpKey) -or !(Test-Path $clsidKey)) { throw "Expected running $Version with Credential Provider" }
         $v = [version]$Version
         $expected = 'v{0:d3}.{1:d3}.{2:d5}' -f $v.Major,$v.Minor,$v.Build
         if ((Get-ItemProperty $key).Version -cne $expected) { throw 'Wrong persisted version marker' }
+        Assert-ServiceRecovery
     }
     if ($hashes -and (Compare-Object $hashes (Get-StateHashes))) { throw 'Enrollment or settings changed' }
 }

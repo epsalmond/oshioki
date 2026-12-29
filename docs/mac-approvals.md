@@ -65,11 +65,14 @@ command has been in view. No click is required. Touch the sensor once to
 authorize the Secure Enclave signature for that request. Keyboard input
 cannot approve it.
 
-Touch ID pauses if the panel becomes invisible, moves to another display,
-or needs to move or resize to fit the screen. The one-second delay and
-scroll check restart when the panel is visible again. If the new display
-is too small to show the request, the panel closes without signing.
-Retry on a larger display.
+Touch ID pauses if the panel becomes invisible, is covered by another
+window, moves to another display, or needs to move or resize to fit the
+screen. The one-second delay and scroll check restart when the panel is
+visible again. If a persistent screen-dimming or full-display overlay keeps
+the panel paused, pause or quit the overlay, or set
+`OSHIOKI_APPROVAL_UI=sheet` in the agent's environment. If the new display is
+too small to show the request, the panel closes without signing. Retry on a
+larger display.
 
 A locked screen waits until unlock. The deadline dismisses the panel and
 leaves the request unanswered. PAM can then fall back to a password, and
@@ -100,6 +103,24 @@ key. Retrying cannot repair that key: follow
 Identity creation and loading need the user's unlocked login keychain.
 `User interaction is not allowed` usually means setup is running outside
 that graphical session. Run setup in a Terminal window on the Mac.
+
+On all current macOS builds (not only unsigned or ad-hoc signed builds),
+"what you see is what you sign" and Touch-ID-gated Ledger reading hold
+against remote requesters, NATS peers, the Oshioki server, and other local
+accounts—not against other processes running as the same macOS user.
+Same-user code can read the enclave key blob in `agent.json`, swap
+`history-key.json` and edit `settings.json` (`recording`,
+`capture_commands`) to read *future* receipts (already-sealed receipts
+remain unreadable without Touch ID), or replace the user-owned `LaunchAgent`
+or `agent.sock`. Developer ID signing with hardened runtime and entitlements
+(`scripts/mac/bundle-agent --sign`) blocks `DYLD_INSERT_LIBRARIES` library
+injection and restricts the Data Protection box-secret item, but does not
+yet isolate the `agent.json` enclave blob or Ledger `history-key.json` /
+`settings.json` (which would require moving those keys into a keychain
+access group). A genuine Touch ID touch is still required to sign any
+approval. See
+[native identities and pairing](native-agent.md#same-user-boundary-on-macos)
+and [SECURITY.md](../SECURITY.md).
 
 For bundle signing and release checks, see [contributing](../CONTRIBUTING.md).
 

@@ -169,12 +169,13 @@ under `~/.local/share/oshioki/phone-server` migrates in place:
 
 | Hook | Server | Enrollment and revocation |
 | --- | --- | --- |
-| Previous | Updated | New records are unowned. Empty revokes still disable unowned devices. For owned devices the old hook disables locally and receives an acknowledgement even if the server record stays active. |
-| Updated | Previous | The server ignores the optional intent field and revoke body. Server records have no ownership protection until both ends are updated and a fresh identity is enrolled. |
-| Updated | Updated | New records belong to the enrolling host. Only a matching owner can change or disable them. See [device revocation](configuration.md#device-revocation). |
+| Previous | Updated | New records are unowned when the intent omits `owner_secret`. Legacy hooks that omit `activation_secret_hash` still activate without an activation secret. Empty revokes still disable unowned devices. For owned devices the old hook disables locally and receives an acknowledgement even if the server record stays active. |
+| Updated | Previous | The server ignores the optional intent fields (`owner_secret`, `activation_secret_hash`), activation `activation_secret`, and revoke body. Server records have no ownership or single-use activation-secret protection until both ends are updated and a fresh identity is enrolled. |
+| Updated | Updated | New records belong to the enrolling host. NATS intents commit `activation_secret_hash` and activations present the matching single-use `activation_secret` (separate from the reusable `owner_secret`), so only the enrolling host can activate, and only the matching owner can change or disable them. See [device revocation](configuration.md#device-revocation). |
 
-Agent and browser pairing messages are unchanged. Schema 5 gains additive
-ownership tables. Rolling back the server leaves the database readable and
+Agent and browser pairing messages are unchanged. Ownership, activation-policy,
+abandoned-outbox, and seen-assertion tables are additive without bumping
+`user_version`. Rolling back the server leaves the database readable and
 removes enforcement for as long as the old server runs.
 
 ## Mixed-version matrix
@@ -212,6 +213,14 @@ Must keep working:
 - Previous-release enrolled hook with the candidate server and native or
   browser approver, including completing the same request across a server
   restart before its original expiry.
+- Additive per-enrollment activation secret
+  (`EnrollmentIntentV1.activation_secret_hash` and
+  `ActivationV1.activation_secret`). Older servers ignore the new fields
+  without changing `EnrollmentIntentV1.version` or `ActivationV1.version`;
+  updated servers require a matching single-use `activation_secret` whenever
+  `activation_secret_hash` was set on the intent while continuing to accept
+  legacy activations without an activation secret (or activations arriving
+  after a rolling server upgrade when no policy row was stored for the intent).
 - Additive agent context (`reason`, `origin`, `supports_filter_deny`) on
   `RequestV1` and `SubmittedAuthContextV1`. Older approvers ignore the new
   fields without changing `RequestV1.version` or `AuthRequestV1.version`.

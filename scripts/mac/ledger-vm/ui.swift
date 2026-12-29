@@ -170,6 +170,47 @@ case "cover-history":
         }
     }
     withExtendedLifetime((window, announce)) { app.run() }
+case "cover-rect":
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let cx = Double(args[1])!
+    let cy = NSScreen.screens.first!.frame.maxY - Double(args[2])!
+    let width = Double(args[3])!
+    let height = Double(args[4])!
+    let mode = args[5]
+    let ready = args[6]
+    let fakeText = args.count > 7 ? args[7] : nil
+    let window = NSPanel(contentRect: NSRect(x: cx - width / 2, y: cy - height / 2, width: width, height: height),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    if mode == "nonopaque" {
+        window.isOpaque = false
+        window.ignoresMouseEvents = true
+        window.backgroundColor = .clear
+        let label = NSTextField(labelWithString: fakeText ?? "/usr/bin/true")
+        label.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
+        label.textColor = .labelColor
+        label.drawsBackground = true
+        label.backgroundColor = .windowBackgroundColor
+        label.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        window.contentView = label
+        window.level = .screenSaver
+    } else if mode == "cursor" {
+        window.isOpaque = true
+        window.backgroundColor = .systemBlue
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.cursorWindow)))
+    } else {
+        window.isOpaque = true
+        window.backgroundColor = .systemBlue
+        window.level = .screenSaver
+    }
+    window.orderFrontRegardless()
+    let announce = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { timer in
+        if window.occlusionState.contains(.visible) {
+            FileManager.default.createFile(atPath: ready, contents: Data())
+            timer.invalidate()
+        }
+    }
+    withExtendedLifetime((window, announce)) { app.run() }
 case "display-asleep":
     print(CGDisplayIsAsleep(CGMainDisplayID()))
 case "screen-locked":

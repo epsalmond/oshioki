@@ -42,6 +42,9 @@
         <Component Id="Setup" Guid="*">
           <File Id="SetupScript" Source="$(var.Setup)" KeyPath="yes" />
         </Component>
+        <Component Id="Verify" Guid="*">
+          <File Id="VerifyScript" Source="$(var.Verify)" KeyPath="yes" />
+        </Component>
         <Component Id="Daemon" Guid="*">
           <File Id="DaemonExe" Source="$(var.Bin)\oshioki-elevation-service.exe" KeyPath="yes" />
           <ServiceInstall Id="Register" Name="$(var.Service)" DisplayName="$(var.Product) elevation"
@@ -71,6 +74,7 @@
     <Feature Id="Complete" Title="$(var.Product)" Level="1">
       <ComponentRef Id="Client" />
       <ComponentRef Id="Setup" />
+      <ComponentRef Id="Verify" />
       <ComponentRef Id="Daemon" />
       <ComponentRef Id="CredentialProvider" />
       <ComponentRef Id="Compatibility" />

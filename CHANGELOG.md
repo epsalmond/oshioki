@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-29
+
+### Security
+
+- Bound browser decision payloads (`credential_id` capped at 1024 bytes,
+  denial signatures at 256 bytes, serialized decisions at 64 KiB) across the
+  command, authentication, tool, and Windows UAC lanes; validate NATS
+  enrollment submissions before queuing; classify permanent broker publish
+  errors (`MaxPayloadExceeded`, `InvalidSubject`) into an additive
+  `outbox_abandoned` table so one unpublishable row cannot stall the server
+  outbox; and verify WebAuthn assertion signatures, `seen_assertions` replay
+  protection (retained for device lifetime on zero-counter passkeys), and
+  monotonic nonzero `sign_count` before resolving requests.
+- Verify WebAuthn attestation COSE keys, `credential_id`, `sign_count`, and
+  `proof_signature` in `submission_binds_device` at enrollment activation, and
+  add a per-enrollment single-use `activation_secret` / `activation_secret_hash`
+  for NATS enrollments (preserving compatibility with older hooks and rolling
+  server upgrades).
+- Check the entire Mac approval panel asynchronously via
+  `CGWindowListCopyWindowInfo` before arming Touch ID and on biometric reply,
+  staying in `SealPaused` when covered from the start (without falling back to
+  the unchecked system Touch ID sheet), restricting the cursor-level exemption
+  to WindowServer cursor-sized windows, exempting own-process helper surfaces,
+  and jittering the coverage timer.
+- Document the macOS same-user trust boundary accurately across all current
+  builds in `SECURITY.md`, `docs/native-agent.md`, `docs/mac-approvals.md`,
+  and `agent/src/ledger/mod.rs`, and print a calm note during
+  `oshioki-laptop-setup` for unsigned or ad-hoc signed Mac builds.
+- Pass `oshioki-laptop-setup` NATS probe credentials over stdin via builtin
+  `printf` into `python3 -I -c` (never in process arguments or environment) and
+  invoke the installer with `/bin/bash -p`.
+- Switch `scripts/install-oshioki-hook` to `#!/bin/bash -p`, hardcode
+  `PATH="/usr/bin:/bin:/usr/sbin:/sbin"`, and unset `BASH_ENV`, `ENV`, and
+  `CDPATH`.
+- Require `sudo -n -l -U` exit `0` and an unrestricted root `ALL` grant
+  (rejecting narrow, non-root, negated, and `NOEXEC` grants) before
+  `--contextual-pam` removes the managed sudoers rule; refuse direct
+  `--prelaunch` drops or user reassignments unless `--allow-sudo-user-change`
+  is passed; and warn cleanly on `--disable-prelaunch` and Debian `prerm` when
+  removing the sole unrestricted root grant.
+- Add elevated `-Install` staging in `windows/verify-msi.ps1` using .NET
+  known-folder APIs and a persistent administrator-only
+  `%ProgramData%\OshiokiStaging` root, bundle `verify-msi.ps1` inside the
+  Windows MSI under `%ProgramFiles%\Oshioki\`, and update `docs/windows.md`
+  and `docs/update.md` for protected first-install and upgrade verification.
+- Move both Windows service named pipes (`oshioki-elevation` and `oshioki-uac`)
+  into `\\.\pipe\ProtectedPrefix\Administrators\`, add bounded transient
+  startup retry for both pipes, and consolidate automatic service failure
+  recovery (`5s`/`10s`/`30s`, non-crash failures enabled) strictly after
+  reporting `ServiceState::Running`.
+- Remove shared CI cache restores from release package builds (`build-deb`,
+  `build-mac`, and release/versioned Windows builds), separate third-party test
+  tools out of builder jobs, bind `release` downloads to per-builder SHA-256
+  job outputs in isolated directories, and require `--expect-sha256` in
+  `scripts/release-provenance sign`.
+
 ### Fixed
 
 - Retry `launchctl bootstrap` briefly after `launchctl bootout` in

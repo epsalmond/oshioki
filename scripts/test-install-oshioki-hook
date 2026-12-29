@@ -31,7 +31,12 @@ sha256_stream() {
   fi
 }
 mkdir -p "$TEST_ROOT/fake-bin" "$TEST_ROOT/service/scripts" "$TEST_ROOT/service/target/release"
-"$SCRIPT_DIR/../packaging/render-darwin-installer" > "$TEST_ROOT/service/scripts/install-oshioki-hook"
+"$SCRIPT_DIR/../packaging/render-darwin-installer" \
+  | sed "s|^export PATH=\"/usr/bin:/bin:/usr/sbin:/sbin\"$|export PATH=\"$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin\"|" \
+  > "$TEST_ROOT/service/scripts/install-oshioki-hook"
+grep -Fxq "export PATH=\"$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin\"" \
+  "$TEST_ROOT/service/scripts/install-oshioki-hook" ||
+  fail "failed to patch fake-bin PATH in test copy of install-oshioki-hook"
 case "$(uname -s)" in
   Darwin) BUILD_PLUGIN=liboshioki_plugin.dylib ;;
   Linux) BUILD_PLUGIN=liboshioki_plugin.so ;;
@@ -106,11 +111,21 @@ cat > "$TEST_ROOT/fake-bin/sudo" <<'SH'
 # the nth one, which is how the contextual migration's post-edit check is
 # failed without also failing the step-3 check that precedes it.
 # The installer asks whether an account keeps other sudo access.
-if [ "$*" = '-n -l -U testuser' ]; then
+if [ "${1:-}" = -n ] && [ "${2:-}" = -l ] && [ "${3:-}" = -U ] && [ -n "${4:-}" ]; then
+  u="$4"
+  if [ "${FAKE_SUDO_LIST_EXIT:-0}" != 0 ]; then
+    [ -z "${FAKE_SUDO_LIST_OUTPUT:-}" ] || printf '%s\n' "$FAKE_SUDO_LIST_OUTPUT"
+    exit "$FAKE_SUDO_LIST_EXIT"
+  fi
   if [ "${FAKE_SUDO_NO_OTHER_GRANT:-0}" = 1 ]; then
-    echo 'User testuser is not allowed to run sudo on host.'
+    echo "User $u is not allowed to run sudo on host."
     exit 1
   fi
+  if [ -n "${FAKE_SUDO_LIST_OUTPUT+x}" ]; then
+    printf '%s\n' "$FAKE_SUDO_LIST_OUTPUT"
+    exit 0
+  fi
+  printf 'Matching Defaults entries for %s on host:\n    env_reset\n\nUser %s may run the following commands on host:\n    (ALL : ALL) ALL\n' "$u" "$u"
   exit 0
 fi
 [ "${FAIL_SUDO:-0}" = 1 ] && exit 1
@@ -249,7 +264,18 @@ if [ -n "${INSTALL_TRACE:-}" ]; then
   fi
   printf 'mv:%s:%s\n' "$source" "$destination" >> "$INSTALL_TRACE"
 fi
+if [ -n "${INTERRUPT_AT:-}" ] && [ "$destination" = "$INTERRUPT_AT" ]; then
+  /bin/mv "$@" || exit
+  [ -z "${INTERRUPT_LOG:-}" ] || echo x >> "$INTERRUPT_LOG"
+  kill -TERM "$PPID"
+  exit 0
+fi
 exec /bin/mv "$@"
+SH
+cat > "$TEST_ROOT/fake-bin/readlink" <<'SH'
+#!/usr/bin/env bash
+[ "${FAIL_READLINK:-0}" = 1 ] && exit 1
+exec /usr/bin/readlink "$@"
 SH
 cat > "$TEST_ROOT/fake-bin/rm" <<'SH'
 #!/usr/bin/env bash
@@ -328,7 +354,7 @@ echo "$*" >> "${VISUDO_CALLS:-/dev/null}"
 exit 0
 SH
 chmod 0755 "$TEST_ROOT/fake-bin"/* "$TEST_ROOT/service/scripts/install-oshioki-hook"
-TEST_PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin"
+TEST_PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 # Only individual fixtures may override the module directory. An inherited
 # path or an empty override could send the installer to the system PAM tree.
@@ -343,7 +369,7 @@ run_installer() {
   fi
   root="$1"; shift
   mkdir -p "$root"
-  PATH="${EXTRA_PATH:+$EXTRA_PATH:}$TEST_PATH" SUDO_CONF="$root/sudo.conf" SUDO_PLUGIN_DIR="$root/plugin" SBIN_DIR="$root/sbin" \
+  PATH="$TEST_PATH" SUDO_CONF="$root/sudo.conf" SUDO_PLUGIN_DIR="$root/plugin" SBIN_DIR="$root/sbin" \
     SUDOERS_D="$root/sudoers.d" MAIN_SUDOERS="$root/sudoers" OSHIOKI_STATE_DIR="$root/state" \
     SUDO_USER="" VISUDO_CALLS="$root/visudo.calls" \
     OSHIOKI_SUDO_USER="$sudo_user" \
@@ -570,7 +596,7 @@ printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$UPGRA
 printf '#includedir %s\n' "$UPGRADE_VALIDATE/sudoers.d" > "$UPGRADE_VALIDATE/sudoers"
 run_installer --sudo-user testuser "$UPGRADE_VALIDATE" --prelaunch >"$UPGRADE_VALIDATE/first.log" 2>&1
 upgrade_hook_hash="$(sha256_file "$UPGRADE_VALIDATE/sbin/oshioki")"
-if FAIL_SUDO=1 run_installer "$UPGRADE_VALIDATE" --prelaunch >"$UPGRADE_VALIDATE/fail.log" 2>&1; then fail "replaced artifacts before validating ordinary sudo"; fi
+if FAIL_SUDO=1 run_installer --sudo-user testuser "$UPGRADE_VALIDATE" --prelaunch >"$UPGRADE_VALIDATE/fail.log" 2>&1; then fail "replaced artifacts before validating ordinary sudo"; fi
 [ "$(sha256_file "$UPGRADE_VALIDATE/sbin/oshioki")" = "$upgrade_hook_hash" ] || fail "sudo validation failure replaced the hook"
 grep -Fq '# BEGIN oshioki' "$UPGRADE_VALIDATE/sudo.conf" || fail "sudo validation failure did not restore the plugin block"
 grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$UPGRADE_VALIDATE/sudoers.d/oshioki" || fail "sudo validation failure did not restore the drop-in"
@@ -598,7 +624,7 @@ printf '#includedir %s\n' "$BACKUP_INTERRUPT/sudoers.d" > "$BACKUP_INTERRUPT/sud
 run_installer --sudo-user testuser "$BACKUP_INTERRUPT" --prelaunch >"$BACKUP_INTERRUPT/first.log" 2>&1
 backup_conf_hash="$(sha256_file "$BACKUP_INTERRUPT/sudo.conf")"
 backup_dropin_hash="$(sha256_file "$BACKUP_INTERRUPT/sudoers.d/oshioki")"
-if FAIL_SUDO_CONF_BACKUP=1 run_installer "$BACKUP_INTERRUPT" --prelaunch >"$BACKUP_INTERRUPT/fail.log" 2>&1; then fail "accepted a failed sudo.conf backup"; fi
+if FAIL_SUDO_CONF_BACKUP=1 run_installer --sudo-user testuser "$BACKUP_INTERRUPT" --prelaunch >"$BACKUP_INTERRUPT/fail.log" 2>&1; then fail "accepted a failed sudo.conf backup"; fi
 grep -Fq 'could not back up sudo.conf' "$BACKUP_INTERRUPT/fail.log" || fail "sudo.conf backup failure was not reported"
 [ "$(sha256_file "$BACKUP_INTERRUPT/sudo.conf")" = "$backup_conf_hash" ] || fail "failed sudo.conf backup changed the plugin"
 [ "$(sha256_file "$BACKUP_INTERRUPT/sudoers.d/oshioki")" = "$backup_dropin_hash" ] || fail "failed sudo.conf backup changed the blanket rule"
@@ -611,7 +637,7 @@ printf '#includedir %s\n' "$DROPIN_BACKUP_INTERRUPT/sudoers.d" > "$DROPIN_BACKUP
 run_installer --sudo-user testuser "$DROPIN_BACKUP_INTERRUPT" --prelaunch >"$DROPIN_BACKUP_INTERRUPT/first.log" 2>&1
 dropin_backup_conf_hash="$(sha256_file "$DROPIN_BACKUP_INTERRUPT/sudo.conf")"
 dropin_backup_rule_hash="$(sha256_file "$DROPIN_BACKUP_INTERRUPT/sudoers.d/oshioki")"
-if FAIL_SUDOERS_BACKUP=1 run_installer "$DROPIN_BACKUP_INTERRUPT" --prelaunch >"$DROPIN_BACKUP_INTERRUPT/fail.log" 2>&1; then fail "accepted a failed sudoers backup"; fi
+if FAIL_SUDOERS_BACKUP=1 run_installer --sudo-user testuser "$DROPIN_BACKUP_INTERRUPT" --prelaunch >"$DROPIN_BACKUP_INTERRUPT/fail.log" 2>&1; then fail "accepted a failed sudoers backup"; fi
 grep -Fq 'could not back up the sudoers rule' "$DROPIN_BACKUP_INTERRUPT/fail.log" || fail "sudoers backup failure was not reported"
 [ "$(sha256_file "$DROPIN_BACKUP_INTERRUPT/sudo.conf")" = "$dropin_backup_conf_hash" ] || fail "failed sudoers backup changed the plugin"
 [ "$(sha256_file "$DROPIN_BACKUP_INTERRUPT/sudoers.d/oshioki")" = "$dropin_backup_rule_hash" ] || fail "failed sudoers backup changed the blanket rule"
@@ -623,7 +649,7 @@ SIGNAL_REMOVE="$TEST_ROOT/signal-remove"; mkdir -p "$SIGNAL_REMOVE/state"
 printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$SIGNAL_REMOVE/state/devices.json"
 printf '#includedir %s\n' "$SIGNAL_REMOVE/sudoers.d" > "$SIGNAL_REMOVE/sudoers"
 run_installer --sudo-user testuser "$SIGNAL_REMOVE" --prelaunch >"$SIGNAL_REMOVE/first.log" 2>&1
-if SIGNAL_AFTER_REMOVE=1 run_installer "$SIGNAL_REMOVE" --prelaunch >"$SIGNAL_REMOVE/signal.log" 2>&1; then fail "ignored TERM after sudoers removal"; fi
+if SIGNAL_AFTER_REMOVE=1 run_installer --sudo-user testuser "$SIGNAL_REMOVE" --prelaunch >"$SIGNAL_REMOVE/signal.log" 2>&1; then fail "ignored TERM after sudoers removal"; fi
 grep -Fq '# BEGIN oshioki' "$SIGNAL_REMOVE/sudo.conf" || fail "signal cleanup did not restore the plugin"
 grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$SIGNAL_REMOVE/sudoers.d/oshioki" || fail "signal cleanup did not restore the blanket rule"
 
@@ -633,7 +659,7 @@ CLEANUP_FAILURE="$TEST_ROOT/cleanup-failure"; mkdir -p "$CLEANUP_FAILURE/state"
 printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$CLEANUP_FAILURE/state/devices.json"
 printf '#includedir %s\n' "$CLEANUP_FAILURE/sudoers.d" > "$CLEANUP_FAILURE/sudoers"
 run_installer --sudo-user testuser "$CLEANUP_FAILURE" --prelaunch >"$CLEANUP_FAILURE/first.log" 2>&1
-if FAIL_DROPIN_BACKUP_CLEANUP=1 run_installer "$CLEANUP_FAILURE" --prelaunch >"$CLEANUP_FAILURE/fail.log" 2>&1; then fail "accepted a backup cleanup failure"; fi
+if FAIL_DROPIN_BACKUP_CLEANUP=1 run_installer --sudo-user testuser "$CLEANUP_FAILURE" --prelaunch >"$CLEANUP_FAILURE/fail.log" 2>&1; then fail "accepted a backup cleanup failure"; fi
 grep -Fq 'could not remove its sudoers rollback backup' "$CLEANUP_FAILURE/fail.log" || fail "backup cleanup failure was not reported"
 if grep -Fq '# BEGIN oshioki' "$CLEANUP_FAILURE/sudo.conf"; then fail "backup cleanup failure restored the plugin"; fi
 [ ! -e "$CLEANUP_FAILURE/sudoers.d/oshioki" ] || fail "backup cleanup failure restored the blanket rule"
@@ -644,7 +670,7 @@ SIGNAL_CLEANUP="$TEST_ROOT/signal-cleanup"; mkdir -p "$SIGNAL_CLEANUP/state"
 printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$SIGNAL_CLEANUP/state/devices.json"
 printf '#includedir %s\n' "$SIGNAL_CLEANUP/sudoers.d" > "$SIGNAL_CLEANUP/sudoers"
 run_installer --sudo-user testuser "$SIGNAL_CLEANUP" --prelaunch >"$SIGNAL_CLEANUP/first.log" 2>&1
-if SIGNAL_DURING_BACKUP_CLEANUP=1 run_installer "$SIGNAL_CLEANUP" --prelaunch >"$SIGNAL_CLEANUP/signal.log" 2>&1; then fail "ignored TERM during backup cleanup"; fi
+if SIGNAL_DURING_BACKUP_CLEANUP=1 run_installer --sudo-user testuser "$SIGNAL_CLEANUP" --prelaunch >"$SIGNAL_CLEANUP/signal.log" 2>&1; then fail "ignored TERM during backup cleanup"; fi
 if grep -Fq '# BEGIN oshioki' "$SIGNAL_CLEANUP/sudo.conf"; then fail "backup cleanup signal restored the plugin"; fi
 [ ! -e "$SIGNAL_CLEANUP/sudoers.d/oshioki" ] || fail "backup cleanup signal restored the blanket rule"
 
@@ -655,7 +681,7 @@ printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$REMOV
 printf '#includedir %s\n' "$REMOVE_INTERRUPT/sudoers.d" > "$REMOVE_INTERRUPT/sudoers"
 run_installer --sudo-user testuser "$REMOVE_INTERRUPT" --prelaunch >"$REMOVE_INTERRUPT/first.log" 2>&1
 remove_conf_hash="$(sha256_file "$REMOVE_INTERRUPT/sudo.conf")"
-if FAIL_REMOVE_SUDOERS_ONCE=1 run_installer "$REMOVE_INTERRUPT" --prelaunch >"$REMOVE_INTERRUPT/fail.log" 2>&1; then fail "accepted an interrupted sudoers removal"; fi
+if FAIL_REMOVE_SUDOERS_ONCE=1 run_installer --sudo-user testuser "$REMOVE_INTERRUPT" --prelaunch >"$REMOVE_INTERRUPT/fail.log" 2>&1; then fail "accepted an interrupted sudoers removal"; fi
 [ "$(sha256_file "$REMOVE_INTERRUPT/sudo.conf")" = "$remove_conf_hash" ] || fail "interrupted sudoers removal removed the legacy plugin"
 grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$REMOVE_INTERRUPT/sudoers.d/oshioki" || fail "interrupted sudoers removal lost the blanket rule"
 
@@ -666,7 +692,7 @@ printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$ROLLB
 printf '#includedir %s\n' "$ROLLBACK_ORDER/sudoers.d" > "$ROLLBACK_ORDER/sudoers"
 run_installer --sudo-user testuser "$ROLLBACK_ORDER" --prelaunch >"$ROLLBACK_ORDER/first.log" 2>&1
 : > "$ROLLBACK_ORDER/trace"
-if FAIL_SUDO_CONF_MOVE=1 INSTALL_TRACE="$ROLLBACK_ORDER/trace" run_installer "$ROLLBACK_ORDER" --prelaunch >"$ROLLBACK_ORDER/fail.log" 2>&1; then fail "accepted a failed sudo.conf rewrite"; fi
+if FAIL_SUDO_CONF_MOVE=1 INSTALL_TRACE="$ROLLBACK_ORDER/trace" run_installer --sudo-user testuser "$ROLLBACK_ORDER" --prelaunch >"$ROLLBACK_ORDER/fail.log" 2>&1; then fail "accepted a failed sudo.conf rewrite"; fi
 grep -Fq '# BEGIN oshioki' "$ROLLBACK_ORDER/sudo.conf" || fail "rewrite failure did not restore the legacy plugin"
 grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$ROLLBACK_ORDER/sudoers.d/oshioki" || fail "rewrite failure did not restore the blanket rule"
 plugin_restore_line="$(awk -F: -v destination="$ROLLBACK_ORDER/sudo.conf" '$1 == "mv" && $2 ~ /\.restore\./ && $NF == destination { print NR; exit }' "$ROLLBACK_ORDER/trace")"
@@ -696,7 +722,7 @@ PLUGIN_ROLLBACK_FAIL="$TEST_ROOT/plugin-rollback-fail"; mkdir -p "$PLUGIN_ROLLBA
 printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$PLUGIN_ROLLBACK_FAIL/state/devices.json"
 printf '#includedir %s\n' "$PLUGIN_ROLLBACK_FAIL/sudoers.d" > "$PLUGIN_ROLLBACK_FAIL/sudoers"
 run_installer --sudo-user testuser "$PLUGIN_ROLLBACK_FAIL" --prelaunch >"$PLUGIN_ROLLBACK_FAIL/first.log" 2>&1
-if FAIL_SUDO=1 FAIL_PLUGIN_RESTORE=1 run_installer "$PLUGIN_ROLLBACK_FAIL" --prelaunch >"$PLUGIN_ROLLBACK_FAIL/fail.log" 2>&1; then fail "accepted a failed plugin rollback"; fi
+if FAIL_SUDO=1 FAIL_PLUGIN_RESTORE=1 run_installer --sudo-user testuser "$PLUGIN_ROLLBACK_FAIL" --prelaunch >"$PLUGIN_ROLLBACK_FAIL/fail.log" 2>&1; then fail "accepted a failed plugin rollback"; fi
 grep -Fq 'rollback could not restore sudo.conf' "$PLUGIN_ROLLBACK_FAIL/fail.log" || fail "plugin rollback failure was not reported"
 if grep -Fq '# BEGIN oshioki' "$PLUGIN_ROLLBACK_FAIL/sudo.conf"; then fail "plugin rollback failure left the legacy plugin active"; fi
 [ ! -e "$PLUGIN_ROLLBACK_FAIL/sudoers.d/oshioki" ] || fail "plugin rollback failure restored the blanket rule"
@@ -747,7 +773,7 @@ UPGRADE_INTERRUPT="$TEST_ROOT/upgrade-interrupt"; mkdir -p "$UPGRADE_INTERRUPT/s
 printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$UPGRADE_INTERRUPT/state/devices.json"
 printf '#includedir %s\n' "$UPGRADE_INTERRUPT/sudoers.d" > "$UPGRADE_INTERRUPT/sudoers"
 run_installer --sudo-user testuser "$UPGRADE_INTERRUPT" --prelaunch >"$UPGRADE_INTERRUPT/first.log" 2>&1
-if FAIL_INSTALL_TARGET="$PLUGIN_NAME" run_installer "$UPGRADE_INTERRUPT" --prelaunch >"$UPGRADE_INTERRUPT/fail.log" 2>&1; then fail "accepted an interrupted plugin upgrade"; fi
+if FAIL_INSTALL_TARGET="$PLUGIN_NAME" run_installer --sudo-user testuser "$UPGRADE_INTERRUPT" --prelaunch >"$UPGRADE_INTERRUPT/fail.log" 2>&1; then fail "accepted an interrupted plugin upgrade"; fi
 if grep -Fq '# BEGIN oshioki' "$UPGRADE_INTERRUPT/sudo.conf"; then fail "interrupted upgrade re-enabled the plugin"; fi
 [ ! -e "$UPGRADE_INTERRUPT/sudoers.d/oshioki" ] || fail "interrupted upgrade left passwordless sudo"
 
@@ -921,21 +947,13 @@ cmp "$REFRESH/state/hook.json" "$REFRESH/hook.before"
 
 # Interrupt the refresh right after each rename that matters, and again when
 # the rollback repeats that rename. Access and a clean retry must survive.
-mkdir "$REFRESH/interrupt"
-cat > "$REFRESH/interrupt/mv" <<SH
-#!/usr/bin/env bash
-"$TEST_ROOT/fake-bin/mv" "\$@" || exit
-if [ "\${!#}" = "\${INTERRUPT_AT:-}" ]; then echo x >> "$REFRESH/interrupts"; kill -TERM "\$PPID"; fi
-SH
-chmod 0755 "$REFRESH/interrupt/mv"
-[ -x "$TEST_ROOT/fake-bin/mv" ] || cp /bin/mv "$TEST_ROOT/fake-bin/mv"
 cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/grant-before"
 cp "$REFRESH/sbin/oshioki" "$REFRESH/new-helper"
 printf '#!/bin/sh\necho old\n' > "$REFRESH/old-helper"
 for stop in "$pending" "$REFRESH/sbin/oshioki" "$REFRESH/sudoers.d/oshioki"; do
   cp "$REFRESH/old-helper" "$REFRESH/sbin/oshioki"
   : > "$REFRESH/interrupts"
-  if INTERRUPT_AT="$stop" EXTRA_PATH="$REFRESH/interrupt" \
+  if INTERRUPT_AT="$stop" INTERRUPT_LOG="$REFRESH/interrupts" \
      run_installer "$REFRESH" --prelaunch --refresh-only --keep-config >"$REFRESH/log" 2>&1; then
     fail "ignored TERM at $stop"
   fi
@@ -1074,7 +1092,7 @@ SOFTWARE_REGISTRY="$TEST_ROOT/software-registry"; mkdir -p "$SOFTWARE_REGISTRY/s
 printf '{"version":1,"devices":[{"version":1,"kind":"software","fingerprint":"23d5DG4zOMRbr6Q3dpIDZA","credential_id":"K60P1hDZnq5EPpMqJhQryh5fqZW0UYRSgn547x8xf_A","credential_public_key":"BAIX5hfwtkQ5KCePlpmeaaI6TywVK99tbN9m5bgCgtTtGUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q","box_public_key":"D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA","label":"linux","api_token_hash":"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM","sign_count":0,"active":true}]}\n' > "$SOFTWARE_REGISTRY/state/devices.json"
 printf 'old-user ALL=(ALL) NOPASSWD: ALL\n' > "$SOFTWARE_REGISTRY/sudoers.d/oshioki"
 printf '@includedir %s\n' "$SOFTWARE_REGISTRY/sudoers.d" > "$SOFTWARE_REGISTRY/sudoers"
-run_installer --sudo-user testuser "$SOFTWARE_REGISTRY" --prelaunch >"$SOFTWARE_REGISTRY/log" 2>&1
+run_installer --sudo-user testuser "$SOFTWARE_REGISTRY" --prelaunch --allow-sudo-user-change >"$SOFTWARE_REGISTRY/log" 2>&1
 grep -Fq '# BEGIN oshioki' "$SOFTWARE_REGISTRY/sudo.conf" || fail "software-only registry disabled approval plugin"
 [ ! -e "$SOFTWARE_REGISTRY/sudoers.d/oshioki" ] || fail "software-only registry left a passwordless drop-in"
 grep -Fq 'hardware-backed approval' "$SOFTWARE_REGISTRY/log" || fail "software-only warning missing"
@@ -1116,7 +1134,7 @@ grep -Fq 'sudoers.d/oshioki' "$SUDOERS/visudo.calls" || fail "visudo checked the
 run_installer --sudo-user testuser "$SUDOERS" --prelaunch --dry-run >"$SUDOERS/dry.log" 2>&1
 grep -Fq "DRY: write $SUDOERS/sudoers.d/oshioki for passwordless sudo by testuser" "$SUDOERS/dry.log" || fail "dry run omitted the drop-in plan"
 run_installer --sudo-user testuser "$SUDOERS" --prelaunch-status | grep -Fq enabled || fail "status rejected a good drop-in"
-rm "$SUDOERS/sudoers.d/oshioki"
+rm -f "$SUDOERS/sudoers.d/oshioki"
 if run_installer --sudo-user testuser "$SUDOERS" --prelaunch-status >/dev/null 2>&1; then fail "status accepted a missing drop-in"; fi
 run_installer "$SUDOERS" --disable-prelaunch
 if grep -Fq '# BEGIN oshioki' "$SUDOERS/sudo.conf"; then fail "disable left managed block"; fi
@@ -1403,7 +1421,7 @@ if grep -Fq '# BEGIN oshioki' "$BADUSER/sudo.conf"; then fail "invalid user left
 # An empty registry removes a stale drop-in next to the skipped plugin.
 STALE="$TEST_ROOT/stale-dropin"; mkdir -p "$STALE/state" "$STALE/sudoers.d"
 printf 'staleuser ALL=(ALL) NOPASSWD: ALL\n' > "$STALE/sudoers.d/oshioki"
-run_installer "$STALE" --prelaunch >"$STALE/log" 2>&1
+run_installer --sudo-user staleuser "$STALE" --prelaunch >"$STALE/log" 2>&1
 grep -Fq 'no active approval devices' "$STALE/log" || fail "stale drop-in enabled silently"
 [ ! -e "$STALE/sudoers.d/oshioki" ] || fail "empty registry left a stale drop-in"
 
@@ -1422,7 +1440,7 @@ printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$RBDRO
 printf '#includedir %s\n' "$RBDROPIN/sudoers.d" > "$RBDROPIN/sudoers"
 printf 'olduser ALL=(ALL) NOPASSWD: ALL\n' > "$RBDROPIN/sudoers.d/oshioki"
 printf 'original\n' > "$RBDROPIN/sudo.conf"
-if FAIL_SUDO=1 run_installer --sudo-user testuser "$RBDROPIN" --prelaunch >"$RBDROPIN/log" 2>&1; then fail "accepted sudo validation failure with drop-in"; fi
+if FAIL_SUDO=1 run_installer --sudo-user testuser "$RBDROPIN" --prelaunch --allow-sudo-user-change >"$RBDROPIN/log" 2>&1; then fail "accepted sudo validation failure with drop-in"; fi
 grep -Fxq 'olduser ALL=(ALL) NOPASSWD: ALL' "$RBDROPIN/sudoers.d/oshioki" || fail "rollback did not restore the drop-in"
 if grep -Fq '# BEGIN oshioki' "$RBDROPIN/sudo.conf"; then fail "rollback did not restore sudo.conf"; fi
 
@@ -1437,7 +1455,7 @@ grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$STALEBLOCK/sudoers.d/os
 printf '{"version":1,"devices":[]}\n' > "$STALEBLOCK/state/devices.json"
 run_installer --sudo-user testuser "$STALEBLOCK" --prelaunch --dry-run >"$STALEBLOCK/dry.log" 2>&1
 grep -Fq "DRY: remove exact managed block from $STALEBLOCK/sudo.conf" "$STALEBLOCK/dry.log" || fail "dry run did not predict the block removal"
-run_installer "$STALEBLOCK" --prelaunch >"$STALEBLOCK/second.log" 2>&1
+run_installer --sudo-user testuser "$STALEBLOCK" --prelaunch >"$STALEBLOCK/second.log" 2>&1
 grep -Fq 'no active approval devices' "$STALEBLOCK/second.log" || fail "emptied registry re-enabled silently"
 if grep -Fq '# BEGIN oshioki' "$STALEBLOCK/sudo.conf"; then fail "emptied registry left the plugin enabled"; fi
 [ ! -e "$STALEBLOCK/sudoers.d/oshioki" ] || fail "emptied registry left the drop-in"
@@ -1450,7 +1468,7 @@ printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$STALE
 printf '#includedir %s\n' "$STALEBLOCKRB/sudoers.d" > "$STALEBLOCKRB/sudoers"
 run_installer --sudo-user testuser "$STALEBLOCKRB" --prelaunch >"$STALEBLOCKRB/first.log" 2>&1
 printf '{"version":1,"devices":[]}\n' > "$STALEBLOCKRB/state/devices.json"
-if FAIL_SUDO=1 run_installer "$STALEBLOCKRB" --prelaunch >"$STALEBLOCKRB/log" 2>&1; then fail "accepted sudo validation failure on stale removal"; fi
+if FAIL_SUDO=1 run_installer --sudo-user testuser "$STALEBLOCKRB" --prelaunch >"$STALEBLOCKRB/log" 2>&1; then fail "accepted sudo validation failure on stale removal"; fi
 grep -Fq '# BEGIN oshioki' "$STALEBLOCKRB/sudo.conf" || fail "rollback did not restore the stale block"
 grep -Fxq 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$STALEBLOCKRB/sudoers.d/oshioki" || fail "rollback did not restore the stale drop-in"
 
@@ -2416,13 +2434,7 @@ grep -q '^FAIL  module: .*no SHA256SUMS manifest was found' "$KEG_HOST/override.
 # A readlink that cannot answer is a hard stop, not a silent fallback to the
 # link's own directory: that would put the installer back on the #91 path
 # with nothing said about it.
-mkdir -p "$TEST_ROOT/brew-keg/broken-readlink"
-cat > "$TEST_ROOT/brew-keg/broken-readlink/readlink" <<'SH'
-#!/usr/bin/env bash
-exit 1
-SH
-chmod 0755 "$TEST_ROOT/brew-keg/broken-readlink/readlink"
-if INSTALLER_CMD="$KEG_INSTALLER" EXTRA_PATH="$TEST_ROOT/brew-keg/broken-readlink" \
+if INSTALLER_CMD="$KEG_INSTALLER" FAIL_READLINK=1 \
    PAM_MODULE_BIN="$KEG/libexec/$PAM_MODULE_ARTIFACT" \
    run_installer --sudo-user testuser "$KEG_HOST" --contextual-pam-status >"$KEG_HOST/readlink.log" 2>&1; then
   fail "a failing readlink did not stop the installer"
@@ -2903,6 +2915,197 @@ grep -Fxq 'auth       sufficient     pam_tid.so' "$MAC_ADOPTED/pam.d/sudo_local"
   fail "macOS: disable did not preserve the administrator pam_tid line"
 if grep -Fq liboshioki_pam "$MAC_ADOPTED/pam.d/sudo_local"; then
   fail "macOS: disable left our module referenced in an adopted sudo_local"
+fi
+
+# Direct invocation of the unmodified installer must ignore decoy tools in
+# both caller PATH and OSHIOKI_INSTALLER_PATH, as well as startup files in
+# BASH_ENV/ENV, using /bin/bash -p and hardcoded system tool directories.
+DECOY="$TEST_ROOT/decoy-path"
+mkdir -p "$DECOY/bin" "$DECOY/pam.d" "$DECOY/sudoers.d" "$DECOY/state"
+for tool in bash uname id dirname basename grep awk stat sudo; do
+  cat > "$DECOY/bin/$tool" <<SH
+#!/bin/sh
+: > "$DECOY/pwned-$tool"
+exit 99
+SH
+  chmod 0755 "$DECOY/bin/$tool"
+done
+cat > "$DECOY/bash-env.sh" <<SH
+: > "$DECOY/pwned-bash-env"
+SH
+chmod 0755 "$DECOY/bash-env.sh"
+decoy_rc=0
+env \
+  OSHIOKI_INSTALLER_PATH="$DECOY/bin" \
+  PATH="$DECOY/bin:/usr/bin:/bin" \
+  BASH_ENV="$DECOY/bash-env.sh" \
+  ENV="$DECOY/bash-env.sh" \
+  SUDO_CONF="$DECOY/sudo.conf" \
+  SUDO_PLUGIN_DIR="$DECOY/plugin" \
+  SBIN_DIR="$DECOY/sbin" \
+  SUDOERS_D="$DECOY/sudoers.d" \
+  MAIN_SUDOERS="$DECOY/sudoers" \
+  OSHIOKI_STATE_DIR="$DECOY/state" \
+  PAM_D="$DECOY/pam.d" \
+  "$SCRIPT_DIR/install-oshioki-hook" --prelaunch-status >"$DECOY/log" 2>&1 || decoy_rc=$?
+[ "$decoy_rc" -ne 99 ] || fail "installer executed a decoy tool from caller PATH or OSHIOKI_INSTALLER_PATH"
+for tool in bash uname id dirname basename grep awk stat sudo; do
+  [ ! -e "$DECOY/pwned-$tool" ] || fail "installer resolved decoy $tool from caller PATH or OSHIOKI_INSTALLER_PATH"
+done
+[ ! -e "$DECOY/pwned-bash-env" ] || fail "installer executed BASH_ENV/ENV"
+grep -Fq 'disabled' "$DECOY/log" || fail "decoy-PATH run did not reach normal status output: $(cat "$DECOY/log")"
+
+# Strict PAM migration sudo-grant checks: narrow command grants, non-root
+# runas, group-only runas, negated root runas, NOEXEC grants, trailing or
+# separate negations, and nonzero sudo -l exit codes must all be refused and
+# rolled back.
+for case_name in narrow nonroot group-only negated-runas noexec-all noexec-nopasswd noexec-override trailing-neg negated-all separate-neg nonzero-exit; do
+  GRANT_CASE="$TEST_ROOT/pam-grant-reject-$case_name"
+  setup_legacy_host "$GRANT_CASE" ubuntu-24.04
+  grant_exit=0
+  case "$case_name" in
+    narrow)
+      grant_out=$'User testuser may run the following commands on host:\n    (root) /usr/bin/id' ;;
+    nonroot)
+      grant_out=$'User testuser may run the following commands on host:\n    (nobody) ALL' ;;
+    group-only)
+      grant_out=$'User testuser may run the following commands on host:\n    (: wheel) ALL' ;;
+    negated-runas)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL, !root) ALL' ;;
+    noexec-all)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) NOEXEC: ALL' ;;
+    noexec-nopasswd)
+      grant_out=$'User testuser may run the following commands on host:\n    (root : ALL) NOPASSWD: NOEXEC: ALL' ;;
+    noexec-override)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) ALL\n    (ALL : ALL) NOEXEC: ALL' ;;
+    trailing-neg)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) ALL, !/usr/bin/sudo' ;;
+    negated-all)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL) !ALL' ;;
+    separate-neg)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) ALL\n    (root) !/usr/bin/su' ;;
+    nonzero-exit)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) ALL'
+      grant_exit=1 ;;
+  esac
+  if FAKE_SUDO_LIST_OUTPUT="$grant_out" FAKE_SUDO_LIST_EXIT="$grant_exit" \
+     run_installer --sudo-user testuser "$GRANT_CASE" --contextual-pam >"$GRANT_CASE/log" 2>&1; then
+    fail "PAM migration accepted rejected grant case: $case_name"
+  fi
+  grep -Fq 'would lock it out' "$GRANT_CASE/log" ||
+    fail "PAM migration rejection unexplained for $case_name: $(cat "$GRANT_CASE/log")"
+  assert_legacy_restored "$GRANT_CASE" "rejected grant $case_name"
+done
+
+# Positive unrestricted root grants (with safe tags or additive rules) must be accepted.
+for case_name in nopasswd-all-all nopasswd-all passwd-all setenv-all multi-tag noexec-then-exec additive-rule; do
+  GRANT_OK="$TEST_ROOT/pam-grant-ok-$case_name"
+  setup_legacy_host "$GRANT_OK" ubuntu-24.04
+  case "$case_name" in
+    nopasswd-all-all)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) NOPASSWD: ALL' ;;
+    nopasswd-all)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL) NOPASSWD: ALL' ;;
+    passwd-all)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) PASSWD: ALL' ;;
+    setenv-all)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) SETENV: ALL' ;;
+    multi-tag)
+      grant_out=$'User testuser may run the following commands on host:\n    (root : ALL) PASSWD: SETENV: ALL' ;;
+    noexec-then-exec)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) NOEXEC: /usr/bin/vi, EXEC: ALL' ;;
+    additive-rule)
+      grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) ALL\n    (ALL) NOPASSWD: /usr/bin/id' ;;
+  esac
+  FAKE_SUDO_LIST_OUTPUT="$grant_out" \
+    run_installer --sudo-user testuser "$GRANT_OK" --contextual-pam >"$GRANT_OK/log" 2>&1 ||
+    { cat "$GRANT_OK/log" >&2; fail "PAM migration rejected valid grant case: $case_name"; }
+  [ ! -e "$GRANT_OK/sudoers.d/oshioki" ] || fail "PAM migration left drop-in for valid grant $case_name"
+done
+
+# Direct --prelaunch must refuse to silently drop or reassign an existing
+# managed sudoers rule when invoked with no user or a different user, unless
+# --allow-sudo-user-change is passed.
+PRELAUNCH_GUARD="$TEST_ROOT/prelaunch-user-guard"
+mkdir -p "$PRELAUNCH_GUARD/state"
+printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$PRELAUNCH_GUARD/state/devices.json"
+printf '#includedir %s\n' "$PRELAUNCH_GUARD/sudoers.d" > "$PRELAUNCH_GUARD/sudoers"
+run_installer --sudo-user testuser "$PRELAUNCH_GUARD" --prelaunch >"$PRELAUNCH_GUARD/init.log" 2>&1
+guard_conf_hash="$(sha256_file "$PRELAUNCH_GUARD/sudo.conf")"
+guard_dropin_hash="$(sha256_file "$PRELAUNCH_GUARD/sudoers.d/oshioki")"
+
+# No user specified: refused before prepare_upgrade, leaving rule and sudo.conf intact.
+if run_installer "$PRELAUNCH_GUARD" --prelaunch >"$PRELAUNCH_GUARD/no-user.log" 2>&1; then
+  fail "direct --prelaunch without user removed an existing managed rule"
+fi
+grep -Fq -- '--allow-sudo-user-change' "$PRELAUNCH_GUARD/no-user.log" ||
+  fail "missing override hint when --prelaunch lacked a user"
+[ "$(sha256_file "$PRELAUNCH_GUARD/sudo.conf")" = "$guard_conf_hash" ] ||
+  fail "refused --prelaunch without user modified sudo.conf"
+[ "$(sha256_file "$PRELAUNCH_GUARD/sudoers.d/oshioki")" = "$guard_dropin_hash" ] ||
+  fail "refused --prelaunch without user modified the sudoers rule"
+
+# Different user specified: refused before prepare_upgrade, leaving rule and sudo.conf intact.
+if run_installer --sudo-user otheruser "$PRELAUNCH_GUARD" --prelaunch >"$PRELAUNCH_GUARD/diff-user.log" 2>&1; then
+  fail "direct --prelaunch reassigned an existing managed rule without override"
+fi
+grep -Fq -- '--allow-sudo-user-change' "$PRELAUNCH_GUARD/diff-user.log" ||
+  fail "missing override hint when --prelaunch named a different user"
+[ "$(sha256_file "$PRELAUNCH_GUARD/sudo.conf")" = "$guard_conf_hash" ] ||
+  fail "refused --prelaunch with different user modified sudo.conf"
+[ "$(sha256_file "$PRELAUNCH_GUARD/sudoers.d/oshioki")" = "$guard_dropin_hash" ] ||
+  fail "refused --prelaunch with different user modified the sudoers rule"
+
+# Explicit override allows reassignment to otheruser.
+run_installer --sudo-user otheruser "$PRELAUNCH_GUARD" --prelaunch --allow-sudo-user-change >"$PRELAUNCH_GUARD/reassign.log" 2>&1 ||
+  { cat "$PRELAUNCH_GUARD/reassign.log" >&2; fail "--allow-sudo-user-change did not permit reassigning rule owner"; }
+grep -Fxq 'otheruser ALL=(ALL) NOSETENV: NOPASSWD: ALL' "$PRELAUNCH_GUARD/sudoers.d/oshioki" ||
+  fail "--allow-sudo-user-change did not write the new owner's rule"
+
+# Explicit override also allows dropping the rule when no user is specified.
+run_installer "$PRELAUNCH_GUARD" --prelaunch --allow-sudo-user-change >"$PRELAUNCH_GUARD/drop.log" 2>&1 ||
+  { cat "$PRELAUNCH_GUARD/drop.log" >&2; fail "--allow-sudo-user-change did not permit dropping the rule"; }
+[ ! -e "$PRELAUNCH_GUARD/sudoers.d/oshioki" ] ||
+  fail "--allow-sudo-user-change with no user left the old rule"
+
+# --allow-sudo-user-change is rejected outside direct --prelaunch.
+if run_installer "$PRELAUNCH_GUARD" --prelaunch --refresh-only --allow-sudo-user-change >"$PRELAUNCH_GUARD/bad-flag.log" 2>&1; then
+  fail "accepted --allow-sudo-user-change with --refresh-only"
+fi
+if run_installer "$PRELAUNCH_GUARD" --disable-prelaunch --allow-sudo-user-change >"$PRELAUNCH_GUARD/bad-flag2.log" 2>&1; then
+  fail "accepted --allow-sudo-user-change with --disable-prelaunch"
+fi
+
+# --disable-prelaunch warns to stderr (without failing) when removing the
+# managed rule leaves the named user without an unrestricted root grant.
+DISABLE_WARN="$TEST_ROOT/disable-prelaunch-warn"
+mkdir -p "$DISABLE_WARN/state"
+printf '{"version":1,"devices":[{"fingerprint":"x","active":true}]}\n' > "$DISABLE_WARN/state/devices.json"
+printf '#includedir %s\n' "$DISABLE_WARN/sudoers.d" > "$DISABLE_WARN/sudoers"
+run_installer --sudo-user testuser "$DISABLE_WARN" --prelaunch >"$DISABLE_WARN/init.log" 2>&1
+FAKE_SUDO_NO_OTHER_GRANT=1 run_installer "$DISABLE_WARN" --disable-prelaunch \
+  >"$DISABLE_WARN/out.log" 2>"$DISABLE_WARN/err.log" ||
+  fail "--disable-prelaunch failed instead of warning when no unrestricted grant remained"
+[ ! -e "$DISABLE_WARN/sudoers.d/oshioki" ] || fail "--disable-prelaunch did not remove the drop-in"
+grep -Fq 'warning: testuser no longer has unrestricted root sudo access' "$DISABLE_WARN/err.log" ||
+  fail "--disable-prelaunch omitted the lockout warning: $(cat "$DISABLE_WARN/err.log")"
+
+# Same warning when only a narrow sudo grant remains, and when sudo.conf is absent.
+run_installer --sudo-user testuser "$DISABLE_WARN" --prelaunch >"$DISABLE_WARN/reinit.log" 2>&1
+rm -f "$DISABLE_WARN/sudo.conf"
+FAKE_SUDO_LIST_OUTPUT=$'User testuser may run the following commands on host:\n    (root) /usr/bin/id' \
+  run_installer "$DISABLE_WARN" --disable-prelaunch >"$DISABLE_WARN/out2.log" 2>"$DISABLE_WARN/err2.log" ||
+  fail "--disable-prelaunch without sudo.conf failed instead of warning"
+[ ! -e "$DISABLE_WARN/sudoers.d/oshioki" ] || fail "--disable-prelaunch without sudo.conf left the drop-in"
+grep -Fq 'warning: testuser no longer has unrestricted root sudo access' "$DISABLE_WARN/err2.log" ||
+  fail "--disable-prelaunch without sudo.conf omitted the lockout warning: $(cat "$DISABLE_WARN/err2.log")"
+
+# No warning when the user keeps an unrestricted root grant.
+run_installer --sudo-user testuser "$DISABLE_WARN" --prelaunch >"$DISABLE_WARN/reinit2.log" 2>&1
+run_installer "$DISABLE_WARN" --disable-prelaunch >"$DISABLE_WARN/out3.log" 2>"$DISABLE_WARN/err3.log" ||
+  fail "--disable-prelaunch failed with an unrestricted grant"
+if grep -Fq 'no longer has unrestricted root sudo access' "$DISABLE_WARN/err3.log"; then
+  fail "--disable-prelaunch warned even though an unrestricted root grant remained"
 fi
 
 echo "test-install-oshioki-hook: PASS"

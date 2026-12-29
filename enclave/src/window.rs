@@ -350,59 +350,107 @@ enum VisibilityAction {
     Retry,
 }
 
+/// Keep these discriminants aligned with `PanelVisibility` in `approval_window.m`.
+#[derive(Debug, PartialEq, Eq)]
+#[repr(i32)]
+enum PanelVisibility {
+    Unavailable = 0,
+    Covered = 1,
+    Clear = 2,
+}
+
+impl PanelVisibility {
+    fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Covered,
+            2 => Self::Clear,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 extern "C" fn visibility_action(
     was_visible: bool,
     interrupted: bool,
-    visible: bool,
+    panel_visibility: i32,
     initial_timeout: bool,
 ) -> VisibilityAction {
+    let panel_visibility = PanelVisibility::from_raw(panel_visibility);
     if interrupted {
-        return if visible {
-            VisibilityAction::Retry
-        } else {
-            VisibilityAction::Wait
+        return match panel_visibility {
+            PanelVisibility::Clear => VisibilityAction::Retry,
+            PanelVisibility::Covered | PanelVisibility::Unavailable => VisibilityAction::Wait,
         };
     }
-    match (visible, was_visible, initial_timeout) {
-        (true, _, _) => VisibilityAction::Visible,
-        (false, true, _) => VisibilityAction::Interrupt,
-        (false, false, true) => VisibilityAction::Unavailable,
-        (false, false, false) => VisibilityAction::Wait,
+    match (panel_visibility, was_visible, initial_timeout) {
+        (PanelVisibility::Clear, _, _) => VisibilityAction::Visible,
+        // A covering window above a presented panel must pause Touch ID rather
+        // than falling back to the unchecked system Touch ID sheet, even when
+        // the overlay was already present before the panel first appeared.
+        (PanelVisibility::Covered, _, _) | (PanelVisibility::Unavailable, true, _) => {
+            VisibilityAction::Interrupt
+        }
+        (PanelVisibility::Unavailable, false, true) => VisibilityAction::Unavailable,
+        (PanelVisibility::Unavailable, false, false) => VisibilityAction::Wait,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{VisibilityAction, visibility_action};
+    use super::{PanelVisibility, VisibilityAction, visibility_action};
 
     #[test]
     fn only_a_panel_that_never_appeared_uses_the_visibility_fallback() {
         assert_eq!(
-            visibility_action(false, false, false, false),
+            visibility_action(false, false, PanelVisibility::Unavailable as i32, false),
             VisibilityAction::Wait
         );
         assert_eq!(
-            visibility_action(false, false, false, true),
+            visibility_action(false, false, PanelVisibility::Unavailable as i32, true),
             VisibilityAction::Unavailable
         );
         assert_eq!(
-            visibility_action(true, false, false, true),
+            visibility_action(true, false, PanelVisibility::Unavailable as i32, true),
             VisibilityAction::Interrupt
+        );
+    }
+
+    #[test]
+    fn covered_panel_pauses_instead_of_falling_back_even_from_the_start() {
+        assert_eq!(
+            visibility_action(false, false, PanelVisibility::Covered as i32, false),
+            VisibilityAction::Interrupt
+        );
+        assert_eq!(
+            visibility_action(false, false, PanelVisibility::Covered as i32, true),
+            VisibilityAction::Interrupt
+        );
+        assert_eq!(
+            visibility_action(false, true, PanelVisibility::Covered as i32, true),
+            VisibilityAction::Wait
+        );
+        assert_eq!(
+            visibility_action(false, true, PanelVisibility::Clear as i32, true),
+            VisibilityAction::Retry
         );
     }
 
     #[test]
     fn interrupted_context_cannot_become_visible_or_sign_again() {
         assert_eq!(
-            visibility_action(true, true, false, true),
+            visibility_action(true, true, PanelVisibility::Unavailable as i32, true),
             VisibilityAction::Wait
         );
         assert_eq!(
-            visibility_action(true, true, true, false),
+            visibility_action(true, true, PanelVisibility::Covered as i32, true),
+            VisibilityAction::Wait
+        );
+        assert_eq!(
+            visibility_action(true, true, PanelVisibility::Clear as i32, false),
             VisibilityAction::Retry
         );
         assert_eq!(
-            visibility_action(true, false, true, false),
+            visibility_action(true, false, PanelVisibility::Clear as i32, false),
             VisibilityAction::Visible
         );
     }
@@ -437,7 +485,7 @@ unsafe extern "C" {
         expires_at: i64,
         attempt_state: extern "C" fn(*const c_void) -> i32,
         attempt: *const c_void,
-        visibility_action: extern "C" fn(bool, bool, bool, bool) -> VisibilityAction,
+        visibility_action: extern "C" fn(bool, bool, i32, bool) -> VisibilityAction,
         before_review: extern "C" fn(),
         after_review: extern "C" fn(),
         open_origin: extern "C" fn(*const c_void),

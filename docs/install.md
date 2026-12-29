@@ -39,8 +39,13 @@ The administrator prompt can show `/bin/bash` for laptop setup or
 near the start of the command. The full command includes verification code
 and SHA-256 digests. Setup checks the inputs against those digests before applying them.
 If a check fails, investigate the change and restart from a trusted copy.
-Running `sudo install-oshioki-hook` directly skips this setup check. Use a
-trusted, administrator-controlled copy for manual maintenance.
+Running `sudo install-oshioki-hook` directly skips this setup check. The
+installer runs under `/bin/bash -p` and pins `PATH` to standard system
+directories (`/usr/bin:/bin:/usr/sbin:/sbin`) rather than searching the
+caller's `PATH`, so Homebrew or user-writable tool directories are not used
+for helper commands. For manual maintenance, still run a trusted, root-owned
+copy by full path (such as `/usr/share/oshioki/install-oshioki-hook` on
+Debian) rather than executing directly out of a user-writable Homebrew tree.
 
 ## Debian or Ubuntu
 
@@ -141,7 +146,9 @@ a device. Keep a second root shell open until verification succeeds.
 
 The installer is `install-oshioki-hook` on Homebrew,
 `/usr/share/oshioki/install-oshioki-hook` on Debian, or
-`scripts/install-oshioki-hook` in a checkout. For Debian:
+`scripts/install-oshioki-hook` in a checkout. On macOS, prefer
+`oshioki-laptop-setup` or a root-owned copy when running the installer with
+`sudo` (see [what setup verifies](#what-setup-verifies)). For Debian:
 
 ```sh
 sudo /usr/share/oshioki/install-oshioki-hook --prelaunch --dry-run --config-file /etc/oshioki/install.env
@@ -179,6 +186,13 @@ the rule retain the normal sudo password. Use the default
 directory or passwordless grants in other files.
 The opt-in [PAM mode](local-sudo.md#sudo-authentication-through-pam) uses
 sudo's authentication and timestamp behavior instead.
+
+When `/etc/sudoers.d/oshioki` already grants passwordless sudo to an account,
+direct `--prelaunch` refuses to drop or reassign that rule if neither
+`OSHIOKI_SUDO_USER` nor `SUDO_USER` matches the existing owner. Set
+`OSHIOKI_SUDO_USER=<user>` to keep the rule, or pass `--allow-sudo-user-change`
+with `--prelaunch` (without `--refresh-only`) to intentionally reassign or
+remove it.
 
 The passwordless rule is written only after root's `sudo -V` prints
 `Oshioki approval plugin version X.Y.Z`, which proves that this sudo loads

@@ -1,6 +1,7 @@
 // Build this as a separate executable so AppKit runs on the main thread.
 // Exercise the production panel without ordering it onscreen or creating a key.
 #import "../src/approval_window.m"
+#include <stdatomic.h>
 #ifdef OSHIOKI_LEDGER_TEST
 #include "../src/ledger/boundary.h"
 #endif
@@ -33,8 +34,86 @@ static void Require(BOOL condition, const char *message) {
 @interface VisibleReview : OshiokiReview
 @end
 @implementation VisibleReview
-- (BOOL)canReview { return !self.closed; }
+- (BOOL)roundActive:(int32_t *)stateOut {
+    if (self.closed || self.reflowingDisplay || !self.completion) return NO;
+    if (stateOut) *stateOut = 1;
+    return YES;
+}
+- (BOOL)applyVisibility:(PanelVisibility)panelVisibility { return !self.closed && panelVisibility == PanelVisibilityClear; }
+- (void)checkVisibility:(void (^)(PanelVisibility))reply { reply(self.closed ? PanelVisibilityUnavailable : PanelVisibilityClear); }
 @end
+
+static int32_t TestAttemptActive(const void *attempt) {
+    (void)attempt;
+    return 1;
+}
+
+static VisibilityAction TestVisibilityDecision(bool wasVisible, bool interrupted,
+                                               PanelVisibility visibility, bool initialTimeout) {
+    if (interrupted) return visibility == PanelVisibilityClear ? VisibilityRetry : VisibilityWait;
+    if (visibility == PanelVisibilityClear) return VisibilityVisible;
+    if (visibility == PanelVisibilityCovered) return VisibilityInterrupt;
+    if (wasVisible) return VisibilityInterrupt;
+    return initialTimeout ? VisibilityUnavailable : VisibilityWait;
+}
+
+@interface OverlayTestReview : OshiokiReview {
+@public
+    atomic_int coverageValue;
+    atomic_bool occlusionVisible;
+    atomic_bool pauseWorker;
+    atomic_bool workerWaiting;
+    atomic_int workerCalls;
+}
+@property(nonatomic) CGWindowID fakeWindowNumber;
+@property(nonatomic, strong) dispatch_semaphore_t workerRelease;
+@end
+
+@implementation OverlayTestReview
+- (instancetype)init {
+    if ((self = [super init])) {
+        atomic_init(&coverageValue, OshiokiWindowClear);
+        atomic_init(&occlusionVisible, true);
+        atomic_init(&pauseWorker, false);
+        atomic_init(&workerWaiting, false);
+        atomic_init(&workerCalls, 0);
+        _fakeWindowNumber = 4242;
+        _workerRelease = dispatch_semaphore_create(0);
+    }
+    return self;
+}
+
+- (BOOL)panelOcclusionVisible {
+    return atomic_load(&occlusionVisible);
+}
+
+- (BOOL)panelRect:(CGRect *)rect windowNumber:(CGWindowID *)number {
+    if (!self.window || NSIsEmptyRect(self.window.frame)) return NO;
+    *rect = self.window.frame;
+    *number = self.fakeWindowNumber;
+    return YES;
+}
+
+- (OshiokiWindowCoverage)coverageForWindow:(CGWindowID)window rect:(CGRect)rect {
+    (void)window;
+    (void)rect;
+    atomic_fetch_add(&workerCalls, 1);
+    if (atomic_load(&pauseWorker)) {
+        atomic_store(&workerWaiting, true);
+        dispatch_semaphore_wait(self.workerRelease, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        atomic_store(&workerWaiting, false);
+    }
+    return (OshiokiWindowCoverage)atomic_load(&coverageValue);
+}
+@end
+
+static void DrainUntil(BOOL (^condition)(void), const char *message) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2.0;
+    while (!condition() && NSProcessInfo.processInfo.systemUptime < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+    }
+    Require(condition(), message);
+}
 
 static OshiokiReview *FixtureWithContext(NSString *command, NSSize available,
                                          NSString *agentReason, NSString *filterTone,
@@ -525,6 +604,311 @@ static void TestAgentContextFilterAndOpener(void) {
     [tight deny:nil];
 }
 
+static OverlayTestReview *MakeOverlayReview(void) {
+    OverlayTestReview *review = [OverlayTestReview new];
+    NSData *logo = [NSData dataWithContentsOfFile:@"assets/oshioki-cli.png"];
+    NSArray *fields = @[
+        @"Run as administrator on build", @"", @"/usr/bin/id -u", @"", @"Environment (2)",
+        @"PATH=one\nPATH=two", @"Signs only this command.", @"",
+        @"", @"", @"Requested by", @"demo (UID 501)", @"Target account", @"UID 0",
+        @"Working folder", @"/srv", @"Caller chain", @"sudo (123) → shell (122)",
+        @"Requester’s label", @"Overlay test", @"", @"",
+        @"", @"", @"", @"", @"", @""
+    ];
+    Require(logo.length && fields.count == FieldCount, "invalid overlay fixture");
+    Require([review layout:fields width:560 maxHeight:720 logo:logo], "overlay fixture did not fit");
+    AttachPanel(review);
+    review.attemptState = TestAttemptActive;
+    review.visibilityDecision = TestVisibilityDecision;
+    review.totalTime = 30;
+    review.expiresAt = NSDate.date.timeIntervalSince1970 + 30;
+    review.presentedAt = NSProcessInfo.processInfo.systemUptime;
+    return review;
+}
+
+static NSDictionary *WindowEntry(CGWindowID number, pid_t ownerPid, NSString *ownerName,
+                                 NSInteger layer, CGRect bounds, double alpha) {
+    NSDictionary *rectDict = CFBridgingRelease(CGRectCreateDictionaryRepresentation(bounds));
+    return @{
+        (__bridge NSString *)kCGWindowNumber: @(number),
+        (__bridge NSString *)kCGWindowOwnerPID: @(ownerPid),
+        (__bridge NSString *)kCGWindowOwnerName: ownerName,
+        (__bridge NSString *)kCGWindowLayer: @(layer),
+        (__bridge NSString *)kCGWindowBounds: rectDict,
+        (__bridge NSString *)kCGWindowAlpha: @(alpha),
+    };
+}
+
+static void TestOverlayCoverage(void) {
+    // 1a. Covering window present from the start (even fully opaque so AppKit
+    //     reports occluded) pauses in SealPaused and NEVER falls back to the
+    //     unchecked system Touch ID sheet, even after 2s. Uncovering resumes
+    //     and authenticates cleanly.
+    {
+        OverlayTestReview *review = MakeOverlayReview();
+        atomic_store(&review->coverageValue, OshiokiWindowCovered);
+        atomic_store(&review->occlusionVisible, false);
+        EvaluationCounter *counter = [EvaluationCounter new];
+        review.context = (id)counter;
+        __block NSUInteger replies = 0;
+        __block ReviewReply lastReply = {ReviewFailed, 0};
+        review.completion = ^(ReviewReply reply) { replies++; lastReply = reply; };
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && review.interrupted; },
+                   "covered-from-start panel did not pause");
+        Require(!review.closed && !review.wasVisible && review.visibleSince == 0 &&
+                !counter.requests && replies == 0 &&
+                review.surface.phase == SealPaused &&
+                [review.status.stringValue isEqualToString:@"Touch ID paused"] &&
+                [review.instructions.stringValue isEqualToString:@"Bring the request back into view."],
+                "covered-from-start approval window did not enter SealPaused");
+        review.presentedAt = NSProcessInfo.processInfo.systemUptime - 2.5;
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility; }, "covered-from-start tick after 2s did not finish");
+        Require(!review.closed && review.interrupted && replies == 0 &&
+                review.surface.phase == SealPaused,
+                "covered-from-start panel fell back to system sheet after 2s");
+
+        // Uncover: requests a retry round and marks wasVisible so a later blip cannot fall back.
+        atomic_store(&review->coverageValue, OshiokiWindowClear);
+        atomic_store(&review->occlusionVisible, true);
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && replies == 1; },
+                   "uncovered-after-start panel did not retry");
+        Require(!review.closed && review.wasVisible && lastReply.result == ReviewInterrupted,
+                "uncovered-after-start panel did not request a retry round");
+
+        // Retry round arms after 1s and authenticates cleanly.
+        EvaluationCounter *retryCounter = [EvaluationCounter new];
+        review.interrupted = NO;
+        review.visibleSince = 0;
+        review.context = (id)retryCounter;
+        review.completion = ^(ReviewReply reply) { replies++; lastReply = reply; };
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && review.visibleSince > 0; },
+                   "post-cover retry round did not start");
+        review.visibleSince = NSProcessInfo.processInfo.systemUptime - 1.1;
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && retryCounter.requests == 1; },
+                   "post-cover retry round did not arm");
+        retryCounter.reply(YES, nil);
+        DrainUntil(^BOOL{ return review.closed && replies == 2; },
+                   "post-cover retry round did not authenticate");
+        Require(lastReply.result == ReviewAuthenticated,
+                "post-cover retry round failed to authenticate");
+    }
+
+    // 1b. Genuine non-overlay presentation failure (window never present in
+    //     WindowServer) still returns VisibilityUnavailable (code 9) after 2s.
+    {
+        OverlayTestReview *review = MakeOverlayReview();
+        atomic_store(&review->coverageValue, OshiokiWindowNotFound);
+        EvaluationCounter *counter = [EvaluationCounter new];
+        review.context = (id)counter;
+        __block BOOL completed = NO;
+        __block ReviewReply got = {ReviewFailed, 0};
+        review.completion = ^(ReviewReply reply) { completed = YES; got = reply; };
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility; }, "unavailable tick did not finish");
+        Require(!review.wasVisible && !review.interrupted && review.visibleSince == 0 &&
+                !counter.requests && !completed,
+                "unpresented window armed or completed early");
+        review.presentedAt = NSProcessInfo.processInfo.systemUptime - 2.5;
+        [review tick:nil];
+        DrainUntil(^BOOL{ return completed; }, "unpresented window did not fall back after 2s");
+        Require(review.closed && got.result == ReviewUnavailable && got.code == 9,
+                "unpresented window did not return VisibilityUnavailable (code 9)");
+    }
+
+    // 2. Covering window interrupts an armed biometric reply; uncovering resumes cleanly.
+    {
+        OverlayTestReview *review = MakeOverlayReview();
+        EvaluationCounter *counter = [EvaluationCounter new];
+        review.context = (id)counter;
+        __block NSUInteger replies = 0;
+        __block ReviewReply lastReply = {ReviewFailed, 0};
+        review.completion = ^(ReviewReply reply) { replies++; lastReply = reply; };
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && review.wasVisible; }, "clear window did not become visible");
+        Require(review.visibleSince > 0 && !counter.requests, "biometrics armed immediately");
+        review.visibleSince = NSProcessInfo.processInfo.systemUptime - 1.1;
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && counter.requests == 1; }, "clear window did not arm Touch ID");
+        Require(review.surface.phase == SealReady && counter.reply != nil, "expected armed Touch ID");
+
+        // Cover the panel right as Touch ID reports success.
+        atomic_store(&review->coverageValue, OshiokiWindowCovered);
+        counter.reply(YES, nil);
+        DrainUntil(^BOOL{ return review.interrupted; }, "covered biometric reply did not interrupt");
+        Require(!review.closed && replies == 0 && counter.invalidated,
+                "covered biometric reply authenticated instead of pausing");
+        Require(review.surface.phase == SealPaused &&
+                [review.status.stringValue isEqualToString:@"Touch ID paused"] &&
+                [review.instructions.stringValue isEqualToString:@"Bring the request back into view."],
+                "covered panel did not enter SealPaused state");
+
+        // Still covered: stays paused.
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility; }, "paused tick did not finish");
+        Require(review.interrupted && replies == 0 && !review.closed, "covered panel resumed early");
+
+        // Uncover: completes the interrupted round so the caller can start a fresh retry round.
+        atomic_store(&review->coverageValue, OshiokiWindowClear);
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && replies == 1; }, "uncovered panel did not retry");
+        Require(!review.closed && lastReply.result == ReviewInterrupted,
+                "uncovered panel did not request a retry round");
+
+        // Fresh retry round arms after 1s and authenticates cleanly while clear.
+        EvaluationCounter *retryCounter = [EvaluationCounter new];
+        review.interrupted = NO;
+        review.visibleSince = 0;
+        review.context = (id)retryCounter;
+        review.completion = ^(ReviewReply reply) { replies++; lastReply = reply; };
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && review.visibleSince > 0; }, "retry round did not start");
+        review.visibleSince = NSProcessInfo.processInfo.systemUptime - 1.1;
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && retryCounter.requests == 1; }, "retry round did not re-arm");
+        retryCounter.reply(YES, nil);
+        DrainUntil(^BOOL{ return review.closed && replies == 2; }, "uncovered retry reply did not authenticate");
+        Require(lastReply.result == ReviewAuthenticated, "uncovered retry round failed to authenticate");
+    }
+
+    // 3. Stale rect after mid-flight resize is rejected (before arming AND during biometric reply).
+    {
+        OverlayTestReview *review = MakeOverlayReview();
+        EvaluationCounter *counter = [EvaluationCounter new];
+        review.context = (id)counter;
+        __block NSUInteger replies = 0;
+        review.completion = ^(ReviewReply reply) {
+            Require(reply.result != ReviewAuthenticated, "stale rect authenticated a request");
+            replies++;
+        };
+
+        // 3a. Resize while initial tick check is in flight -> must NOT mark visible or start visibleSince.
+        atomic_store(&review->pauseWorker, true);
+        [review tick:nil];
+        DrainUntil(^BOOL{ return atomic_load(&review->workerWaiting); }, "tick visibility worker did not run");
+        review.disclosure.state = NSControlStateValueOn;
+        [review toggleEnvironment:review.disclosure];
+        atomic_store(&review->pauseWorker, false);
+        dispatch_semaphore_signal(review.workerRelease);
+        DrainUntil(^BOOL{ return !review.checkingVisibility; }, "stale-rect tick did not finish");
+        Require(!review.wasVisible && review.visibleSince == 0 && !counter.requests,
+                "stale rect after resize was accepted before arming");
+
+        // Now settle with stable rect and arm Touch ID.
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && review.wasVisible; }, "stable rect did not become visible");
+        review.visibleSince = NSProcessInfo.processInfo.systemUptime - 1.1;
+        [review tick:nil];
+        DrainUntil(^BOOL{ return !review.checkingVisibility && counter.requests == 1; }, "stable rect did not arm");
+
+        // 3b. Resize while biometric reply visibility check is in flight -> must NOT authenticate.
+        atomic_store(&review->pauseWorker, true);
+        counter.reply(YES, nil);
+        DrainUntil(^BOOL{ return atomic_load(&review->workerWaiting); }, "biometric reply visibility worker did not run");
+        review.disclosure.state = NSControlStateValueOff;
+        [review toggleEnvironment:review.disclosure];
+        atomic_store(&review->pauseWorker, false);
+        dispatch_semaphore_signal(review.workerRelease);
+        DrainUntil(^BOOL{ return review.interrupted; }, "stale rect on biometric reply did not interrupt");
+        Require(!review.closed && replies == 0 && counter.invalidated && review.surface.phase == SealPaused,
+                "stale rect after resize authenticated instead of interrupting");
+        [review deny:nil];
+    }
+
+    // 4. Own-PID tooltips are exempt; kCGCursorWindowLevelKey exempts only
+    //    cursor-sized WindowServer windows (UID 88), never other processes or oversized surfaces.
+    {
+        const CGWindowID panelID = 4242;
+        const pid_t selfPid = 9001;
+        const pid_t wsPid = 88;
+        const pid_t otherPid = 7777;
+        const CGRect panelRect = CGRectMake(100, 100, 560, 420);
+        const NSInteger cursorLevel = CGWindowLevelForKey(kCGCursorWindowLevelKey);
+        const NSInteger screenSaverLevel = CGWindowLevelForKey(kCGScreenSaverWindowLevelKey);
+        NSDictionary *panelEntry = WindowEntry(panelID, selfPid, @"Oshioki",
+                                               NSStatusWindowLevel, panelRect, 1.0);
+        BOOL (^wsCheck)(pid_t) = ^BOOL(pid_t pid) { return pid == wsPid; };
+
+        // Own-PID tooltip intersecting the panel does not cover.
+        NSDictionary *ownTooltip = WindowEntry(4243, selfPid, @"Oshioki",
+                                               NSPopUpMenuWindowLevel, CGRectMake(120, 120, 260, 40), 1.0);
+        Require(OshiokiWindowCoverageForWindowList(@[ownTooltip, panelEntry], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowClear,
+                "own-PID tooltip incorrectly marked approval panel covered");
+
+        // Genuine cursor-sized WindowServer window at cursor level is exempt
+        // (macOS reports kCGWindowOwnerName as "Window Server" with a space).
+        NSDictionary *realCursor = WindowEntry(4244, wsPid, @"Window Server",
+                                               cursorLevel, CGRectMake(150, 150, 17, 23), 1.0);
+        Require(OshiokiWindowCoverageForWindowList(@[realCursor, panelEntry], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowClear,
+                "Window Server cursor incorrectly marked approval panel covered");
+
+        // Cursor-level window at exact 128x128 bound owned by WindowServer is exempt.
+        NSDictionary *largeCursor = WindowEntry(4245, wsPid, @"WindowServer",
+                                                cursorLevel, CGRectMake(150, 150, 128, 128), 1.0);
+        Require(OshiokiWindowCoverageForWindowList(@[largeCursor, panelEntry], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowClear,
+                "128x128 WindowServer cursor incorrectly marked approval panel covered");
+
+        // Oversized WindowServer window at cursor level (> 128 pt) MUST cover.
+        NSDictionary *oversizedCursor = WindowEntry(4246, wsPid, @"Window Server",
+                                                    cursorLevel, CGRectMake(150, 150, 129, 32), 1.0);
+        Require(OshiokiWindowCoverageForWindowList(@[oversizedCursor, panelEntry], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowCovered,
+                "oversized cursor-level window was not treated as covering");
+
+        // Non-WindowServer window at cursor level (even small and spoofed name) MUST cover.
+        NSDictionary *spoofCursor = WindowEntry(4247, otherPid, @"Window Server",
+                                                cursorLevel, CGRectMake(150, 150, 32, 32), 1.0);
+        Require(OshiokiWindowCoverageForWindowList(@[spoofCursor, panelEntry], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowCovered,
+                "non-WindowServer cursor-level window was not treated as covering");
+
+        NSDictionary *otherAppCursor = WindowEntry(4248, otherPid, @"EvilOverlay",
+                                                   cursorLevel, CGRectMake(150, 150, 64, 64), 1.0);
+        Require(OshiokiWindowCoverageForWindowList(@[otherAppCursor, panelEntry], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowCovered,
+                "third-party cursor-level window was not treated as covering");
+
+        // WindowServer window at non-cursor level MUST cover.
+        NSDictionary *wsScreenSaver = WindowEntry(4249, wsPid, @"WindowServer",
+                                                  screenSaverLevel, CGRectMake(150, 150, 32, 32), 1.0);
+        Require(OshiokiWindowCoverageForWindowList(@[wsScreenSaver, panelEntry], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowCovered,
+                "non-cursor-level WindowServer window was not treated as covering");
+
+        // Target panel absent from WindowServer list returns OshiokiWindowNotFound.
+        Require(OshiokiWindowCoverageForWindowList(@[realCursor], panelID, panelRect,
+                                                   CGRectZero, NO, selfPid, wsCheck) == OshiokiWindowNotFound,
+                "missing target panel did not return OshiokiWindowNotFound");
+    }
+
+    // 5. Coverage polling timer uses jittered one-shot delays in [75ms, 125ms]
+    //    and is cancelled cleanly on finish.
+    {
+        NSTimeInterval first = NextVisibilityPollDelay();
+        BOOL varied = NO;
+        for (int i = 0; i < 64; i++) {
+            NSTimeInterval delay = NextVisibilityPollDelay();
+            Require(delay >= 0.075 - 1e-9 && delay <= 0.125 + 1e-9,
+                    "jittered visibility poll delay out of [75ms, 125ms] range");
+            if (delay != first) varied = YES;
+        }
+        Require(varied, "visibility poll delay did not jitter");
+
+        OverlayTestReview *review = MakeOverlayReview();
+        [review scheduleNextTick];
+        Require(review.timer != nil && review.timer.valid, "scheduleNextTick did not arm timer");
+        [review finish:ReviewDenied code:0];
+        Require(review.timer == nil, "finish did not cancel jittered timer");
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         // The packaged agent declares LSUIElement, so AppKit can already
@@ -554,6 +938,7 @@ int main(void) {
         TestSudoedit();
         TestWindowsUac();
         TestAgentContextFilterAndOpener();
+        TestOverlayCoverage();
         puts("Mac approval window checks passed");
     }
     return 0;

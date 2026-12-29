@@ -233,6 +233,8 @@ struct EnrollmentStateV1 {
     enrollment_id: String,
     secret: String,
     expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation_secret: Option<oshioki_protocol::OwnerSecret>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3358,8 +3360,13 @@ async fn cmd_enroll(
     let owner = registry::enrollment_owner(directory)?;
     let transport = enrollment_transport(directory, &remote_display).await?;
     let reply_subject = format!("oshioki.enrollment.submission.{}", state.enrollment_id);
+    let activation_secret = (!direct).then(|| state.activation_secret.clone()).flatten();
+    let activation_secret_hash = activation_secret
+        .as_ref()
+        .map(oshioki_protocol::OwnerSecret::sha256_hex);
     let intent = EnrollmentIntentV1 {
         owner_secret: Some(owner),
+        activation_secret_hash,
         version: VERSION_V1,
         enrollment_id: state.enrollment_id.clone(),
         secret_hash: URL_SAFE_NO_PAD.encode(Sha256::digest(secret_bytes)),
@@ -3415,6 +3422,7 @@ async fn cmd_enroll(
             transport.as_ref(),
             &state.enrollment_id,
             &device,
+            activation_secret.clone(),
             &config,
             CurlConfig::for_directory(directory),
             direct,
@@ -3443,6 +3451,7 @@ async fn activate_device(
     transport: &dyn HookTransport,
     enrollment_id: &str,
     device: &DevicePublicRecordV1,
+    activation_secret: Option<oshioki_protocol::OwnerSecret>,
     config: &HookConfigV1,
     curl: CurlConfig,
     direct: bool,
@@ -3451,6 +3460,7 @@ async fn activate_device(
         version: VERSION_V1,
         enrollment_id: enrollment_id.to_owned(),
         device: device.clone(),
+        activation_secret,
     };
     transport.publish_activation(&activation).await?;
     let url = format!(
@@ -4579,6 +4589,7 @@ fn create_enrollment_state_at(directory: &Path) -> Result<EnrollmentStateV1> {
         enrollment_id: Uuid::new_v4().to_string(),
         secret: URL_SAFE_NO_PAD.encode(secret),
         expires_at: now() + 300,
+        activation_secret: Some(oshioki_protocol::OwnerSecret::generate()),
     };
     atomic_write_json(
         &enrollment_path_at(directory, &state.enrollment_id)?,
@@ -5202,6 +5213,7 @@ mod tests {
             enrollment_id: Uuid::new_v4().to_string(),
             secret: String::new(),
             expires_at: now() + 60,
+            activation_secret: None,
         };
         let fingerprint = "fVtK99-gAtnR6gm_opbLPg";
         let mut output = Vec::new();

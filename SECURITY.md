@@ -61,6 +61,37 @@ requests locally without loading review code from the server.
 If a device token is stolen, revoke that device on the host and enroll it
 again to get a new token. Removing a push subscription leaves the token valid.
 
+## Who you trust on the approval Mac
+
+On all current macOS builds (not only unsigned or ad-hoc signed builds), the
+native agent's "what you see is what you sign" guarantee and Touch-ID-gated
+Ledger reading hold against remote requesters, NATS peers, the Oshioki server,
+and other local accounts, **not** against other processes running as the same
+macOS user.
+
+Specifically, on all current builds another process running as the same macOS
+user can:
+
+- read the Secure Enclave key blob in `agent.json` (the signing key is
+  ephemeral with its enclave-encrypted blob persisted in `agent.json`, not
+  stored in a Data Protection keychain access group);
+- swap `history-key.json` and edit `settings.json` (`recording`,
+  `capture_commands`) to read *future* Ledger receipts (already-sealed
+  receipts remain unreadable without Touch ID); or
+- replace the user-owned `LaunchAgent` or `agent.sock`.
+
+Signing `Oshioki.app` with a Developer ID certificate, hardened runtime, and
+entitlements (`scripts/mac/bundle-agent --sign`) blocks
+`DYLD_INSERT_LIBRARIES` library injection and restricts the Data Protection
+box-secret item, which unsigned and ad-hoc signed builds do not. It does
+**not** yet isolate the `agent.json` enclave blob or Ledger `history-key.json`
+/ `settings.json`, which would require moving those keys into a keychain
+access group.
+
+Even with same-user access, signing any approval still requires a genuine
+Touch ID touch. See [native identities and pairing](docs/native-agent.md#same-user-boundary-on-macos)
+and [Mac approvals](docs/mac-approvals.md).
+
 ## Windows elevation
 
 ### CLI elevation (`osudo`)

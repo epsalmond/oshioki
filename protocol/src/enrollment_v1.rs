@@ -11,10 +11,12 @@ use crate::{
     Error,
     v1::{
         DeviceKindV1, DevicePublicRecordV1, HookConfigV1, VERSION_V1,
-        WebauthnEnrollmentSubmissionV1, decode_base64url, device_fingerprint, encode_base64url,
+        WebauthnEnrollmentSubmissionV1, decode_base64url, decode_exact, device_fingerprint,
+        encode_base64url,
     },
     webauthn_v1::{
-        MAX_ATTESTATION_CBOR_BYTES, MAX_COSE_CBOR_BYTES, cose_p256_verifying_key, decode_cbor_value,
+        MAX_ATTESTATION_CBOR_BYTES, MAX_COSE_CBOR_BYTES, VerifiedAssertionV1,
+        cose_p256_verifying_key, decode_cbor_value, webauthn_assertion_hash,
     },
 };
 
@@ -110,10 +112,6 @@ pub fn verify_enrollment_v1(
             "registration credential id mismatch".into(),
         ));
     }
-    let verifying_key = cose_p256_verifying_key(&cose_key)?;
-
-    let proof: ClientData =
-        serde_json::from_slice(&proof_client_data).map_err(|_| Error::MalformedClientData)?;
     let expected_proof = enrollment_hmac(
         secret,
         PROOF_DOMAIN,
@@ -124,21 +122,16 @@ pub fn verify_enrollment_v1(
             submission.label.as_bytes(),
         ],
     );
-    if proof.type_ != "webauthn.get"
-        || proof.origin != config.origin
-        || proof.cross_origin
-        || proof.challenge != URL_SAFE_NO_PAD.encode(expected_proof)
-    {
-        return Err(Error::BadChallenge);
-    }
-    let proof_count = verify_assertion_data(
+    let proof = verify_enrollment_proof_assertion(
         &proof_authenticator_data,
         &proof_client_data,
         &proof_signature,
+        &cose_key,
         &config.rp_id,
-        &verifying_key,
+        Some(&config.origin),
+        Some(&expected_proof),
     )?;
-    let sign_count = proof_count.max(registration_count);
+    let sign_count = proof.sign_count.max(registration_count);
     let fingerprint = device_fingerprint(&credential_id, &cose_key, &box_public_key);
     let device = DevicePublicRecordV1 {
         version: VERSION_V1,
@@ -156,7 +149,7 @@ pub fn verify_enrollment_v1(
     Ok(device)
 }
 
-fn parse_attestation(
+pub fn parse_attestation(
     attestation_object: &[u8],
     rp_id: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, u32), Error> {
@@ -221,12 +214,11 @@ fn parse_attestation(
     Ok((credential_id, cose, count))
 }
 
-fn verify_assertion_data(
+/// Extracts the sign counter from a `WebAuthn` assertion's `authenticatorData`
+/// after verifying the RP ID hash and UP+UV flags.
+pub fn parse_authenticator_data_sign_count(
     authenticator_data: &[u8],
-    client_data_json: &[u8],
-    signature: &[u8],
     rp_id: &str,
-    verifying_key: &p256::ecdsa::VerifyingKey,
 ) -> Result<u32, Error> {
     if authenticator_data.len() < 37
         || &authenticator_data[..32] != Sha256::digest(rp_id.as_bytes()).as_slice()
@@ -240,17 +232,83 @@ fn verify_assertion_data(
     if flags & 0x04 == 0 {
         return Err(Error::MissingUserVerification);
     }
+    Ok(u32::from_be_bytes(
+        authenticator_data[33..37]
+            .try_into()
+            .map_err(|_| Error::MalformedAuthenticatorData)?,
+    ))
+}
+
+/// Verifies a `WebAuthn` enrollment proof assertion's `clientDataJSON`,
+/// `authenticatorData` (RP ID hash and UP+UV flags), and P-256 signature
+/// against the attested COSE public key.
+///
+/// When `expected_origin` and `expected_challenge` are `Some`, they are matched
+/// strictly (used by the hook with the enrollment secret); when `None` (used by
+/// the server without the enrollment secret), `type == "webauthn.get"`,
+/// non-empty `origin`, `!crossOrigin`, and a 32-byte base64url `challenge` are
+/// still enforced.
+pub fn verify_enrollment_proof_assertion(
+    proof_authenticator_data: &[u8],
+    proof_client_data: &[u8],
+    proof_signature: &[u8],
+    cose_public_key: &[u8],
+    rp_id: &str,
+    expected_origin: Option<&str>,
+    expected_challenge: Option<&[u8; 32]>,
+) -> Result<VerifiedAssertionV1, Error> {
+    let verifying_key = cose_p256_verifying_key(cose_public_key)?;
+    let proof: ClientData =
+        serde_json::from_slice(proof_client_data).map_err(|_| Error::MalformedClientData)?;
+    if proof.type_ != "webauthn.get" {
+        return Err(Error::UnexpectedCredentialType);
+    }
+    if proof.cross_origin || proof.origin.is_empty() {
+        return Err(Error::BadOrigin);
+    }
+    if let Some(origin) = expected_origin
+        && proof.origin != origin
+    {
+        return Err(Error::BadOrigin);
+    }
+    match expected_challenge {
+        Some(expected) => {
+            if proof.challenge != URL_SAFE_NO_PAD.encode(expected) {
+                return Err(Error::BadChallenge);
+            }
+        }
+        None => {
+            decode_exact(&proof.challenge, 32).map_err(|_| Error::BadChallenge)?;
+        }
+    }
+    let sign_count = verify_assertion_data(
+        proof_authenticator_data,
+        proof_client_data,
+        proof_signature,
+        rp_id,
+        &verifying_key,
+    )?;
+    Ok(VerifiedAssertionV1 {
+        sign_count,
+        assertion_hash: webauthn_assertion_hash(proof_authenticator_data, proof_client_data),
+    })
+}
+
+fn verify_assertion_data(
+    authenticator_data: &[u8],
+    client_data_json: &[u8],
+    signature: &[u8],
+    rp_id: &str,
+    verifying_key: &p256::ecdsa::VerifyingKey,
+) -> Result<u32, Error> {
+    let sign_count = parse_authenticator_data_sign_count(authenticator_data, rp_id)?;
     let mut message = authenticator_data.to_vec();
     message.extend_from_slice(&Sha256::digest(client_data_json));
     let signature = Signature::from_der(signature).map_err(|_| Error::InvalidSignature)?;
     verifying_key
         .verify(&message, &signature)
         .map_err(|_| Error::InvalidSignature)?;
-    Ok(u32::from_be_bytes(
-        authenticator_data[33..37]
-            .try_into()
-            .map_err(|_| Error::MalformedAuthenticatorData)?,
-    ))
+    Ok(sign_count)
 }
 
 #[cfg(test)]

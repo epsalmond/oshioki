@@ -27,9 +27,13 @@ pub use auth_v1::{
     AUTH_WIRE_VERSION, AuthApproveNativeV1, AuthApproveWebauthnV1, AuthDecisionV1, AuthEnvelopeV1,
     AuthInvocationV1, AuthRequestV1, OpenedAuthRequestV1, SubmittedAuthContextV1,
     TrustedAuthContextV1, auth_challenge, hardware_auth_recipients, is_hardware_auth_device,
-    verify_native_authentication_v1, verify_webauthn_authentication_v1,
+    verify_native_authentication_v1, verify_webauthn_auth_assertion_v1,
+    verify_webauthn_authentication_v1,
 };
-pub use enrollment_v1::{enrollment_hmac, verify_enrollment_v1};
+pub use enrollment_v1::{
+    enrollment_hmac, parse_attestation, parse_authenticator_data_sign_count,
+    verify_enrollment_proof_assertion, verify_enrollment_v1,
+};
 pub use error::Error;
 pub use native_v1::{
     native_credential_id, native_enrollment_proof, native_transcript_hmac_for_kind,
@@ -59,7 +63,7 @@ pub use uac_v1::{
     UacProcessEntryV1, UacRequestKindV1, UacRequestV1, UacSignatureStatusV1, UacTargetV1,
     UacTrustStateV1, build_uac_deny_v1, is_uac_device, parse_uac_request_at, seal_uac_v1,
     uac_approve_challenge, uac_deny_mac, uac_recipients, verify_native_uac_approval_v1,
-    verify_uac_deny_v1, verify_webauthn_uac_approval_v1,
+    verify_uac_deny_v1, verify_uac_webauthn_assertion_v1, verify_webauthn_uac_approval_v1,
 };
 pub use v1::{
     ActivationV1, ApproveNativeV1, ApproveV1, DecisionV1, DenyV1, DeviceKindV1,
@@ -73,9 +77,12 @@ pub use v1::{
     deny_challenge, device_fingerprint, encode_base64url, filter_deny_mac, is_approval_env,
     normalize_reason, seal_v1, seal_v1_with_filter_key, unseal_v1, unseal_v1_with_filter_key,
     valid_origin_kind, valid_origin_target, valid_origin_target_for_kind, valid_rex_block_target,
-    validate_reason, verify_deny_v1, verify_filter_deny_v1,
+    valid_sha256_hex, validate_reason, verify_deny_v1, verify_filter_deny_v1,
 };
-pub use webauthn_v1::{AssertionOutcomeV1, verify_approval_v1};
+pub use webauthn_v1::{
+    AssertionOutcomeV1, VerifiedAssertionV1, verify_approval_assertion_v1, verify_approval_v1,
+    webauthn_assertion_hash,
+};
 
 const BROWSER_RELAY_CHALLENGE_DOMAIN: &[u8] = b"oshioki/browser-ceremony-approval/v1\0";
 const BROWSER_RELAY_SIGNATURE_DOMAIN: &[u8] = b"oshioki/agent/browser-ceremony-approval/v1\0";

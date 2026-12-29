@@ -27,15 +27,37 @@ owner secret. Record the current pins with
 `& "$env:ProgramFiles\Oshioki\oshioki-elevation-service.exe" check`.
 
 Run `osudo --version` and check the target release's supported range.
-[Verify the new MSI](windows.md#get-and-verify-the-installer), then use
-the [same install command](windows.md#install) from administrator PowerShell.
-Windows Installer replaces both binaries in one transaction. Let it finish,
-check the version and service, compare the fingerprints and try
+Download the target release's MSI, `SHA256SUMS` and
+`RELEASE-PROVENANCE.json.asc` into its own folder, then verify and install
+together from an administrator PowerShell session in that folder using the
+installed verifier:
+
+```powershell
+$version = 'X.Y.Z'
+& "$env:ProgramFiles\Oshioki\verify-msi.ps1" -Version $version -Install
+if ($LASTEXITCODE -ne 0) { throw "Verification or install failed ($LASTEXITCODE)" }
+Get-Service OshiokiElevation
+```
+
+If upgrading from 0.7–0.10.1 or any release that predates the bundled verifier,
+do not execute a user-writable checkout copy of `windows\verify-msi.ps1`
+directly in an elevated session. Instead, follow the one-time protected
+first-install staging block in [Windows installation](windows.md#install)
+(which creates a new uniquely named administrator-only directory, replaces its
+ACL with `SYSTEM` and `Administrators` only, verifies the staged
+`verify-msi.ps1` SHA-256 against a trusted hash, and runs `-Version $version -Install`
+in the same command).
+Once this release is installed, all subsequent upgrades and rollbacks can run
+`& "$env:ProgramFiles\Oshioki\verify-msi.ps1" -Version $version -Install`
+directly. Windows Installer replaces
+the binaries, Credential Provider DLL, and scripts in one transaction. Let it
+finish, check the version and service, compare the fingerprints and try
 `osudo whoami.exe /user` from the allowed account. No setup or pairing step
 is needed. Requests interrupted by service replacement must be retried.
 
-To go back one release, run that release's verified MSI with `/i` in the
-same way. Both releases must allow the change. Use the stepping stone in the
+To go back one release, run `& "$env:ProgramFiles\Oshioki\verify-msi.ps1" -Version $version -Install`
+in the previous release's download folder in the same way. Both releases must
+allow the change. Use the stepping stone in the
 [compatibility guide](compatibility.md#windows) if the installer refuses.
 A failed service start rolls the transaction back. If an upgrade fails,
 check the installed version, service and approval again before retrying.
@@ -293,7 +315,9 @@ manifest, and repeat the [installation](install.md) using the existing state.
 
 ## Verify
 
-Use the appropriate installer path from [installation](install.md):
+Use the appropriate installer path from [installation](install.md) (on macOS
+or from a checkout, use a trusted, root-owned copy for direct `sudo` runs;
+the installer pins `PATH` to standard system directories under `/bin/bash -p`):
 
 ```sh
 sudo oshioki status

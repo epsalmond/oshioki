@@ -22,7 +22,8 @@ use tracing::{debug, info};
 
 use crate::{
     Ack, AckFuture, BoxFuture, DecisionStream, HookProgress, HookTransport, HookTransportFailure,
-    InboundMessage, InboundStream, JetStreamMessage, RequestStream, ServerTransport,
+    InboundMessage, InboundStream, JetStreamMessage, PermanentPublishError, RequestStream,
+    ServerTransport,
 };
 
 const DAEMON_ACK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1034,10 +1035,25 @@ impl ServerTransport for NatsTransport {
 
     fn publish(&self, subject: String, payload: Vec<u8>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.client.publish(subject, payload.into()).await?;
+            self.client
+                .publish(subject, payload.into())
+                .await
+                .map_err(classify_publish_error)?;
             self.client.flush().await?;
             Ok(())
         })
+    }
+}
+
+fn classify_publish_error(error: async_nats::PublishError) -> anyhow::Error {
+    if matches!(
+        error.kind(),
+        async_nats::PublishErrorKind::MaxPayloadExceeded
+            | async_nats::PublishErrorKind::InvalidSubject
+    ) {
+        anyhow::Error::new(PermanentPublishError(error.to_string()))
+    } else {
+        anyhow::Error::new(error)
     }
 }
 
@@ -1400,6 +1416,63 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&connect_json).unwrap();
         assert_eq!(parsed["user"], "server-from-map");
         assert_eq!(parsed["pass"], "pass-from-map");
+
+        drop(transport);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn server_publish_classifies_max_payload_and_invalid_subject_as_permanent() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let info = format!(
+                "INFO {{\"server_id\":\"S1\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":{port},\"max_payload\":64}}\r\n"
+            );
+            if write_half.write_all(info.as_bytes()).await.is_err() {
+                return;
+            }
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                if line.starts_with("PING") {
+                    let _ = write_half.write_all(b"PONG\r\n").await;
+                    let _ = write_half.flush().await;
+                }
+                line.clear();
+            }
+        });
+
+        let transport = NatsTransport::from_lookup(|name| match name {
+            "NATS_URL" => Some(format!("nats://127.0.0.1:{port}")),
+            _ => None,
+        })
+        .await
+        .unwrap();
+
+        let oversized =
+            ServerTransport::publish(&transport, "oshioki.verdict.ok".into(), vec![b'a'; 128])
+                .await
+                .unwrap_err();
+        assert!(
+            crate::is_permanent_publish_error(&oversized),
+            "expected permanent publish error, got {oversized:#}"
+        );
+
+        let bad_subject =
+            ServerTransport::publish(&transport, "oshioki.verdict.bad subject".into(), vec![b'a'])
+                .await
+                .unwrap_err();
+        assert!(
+            crate::is_permanent_publish_error(&bad_subject),
+            "expected permanent publish error, got {bad_subject:#}"
+        );
 
         drop(transport);
         server_task.abort();

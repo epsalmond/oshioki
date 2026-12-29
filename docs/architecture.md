@@ -176,6 +176,10 @@ that decision when it selects devices for passwordless sudo and PAM.
 
 A separate host secret controls changes to newly enrolled server records.
 Only the private enrollment intent and revocation request carry that secret.
+NATS enrollments from updated hosts additionally commit a fresh single-use
+activation secret hash in the intent and present that one-time secret in the
+activation message so activation is bound to the enrolling host without
+exposing the reusable owner secret on the activation subject.
 The server stores its hash and checks it before changing a record. It cannot
 verify the invitation HMAC itself. For a new record, the earliest pending
 submission for a credential ID or API token hash has priority until its

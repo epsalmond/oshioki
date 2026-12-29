@@ -26,6 +26,10 @@ pub const PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION: u8 = 2;
 pub const MAX_DEVICES: usize = 8;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum decoded byte length of a `WebAuthn` credential ID.
+pub const MAX_CREDENTIAL_ID_BYTES: usize = 1024;
+/// Maximum decoded byte length of a DER ECDSA signature.
+pub const MAX_SIGNATURE_BYTES: usize = 256;
 /// Maximum number of effective environment entries in one request. Ordinary
 /// shells can expose substantially more than the old 64-entry cap; the total
 /// request byte bound and per-entry bounds remain the limiting factors.
@@ -642,10 +646,12 @@ pub struct DevicePublicRecordV1 {
 
 impl DevicePublicRecordV1 {
     pub fn validate(&self) -> Result<(), Error> {
+        let credential_id = decode_base64url(&self.credential_id)?;
+        let public_key = decode_base64url(&self.credential_public_key)?;
         if self.version != VERSION_V1
             || !valid_fingerprint(&self.fingerprint)
-            || decode_base64url(&self.credential_id)?.is_empty()
-            || decode_base64url(&self.credential_public_key)?.is_empty()
+            || !(1..=MAX_CREDENTIAL_ID_BYTES).contains(&credential_id.len())
+            || public_key.is_empty()
             || decode_exact(&self.box_public_key, 32).is_err()
             || decode_exact(&self.api_token_hash, 32).is_err()
             || self.label.is_empty()
@@ -653,15 +659,13 @@ impl DevicePublicRecordV1 {
         {
             return Err(Error::InvalidRequest("invalid device record".into()));
         }
-        let public_key = decode_base64url(&self.credential_public_key)?;
         match self.kind {
             DeviceKindV1::Webauthn => {
                 crate::webauthn_v1::cose_p256_verifying_key(&public_key)?;
             }
             DeviceKindV1::Software | DeviceKindV1::SecureEnclave => {
                 crate::native_v1::sec1_p256_verifying_key(&public_key)?;
-                if decode_base64url(&self.credential_id)?
-                    != crate::native_v1::native_credential_id(&public_key)
+                if credential_id != crate::native_v1::native_credential_id(&public_key)
                     || self.sign_count != 0
                 {
                     return Err(Error::InvalidRequest("invalid native device record".into()));
@@ -669,8 +673,8 @@ impl DevicePublicRecordV1 {
             }
         }
         let expected = device_fingerprint(
-            &decode_base64url(&self.credential_id)?,
-            &decode_base64url(&self.credential_public_key)?,
+            &credential_id,
+            &public_key,
             &decode_exact(&self.box_public_key, 32)?,
         );
         if self.fingerprint != expected {
@@ -709,9 +713,24 @@ impl HookConfigV1 {
     }
 }
 
-/// Private to the host and server. Never include this in device or activation records.
+/// Private 32-byte secret used for host record ownership and per-enrollment
+/// activation. Never include this in device records or public responses.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerSecret(pub [u8; 32]);
+
+impl OwnerSecret {
+    /// Generates a fresh random 32-byte secret.
+    pub fn generate() -> Self {
+        let mut bytes = [0_u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// Lowercase hex-encoded SHA-256 digest of the secret bytes.
+    pub fn sha256_hex(&self) -> String {
+        format!("{:x}", Sha256::digest(self.0))
+    }
+}
 
 impl std::fmt::Debug for OwnerSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -733,6 +752,8 @@ pub struct EnrollmentIntentV1 {
     pub reply_subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_secret: Option<OwnerSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_secret_hash: Option<String>,
 }
 
 impl EnrollmentIntentV1 {
@@ -741,11 +762,22 @@ impl EnrollmentIntentV1 {
             || !valid_id(&self.enrollment_id)
             || decode_exact(&self.secret_hash, 32).is_err()
             || self.reply_subject != format!("oshioki.enrollment.submission.{}", self.enrollment_id)
+            || self
+                .activation_secret_hash
+                .as_deref()
+                .is_some_and(|hash| !valid_sha256_hex(hash))
         {
             return Err(Error::InvalidRequest("invalid enrollment intent".into()));
         }
         Ok(())
     }
+}
+
+pub fn valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// An enrollment submission, tagged by device kind.
@@ -902,9 +934,9 @@ impl WebauthnEnrollmentSubmissionV1 {
             || decode_base64url(&self.attestation_object)?.len() > 128 * 1024
             || decode_base64url(&self.proof_authenticator_data)?.len() > 1024
             || decode_base64url(&self.proof_client_data_json)?.len() > 16 * 1024
-            || decode_base64url(&self.proof_signature)?.len() > 256
-            || decode_base64url(&self.credential_id)?.is_empty()
-            || decode_base64url(&self.credential_id)?.len() > 1024
+            || decode_base64url(&self.proof_signature)?.len() > MAX_SIGNATURE_BYTES
+            || !(1..=MAX_CREDENTIAL_ID_BYTES)
+                .contains(&decode_base64url(&self.credential_id)?.len())
             || decode_exact(&self.box_public_key, 32).is_err()
             || decode_exact(&self.api_token_hash, 32).is_err()
             || self.label.is_empty()
@@ -919,11 +951,27 @@ impl WebauthnEnrollmentSubmissionV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationV1 {
     pub version: u8,
     pub enrollment_id: String,
     pub device: DevicePublicRecordV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_secret: Option<OwnerSecret>,
+}
+
+impl std::fmt::Debug for ActivationV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivationV1")
+            .field("version", &self.version)
+            .field("enrollment_id", &self.enrollment_id)
+            .field("device", &self.device)
+            .field(
+                "activation_secret",
+                &self.activation_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1178,17 +1226,18 @@ pub struct DenyV1 {
 
 impl ApproveV1 {
     pub fn validate_shape(&self) -> Result<(), Error> {
+        let credential_id = decode_base64url(&self.credential_id)?;
         let authenticator_data = decode_base64url(&self.authenticator_data)?;
         let client_data = decode_base64url(&self.client_data_json)?;
         let signature = decode_base64url(&self.signature)?;
         if self.version != VERSION_V1
             || !valid_id(&self.request_id)
             || !valid_fingerprint(&self.device_fingerprint)
-            || decode_base64url(&self.credential_id)?.is_empty()
+            || !(1..=MAX_CREDENTIAL_ID_BYTES).contains(&credential_id.len())
             || !(37..=1024).contains(&authenticator_data.len())
             || client_data.is_empty()
             || client_data.len() > 16 * 1024
-            || !(8..=256).contains(&signature.len())
+            || !(8..=MAX_SIGNATURE_BYTES).contains(&signature.len())
         {
             return Err(Error::BadVerdict("invalid approval shape".into()));
         }
@@ -1205,10 +1254,10 @@ impl DenyV1 {
             return Err(Error::BadVerdict("invalid denial shape".into()));
         }
         if let Some(signature) = &self.signature {
-            if signature.is_empty() {
-                return Err(Error::BadVerdict("empty denial signature".into()));
+            let decoded = decode_base64url(signature)?;
+            if !(1..=MAX_SIGNATURE_BYTES).contains(&decoded.len()) {
+                return Err(Error::BadVerdict("invalid denial signature".into()));
             }
-            decode_base64url(signature)?;
         }
         Ok(())
     }
@@ -2100,5 +2149,45 @@ mod tests {
         assert!(
             verify_filter_deny_v1(&denial, &raw, &request.request_id, &device, &wrong_key).is_err()
         );
+    }
+
+    #[test]
+    fn credential_id_and_deny_signature_lengths_are_bounded() {
+        let (mut device, _) = deny_fixture(DeviceKindV1::Webauthn);
+        let max_cred = vec![3; MAX_CREDENTIAL_ID_BYTES];
+        let pub_bytes = decode_base64url(&device.credential_public_key).unwrap();
+        let box_bytes = decode_base64url(&device.box_public_key).unwrap();
+        device.credential_id = encode_base64url(&max_cred);
+        device.fingerprint = device_fingerprint(&max_cred, &pub_bytes, &box_bytes);
+        device.validate().unwrap();
+
+        let over_cred = vec![3; MAX_CREDENTIAL_ID_BYTES + 1];
+        device.credential_id = encode_base64url(&over_cred);
+        device.fingerprint = device_fingerprint(&over_cred, &pub_bytes, &box_bytes);
+        assert!(device.validate().is_err());
+
+        let approval = ApproveV1 {
+            version: VERSION_V1,
+            request_id: "req-1".into(),
+            device_fingerprint: device.fingerprint.clone(),
+            credential_id: encode_base64url(&max_cred),
+            authenticator_data: encode_base64url(&[0; 37]),
+            client_data_json: encode_base64url(b"{}"),
+            signature: encode_base64url(&[0; 64]),
+        };
+        approval.validate_shape().unwrap();
+        let mut over_approval = approval;
+        over_approval.credential_id = encode_base64url(&over_cred);
+        assert!(over_approval.validate_shape().is_err());
+
+        let mut denial = DenyV1 {
+            version: VERSION_V1,
+            request_id: "req-1".into(),
+            device_fingerprint: device.fingerprint,
+            signature: Some(encode_base64url(&vec![9; MAX_SIGNATURE_BYTES])),
+        };
+        denial.validate_shape().unwrap();
+        denial.signature = Some(encode_base64url(&vec![9; MAX_SIGNATURE_BYTES + 1]));
+        assert!(denial.validate_shape().is_err());
     }
 }

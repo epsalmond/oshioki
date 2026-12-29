@@ -195,6 +195,7 @@ fn enroll(
     let intent: EnrollmentIntentV1 = serde_json::from_slice(payload).map_err(invalid)?;
     intent.validate().map_err(invalid)?;
     if intent.owner_secret.is_some()
+        || intent.activation_secret_hash.is_some()
         || intent.expires_at <= current
         || intent.expires_at > current + 300
     {
@@ -207,6 +208,7 @@ fn enroll(
             intent.expires_at,
             &intent.reply_subject,
             Some(&caller.owner),
+            None,
         )
         .map_err(internal)?;
     if result == InsertResult::Conflict
@@ -220,12 +222,16 @@ fn enroll(
 }
 
 fn activate(
-    store: &Store,
+    state: &AppState,
     caller: &Caller,
     payload: &[u8],
     current: i64,
 ) -> Result<Response, ApiError> {
+    let store = &state.store;
     let activation: ActivationV1 = serde_json::from_slice(payload).map_err(invalid)?;
+    if activation.activation_secret.is_some() {
+        return Err(ApiError(StatusCode::BAD_REQUEST));
+    }
     if activation.version != 1
         || activation.device.kind != DeviceKindV1::Webauthn
         || !store
@@ -234,16 +240,20 @@ fn activate(
     {
         return Err(denied());
     }
-    if let Err(error) =
-        store.activate_enrollment(&activation.enrollment_id, &activation.device, current)
-        && !store
-            .direct_activation_matches(
-                &activation.enrollment_id,
-                &activation.device,
-                &caller.owner,
-                current,
-            )
-            .map_err(internal)?
+    if let Err(error) = store.activate_enrollment(
+        &activation.enrollment_id,
+        &activation.device,
+        &state.rp_id,
+        None,
+        current,
+    ) && !store
+        .direct_activation_matches(
+            &activation.enrollment_id,
+            &activation.device,
+            &caller.owner,
+            current,
+        )
+        .map_err(internal)?
     {
         return Err(invalid(error));
     }
@@ -270,7 +280,7 @@ fn route(
             let (id, expiry) = enroll(store, caller, payload, current)?;
             ("enrollment_submission", id, expiry)
         }
-        (_, "activate") => return activate(store, caller, payload, current),
+        (_, "activate") => return activate(state, caller, payload, current),
         (_, "revoke") => {
             let revoke: Revoke = serde_json::from_slice(payload).map_err(invalid)?;
             if !store

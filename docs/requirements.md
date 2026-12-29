@@ -60,12 +60,22 @@ Configure permissions for the traffic each role handles:
 | `oshioki.device.>` | Device revocation and confirmation |
 | JetStream stream `OSHIOKI` and durable `oshioki-server-v1` | Server consumption and startup repair |
 
-**Keep enrollment intents and revocations private.** Allow only the server
-to subscribe to `oshioki.enrollment.intent` and `oshioki.device.revoke.>`.
-Exclude both from streams readable by other users, message tracing and
+**Keep enrollment intents and revocations private.** Allow only the server to
+subscribe to `oshioki.enrollment.intent` and `oshioki.device.revoke.>`.
+Exclude both from streams readable by other users, message tracing, and
 payload logs. They carry the enrolling host’s reusable owner secret. The
 server stores only its hash. Anyone who obtains the secret can manage those
 server records. The hook still checks each approval against local pins.
+
+`oshioki.enrollment.activation.>` never carries the host’s reusable owner
+secret; updated hooks send a fresh single-use per-enrollment activation secret
+whose SHA-256 hash was committed in the private enrollment intent. Even though
+a native agent pairing over NATS subscribes to
+`oshioki.enrollment.activation.<id>` to observe pairing completion, it never
+sees the host’s reusable revocation secret. Still exclude
+`oshioki.enrollment.activation.>` from streams readable by other users,
+message tracing, and payload logs, and keep it server-only for subscribe in
+browser-only deployments.
 
 A shared hook login lets publishers fabricate prompts and read request
 metadata including host, user and request ID. Native agents admit at most

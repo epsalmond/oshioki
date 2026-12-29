@@ -8,6 +8,9 @@
 #import <Security/Security.h>
 #import <dlfcn.h>
 #import <stdint.h>
+#import <stdlib.h>
+#import <sys/sysctl.h>
+#import <unistd.h>
 
 #import "embedded_touch.h"
 
@@ -18,11 +21,14 @@ typedef NS_ENUM(int32_t, ReviewResult) {
     ReviewFailed, ReviewLocked, ReviewInterrupted, ReviewExplicitlyDenied
 };
 typedef struct { ReviewResult result; int64_t code; } ReviewReply;
-// Keep this ABI aligned with window.rs.
+// Keep these ABIs aligned with window.rs.
 typedef NS_ENUM(int32_t, VisibilityAction) {
     VisibilityWait, VisibilityVisible, VisibilityUnavailable, VisibilityInterrupt, VisibilityRetry
 };
-typedef VisibilityAction (*VisibilityDecision)(bool, bool, bool, bool);
+typedef NS_ENUM(int32_t, PanelVisibility) {
+    PanelVisibilityUnavailable, PanelVisibilityCovered, PanelVisibilityClear
+};
+typedef VisibilityAction (*VisibilityDecision)(bool, bool, PanelVisibility, bool);
 
 
 enum { DetailCount = 7 };
@@ -519,6 +525,7 @@ static BOOL UacPositiveShield(NSArray<NSString *> *copy) {
 @property(nonatomic) NSTimeInterval presentedAt;
 @property(nonatomic) BOOL sawEnd;
 @property(nonatomic) BOOL evaluating;
+@property(nonatomic) BOOL checkingVisibility;
 #ifdef OSHIOKI_SIMULATED_TOUCH
 @property(nonatomic, strong) OshiokiSimulatedTouch *simulatedTouch;
 #endif
@@ -539,12 +546,15 @@ static NSRect CenteredReviewFrame(NSRect available, NSSize size) {
                       size.width, size.height);
 }
 
-static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
+static BOOL ReviewIsPresented(NSWindow *window, NSNumber *expectedDisplay) {
     NSScreen *screen = window.screen;
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
     return window.visible && window.onActiveSpace && NSContainsRect(screen.frame, window.frame) &&
-        (window.occlusionState & NSWindowOcclusionStateVisible) &&
         expectedDisplay && [display isEqualToNumber:expectedDisplay] && !CGDisplayIsAsleep(display.unsignedIntValue);
+}
+
+static NSTimeInterval NextVisibilityPollDelay(void) {
+    return (75 + arc4random_uniform(51)) / 1000.0;
 }
 
 @implementation OshiokiReview
@@ -1193,8 +1203,83 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     // view naturally, without ordering it to the front on every timer tick.
 }
 
-- (BOOL)canReview {
-    if (self.reflowingDisplay) return NO;
+- (BOOL)panelOcclusionVisible {
+    return (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+}
+
+- (BOOL)panelRect:(CGRect *)rect windowNumber:(CGWindowID *)number {
+    NSWindow *window = self.window;
+    NSScreen *primary = NSScreen.screens.firstObject;
+    if (!primary || !window || window.windowNumber <= 0 || !ReviewIsPresented(window, self.displayID)) {
+        return NO;
+    }
+    NSRect frame = window.frame;
+    if (NSIsEmptyRect(frame)) return NO;
+    // Quartz measures from the top-left of the primary display.
+    *rect = CGRectMake(NSMinX(frame) - NSMinX(primary.frame),
+                       NSMaxY(primary.frame) - NSMaxY(frame),
+                       NSWidth(frame), NSHeight(frame));
+    *number = (CGWindowID)window.windowNumber;
+    return YES;
+}
+
+- (OshiokiWindowCoverage)coverageForWindow:(CGWindowID)window rect:(CGRect)rect {
+    return OshiokiWindowCoverageForRect(window, rect, CGRectZero, NO);
+}
+
+- (void)checkVisibility:(void (^)(PanelVisibility))reply {
+    if (self.closed || self.reflowingDisplay || self.screensAsleep) {
+        reply(PanelVisibilityUnavailable);
+        return;
+    }
+    CGRect rect;
+    CGWindowID window;
+    if (![self panelRect:&rect windowNumber:&window]) {
+        reply(PanelVisibilityUnavailable);
+        return;
+    }
+    __weak OshiokiReview *weakReview = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        OshiokiReview *worker = weakReview;
+        OshiokiWindowCoverage coverage = worker
+            ? [worker coverageForWindow:window rect:rect]
+            : OshiokiWindowNotFound;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            OshiokiReview *current = weakReview;
+            if (!current || current.closed) {
+                reply(PanelVisibilityUnavailable);
+                return;
+            }
+            @try {
+                CGRect currentRect;
+                CGWindowID currentWindow;
+                BOOL samePanel = !current.reflowingDisplay &&
+                    !current.screensAsleep &&
+                    [current panelRect:&currentRect windowNumber:&currentWindow] &&
+                    currentWindow == window &&
+                    CGRectEqualToRect(currentRect, rect);
+                if (!samePanel) {
+                    reply(PanelVisibilityUnavailable);
+                    return;
+                }
+                if (coverage == OshiokiWindowClear && [current panelOcclusionVisible]) {
+                    reply(PanelVisibilityClear);
+                } else if (coverage == OshiokiWindowCovered) {
+                    reply(PanelVisibilityCovered);
+                } else {
+                    reply(PanelVisibilityUnavailable);
+                }
+            } @catch (NSException *exception) {
+                (void)exception;
+                [current finish:ReviewUnavailable code:6];
+                reply(PanelVisibilityUnavailable);
+            }
+        });
+    });
+}
+
+- (BOOL)roundActive:(int32_t *)stateOut {
+    if (self.closed || self.reflowingDisplay || !self.completion) return NO;
     NSTimeInterval left = self.expiresAt - NSDate.date.timeIntervalSince1970;
     int32_t state = self.attemptState(self.attempt);
     if (left <= 0 || state == 0) {
@@ -1206,10 +1291,19 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         [self finish:ReviewLocked code:0];
         return NO;
     }
-    // A biometric reply can arrive before AppKit reports a display move.
-    BOOL visible = state == 1 && !self.screensAsleep && ReviewIsVisible(self.window, self.displayID);
+    if (stateOut) *stateOut = state;
+    return YES;
+}
+
+- (BOOL)applyVisibility:(PanelVisibility)panelVisibility {
+    int32_t state = 0;
+    if (![self roundActive:&state]) return NO;
+    // A biometric reply can arrive before AppKit reports a display move or overlay.
+    PanelVisibility effective = (state == 1 && !self.screensAsleep)
+        ? panelVisibility
+        : PanelVisibilityUnavailable;
     BOOL timedOut = NSProcessInfo.processInfo.systemUptime - self.presentedAt > 2.0;
-    switch (self.visibilityDecision(self.wasVisible, self.interrupted, visible, timedOut)) {
+    switch (self.visibilityDecision(self.wasVisible, self.interrupted, effective, timedOut)) {
         case VisibilityVisible:
             self.wasVisible = YES;
             return YES;
@@ -1220,6 +1314,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
             [self interrupt];
             break;
         case VisibilityRetry:
+            self.wasVisible = YES;
             [self completeRound:(ReviewReply){ReviewInterrupted, 0}];
             break;
         case VisibilityWait:
@@ -1353,6 +1448,89 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         NSMaxY(visible) >= NSMaxY(document);
 }
 
+- (void)continueTickWithVisibility:(PanelVisibility)visibility {
+    if (self.closed || self.reflowingDisplay || !self.completion) return;
+    if (![self applyVisibility:visibility]) return;
+    [self updateCommandHint];
+    if (self.evaluating) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (self.visibleSince == 0) self.visibleSince = now;
+    self.sawEnd |= self.commandEndVisible;
+    if (!self.sawEnd) {
+        if (self.surface.phase != SealScroll) [self showPhase:SealScroll];
+        return;
+    }
+    if (now - self.visibleSince < 1.0) {
+        if (self.surface.phase != SealReview) [self showPhase:SealReview];
+        return;
+    }
+    self.evaluating = YES;
+    [self showPhase:SealReady];
+    __weak OshiokiReview *review = self;
+    __weak LAContext *evaluatedContext = self.context;
+    void (^reply)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            OshiokiReview *current = review;
+            @try {
+                LAContext *evaluated = evaluatedContext;
+                if (!current || current.closed || !evaluated || !current.completion || current.context != evaluated) return;
+                [current checkVisibility:^(PanelVisibility stillVisible) {
+                    @try {
+                        LAContext *stillEvaluated = evaluatedContext;
+                        if (!current || current.closed || !stillEvaluated || !current.completion ||
+                            current.context != stillEvaluated) return;
+                        if (![current applyVisibility:stillVisible]) return;
+                        if (success) {
+                            [current finish:ReviewAuthenticated code:0];
+                        } else if ([error.domain isEqualToString:LAErrorDomain] &&
+                                   error.code == LAErrorSystemCancel) {
+                            // The system can cancel before AppKit delivers an
+                            // occlusion update, for example during a Space change.
+                            [current interrupt];
+                        } else if ([error.domain isEqualToString:LAErrorDomain] &&
+                                   error.code == LAErrorNotInteractive) {
+                            [current finish:ReviewUnavailable code:7];
+                        } else {
+                            // Explicit denial comes only from our window controls.
+                            [current finish:ReviewFailed code:error.code];
+                        }
+                    } @catch (NSException *exception) {
+                        (void)exception;
+                        [current finish:ReviewUnavailable code:6];
+                    }
+                }];
+            } @catch (NSException *exception) {
+                (void)exception;
+                [current finish:ReviewUnavailable code:6];
+            }
+        });
+    };
+#ifdef OSHIOKI_SIMULATED_TOUCH
+    self.simulatedTouch = [[OshiokiSimulatedTouch alloc] initForHistory:NO];
+    [self.simulatedTouch evaluateInWindow:self.window reply:reply];
+#else
+    [self.context evaluateAccessControl:(__bridge SecAccessControlRef)self.access operation:LAAccessControlOperationUseKeySign
+                         localizedReason:@"authorize this Oshioki request"
+                                   reply:reply];
+#endif
+}
+
+- (void)scheduleNextTick {
+    [self.timer invalidate];
+    self.timer = nil;
+    if (self.closed) return;
+    self.timer = [NSTimer timerWithTimeInterval:NextVisibilityPollDelay() target:self
+                                       selector:@selector(timerFired:) userInfo:nil repeats:NO];
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)timerFired:(NSTimer *)timer {
+    if (self.timer == timer) self.timer = nil;
+    if (self.closed) return;
+    [self tick:timer];
+    if (!self.closed) [self scheduleNextTick];
+}
+
 - (void)tick:(NSTimer *)timer {
     (void)timer;
     if (self.closed || self.reflowingDisplay) return;
@@ -1363,59 +1541,21 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
             else [self updateCountdown:left];
             return;
         }
-        if (![self canReview]) return;
-        [self updateCommandHint];
-        if (self.evaluating) return;
-        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-        if (self.visibleSince == 0) self.visibleSince = now;
-        self.sawEnd |= self.commandEndVisible;
-        if (!self.sawEnd) {
-            if (self.surface.phase != SealScroll) [self showPhase:SealScroll];
-            return;
-        }
-        if (now - self.visibleSince < 1.0) {
-            if (self.surface.phase != SealReview) [self showPhase:SealReview];
-            return;
-        }
-        self.evaluating = YES;
-        [self showPhase:SealReady];
+        if (![self roundActive:NULL]) return;
+        if (self.checkingVisibility) return;
+        self.checkingVisibility = YES;
         __weak OshiokiReview *review = self;
-        __weak LAContext *evaluatedContext = self.context;
-        void (^reply)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                OshiokiReview *current = review;
-                @try {
-                    LAContext *evaluated = evaluatedContext;
-                    if (!evaluated || !current.completion || current.context != evaluated) return;
-                    if (![current canReview]) return;
-                    if (success) {
-                        [current finish:ReviewAuthenticated code:0];
-                    } else if ([error.domain isEqualToString:LAErrorDomain] &&
-                               error.code == LAErrorSystemCancel) {
-                        // The system can cancel before AppKit delivers an
-                        // occlusion update, for example during a Space change.
-                        [current interrupt];
-                    } else if ([error.domain isEqualToString:LAErrorDomain] &&
-                               error.code == LAErrorNotInteractive) {
-                        [current finish:ReviewUnavailable code:7];
-                    } else {
-                        // Explicit denial comes only from our window controls.
-                        [current finish:ReviewFailed code:error.code];
-                    }
-                } @catch (NSException *exception) {
-                    (void)exception;
-                    [current finish:ReviewUnavailable code:6];
-                }
-            });
-        };
-#ifdef OSHIOKI_SIMULATED_TOUCH
-        self.simulatedTouch = [[OshiokiSimulatedTouch alloc] initForHistory:NO];
-        [self.simulatedTouch evaluateInWindow:self.window reply:reply];
-#else
-        [self.context evaluateAccessControl:(__bridge SecAccessControlRef)self.access operation:LAAccessControlOperationUseKeySign
-                             localizedReason:@"authorize this Oshioki request"
-                                       reply:reply];
-#endif
+        [self checkVisibility:^(PanelVisibility visibility) {
+            OshiokiReview *current = review;
+            if (!current) return;
+            current.checkingVisibility = NO;
+            @try {
+                [current continueTickWithVisibility:visibility];
+            } @catch (NSException *exception) {
+                (void)exception;
+                [current finish:ReviewUnavailable code:6];
+            }
+        }];
     } @catch (NSException *exception) {
         (void)exception;
         [self finish:ReviewUnavailable code:6];
@@ -1453,6 +1593,90 @@ NSScreen *OshiokiActiveScreen(void) {
         if (NSPointInRect(pointer, screen.frame)) return screen;
     }
     return NSScreen.mainScreen;
+}
+
+static BOOL OshiokiPidIsWindowServer(pid_t pid) {
+    if (pid <= 0) return NO;
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len != sizeof(kp)) {
+        return NO;
+    }
+    // macOS WindowServer runs as _windowserver (UID 88).
+    return kp.kp_eproc.e_ucred.cr_uid == 88;
+}
+
+static BOOL OshiokiIsWindowServerCursor(NSDictionary *entry, CGRect bounds,
+                                        BOOL (^pidIsWindowServer)(pid_t)) {
+    NSInteger level = [entry[(__bridge NSString *)kCGWindowLayer] integerValue];
+    if (level != CGWindowLevelForKey(kCGCursorWindowLevelKey)) return NO;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0 ||
+        bounds.size.width > 128.0 || bounds.size.height > 128.0) return NO;
+    NSString *ownerName = entry[(__bridge NSString *)kCGWindowOwnerName];
+    if (!([ownerName isEqualToString:@"Window Server"] ||
+          [ownerName isEqualToString:@"WindowServer"])) return NO;
+    NSNumber *ownerPid = entry[(__bridge NSString *)kCGWindowOwnerPID];
+    if (!ownerPid) return NO;
+    pid_t pid = (pid_t)ownerPid.intValue;
+    return pidIsWindowServer ? pidIsWindowServer(pid) : OshiokiPidIsWindowServer(pid);
+}
+
+static OshiokiWindowCoverage OshiokiWindowCoverageForWindowList(NSArray<NSDictionary *> *windows,
+                                                                CGWindowID window, CGRect rect,
+                                                                CGRect display, BOOL allowFullDisplayOverlay,
+                                                                pid_t selfPid,
+                                                                BOOL (^pidIsWindowServer)(pid_t)) {
+    OshiokiWindowCoverage coverage = OshiokiWindowClear;
+    BOOL sawCover = NO;
+    for (NSDictionary *entry in windows) {
+        if ([entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == window) {
+            return sawCover ? OshiokiWindowCovered : coverage;
+        }
+        NSNumber *alpha = entry[(__bridge NSString *)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0) continue;
+        // Skip our own process's helper surfaces (such as pill tooltips) so
+        // hovering controls inside the approval window never pauses Touch ID.
+        NSNumber *ownerPid = entry[(__bridge NSString *)kCGWindowOwnerPID];
+        if (ownerPid && ownerPid.intValue == selfPid) continue;
+        CGRect bounds;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds],
+                                                    &bounds) || !CGRectIntersectsRect(rect, bounds)) continue;
+        // The mouse pointer is composited above every window by WindowServer.
+        // Exempt only genuine cursor-sized WindowServer surfaces so another
+        // process cannot hide an overlay at kCGCursorWindowLevelKey.
+        if (OshiokiIsWindowServerCursor(entry, bounds, pidIsWindowServer)) continue;
+        // Only history unlock tolerates full-display click-through
+        // surfaces (such as brightness or color tools); approval checks
+        // reject every intersecting window above the panel because
+        // kCGWindowAlpha cannot distinguish a translucent tint from
+        // opaque spoofed text drawn on a non-opaque surface.
+        if (!allowFullDisplayOverlay || !CGRectContainsRect(bounds, display)) {
+            sawCover = YES;
+            continue;
+        }
+        coverage = OshiokiWindowUnderFullDisplayOverlay;
+    }
+    return OshiokiWindowNotFound;
+}
+
+// AppKit occlusion only reports whether *any* part of a window is visible.
+// Check `rect` (in Quartz primary-display coordinates) against windows ordered
+// above `window`, off the AppKit thread.
+OshiokiWindowCoverage OshiokiWindowCoverageForRect(CGWindowID window, CGRect rect,
+                                                   CGRect display, BOOL allowFullDisplayOverlay) {
+    @autoreleasepool {
+        @try {
+            NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenAboveWindow | kCGWindowListOptionIncludingWindow |
+                kCGWindowListExcludeDesktopElements, window));
+            return OshiokiWindowCoverageForWindowList(windows, window, rect, display,
+                                                      allowFullDisplayOverlay, getpid(), NULL);
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+        return OshiokiWindowNotFound;
+    }
 }
 
 int32_t oshioki_app_prepare(void) {
@@ -1685,9 +1909,7 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                 }
                 // Take key focus once for immediate Escape. Do not activate
                 // the app or reclaim the keyboard if the user switches away.
-                review.timer = [NSTimer timerWithTimeInterval:0.1 target:review
-                    selector:@selector(tick:) userInfo:nil repeats:YES];
-                [NSRunLoop.mainRunLoop addTimer:review.timer forMode:NSRunLoopCommonModes];
+                [review scheduleNextTick];
                 NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
                 [workspace addObserver:review selector:@selector(screensDidSleep:)
                                   name:NSWorkspaceScreensDidSleepNotification object:nil];

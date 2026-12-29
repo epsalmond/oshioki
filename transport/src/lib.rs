@@ -80,6 +80,28 @@ impl fmt::Display for HookTransportFailure {
 
 impl StdError for HookTransportFailure {}
 
+/// A publish failure that retrying the same payload on the same subject can
+/// never fix (such as exceeding the broker's max payload limit or an invalid
+/// NATS subject). Outbox workers abandon the row rather than stalling the
+/// queue forever.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermanentPublishError(pub String);
+
+impl fmt::Display for PermanentPublishError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "permanent publish error: {}", self.0)
+    }
+}
+
+impl StdError for PermanentPublishError {}
+
+/// Returns true when any cause in `error` is a [`PermanentPublishError`].
+pub fn is_permanent_publish_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(<dyn StdError + 'static>::is::<PermanentPublishError>)
+}
+
 /// A boxed future the traits hand back, so they stay object-safe: hook and
 /// server hold `Box<dyn ...Transport>` and dynamic dispatch needs `Pin<Box>`
 /// here, not `impl Future` in the method position.
