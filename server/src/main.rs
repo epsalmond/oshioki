@@ -2,6 +2,7 @@
 
 mod db;
 mod env_file;
+mod socket_activation;
 #[cfg(target_os = "linux")]
 mod tailscale;
 
@@ -172,6 +173,9 @@ struct Cli {
     /// Read server configuration from an absolute, owner-private KEY=VALUE file.
     #[arg(long = "env-file", value_name = "PATH")]
     env_file: Option<PathBuf>,
+    /// Adopt a launchd-activated listening socket by Sockets dictionary name (macOS).
+    #[arg(long = "launchd-socket", value_name = "NAME")]
+    launchd_socket: Option<String>,
 }
 
 #[tokio::main]
@@ -252,7 +256,10 @@ async fn main() -> Result<()> {
     if let Some(endpoint) = direct {
         return endpoint.serve(app).await;
     }
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    let launchd_socket = cli
+        .launchd_socket
+        .or_else(|| env.get("OSHIOKI_LAUNCHD_SOCKET"));
+    let listener = socket_activation::bind_or_activate(&listen, launchd_socket.as_deref()).await?;
     info!(listen, "sudo approval server listening");
     axum::serve(listener, app).await?;
     Ok(())

@@ -21,12 +21,13 @@ const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 /// Exhaustive allowlist of configuration keys read by `oshioki-server` and its
 /// NATS transport. Unknown keys fail closed so typos or unintended variables
 /// are never silently accepted.
-const ALLOWED_ENV_KEYS: [&str; 14] = [
+const ALLOWED_ENV_KEYS: [&str; 15] = [
     "NATS_PASS",
     "NATS_URL",
     "NATS_USER",
     "OSHIOKI_ALLOW_PLAINTEXT_NATS",
     "OSHIOKI_DARWIN_DIST",
+    "OSHIOKI_LAUNCHD_SOCKET",
     "OSHIOKI_LISTEN",
     "OSHIOKI_NTFY_URL",
     "OSHIOKI_ORIGIN",
@@ -372,6 +373,7 @@ mod tests {
             "NATS_PASS=super-secret-pass=with=equals\n",
             "OSHIOKI_ALLOW_PLAINTEXT_NATS=0\n",
             "OSHIOKI_STATE_PATH=/var/lib/oshioki/state.sqlite3\n",
+            "OSHIOKI_LAUNCHD_SOCKET=Listeners\n",
             "OSHIOKI_LISTEN=127.0.0.1:8443\n",
             "OSHIOKI_DARWIN_DIST=/opt/oshioki/dist/v1/darwin-arm64\n",
             "OSHIOKI_ORIGIN=https://sudo.example.com\n",
@@ -402,6 +404,10 @@ mod tests {
             assert_eq!(
                 parsed.get("OSHIOKI_STATE_PATH").map(String::as_str),
                 Some("/var/lib/oshioki/state.sqlite3")
+            );
+            assert_eq!(
+                parsed.get("OSHIOKI_LAUNCHD_SOCKET").map(String::as_str),
+                Some("Listeners")
             );
             assert_eq!(
                 parsed.get("OSHIOKI_LISTEN").map(String::as_str),
