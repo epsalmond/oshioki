@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.0] - 2026-12-29
+## [0.10.1] - 2026-12-29
+
+Version 0.10.0 was never published. Its macOS release build failed because
+`relay/src/main.rs` did not match `Outcome::ExplicitlyDenied` in its macOS-only
+Touch ID prompt handler. This release fixes that match and ships the same
+features.
 
 ### Added
 
