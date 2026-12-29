@@ -109,15 +109,15 @@ verified_setup() {
       copy_checked "$3" record "$record_hash"
       export OSHIOKI_RECORD="$work/record" OSHIOKI_FINGERPRINT="$4" INSTALLED_HOOK="$5"
       shift 5
-      /bin/bash "$work/oshioki-laptop-setup" --privileged-phase --local --values-file "$work/values" "$@"
+      /bin/bash -p "$work/oshioki-laptop-setup" --privileged-phase --local --values-file "$work/values" "$@"
       ;;
     --install-env)
-      if [ "$(uname -s)" = Darwin ]; then /bin/bash "$INSTALLER" --check-upgrade; fi
+      if [ "$(uname -s)" = Darwin ]; then /bin/bash -p "$INSTALLER" --check-upgrade; fi
       mkdir -p "$(dirname "$OSHIOKI_INSTALL_ENV")"
       install -m 0600 "$work/values" "$OSHIOKI_INSTALL_ENV.new"
       mv -f "$OSHIOKI_INSTALL_ENV.new" "$OSHIOKI_INSTALL_ENV"
       ;;
-    *) /bin/bash "$INSTALLER" "$@" --config-file "$OSHIOKI_INSTALL_ENV" ;;
+    *) /bin/bash -p "$INSTALLER" "$@" --config-file "$OSHIOKI_INSTALL_ENV" ;;
   esac
 }
 
@@ -382,7 +382,7 @@ AGENT_NATS_PASS_V=""
 # Run before identity creation, sudo or privileged configuration writes.
 # The private local phase repeats this before it writes install.env.
 if [ "$(uname -s)" = Darwin ]; then
-  SBIN_DIR="$(dirname "$INSTALLED_HOOK")" /bin/bash "$INSTALLER" --check-upgrade
+  SBIN_DIR="$(dirname "$INSTALLED_HOOK")" /bin/bash -p "$INSTALLER" --check-upgrade
 fi
 # Server mode needs the agent up front for pairing; local mode builds it
 # just below, so its check waits until the build block ran.
@@ -760,7 +760,7 @@ run_installer() {
   if [ -n "${SUDO:-}" ]; then
     sudo_setup "$@"
   else
-    /bin/bash "$INSTALLER" "$@" --config-file "$INSTALL_ENV"
+    /bin/bash -p "$INSTALLER" "$@" --config-file "$INSTALL_ENV"
   fi
 }
 
@@ -788,7 +788,7 @@ run_prelaunch() {
 # True when a unix socket at $1 accepts a connection. The socket file
 # outlives its listener across agent restarts, so presence proves nothing.
 socket_live() {
-  python3 -c 'import socket,sys;s=socket.socket(socket.AF_UNIX);s.settimeout(2);s.connect(sys.argv[1])' "$1" 2>/dev/null
+  python3 -I -c 'import socket,sys;s=socket.socket(socket.AF_UNIX);s.settimeout(2);s.connect(sys.argv[1])' "$1" 2>/dev/null
 }
 
 # Verify a NATS server answers and the credentials open it: TCP connect,
@@ -797,10 +797,13 @@ socket_live() {
 # the failing step. $1 url, $2 user, $3 pass.
 nats_probe() {
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$1" "$2" "$3" <<'PYEOF'
+    builtin printf '%s\0%s\0%s' "${1:-}" "${2:-}" "${3:-}" | python3 -I -c '
 import json, socket, ssl, sys
 from urllib.parse import urlsplit
-url, user, password = sys.argv[1], sys.argv[2], sys.argv[3]
+fields = sys.stdin.read().split("\0")
+if len(fields) != 3:
+    sys.exit("NATS probe: malformed probe input")
+url, user, password = fields
 try:
     parts = urlsplit(url)
     host, port = parts.hostname, parts.port or 4222
@@ -861,11 +864,13 @@ while rest.count(b"\r\n") < 1:
         sys.exit("NATS probe: server closed the connection during CONNECT")
     rest += chunk
 reply = rest.split(b"\r\n", 1)[0].decode("utf-8", "replace")
+if password and password in reply:
+    reply = reply.replace(password, "[redacted]")
 if reply.startswith("-ERR"):
     sys.exit("NATS probe: server rejected the connection: %s" % reply)
 if reply != "PONG":
     sys.exit("NATS probe: unexpected server reply: %s" % reply)
-PYEOF
+'
     return "$?"
   fi
   # No python3: reachability only, which cannot verify credentials. Say so
@@ -1725,7 +1730,7 @@ offer_agent_skill() {
   if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
     local sudo_home=""
     if command -v python3 >/dev/null 2>&1; then
-      sudo_home="$(python3 -c 'import pwd,sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$SUDO_USER" 2>/dev/null || true)"
+      sudo_home="$(python3 -I -c 'import pwd,sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$SUDO_USER" 2>/dev/null || true)"
     fi
     if [ -n "$sudo_home" ]; then
       target_home="$sudo_home"
