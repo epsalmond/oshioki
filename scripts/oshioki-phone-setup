@@ -3834,6 +3834,32 @@ def _validate_tailscale_ips(raw_ips: Any) -> set[str]:
     return tailscale_ips
 
 
+def _warn_linux_tailscale_operator(tailscale: Path, sudo_user: str | None) -> None:
+    """Warn on Linux if the guarded invoking account is configured as Tailscale's --operator."""
+    user = (sudo_user or "").strip()
+    if not user or user == "root":
+        return
+    try:
+        result = _run([str(tailscale), "debug", "prefs"], timeout=DEFAULT_TIMEOUT)
+    except SetupError:
+        return
+    if result.returncode != 0:
+        return
+    try:
+        prefs = json.loads(result.stdout.decode("utf-8", "replace"))
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(prefs, dict):
+        return
+    operator_user = prefs.get("OperatorUser")
+    if isinstance(operator_user, str) and operator_user == user:
+        print(
+            f"warning: Tailscale operator is set to {user}; that account can re-point "
+            "Tailscale Serve without sudo. Run 'sudo tailscale set --operator=\"\"' to keep Serve root-only.",
+            file=sys.stderr,
+        )
+
+
 def _apply_managed_setup(
     staging: Path,
     config_dir: Path,
@@ -3843,6 +3869,7 @@ def _apply_managed_setup(
     *,
     expected_nats_src: str | None = None,
     expected_server_src: str | None = None,
+    expected_origin: str | None = None,
     layout: SystemLayout | None = None,
     root_uid: int = 0,
     root_gid: int = 0,
@@ -3893,9 +3920,11 @@ def _apply_managed_setup(
         fail("managed setup nats-server path mismatch against approved command")
     if expected_server_src is not None and value["server_bin"] != expected_server_src:
         fail("managed setup oshioki-server path mismatch against approved command")
+    if expected_origin is not None and value["origin"] != expected_origin:
+        fail("managed setup origin mismatch against approved command")
     staged_ips = _validate_tailscale_ips(value["tailscale_ips"])
-    staged_origin, staged_rp_id, _ = _origin_parts(value["origin"])
-    if staged_origin != value["origin"] or staged_rp_id != value["rp_id"]:
+    staged_origin, staged_rp_id, staged_port = _origin_parts(value["origin"])
+    if staged_origin != value["origin"] or staged_rp_id != value["rp_id"] or (staged_port or 443) != https_port:
         fail("managed setup staging origin and RP ID do not match")
     legacy_raw = value["legacy_state_dir"]
     if legacy_raw is not None and (not isinstance(legacy_raw, str) or not legacy_raw or "\n" in legacy_raw or "\r" in legacy_raw):
@@ -4299,6 +4328,15 @@ def _apply_managed_setup(
                 nats_pass=credentials["hook_pass"],
             )
 
+        if active_layout.platform == "Linux" and tailscale_exec is not None:
+            sudo_user = os.environ.get("SUDO_USER", "").strip()
+            if not sudo_user and os.environ.get("SUDO_UID"):
+                try:
+                    sudo_user = pwd.getpwuid(invoking_uid).pw_name
+                except KeyError:
+                    sudo_user = ""
+            _warn_linux_tailscale_operator(tailscale_exec, sudo_user)
+
         _report_web_push(health)
         return {
             "origin": origin,
@@ -4491,11 +4529,13 @@ def _sudo_managed_setup(
     nats_digest: str,
     server_src: str,
     server_digest: str,
+    origin: str,
 ) -> bytes:
     result = _run([
         args.sudo_bin, "/usr/bin/python3", "-I", "-S", "-c", _MANAGED_BOOTSTRAP,
         args.setup_digest, staging_digest, nats_src, nats_digest, server_src, server_digest,
         str(args.setup_path), "--staging", str(staging), "--config-dir", str(config_dir),
+        "--origin", origin,
     ], timeout=90)
     if result.stdout:
         sys.stdout.write(result.stdout.decode("utf-8", "replace"))
@@ -4504,6 +4544,8 @@ def _sudo_managed_setup(
         if detail:
             fail(f"sudo could not configure the managed phone server: {detail}")
         fail("sudo could not configure the managed phone server; complete the administrator prompt and retry")
+    if result.stderr:
+        sys.stderr.write(result.stderr.decode("utf-8", "replace"))
     return result.stdout
 
 
@@ -4962,6 +5004,7 @@ def _local_mode(args: argparse.Namespace, config_dir: Path) -> None:
             nats_sha256,
             str(server_real),
             server_sha256,
+            origin,
         )
     except SetupError as exc:
         if user_route_added:
@@ -5038,6 +5081,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--nats-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--server-src", help=argparse.SUPPRESS)
     parser.add_argument("--server-sha256", help=argparse.SUPPRESS)
+    parser.add_argument("--origin", help=argparse.SUPPRESS)
     parser.add_argument("--role", help=argparse.SUPPRESS)
     return parser
 
@@ -5069,10 +5113,11 @@ def main(argv: list[str] | None = None) -> int:
                 or not args.nats_sha256
                 or not args.server_src
                 or not args.server_sha256
+                or not args.origin
             ):
                 fail(
                     "--apply-managed-setup requires --staging, --staging-sha256, "
-                    "--nats-src, --nats-sha256, --server-src, and --server-sha256"
+                    "--nats-src, --nats-sha256, --server-src, --server-sha256, and --origin"
                 )
             _apply_managed_setup(
                 Path(args.staging),
@@ -5082,6 +5127,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.server_sha256,
                 expected_nats_src=args.nats_src,
                 expected_server_src=args.server_src,
+                expected_origin=args.origin,
             )
             return 0
         if args.apply_uninstall:

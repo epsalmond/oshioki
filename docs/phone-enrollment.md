@@ -85,6 +85,24 @@ That option configures the host without starting services. The server's
 `OSHIOKI_ORIGIN` must match the HTTPS URL and `OSHIOKI_RP_ID` its hostname.
 See [server requirements](requirements.md) if you operate that deployment.
 
+### Managed Tailscale Serve trust boundary
+
+Managed local setup isolates the Oshioki server, NATS broker, configuration,
+and state from the guarded user account, while relying on Tailscale Serve for
+HTTPS ingress. Note two platform limits on who can modify Tailscale Serve:
+
+- **Linux:** Do not set the guarded account as Tailscale's `--operator`
+  (`sudo tailscale set --operator=""`), because a Tailscale operator can
+  re-point Tailscale Serve without `sudo`. Setup checks Tailscale preferences
+  on Linux and prints a warning if the invoking account is configured as the
+  Tailscale operator.
+- **macOS:** The Tailscale GUI app (App Store or Standalone) grants the
+  logged-in user direct control over Tailscale Serve, and Homebrew or app
+  bundle paths do not provide a strictly root-owned `tailscale` CLI. On first
+  setup, check the `--origin` URL in the `sudo` approval prompt. When guarding
+  macOS `sudo` with browser approval, run the approval server on a separate
+  host (or use native Mac Touch ID / Secure Enclave approvals).
+
 ### Rotate an existing host’s NATS credentials
 
 Phone setup preserves the broker and credentials of a paired host. It

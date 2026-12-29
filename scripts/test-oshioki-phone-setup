@@ -484,13 +484,14 @@ class PhoneSetupTests(unittest.TestCase):
         route = phone._expected_serve("phone.example", 18444, 18443)
         staged_capture: dict[str, object] = {}
 
-        def fake_sudo_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha):
+        def fake_sudo_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha, origin):
             staged_capture["payload"] = json.loads(staging.read_text(encoding="utf-8"))
             staged_capture["staging_sha"] = staging_sha
             staged_capture["nats_src"] = nats_src
             staged_capture["nats_sha"] = nats_sha
             staged_capture["server_src"] = server_src
             staged_capture["server_sha"] = server_sha
+            staged_capture["origin"] = origin
             return b""
 
         with mock.patch.object(phone, "_binary", return_value=fake), \
@@ -1836,7 +1837,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         completed = subprocess.CompletedProcess([], 0, b"", b"")
         user_cmds: list[list[str]] = []
 
-        def fake_sudo_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha):
+        def fake_sudo_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha, origin):
             # Execute the REAL root-phase migration logic against layout!
             with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
                  mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
@@ -1851,6 +1852,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
                 phone._apply_managed_setup(
                     staging, config_dir, staging_sha, nats_sha, server_sha,
                     expected_nats_src=nats_src, expected_server_src=server_src,
+                    expected_origin=origin,
                     layout=layout, root_uid=self.uid, root_gid=self.gid,
                 )
             return b""
@@ -1944,7 +1946,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         completed = subprocess.CompletedProcess([], 0, b"", b"")
         root_cmds: list[list[str]] = []
 
-        def failing_sudo_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha):
+        def failing_sudo_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha, origin):
             with mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
                  mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
                  mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
@@ -1956,6 +1958,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
                 phone._apply_managed_setup(
                     staging, config_dir, staging_sha, nats_sha, server_sha,
                     expected_nats_src=nats_src, expected_server_src=server_src,
+                    expected_origin=origin,
                     layout=layout, root_uid=self.uid, root_gid=self.gid,
                 )
             return b""
@@ -2103,6 +2106,8 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
             self.assertIn(nats_sha, joined)
             self.assertIn(str(server_bin), joined)
             self.assertIn(server_sha, joined)
+            self.assertIn("--origin", argv)
+            self.assertEqual(argv[argv.index("--origin") + 1], "https://phone.example:18444")
             self.assertNotIn("tools-pass-123", joined)
             return subprocess.CompletedProcess(argv, 0, b"", b"")
 
@@ -2110,6 +2115,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
             phone._sudo_managed_setup(
                 staging, self.config, args, staging_sha,
                 str(nats_bin), nats_sha, str(server_bin), server_sha,
+                "https://phone.example:18444",
             )
         self.assertEqual(len(captured), 1)
 
@@ -2127,7 +2133,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         expected_serve = phone._expected_serve("phone.example", 18444, 18443)
         completed = subprocess.CompletedProcess([], 0, b"", b"")
 
-        def failing_darwin_sudo(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha):
+        def failing_darwin_sudo(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha, origin):
             with mock.patch.object(phone, "_ensure_service_account", return_value=(350, 350)), \
                  mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
                  mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
@@ -2139,6 +2145,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
                 phone._apply_managed_setup(
                     staging, config_dir, staging_sha, nats_sha, server_sha,
                     expected_nats_src=nats_src, expected_server_src=server_src,
+                    expected_origin=origin,
                     layout=layout, root_uid=self.uid, root_gid=self.gid,
                 )
             return b""
@@ -2639,7 +2646,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
         user_cmds: list[list[str]] = []
         root_cmds: list[list[str]] = []
 
-        def run_root_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha):
+        def run_root_managed(staging, config_dir, _args, staging_sha, nats_src, nats_sha, server_src, server_sha, origin):
             # Root NEVER invokes tailscale binary; independently verifies IPNExtension listener + HTTPS /healthz.
             with mock.patch.object(phone, "_ensure_service_account", return_value=(350, 350)), \
                  mock.patch.object(phone, "_tailscale_status", side_effect=AssertionError("root must not run user tailscale")), \
@@ -2655,6 +2662,7 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
                 phone._apply_managed_setup(
                     staging, config_dir, staging_sha, nats_sha, server_sha,
                     expected_nats_src=nats_src, expected_server_src=server_src,
+                    expected_origin=origin,
                     layout=layout, root_uid=self.uid, root_gid=self.gid,
                 )
             # Both loopback AND HTTPS /healthz were verified by root!
@@ -2839,6 +2847,155 @@ tcp4       0      0  127.0.0.1.18443        *.*                    LISTEN      1
             updated,
             "OTHER=before\u2028NATS_PASS=spoofed\u2029TAIL=1\nNATS_PASS=fresh-pass\n",
         )
+
+    def test_n2_managed_sudo_bootstrap_pins_origin_and_rejects_mismatch(self) -> None:
+        script = self.root / "oshioki-phone-setup"
+        script.write_bytes(SOURCE.read_bytes())
+        script.chmod(0o755)
+        nats_bin, nats_sha = self._make_fake_binary("homebrew/nats-server", b"nats-bytes")
+        server_bin, server_sha = self._make_fake_binary("homebrew/oshioki-server", b"server-bytes")
+        staging, staging_sha, _, _ = self._stage_managed(
+            nats_bin=nats_bin, server_bin=server_bin,
+        )
+        args = phone._parser().parse_args(["--sudo-bin", "fake-sudo"])
+        with mock.patch.object(phone, "_script_path", return_value=script):
+            phone._prepare_install(args)
+
+        captured: list[list[str]] = []
+
+        def fake_sudo(argv, **kwargs):
+            captured.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.object(phone, "_run", side_effect=fake_sudo):
+            phone._sudo_managed_setup(
+                staging, self.config, args, staging_sha,
+                str(nats_bin), nats_sha, str(server_bin), server_sha,
+                "https://phone.example:18444",
+            )
+        self.assertEqual(len(captured), 1)
+        argv = captured[0]
+        self.assertIn("--origin", argv)
+        self.assertEqual(argv[argv.index("--origin") + 1], "https://phone.example:18444")
+
+        # _apply_managed_setup MUST fail closed when --origin does not match staging origin.
+        layout = phone._system_layout("Darwin", root=self.sys_root)
+        with self.assertRaisesRegex(phone.SetupError, "origin mismatch"):
+            phone._apply_managed_setup(
+                staging, self.config, staging_sha, nats_sha, server_sha,
+                expected_nats_src=str(nats_bin),
+                expected_server_src=str(server_bin),
+                expected_origin="https://other.example:18444",
+                layout=layout, root_uid=self.uid, root_gid=self.gid,
+            )
+
+        # CLI --apply-managed-setup MUST require --origin.
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = phone.main([
+                "--apply-managed-setup",
+                "--staging", str(staging),
+                "--staging-sha256", staging_sha,
+                "--nats-src", str(nats_bin),
+                "--nats-sha256", nats_sha,
+                "--server-src", str(server_bin),
+                "--server-sha256", server_sha,
+                "--config-dir", str(self.config),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertIn("--origin", stderr.getvalue())
+
+    def test_n3_linux_warns_when_tailscale_operator_matches_guarded_user(self) -> None:
+        layout = phone._system_layout("Linux", root=self.sys_root)
+        ts_exec = self._install_trusted_tailscale(layout)
+        nats_bin, nats_sha = self._install_trusted_nats(layout, b"#!/bin/sh\n# nats\n")
+        server_bin, server_sha = self._make_fake_binary("bin/oshioki-server", b"#!/bin/sh\n# server\n")
+        expected_serve = phone._expected_serve("phone.example", 18444, 18443)
+
+        def run_with_prefs(prefs_result: subprocess.CompletedProcess[bytes], sudo_user: str) -> str:
+            staging, staging_sha, _, _ = self._stage_managed(
+                nats_bin=nats_bin, server_bin=server_bin,
+            )
+            def fake_run(argv, **kw):
+                if argv == [str(ts_exec), "debug", "prefs"]:
+                    return prefs_result
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"SUDO_USER": sudo_user}), \
+                 mock.patch.object(phone, "_ensure_service_account", return_value=(999, 999)), \
+                 mock.patch.object(phone, "_tailscale_status", return_value=("phone.example", "https://phone.example", {"100.64.0.7"})), \
+                 mock.patch.object(phone, "_serve_config", return_value=expected_serve), \
+                 mock.patch.object(phone, "_check_https_listener"), \
+                 mock.patch.object(phone, "_check_port_free_or_owned_by_uid"), \
+                 mock.patch.object(phone, "_wait_loopback_listener_uid"), \
+                 mock.patch.object(phone, "_verify_tailscale_https_listener"), \
+                 mock.patch.object(phone, "_run", side_effect=fake_run), \
+                 mock.patch.object(phone, "_wait_nats"), \
+                 mock.patch.object(phone, "_wait_health", return_value={"status": "ok", "origin": "https://phone.example:18444", "rp_id": "phone.example"}), \
+                 redirect_stdout(io.StringIO()), \
+                 redirect_stderr(stderr):
+                phone._apply_managed_setup(
+                    staging, self.config, staging_sha, nats_sha, server_sha,
+                    expected_nats_src=str(nats_bin),
+                    expected_server_src=str(server_bin),
+                    expected_origin="https://phone.example:18444",
+                    layout=layout, root_uid=self.uid, root_gid=self.gid,
+                )
+            return stderr.getvalue()
+
+        # Matching OperatorUser -> prints exact warning.
+        err_match = run_with_prefs(
+            subprocess.CompletedProcess([], 0, b'{"OperatorUser":"alice"}\n', b""),
+            "alice",
+        )
+        self.assertIn(
+            'warning: Tailscale operator is set to alice; that account can re-point Tailscale Serve without sudo. '
+            'Run \'sudo tailscale set --operator=""\' to keep Serve root-only.',
+            err_match,
+        )
+
+        # Empty OperatorUser -> silent.
+        err_empty = run_with_prefs(
+            subprocess.CompletedProcess([], 0, b'{"OperatorUser":""}\n', b""),
+            "alice",
+        )
+        self.assertEqual(err_empty, "")
+
+        # Different OperatorUser -> silent.
+        err_other = run_with_prefs(
+            subprocess.CompletedProcess([], 0, b'{"OperatorUser":"bob"}\n', b""),
+            "alice",
+        )
+        self.assertEqual(err_other, "")
+
+        # Non-zero exit from `tailscale debug prefs` -> ignored safely, silent.
+        err_fail = run_with_prefs(
+            subprocess.CompletedProcess([], 1, b"", b"unknown subcommand"),
+            "alice",
+        )
+        self.assertEqual(err_fail, "")
+
+        # _sudo_managed_setup forwards stderr warnings when sudo succeeds (exit 0).
+        script = self.root / "oshioki-phone-setup-n3"
+        script.write_bytes(SOURCE.read_bytes())
+        script.chmod(0o755)
+        args = phone._parser().parse_args(["--sudo-bin", "fake-sudo"])
+        with mock.patch.object(phone, "_script_path", return_value=script):
+            phone._prepare_install(args)
+        staging, staging_sha, _, _ = self._stage_managed(nats_bin=nats_bin, server_bin=server_bin)
+        fwd_err = io.StringIO()
+        with mock.patch.object(
+            phone,
+            "_run",
+            return_value=subprocess.CompletedProcess([], 0, b"", b"warning: Tailscale operator is set to alice\n"),
+        ), redirect_stderr(fwd_err):
+            phone._sudo_managed_setup(
+                staging, self.config, args, staging_sha,
+                str(nats_bin), nats_sha, str(server_bin), server_sha,
+                "https://phone.example:18444",
+            )
+        self.assertIn("warning: Tailscale operator is set to alice", fwd_err.getvalue())
 
 
 if __name__ == "__main__":
