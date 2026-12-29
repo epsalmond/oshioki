@@ -362,23 +362,27 @@ fn owner(directory: &Path) -> Result<OwnerSecret> {
 
 struct Invitation {
     secret: [u8; 32],
+    activation_secret: OwnerSecret,
     intent: EnrollmentIntentV1,
 }
 
 impl Invitation {
     fn new(owner: OwnerSecret) -> Self {
         let secret: [u8; 32] = rand::random();
+        let activation_secret = OwnerSecret::generate();
         let id = Uuid::new_v4().to_string();
         Self {
             secret,
             intent: EnrollmentIntentV1 {
                 owner_secret: Some(owner),
+                activation_secret_hash: Some(activation_secret.sha256_hex()),
                 version: VERSION_V1,
                 reply_subject: format!("oshioki.enrollment.submission.{id}"),
                 enrollment_id: id,
                 secret_hash: encode_base64url(&Sha256::digest(secret)),
                 expires_at: now().saturating_add(300),
             },
+            activation_secret,
         }
     }
 
@@ -460,6 +464,7 @@ pub async fn enroll(directory: &Path) -> Result<()> {
         version: VERSION_V1,
         enrollment_id: id.clone(),
         device: device.clone(),
+        activation_secret: Some(invitation.activation_secret.clone()),
     };
     let url = format!("{base}/api/v1/devices/{}", device.fingerprint);
     // Only HTTPS read-back can confirm the complete server record. A NATS

@@ -262,6 +262,7 @@ impl HookTransport for TailscaleTransport {
                 intent.owner_secret.take().as_ref() == Some(&self.owner),
                 "enrollment owner changed"
             );
+            intent.activation_secret_hash = None;
             intent.validate()?;
             let remaining = intent
                 .expires_at
@@ -310,12 +311,13 @@ impl HookTransport for TailscaleTransport {
     }
 
     fn publish_activation(&self, activation: &ActivationV1) -> BoxFuture<'_, ()> {
-        let payload = serde_json::to_vec(activation);
+        let mut activation = activation.clone();
+        activation.activation_secret = None;
         Box::pin(async move {
             // Only activation is idempotent under the same owner and exact
             // record. Retry once if no HTTP response arrived. An explicit
             // refusal is final, and the hook still verifies the stored record.
-            let payload = payload?;
+            let payload = serde_json::to_vec(&activation)?;
             let deadline = Instant::now() + CONNECTION_LIMIT * 2;
             let response = match self.post("activate", payload.clone(), deadline).await {
                 Ok(response) => response,
@@ -368,6 +370,7 @@ mod tests {
                 sign_count: 0,
                 active: true,
             },
+            activation_secret: None,
         };
         for lose_first in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

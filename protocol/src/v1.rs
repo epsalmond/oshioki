@@ -713,9 +713,24 @@ impl HookConfigV1 {
     }
 }
 
-/// Private to the host and server. Never include this in device or activation records.
+/// Private 32-byte secret used for host record ownership and per-enrollment
+/// activation. Never include this in device records or public responses.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerSecret(pub [u8; 32]);
+
+impl OwnerSecret {
+    /// Generates a fresh random 32-byte secret.
+    pub fn generate() -> Self {
+        let mut bytes = [0_u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// Lowercase hex-encoded SHA-256 digest of the secret bytes.
+    pub fn sha256_hex(&self) -> String {
+        format!("{:x}", Sha256::digest(self.0))
+    }
+}
 
 impl std::fmt::Debug for OwnerSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -737,6 +752,8 @@ pub struct EnrollmentIntentV1 {
     pub reply_subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_secret: Option<OwnerSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_secret_hash: Option<String>,
 }
 
 impl EnrollmentIntentV1 {
@@ -745,6 +762,10 @@ impl EnrollmentIntentV1 {
             || !valid_id(&self.enrollment_id)
             || decode_exact(&self.secret_hash, 32).is_err()
             || self.reply_subject != format!("oshioki.enrollment.submission.{}", self.enrollment_id)
+            || self
+                .activation_secret_hash
+                .as_deref()
+                .is_some_and(|hash| !valid_sha256_hex(hash))
         {
             return Err(Error::InvalidRequest("invalid enrollment intent".into()));
         }
@@ -930,11 +951,27 @@ impl WebauthnEnrollmentSubmissionV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationV1 {
     pub version: u8,
     pub enrollment_id: String,
     pub device: DevicePublicRecordV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_secret: Option<OwnerSecret>,
+}
+
+impl std::fmt::Debug for ActivationV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivationV1")
+            .field("version", &self.version)
+            .field("enrollment_id", &self.enrollment_id)
+            .field("device", &self.device)
+            .field(
+                "activation_secret",
+                &self.activation_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

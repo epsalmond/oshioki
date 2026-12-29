@@ -376,6 +376,7 @@ mod tests {
                 sign_count: 0,
                 active: true,
             },
+            activation_secret: None,
         };
         transport.publish_activation(&activation).await.unwrap();
         ServerTransport::publish(&transport, "a.b".into(), b"x".to_vec())
@@ -522,6 +523,7 @@ mod tests {
         transport.push_submission(submission.clone());
         let intent = EnrollmentIntentV1 {
             owner_secret: None,
+            activation_secret_hash: None,
             version: VERSION_V1,
             enrollment_id: "enroll-1".into(),
             secret_hash: "hash".into(),

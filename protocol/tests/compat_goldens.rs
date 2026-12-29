@@ -642,7 +642,7 @@ fn uac_goldens_round_trip() {
 
 #[test]
 fn private_owner_fields_preserve_legacy_readers() {
-    use oshioki_protocol::{EnrollmentIntentV1, OwnerSecret, RevocationV1};
+    use oshioki_protocol::{ActivationV1, EnrollmentIntentV1, OwnerSecret, RevocationV1};
     #[derive(Deserialize, serde::Serialize)]
     struct OldIntent {
         version: u8,
@@ -651,6 +651,12 @@ fn private_owner_fields_preserve_legacy_readers() {
         expires_at: i64,
         reply_subject: String,
     }
+    #[derive(Deserialize, serde::Serialize)]
+    struct OldActivation {
+        version: u8,
+        enrollment_id: String,
+        device: DevicePublicRecordV1,
+    }
     let intent = EnrollmentIntentV1 {
         version: 1,
         enrollment_id: "pair".into(),
@@ -658,8 +664,10 @@ fn private_owner_fields_preserve_legacy_readers() {
         expires_at: 300,
         reply_subject: "oshioki.enrollment.submission.pair".into(),
         owner_secret: Some(OwnerSecret([2; 32])),
+        activation_secret_hash: None,
     };
     let wire = serde_json::to_value(&intent).unwrap();
+    assert!(wire.get("activation_secret_hash").is_none());
     let revoke = RevocationV1 {
         owner_secret: OwnerSecret([2; 32]),
     };
@@ -677,9 +685,60 @@ fn private_owner_fields_preserve_legacy_readers() {
         legacy,
         EnrollmentIntentV1 {
             owner_secret: None,
-            ..intent
+            ..intent.clone()
         }
     );
+    // Updated intent with per-enrollment activation_secret_hash still decodes
+    // on older readers, and rejects malformed or uppercase hashes.
+    let activation_secret = OwnerSecret([42; 32]);
+    let mut enforced = intent;
+    enforced.activation_secret_hash = Some(activation_secret.sha256_hex());
+    enforced.validate().unwrap();
+    let enforced_wire = serde_json::to_value(&enforced).unwrap();
+    assert_eq!(
+        enforced_wire.get("activation_secret_hash"),
+        Some(&serde_json::Value::String(activation_secret.sha256_hex()))
+    );
+    let _: OldIntent = serde_json::from_value(enforced_wire.clone()).unwrap();
+    assert_eq!(
+        serde_json::from_value::<EnrollmentIntentV1>(enforced_wire).unwrap(),
+        enforced
+    );
+    for bad in [
+        "short".to_owned(),
+        activation_secret.sha256_hex().to_uppercase(),
+        "z".repeat(64),
+    ] {
+        let mut invalid = enforced.clone();
+        invalid.activation_secret_hash = Some(bad);
+        assert!(invalid.validate().is_err());
+    }
+
+    // ActivationV1.activation_secret is additive, omitted when None, and redacted in Debug.
+    let legacy_activation = ActivationV1 {
+        version: VERSION_V1,
+        enrollment_id: "pair".into(),
+        device: webauthn_device(),
+        activation_secret: None,
+    };
+    let legacy_act_wire = serde_json::to_value(&legacy_activation).unwrap();
+    assert!(legacy_act_wire.get("activation_secret").is_none());
+
+    let bound_activation = ActivationV1 {
+        activation_secret: Some(activation_secret),
+        ..legacy_activation.clone()
+    };
+    let bound_act_wire = serde_json::to_value(&bound_activation).unwrap();
+    let old_act: OldActivation = serde_json::from_value(bound_act_wire.clone()).unwrap();
+    assert_eq!(old_act.enrollment_id, "pair");
+    assert_eq!(
+        serde_json::from_value::<ActivationV1>(bound_act_wire).unwrap(),
+        bound_activation
+    );
+    let debug = format!("{bound_activation:?}");
+    assert!(debug.contains("[redacted]"), "{debug}");
+    assert!(!debug.contains("42, 42"), "{debug}");
+
     // v0.6.0 reads only the revoke subject, ignoring the entire payload.
     let wire = serde_json::to_vec(&revoke).unwrap();
     assert_eq!(

@@ -30,7 +30,10 @@ pub use auth_v1::{
     verify_native_authentication_v1, verify_webauthn_auth_assertion_v1,
     verify_webauthn_authentication_v1,
 };
-pub use enrollment_v1::{enrollment_hmac, verify_enrollment_v1};
+pub use enrollment_v1::{
+    enrollment_hmac, parse_attestation, parse_authenticator_data_sign_count,
+    verify_enrollment_proof_assertion, verify_enrollment_v1,
+};
 pub use error::Error;
 pub use native_v1::{
     native_credential_id, native_enrollment_proof, native_transcript_hmac_for_kind,

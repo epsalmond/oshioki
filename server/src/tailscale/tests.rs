@@ -148,6 +148,7 @@ impl Fixture {
             secret_hash: encode_base64url(&[8; 32]),
             expires_at: now() + 60,
             owner_secret: None,
+            activation_secret_hash: None,
         };
         let waiting = self.host("enroll", &intent).await;
         assert_eq!(waiting.status(), StatusCode::OK);
@@ -165,6 +166,7 @@ impl Fixture {
             version: 1,
             enrollment_id: ID.into(),
             device,
+            activation_secret: None,
         };
         self.assert_other_owners_denied("activate", &activation)
             .await;
@@ -219,6 +221,7 @@ async fn direct_activation_retry_requires_the_same_active_record_and_owner() {
         version: 1,
         enrollment_id: ID.into(),
         device,
+        activation_secret: None,
     };
     fixture
         .assert_other_owners_denied("activate", &activation)
@@ -231,6 +234,25 @@ async fn direct_activation_retry_requires_the_same_active_record_and_owner() {
     changed["device"]["label"] = json!("different label");
     assert_eq!(
         fixture.host("activate", &changed).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut with_secret = activation.clone();
+    with_secret.activation_secret = Some(oshioki_protocol::OwnerSecret([9; 32]));
+    assert_eq!(
+        fixture.host("activate", &with_secret).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let intent_with_policy = EnrollmentIntentV1 {
+        version: 1,
+        enrollment_id: "direct-reject-policy".into(),
+        reply_subject: "oshioki.enrollment.submission.direct-reject-policy".into(),
+        secret_hash: encode_base64url(&[8; 32]),
+        expires_at: now() + 60,
+        owner_secret: None,
+        activation_secret_hash: Some(oshioki_protocol::OwnerSecret([9; 32]).sha256_hex()),
+    };
+    assert_eq!(
+        fixture.host("enroll", &intent_with_policy).await.status(),
         StatusCode::BAD_REQUEST
     );
     let revoke = json!({"fingerprint": fingerprint});

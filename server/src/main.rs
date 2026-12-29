@@ -782,7 +782,12 @@ async fn enrollment_consumer(state: AppState) -> Result<()> {
                         let hash = oshioki_protocol::decode_base64url(&intent.secret_hash)?;
                         let owner = intent.owner_secret.as_ref().map(owner_hash);
                         if let InsertResult::Conflict = state.store.create_enrollment(
-                            &intent.enrollment_id, &hash, intent.expires_at, &intent.reply_subject, owner.as_deref(),
+                            &intent.enrollment_id,
+                            &hash,
+                            intent.expires_at,
+                            &intent.reply_subject,
+                            owner.as_deref(),
+                            intent.activation_secret_hash.as_deref(),
                         )? {
                             warn!(enrollment_id=%intent.enrollment_id, "conflicting enrollment intent");
                         }
@@ -821,7 +826,17 @@ async fn enrollment_consumer(state: AppState) -> Result<()> {
                     // the read-back says the record is missing, so an
                     // activation that arrives before its submission is stored
                     // heals on the next pass instead of failing the enroll.
-                    if let Err(error) = state.store.activate_enrollment(&activation.enrollment_id, &activation.device, now()) {
+                    let activation_secret_hash = activation
+                        .activation_secret
+                        .as_ref()
+                        .map(oshioki_protocol::OwnerSecret::sha256_hex);
+                    if let Err(error) = state.store.activate_enrollment(
+                        &activation.enrollment_id,
+                        &activation.device,
+                        &state.rp_id,
+                        activation_secret_hash.as_deref(),
+                        now(),
+                    ) {
                         warn!(%error, "invalid enrollment activation");
                     }
                 },
