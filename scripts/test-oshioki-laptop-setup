@@ -338,6 +338,19 @@ SH
 cat > "$TEST_ROOT/fake-bin/launchctl" <<'SH'
 #!/usr/bin/env bash
 echo "$*" >> "$CALL_LOG"
+if [ "${1:-}" = bootstrap ] && [ -n "${LAUNCHCTL_BOOTSTRAP_FAIL_FILE:-}" ] && [ -f "$LAUNCHCTL_BOOTSTRAP_FAIL_FILE" ]; then
+  remaining="$(cat "$LAUNCHCTL_BOOTSTRAP_FAIL_FILE" 2>/dev/null || echo 0)"
+  if [ "$remaining" -gt 0 ] 2>/dev/null; then
+    echo $((remaining - 1)) > "$LAUNCHCTL_BOOTSTRAP_FAIL_FILE"
+    fail_rc="${LAUNCHCTL_BOOTSTRAP_FAIL_RC:-5}"
+    if [ "$fail_rc" = 5 ]; then
+      echo "Bootstrap failed: 5: Input/output error" >&2
+    else
+      echo "Bootstrap failed: $fail_rc: simulated permanent error" >&2
+    fi
+    exit "$fail_rc"
+  fi
+fi
 if [ "${1:-}" = bootstrap ] && [ -n "${SOCKET_TO_MAKE:-}" ]; then
   rm -f "$SOCKET_TO_MAKE"
   # A fake service must shed the caller's PTY, just as launchd would.
@@ -641,6 +654,9 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     HOLDER_PIDS="$TEST_ROOT/holder-pids" \
     SUDO="$TEST_ROOT/fake-bin/sudo" \
     LAUNCHCTL="$TEST_ROOT/fake-bin/launchctl" \
+    LAUNCHCTL_BOOTSTRAP_FAIL_FILE="${LAUNCHCTL_BOOTSTRAP_FAIL_FILE:-}" \
+    LAUNCHCTL_BOOTSTRAP_FAIL_RC="${LAUNCHCTL_BOOTSTRAP_FAIL_RC:-5}" \
+    OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY="${OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY:-0.2}" \
     SYSTEMCTL="$TEST_ROOT/fake-bin/systemctl" \
     LAUNCHAGENTS_DIR="${LAUNCHAGENTS_DIR:-$TEST_ROOT/home/Library/LaunchAgents}" \
     AGENT_LOG_LINE="${AGENT_LOG_LINE:-}" \
@@ -686,6 +702,9 @@ run_setup_local() {
     HOLDER_PIDS="$TEST_ROOT/holder-pids" \
     SUDO="$TEST_ROOT/fake-bin/sudo" \
     LAUNCHCTL="$TEST_ROOT/fake-bin/launchctl" \
+    LAUNCHCTL_BOOTSTRAP_FAIL_FILE="${LAUNCHCTL_BOOTSTRAP_FAIL_FILE:-}" \
+    LAUNCHCTL_BOOTSTRAP_FAIL_RC="${LAUNCHCTL_BOOTSTRAP_FAIL_RC:-5}" \
+    OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY="${OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY:-0.2}" \
     SYSTEMCTL="$TEST_ROOT/fake-bin/systemctl" \
     INSTALLER="$TEST_ROOT/fake-bin/install-oshioki-hook" \
     SEEN_SUDO_USER="$TEST_ROOT/seen-sudo-user" \
@@ -1878,6 +1897,69 @@ prog_y="$(plist_program "$plist_t")"
 [ "$prog_y" = "$BREW/opt/oshioki/bin/oshioki-agent" ] ||
   fail "keg-nomanifest: expected the flat binary at the opt path, got: $prog_y"
 mv "$TEST_ROOT/Oshioki.app.stash" "$CELLAR_KEG/Oshioki.app"
+
+# Scenario Z: launchctl bootout is asynchronous on macOS; launchctl bootstrap
+# called immediately afterward can fail with exit 5 ("Input/output error",
+# surfaced from launchd EALREADY/37) while the old service is still tearing
+# down. Setup must retry bootstrap briefly on transient teardown errors, fail
+# immediately on non-transient errors, fall back cleanly on invalid delay
+# overrides, and surface launchctl's stderr if retries are exhausted.
+keg_reset
+: > "$CALL_LOG"
+printf '2\n' > "$TEST_ROOT/bootstrap-fails"
+FAKE_UNAME=Darwin DEVICES_ACTIVE=1 \
+  LAUNCHCTL_BOOTSTRAP_FAIL_FILE="$TEST_ROOT/bootstrap-fails" \
+  OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY=0 \
+  run_setup --yes >"$TEST_ROOT/bootstrap-race.log" 2>&1 ||
+  { tail -10 "$TEST_ROOT/bootstrap-race.log" >&2; fail "bootstrap-race: setup did not survive transient launchctl bootstrap failure"; }
+boot_count="$(grep -c '^bootstrap ' "$CALL_LOG" || true)"
+[ "$boot_count" -eq 3 ] || fail "bootstrap-race: expected 3 bootstrap attempts, got $boot_count"
+first_bootout="$(grep -n '^bootout ' "$CALL_LOG" | head -n1 | cut -d: -f1)"
+first_bootstrap="$(grep -n '^bootstrap ' "$CALL_LOG" | head -n1 | cut -d: -f1)"
+if ! { [ -n "$first_bootout" ] && [ -n "$first_bootstrap" ] && [ "$first_bootout" -lt "$first_bootstrap" ]; }; then
+  fail "bootstrap-race: expected bootout before bootstrap"
+fi
+
+# Invalid delay values like 0.1abc must fall back cleanly instead of crashing sleep.
+keg_reset
+: > "$CALL_LOG"
+printf '1\n' > "$TEST_ROOT/bootstrap-fails"
+FAKE_UNAME=Darwin DEVICES_ACTIVE=1 \
+  LAUNCHCTL_BOOTSTRAP_FAIL_FILE="$TEST_ROOT/bootstrap-fails" \
+  OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY=0.1abc \
+  run_setup --yes >"$TEST_ROOT/bootstrap-baddelay.log" 2>&1 ||
+  { tail -10 "$TEST_ROOT/bootstrap-baddelay.log" >&2; fail "bootstrap-baddelay: invalid delay broke retry"; }
+grep -Fq 'OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY is invalid; using the default (0.2)' "$TEST_ROOT/bootstrap-baddelay.log" ||
+  fail "bootstrap-baddelay: missing fallback notice"
+
+# Non-transient launchctl error (exit 2) must not burn 25 retries.
+keg_reset
+: > "$CALL_LOG"
+printf '99\n' > "$TEST_ROOT/bootstrap-fails"
+non_trans_rc=0
+FAKE_UNAME=Darwin DEVICES_ACTIVE=1 \
+  LAUNCHCTL_BOOTSTRAP_FAIL_FILE="$TEST_ROOT/bootstrap-fails" \
+  LAUNCHCTL_BOOTSTRAP_FAIL_RC=2 \
+  OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY=0 \
+  run_setup --yes >"$TEST_ROOT/bootstrap-nontrans.log" 2>&1 || non_trans_rc=$?
+[ "$non_trans_rc" -ne 0 ] || fail "bootstrap-nontrans: non-transient failure did not fail setup"
+non_trans_count="$(grep -c '^bootstrap ' "$CALL_LOG" || true)"
+[ "$non_trans_count" -eq 1 ] || fail "bootstrap-nontrans: expected 1 bootstrap attempt, got $non_trans_count"
+
+keg_reset
+: > "$CALL_LOG"
+printf '99\n' > "$TEST_ROOT/bootstrap-fails"
+perm_rc=0
+FAKE_UNAME=Darwin DEVICES_ACTIVE=1 \
+  LAUNCHCTL_BOOTSTRAP_FAIL_FILE="$TEST_ROOT/bootstrap-fails" \
+  OSHIOKI_LAUNCHCTL_BOOTSTRAP_DELAY=0 \
+  run_setup --yes >"$TEST_ROOT/bootstrap-perm.log" 2>&1 || perm_rc=$?
+[ "$perm_rc" -ne 0 ] || fail "bootstrap-perm: permanent launchctl bootstrap failure did not fail setup"
+perm_boot_count="$(grep -c '^bootstrap ' "$CALL_LOG" || true)"
+[ "$perm_boot_count" -eq 25 ] || fail "bootstrap-perm: expected 25 bootstrap attempts, got $perm_boot_count"
+grep -Fq 'Bootstrap failed: 5: Input/output error' "$TEST_ROOT/bootstrap-perm.log" ||
+  fail "bootstrap-perm: launchctl stderr was lost: $(tail -5 "$TEST_ROOT/bootstrap-perm.log")"
+rm -f "$TEST_ROOT/bootstrap-fails"
 
 # Source installs must preserve the workspace build's entire manifest.
 # Setup must reject changed artifacts before invoking the installer.

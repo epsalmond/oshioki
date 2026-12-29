@@ -218,6 +218,63 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("different service", err)
 
+    def test_start_retries_bootstrap_after_bootout_teardown_race(self):
+        target = self.home / "Library/LaunchAgents/io.oshioki.browser-relay.receiver.plist"
+        calls = []
+        bootstrap_attempts = 0
+        def raced_launchctl(argv, **kwargs):
+            nonlocal bootstrap_attempts
+            calls.append(argv[1])
+            if argv[1] == "print":
+                return self.ok(stdout=f"path = {target}\n")
+            if argv[1] == "bootout":
+                return self.ok()
+            if argv[1] == "bootstrap":
+                bootstrap_attempts += 1
+                if bootstrap_attempts < 3:
+                    return self.ok(code=5, stderr="Bootstrap failed: 5: Input/output error")
+                return self.ok()
+            return self.ok()
+        with mock.patch.object(service.time, "sleep") as sleep_mock:
+            code, out, err = self.call("Darwin", self.receiver_args(start=True), raced_launchctl)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Service loaded: io.oshioki.browser-relay.receiver", out)
+        self.assertEqual(calls, ["print", "print", "bootout", "bootstrap", "bootstrap", "bootstrap"])
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(0.2), mock.call(0.2)])
+
+        # Permanent exit 5 exhausts 25 attempts and redacts stderr.
+        calls.clear()
+        def always_eio(argv, **kwargs):
+            calls.append(argv[1])
+            if argv[1] == "print":
+                return self.ok(stdout=f"path = {target}\n")
+            if argv[1] == "bootstrap":
+                return self.ok(code=5, stderr="secret-eio-marker")
+            return self.ok()
+        with mock.patch.object(service.time, "sleep") as sleep_mock:
+            code, out, err = self.call("Darwin", self.receiver_args(start=True), always_eio)
+        self.assertEqual(code, 1)
+        self.assertIn("exit 5", err)
+        self.assertNotIn("secret-eio-marker", out + err)
+        self.assertEqual(calls.count("bootstrap"), 25)
+        self.assertEqual(sleep_mock.call_count, 24)
+
+        # Non-transient error (exit 2) stops immediately without retrying.
+        calls.clear()
+        def non_transient(argv, **kwargs):
+            calls.append(argv[1])
+            if argv[1] == "print":
+                return self.ok(stdout=f"path = {target}\n")
+            if argv[1] == "bootstrap":
+                return self.ok(code=2, stderr="bad plist")
+            return self.ok()
+        with mock.patch.object(service.time, "sleep") as sleep_mock:
+            code, _, err = self.call("Darwin", self.receiver_args(start=True), non_transient)
+        self.assertEqual(code, 1)
+        self.assertIn("exit 2", err)
+        self.assertEqual(calls.count("bootstrap"), 1)
+        self.assertEqual(sleep_mock.call_count, 0)
+
     def test_broker_start_reloads_enables_and_restarts_changed_unit(self):
         old_config, old_binary = self.broker_inputs("old")
         args = ["install", "broker", "--config", str(old_config), "--nats-server", str(old_binary)]

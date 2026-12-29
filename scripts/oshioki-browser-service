@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -394,12 +395,26 @@ def activate(role, target):
                                     "systemd activation"), "systemd activation")
         return
     label = LABELS[role]
+    reloaded = False
     if launch_loaded_path(label, target):
         require_success(run_command(["/bin/launchctl", "bootout",
                                      f"{launch_domain()}/{label}"], "launchd restart"),
                         "launchd restart")
-    require_success(run_command(["/bin/launchctl", "bootstrap", launch_domain(), str(target)],
-                                "launchd activation"), "launchd activation")
+        reloaded = True
+    # launchctl bootout is asynchronous on macOS: launchd can reject an
+    # immediate bootstrap with 37 (EALREADY / "Operation already in progress",
+    # surfaced by launchctl as exit 5 "Bootstrap failed: 5: Input/output
+    # error") while the old service is still tearing down.
+    attempts = 25 if reloaded else 1
+    result = None
+    for attempt in range(attempts):
+        result = run_command(["/bin/launchctl", "bootstrap", launch_domain(), str(target)],
+                             "launchd activation")
+        if result.returncode == 0 or result.returncode not in (5, 36, 37):
+            break
+        if attempt + 1 < attempts:
+            time.sleep(0.2)
+    require_success(result, "launchd activation")
 
 
 def install(args, role):

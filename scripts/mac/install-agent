@@ -167,7 +167,27 @@ render_plist "$NATS_PASS" > "$PLIST.partial"
 plutil -lint "$PLIST.partial" >/dev/null
 boot_out
 mv "$PLIST.partial" "$PLIST"
-launchctl bootstrap "$domain" "$PLIST"
+bootstrap_err=""
+bootstrap_rc=0
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+  if bootstrap_err="$(launchctl bootstrap "$domain" "$PLIST" 2>&1)"; then
+    bootstrap_rc=0
+    break
+  else
+    bootstrap_rc=$?
+  fi
+  case "$bootstrap_rc" in
+    5|36|37) ;;
+    *) break ;;
+  esac
+  if [ "$attempt" -lt 25 ]; then
+    sleep 0.2
+  fi
+done
+if [ "$bootstrap_rc" -ne 0 ]; then
+  [ -n "$bootstrap_err" ] && printf '%s\n' "$bootstrap_err" >&2
+  exit "$bootstrap_rc"
+fi
 launchctl kickstart "$domain/$LABEL" >/dev/null
 
 echo "loaded $LABEL"
