@@ -30,7 +30,9 @@ const workerApi = worker.OshiokiPushWorker;
 assert.equal(JSON.stringify(workerApi.pushPayload({ version: 1, lane: "request", request_id: "req-1" })), JSON.stringify({ version: 1, lane: "request", request_id: "req-1" }));
 assert.equal(workerApi.notificationTarget({ version: 1, lane: "auth", request_id: "auth-1" }), "https://sudo.test/a/auth-1");
 assert.equal(workerApi.notificationTarget({ version: 1, lane: "tool", request_id: "tool-1" }), "https://sudo.test/t/tool-1");
+assert.equal(workerApi.notificationTarget({ version: 1, lane: "uac", request_id: "uac-1" }), "https://sudo.test/u/uac-1");
 assert.equal(workerApi.notificationTag({ version: 1, lane: "request", request_id: "req-1" }), "request:req-1");
+assert.equal(workerApi.notificationTag({ version: 1, lane: "uac", request_id: "uac-1" }), "uac:uac-1");
 assert.equal(workerApi.pushPayload({ version: 1, lane: "request", request_id: "../r/evil" }), null);
 assert.equal(workerApi.notificationTarget({ version: 2, lane: "request", request_id: "req-1" }), null);
 assert.equal(workerApi.pushPayload({ version: 1, lane: "unknown", request_id: "req-1" }), null);
@@ -59,7 +61,25 @@ pushWait.then(() => {
     events.notificationclick({ notification: { data: { version: 1, lane: "auth", request_id: "auth-3" }, close() {} }, waitUntil(value) { fallbackWait = value; } });
     return fallbackWait.then(() => {
       assert.equal(opened, "https://sudo.test/a/auth-3");
-      console.log("push browser tests passed");
+      let uacPushWait;
+      events.push({
+        data: { json: () => ({ version: 1, lane: "uac", request_id: "uac-4" }) },
+        waitUntil(value) { uacPushWait = value; },
+      });
+      return uacPushWait.then(() => {
+        assert.equal(shown.length, 2);
+        assert.equal(shown[1][1].body, "Windows UAC approval requested");
+        assert.equal(shown[1][1].tag, "uac:uac-4");
+        let uacOpened;
+        worker.clients.openWindow = async target => { uacOpened = target; return null; };
+        worker.clients.matchAll = async () => [];
+        let uacClickWait;
+        events.notificationclick({ notification: { data: { version: 1, lane: "uac", request_id: "uac-4" }, close() {} }, waitUntil(value) { uacClickWait = value; } });
+        return uacClickWait.then(() => {
+          assert.equal(uacOpened, "https://sudo.test/u/uac-4");
+          console.log("push browser tests passed");
+        });
+      });
     });
   });
 }).catch(error => { console.error(error); process.exitCode = 1; });
@@ -672,6 +692,165 @@ async function testSudoeditBareEditorAndRelativeTarget() {
   assert.equal(elements.get("command-icon").attrs.has("hidden"), true);
   assert.equal(elements.get("edit-icon").attrs.has("hidden"), false);
 }
+async function testUacApprovalAndEcdhMacDeny() {
+  const sodium = require("libsodium-wrappers");
+  const nodeCrypto = require("node:crypto");
+  await sodium.ready;
+  const h = pushHarness({ subscription: false });
+  const box = sodium.crypto_box_keypair();
+  const encode = value => Buffer.from(value).toString("base64url");
+  h.stores.devices.clear();
+  h.stores.devices.set("uac-dev", {
+    fingerprint: "uac-dev", apiToken: "uac-tok", boxSecret: encode(box.privateKey), credentialId: encode([3, 4]),
+  });
+  const request = {
+    version: 6,
+    type: "windows_uac_elevation_request",
+    request_id: "uac-req-1",
+    nonce: encode(Buffer.alloc(16, 7)),
+    trusted: {
+      host: "workstation-01",
+      session_id: 1,
+      requesting_user: "WORKSTATION-01\\alex",
+      requesting_sid: "S-1-5-21-0-0-0-1001",
+      target_admin_account: "WORKSTATION-01\\oshioki-admin",
+      secure_desktop: true,
+    },
+    observed: {
+      status: "available",
+      request_kind: {
+        kind: "exe",
+        application_name: "C:\\Users\\alex\\Downloads\\setup.exe",
+        command_line: '"C:\\Users\\alex\\Downloads\\setup.exe" /install',
+      },
+      trust_state: "untrusted",
+      binary: {
+        path: "C:\\Users\\alex\\Downloads\\setup.exe",
+        sha256: "a".repeat(64),
+        signature: { status: "unsigned" },
+        zone_id: 3,
+        host_url: "https://downloads.example/setup.exe",
+      },
+      caller_chain: [{ pid: 4200, image: "C:\\Windows\\explorer.exe" }],
+      is_shell_or_interpreter: false,
+    },
+    issued_at: 1899999900,
+    expires_at: 1900000000,
+  };
+  const raw = Buffer.from(JSON.stringify(request));
+  const ephemeral = sodium.crypto_box_keypair();
+  const nonce = sodium.randombytes_buf(12);
+  const shared = sodium.crypto_scalarmult(ephemeral.privateKey, box.publicKey);
+  const sealed = {
+    device_fingerprint: "uac-dev",
+    ephemeral_pub: encode(ephemeral.publicKey),
+    nonce: encode(nonce),
+    ciphertext: encode(sodium.crypto_aead_chacha20poly1305_ietf_encrypt(raw, null, null, nonce, shared)),
+  };
+
+  function makeSandbox(onPost) {
+    const elements = new Map();
+    const sandbox = h.context();
+    sandbox.window = { PublicKeyCredential: class {} };
+    sandbox.document = {
+      createElement: tag => ({
+        tag, textContent: "", children: [],
+        append(...items) {
+          this.children.push(...items.filter(item => typeof item !== "string"));
+          this.textContent += items.map(item => item.textContent ?? item).join("");
+        },
+      }),
+      createDocumentFragment: () => ({
+        items: [], get firstChild() { return this.items[0]; }, append(item) { this.items.push(item); },
+      }),
+      getElementById(id) {
+        if (!elements.has(id)) {
+          const attrs = new Set(id === "warn-shield-icon" ? ["hidden"] : []);
+          elements.set(id, {
+            hidden: true, textContent: "", attrs,
+            toggleAttribute(name, force) { if (force) attrs.add(name); else attrs.delete(name); },
+            replaceChildren(...items) {
+              items = items.flatMap(item => item.items ?? item);
+              this.children = items.filter(item => typeof item !== "string");
+              this.textContent = items.map(item => item.textContent ?? item).join("");
+            },
+            addEventListener(name, action) { this[name] = action; },
+          });
+        }
+        return elements.get(id);
+      },
+    };
+    sandbox.location = { pathname: "/u/uac-req-1", hostname: "sudo.test" };
+    sandbox.sodium = sodium;
+    let credentialCalls = 0;
+    sandbox.navigator.credentials = {
+      get: async ({ publicKey }) => {
+        credentialCalls++;
+        const expected = nodeCrypto.createHash("sha256").update("oshioki/uac/approve/v1\0").update(raw).digest();
+        assert.equal(encode(publicKey.challenge), encode(expected));
+        return {
+          rawId: Uint8Array.from([3, 4]),
+          response: {
+            authenticatorData: Uint8Array.from([9]),
+            clientDataJSON: Uint8Array.from([8]),
+            signature: Uint8Array.from([7]),
+          },
+        };
+      },
+    };
+    sandbox.fetch = async (url, options = {}) => {
+      if (url.endsWith("/api/v1/uac/uac-req-1")) return { ok: true, status: 200, json: async () => ({ sealed }) };
+      if (options.method === "POST") onPost(url, JSON.parse(options.body));
+      return { ok: true, status: 200 };
+    };
+    return { sandbox, elements, getCredentialCalls: () => credentialCalls };
+  }
+
+  // Test 1: Explicit Deny uses ECDH-MAC with ZERO passkey prompt!
+  const denyPosts = [];
+  const denyRun = makeSandbox((url, body) => denyPosts.push({ url, body }));
+  await vm.runInContext("uacApproval()", denyRun.sandbox);
+  assert.match(denyRun.elements.get("title").textContent, /Approve Windows UAC on workstation-01/);
+  assert.match(denyRun.elements.get("warning").textContent, /Unsigned application/);
+  assert.match(denyRun.elements.get("warning").textContent, /Downloaded from the Internet/);
+  assert.equal(denyRun.elements.get("uac-publisher").textContent, "Unsigned");
+  assert.equal(denyRun.elements.get("uac-origin").textContent, "Internet (Zone 3)");
+  assert.equal(denyRun.elements.get("shield-icon").attrs.has("hidden"), true);
+  assert.equal(denyRun.elements.get("warn-shield-icon").attrs.has("hidden"), false);
+  await denyRun.elements.get("deny").click();
+  assert.equal(denyRun.getCredentialCalls(), 0);
+  const denyCall = denyPosts.find(p => p.url.endsWith("/api/v1/uac/uac-req-1/deny"));
+  assert.ok(denyCall, "expected POST to /api/v1/uac/uac-req-1/deny");
+  assert.equal(denyCall.body.type, "windows_uac_deny");
+  assert.equal(denyCall.body.version, 6);
+  assert.equal(denyCall.body.request_id, "uac-req-1");
+  assert.equal(denyCall.body.device_fingerprint, "uac-dev");
+  const expectedDenyKey = nodeCrypto.createHmac("sha256", Buffer.from("oshioki/uac/deny-key/v1\0")).update(shared).digest();
+  const lenPref = str => {
+    const buf = Buffer.from(str, "utf8");
+    const len = Buffer.alloc(8);
+    len.writeBigUInt64BE(BigInt(buf.length));
+    return Buffer.concat([len, buf]);
+  };
+  const expectedMac = nodeCrypto.createHmac("sha256", expectedDenyKey)
+    .update(Buffer.from("oshioki/uac/deny/v1\0"))
+    .update(nodeCrypto.createHash("sha256").update(raw).digest())
+    .update(lenPref("uac-req-1"))
+    .update(lenPref("uac-dev"))
+    .digest("base64url");
+  assert.equal(denyCall.body.mac, expectedMac);
+
+  // Test 2: Approve uses WebAuthn over uac_approve_challenge!
+  const approvePosts = [];
+  const approveRun = makeSandbox((url, body) => approvePosts.push({ url, body }));
+  await vm.runInContext("uacApproval()", approveRun.sandbox);
+  await approveRun.elements.get("approve").click();
+  assert.equal(approveRun.getCredentialCalls(), 1);
+  const approveCall = approvePosts.find(p => p.url.endsWith("/api/v1/uac/uac-req-1/approve-webauthn"));
+  assert.ok(approveCall, "expected POST to /api/v1/uac/uac-req-1/approve-webauthn");
+  assert.equal(approveCall.body.type, "windows_uac_approve_webauthn");
+  assert.equal(approveCall.body.version, 6);
+}
 (async () => {
   await testSharedEnrollment();
   await testPendingRetryAndClaimFailure();
@@ -692,5 +871,6 @@ async function testSudoeditBareEditorAndRelativeTarget() {
   const extended = JSON.parse(fs.readFileSync(`${__dirname}/../../tests/compat/goldens/request-execution.json`, "utf8"));
   await testApprovalUsesAuthorizedEnrollment({ ...extended.execution, caller_cwd: "/home/me", runas_euid: 0 });
   await testSudoeditBareEditorAndRelativeTarget();
+  await testUacApprovalAndEcdhMacDeny();
   console.log("multi-enrollment push lifecycle and approval identity tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

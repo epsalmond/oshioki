@@ -59,8 +59,10 @@ pub trait PromptCancel: Send + Sync + 'static {
 
 /// Why an attempt produced no signature.
 pub enum AttemptError {
-    /// The sheet was dismissed, or nobody answered it.
+    /// The sheet was dismissed (Escape, system cancel), or nobody answered it.
     Canceled,
+    /// The operator explicitly clicked Deny in the approval window.
+    ExplicitlyDenied,
     /// The request expired while the native prompt was running.
     Expired,
     /// The key or the enclave refused. Not an answer, and not retryable.
@@ -71,7 +73,10 @@ pub enum AttemptError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome<T> {
     Approved(T),
+    /// Dismissed without an explicit Deny click (Escape or system sheet cancel).
     Denied,
+    /// Explicitly denied via the approval window's Deny control.
+    ExplicitlyDenied,
     /// The viewer did not release this request for review.
     Unreviewed,
     /// The deadline passed with no answer. Publish nothing.
@@ -294,6 +299,7 @@ impl TouchIdPrompt {
             Ok(value) => Ok(Outcome::Approved(value)),
             Err(AttemptError::Expired) => Ok(Outcome::Expired),
             Err(AttemptError::Canceled) => Ok(Outcome::Denied),
+            Err(AttemptError::ExplicitlyDenied) => Ok(Outcome::ExplicitlyDenied),
             Err(AttemptError::Failed(error)) => Err(error),
         }
     }

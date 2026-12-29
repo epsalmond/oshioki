@@ -6,8 +6,11 @@ use std::{fs, path::PathBuf};
 use oshioki_protocol::{
     AUTH_ENVELOPE_TYPE, AUTH_REQUEST_TYPE, AUTH_WIRE_VERSION, AliveV1, AuthEnvelopeV1,
     AuthInvocationV1, AuthRequestV1, DecisionV1, DeliveryV1, DenyV1, DeviceKindV1,
-    DevicePublicRecordV1, DeviceRegistryV1, RequestV1, SealedDeviceBodyV1, SubmittedAuthContextV1,
-    TrustedAuthContextV1, VERSION_V1, decode_base64url, device_fingerprint, encode_base64url,
+    DevicePublicRecordV1, DeviceRegistryV1, ObservedUacTargetV1, RequestV1, SealedDeviceBodyV1,
+    SubmittedAuthContextV1, TrustedAuthContextV1, TrustedUacContextV1, UAC_ENVELOPE_TYPE,
+    UAC_REQUEST_TYPE, UAC_WIRE_VERSION, UacBinaryInfoV1, UacDecisionV1, UacDenyV1, UacEnvelopeV1,
+    UacProcessEntryV1, UacRequestKindV1, UacRequestV1, UacSignatureStatusV1, UacTargetV1,
+    UacTrustStateV1, VERSION_V1, decode_base64url, device_fingerprint, encode_base64url,
 };
 use p256::ecdsa::SigningKey;
 use serde::Deserialize;
@@ -529,6 +532,112 @@ fn stored_goldens_decode_as_current_types() {
         .unwrap()
         .validate()
         .unwrap();
+    serde_json::from_str::<UacEnvelopeV1>(&read_golden("uac-envelope-v6.json"))
+        .unwrap()
+        .validate()
+        .unwrap();
+    serde_json::from_str::<UacRequestV1>(&read_golden("uac-request-v6.json"))
+        .unwrap()
+        .validate()
+        .unwrap();
+    serde_json::from_str::<UacDecisionV1>(&read_golden("uac-decision-v6.json"))
+        .unwrap()
+        .validate_shape()
+        .unwrap();
+}
+
+#[test]
+fn uac_goldens_round_trip() {
+    let device = webauthn_device();
+    let uac_request = UacRequestV1 {
+        version: UAC_WIRE_VERSION,
+        request_type: UAC_REQUEST_TYPE.into(),
+        request_id: "uac-1".into(),
+        nonce: encode_base64url(&[7; 16]),
+        trusted: TrustedUacContextV1 {
+            host: "win-host.example".into(),
+            session_id: 1,
+            requesting_user: Some(r"WORKGROUP\alice".into()),
+            requesting_sid: Some("S-1-5-21-0-0-0-1001".into()),
+            target_admin_account: r"BUILTIN\Administrator".into(),
+            secure_desktop: true,
+        },
+        observed: ObservedUacTargetV1::Available(UacTargetV1 {
+            request_kind: UacRequestKindV1::Exe {
+                application_name: r"C:\Program Files\Example\installer.exe".into(),
+                command_line: Some(r#""C:\Program Files\Example\installer.exe" /quiet"#.into()),
+                dll_param: None,
+            },
+            trust_state: UacTrustStateV1::Trusted,
+            binary: Some(UacBinaryInfoV1 {
+                path: r"C:\Program Files\Example\installer.exe".into(),
+                sha256: Some("0123456789abcdef".repeat(4)),
+                signature: UacSignatureStatusV1::Verified {
+                    publisher: "Example Corp".into(),
+                    issuer: Some("Example Code Signing CA".into()),
+                    thumbprint: Some("ABCDEF0123456789ABCDEF0123456789ABCDEF01".into()),
+                },
+                product_name: Some("Example Installer".into()),
+                file_description: Some("Installs Example".into()),
+                company_name: Some("Example Corp".into()),
+                file_version: Some("1.2.3.4".into()),
+                zone_id: Some(3),
+                host_url: Some("https://downloads.example/installer.exe".into()),
+                referrer_url: Some("https://downloads.example/".into()),
+            }),
+            msi_package: None,
+            caller_pid: Some(4200),
+            caller_chain: vec![UacProcessEntryV1 {
+                pid: 4200,
+                image: r"C:\Windows\explorer.exe".into(),
+            }],
+            is_shell_or_interpreter: false,
+        }),
+        issued_at: 1_000,
+        expires_at: 1_090,
+    };
+    uac_request.validate().unwrap();
+    write_or_compare(
+        "uac-request-v6.json",
+        &serde_json::to_value(&uac_request).unwrap(),
+    );
+
+    let envelope = UacEnvelopeV1 {
+        version: UAC_WIRE_VERSION,
+        envelope_type: UAC_ENVELOPE_TYPE.into(),
+        request_id: "uac-1".into(),
+        host: "win-host.example".into(),
+        user: r"WORKGROUP\alice".into(),
+        issued_at: 1_000,
+        expires_at: 1_090,
+        sealed: vec![SealedDeviceBodyV1 {
+            device_fingerprint: device.fingerprint.clone(),
+            ephemeral_pub: encode_base64url(&[8; 32]),
+            nonce: encode_base64url(&[9; 12]),
+            ciphertext: encode_base64url(&[10; 32]),
+        }],
+    };
+    envelope.validate().unwrap();
+    write_or_compare(
+        "uac-envelope-v6.json",
+        &serde_json::to_value(&envelope).unwrap(),
+    );
+    let old_envelope: PreAuthEnvelope =
+        serde_json::from_value(serde_json::to_value(&envelope).unwrap()).unwrap();
+    assert_eq!(old_envelope.version, UAC_WIRE_VERSION);
+    assert_eq!(old_envelope.request_id, "uac-1");
+
+    let decision = UacDecisionV1::Deny(UacDenyV1 {
+        version: UAC_WIRE_VERSION,
+        request_id: "uac-1".into(),
+        device_fingerprint: device.fingerprint,
+        mac: encode_base64url(&[11; 32]),
+    });
+    decision.validate_shape().unwrap();
+    write_or_compare(
+        "uac-decision-v6.json",
+        &serde_json::to_value(&decision).unwrap(),
+    );
 }
 
 #[test]

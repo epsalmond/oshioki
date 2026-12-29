@@ -51,10 +51,12 @@ def exercise(state):
             check(url, *requester, op, True)
             check(url, *hook, op, False)
         for op in (b"PUB oshioki.request.demo 2\r\n{}", b"PUB oshioki.auth.demo 2\r\n{}",
-                   b"SUB oshioki.verdict.demo 1", b"SUB oshioki.request.> 1"):
+                   b"PUB oshioki.uac.demo 2\r\n{}", b"SUB oshioki.verdict.demo 1",
+                   b"SUB oshioki.request.> 1"):
             check(url, *hook, op, True)
             check(url, *requester, op, False)
-        for op in (b"SUB oshioki.tool.request 1", b"PUB oshioki.tool.verdict.demo 2\r\n{}",
+        for op in (b"SUB oshioki.tool.request 1", b"SUB oshioki.uac.> 1",
+                   b"PUB oshioki.tool.verdict.demo 2\r\n{}",
                    b"PUB oshioki.tool.ack.demo 2\r\n{}", b"PUB oshioki.tool.delivery.demo 2\r\n{}"):
             check(url, *server, op, True)
             check(url, *requester, op, False)

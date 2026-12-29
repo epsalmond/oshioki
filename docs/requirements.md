@@ -12,11 +12,15 @@ below apply to both deployments.
 Provide:
 
 - In broker mode, NATS 2.10 or newer with JetStream, reachable by hooks, server and native agents.
-- In broker mode, an existing `OSHIOKI` stream covering `oshioki.request.>` and `oshioki.auth.>`.
+- In broker mode, an existing `OSHIOKI` stream covering `oshioki.request.>`,
+  `oshioki.auth.>`, `oshioki.tool.request`, and `oshioki.uac.>`.
   The server repairs an older stream's subjects, but does not create a missing one.
 - One active Oshioki server per SQLite database, with a persistent writable
   `OSHIOKI_STATE_PATH` and persistent VAPID key for Web Push.
-- A trusted HTTPS origin reachable from enrolled browsers and hooks.
+- A trusted HTTPS origin reachable from enrolled browsers and hooks, serving
+  the approval pages (`/r/:id`, `/a/:id`, `/t/:id`, `/u/:id`, `/enroll/:id`)
+  and JSON APIs (including `/api/v1/requests/*`, `/api/v1/auth/*`,
+  `/api/v1/tool-requests/*`, `/api/v1/uac/*`, and `/api/v1/browser/pending`).
   Set `OSHIOKI_ORIGIN=https://sudo.example.com` and
   `OSHIOKI_RP_ID=sudo.example.com`.
 - Service supervision, backups, health monitoring, and a previous release for restore.
@@ -45,15 +49,16 @@ The plaintext override is for development only.
 
 Configure permissions for the traffic each role handles:
 
-| Subjects/resources | Use |
+| Subjects/resources | Use and roles |
 | --- | --- |
-| `oshioki.request.>`, `oshioki.auth.>` | Encrypted requests from hooks; native agent subscriptions and server consumption |
+| `oshioki.request.>`, `oshioki.auth.>` | Encrypted requests from hooks (`oshioki-hook` publish; `oshioki-agent` and `oshioki-server` subscribe) |
+| `oshioki.uac.>` | Encrypted Windows Desktop UAC requests (`oshioki-hook` publish; `oshioki-agent` and `oshioki-server` subscribe; `oshioki-tools` excluded) |
 | `oshioki.verdict.*` | Decisions sent back to hooks |
 | `oshioki.ack.*` | Device liveness acknowledgements |
 | `oshioki.delivery.*` | Server delivery receipts for browser recipients |
 | `oshioki.enrollment.*` | Pairing submissions and activation |
 | `oshioki.device.>` | Device revocation and confirmation |
-| JetStream stream and durable `oshioki-server-v1` | Server consumption and startup repair |
+| JetStream stream `OSHIOKI` and durable `oshioki-server-v1` | Server consumption and startup repair |
 
 **Keep enrollment intents and revocations private.** Allow only the server
 to subscribe to `oshioki.enrollment.intent` and `oshioki.device.revoke.>`.

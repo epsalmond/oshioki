@@ -15,8 +15,8 @@ use futures::StreamExt as _;
 use oshioki_protocol::{
     ALLOW_PLAINTEXT_NATS_ENV, ActivationV1, ControlMessageOutcome, ControlMessageV1, DecisionV1,
     EnrollmentIntentV1, EnrollmentSubmissionV1, TOOL_APPROVAL_SUBJECT, ToolAcknowledgementV1,
-    ToolApprovalDecisionV1, ToolDeliveryV1, allow_plaintext_nats, auth_v1::AuthDecisionV1,
-    check_nats_url, nats_url_is_tls,
+    ToolApprovalDecisionV1, ToolDeliveryV1, UacDecisionV1, allow_plaintext_nats,
+    auth_v1::AuthDecisionV1, check_nats_url, nats_url_is_tls,
 };
 use tracing::{debug, info};
 
@@ -86,6 +86,16 @@ pub(crate) fn auth_decision_for(bytes: &[u8], request_id: &str) -> Option<AuthDe
     (named == request_id).then_some(decision)
 }
 
+/// The Windows UAC elevation decision `bytes` carry for `request_id`, or `None`.
+pub(crate) fn uac_decision_for(bytes: &[u8], request_id: &str) -> Option<UacDecisionV1> {
+    let Ok(ControlMessageOutcome::Message(ControlMessageV1::UacDecision(decision))) =
+        oshioki_protocol::decode_control_message(bytes)
+    else {
+        return None;
+    };
+    (decision.request_id() == request_id).then_some(decision)
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn failure(kind: FailureKind, error: &anyhow::Error) -> anyhow::Error {
     let detail = format!("{error:#}");
@@ -117,8 +127,12 @@ pub const REQUEST_CONSUMER: &str = "oshioki-server-v1";
 /// both subject trees. The server widens an existing stream and recreates the
 /// durable when it starts; `RUNBOOK.md` is the recovery path if that repair
 /// fails.
-pub const REQUEST_CONSUMER_FILTERS: [&str; 3] =
-    ["oshioki.request.>", "oshioki.auth.>", TOOL_APPROVAL_SUBJECT];
+pub const REQUEST_CONSUMER_FILTERS: [&str; 4] = [
+    "oshioki.request.>",
+    "oshioki.auth.>",
+    TOOL_APPROVAL_SUBJECT,
+    "oshioki.uac.>",
+];
 
 const CONSUMER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -757,6 +771,26 @@ impl HookTransport for NatsTransport {
         )
     }
 
+    fn request_uac(
+        &self,
+        host: &str,
+        request_id: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+        has_browser_recipient: bool,
+        progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
+    ) -> BoxFuture<'_, DecisionStream<UacDecisionV1>> {
+        self.request_verdicts(
+            format!("oshioki.uac.{host}"),
+            request_id,
+            payload,
+            timeout,
+            has_browser_recipient,
+            progress,
+            uac_decision_for,
+        )
+    }
+
     fn request_tool_approval(
         &self,
         request_id: &str,
@@ -1029,6 +1063,15 @@ mod tests {
         })
     }
 
+    fn uac_decision(request_id: &str) -> UacDecisionV1 {
+        UacDecisionV1::Deny(oshioki_protocol::UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: request_id.into(),
+            device_fingerprint: "fp".into(),
+            mac: "bWFj".into(),
+        })
+    }
+
     /// The receipt race returns only this request's receipt of the kind its
     /// subject carries. A future kind (issue #66), garbage, a receipt for
     /// another request, and a valid message of another kind are all skipped:
@@ -1098,11 +1141,42 @@ mod tests {
         for skipped in [
             serde_json::to_vec(&auth_decision("req-2")).unwrap(),
             serde_json::to_vec(&deny("req-1")).unwrap(),
+            serde_json::to_vec(&uac_decision("req-1")).unwrap(),
             br#"{"type":"future_kind","version":1,"request_id":"req-1"}"#.to_vec(),
             br#"{"type":"sudo_authentication_native","request_id":"req-1"}"#.to_vec(),
             b"not json".to_vec(),
         ] {
             assert_eq!(auth_decision_for(&skipped, "req-1"), None);
+        }
+    }
+
+    /// The Windows UAC lane accepts only UAC decisions naming this request.
+    #[test]
+    fn only_this_requests_uac_decision_is_a_candidate() {
+        let ours = serde_json::to_vec(&uac_decision("uac-1")).unwrap();
+        assert_eq!(
+            uac_decision_for(&ours, "uac-1"),
+            Some(uac_decision("uac-1"))
+        );
+        let native = UacDecisionV1::ApproveNative(oshioki_protocol::UacApproveNativeV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-1".into(),
+            device_fingerprint: "fp".into(),
+            signature: "c2ln".into(),
+        });
+        assert_eq!(
+            uac_decision_for(&serde_json::to_vec(&native).unwrap(), "uac-1"),
+            Some(native)
+        );
+        for skipped in [
+            serde_json::to_vec(&uac_decision("uac-2")).unwrap(),
+            serde_json::to_vec(&deny("uac-1")).unwrap(),
+            serde_json::to_vec(&auth_decision("uac-1")).unwrap(),
+            br#"{"type":"future_kind","version":1,"request_id":"uac-1"}"#.to_vec(),
+            br#"{"type":"windows_uac_deny","request_id":"uac-1"}"#.to_vec(),
+            b"not json".to_vec(),
+        ] {
+            assert_eq!(uac_decision_for(&skipped, "uac-1"), None);
         }
     }
 
@@ -1117,6 +1191,7 @@ mod tests {
                 "oshioki.other.>",
                 "oshioki.auth.>",
                 "oshioki.tool.request",
+                "oshioki.uac.>",
             ]
         );
         let already = merge_subjects(&existing, &REQUEST_CONSUMER_FILTERS);
@@ -1142,15 +1217,16 @@ mod tests {
         let active = consumer_filter_list("oshioki.request.>", &[]);
         assert_eq!(active, vec!["oshioki.request.>"]);
         assert!(!filters_match(&active, &REQUEST_CONSUMER_FILTERS));
-        let both = consumer_filter_list(
+        let all = consumer_filter_list(
             "",
             &[
                 "oshioki.auth.>".into(),
                 "oshioki.request.>".into(),
                 "oshioki.tool.request".into(),
+                "oshioki.uac.>".into(),
             ],
         );
-        assert!(filters_match(&both, &REQUEST_CONSUMER_FILTERS));
+        assert!(filters_match(&all, &REQUEST_CONSUMER_FILTERS));
     }
 
     #[tokio::test]

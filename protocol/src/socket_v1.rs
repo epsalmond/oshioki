@@ -10,6 +10,7 @@
 use crate::{
     Error, VERSION_V1,
     auth_v1::{AUTH_NATIVE_DECISION_TYPE, AUTH_WEBAUTHN_DECISION_TYPE, AuthDecisionV1},
+    uac_v1::{UAC_DENY_TYPE, UAC_NATIVE_APPROVE_TYPE, UAC_WEBAUTHN_APPROVE_TYPE, UacDecisionV1},
     v1::MAX_ENVELOPE_BYTES,
 };
 
@@ -95,6 +96,9 @@ pub enum ControlMessageV1 {
     /// issue #73). Unlike `DecisionV1` this carries its own `type` field, so
     /// it is recognized the same way `AliveV1`/`DeliveryV1` are.
     AuthDecision(AuthDecisionV1),
+    /// A Windows UAC elevation verdict (`windows_uac_approve_native`,
+    /// `windows_uac_approve_webauthn`, or `windows_uac_deny`).
+    UacDecision(UacDecisionV1),
 }
 
 /// What decoding one inbound control message concluded.
@@ -160,6 +164,13 @@ pub fn decode_control_message(bytes: &[u8]) -> Result<ControlMessageOutcome, Err
                 .map_err(|error| {
                     Error::Decode(format!("undecodable authentication decision: {error}"))
                 })
+        }
+        Some(UAC_NATIVE_APPROVE_TYPE | UAC_WEBAUTHN_APPROVE_TYPE | UAC_DENY_TYPE) => {
+            serde_json::from_slice(bytes)
+                .map(|decision| {
+                    ControlMessageOutcome::Message(ControlMessageV1::UacDecision(decision))
+                })
+                .map_err(|error| Error::Decode(format!("undecodable UAC decision: {error}")))
         }
         Some(other) => Ok(ControlMessageOutcome::UnknownKind(other.to_owned())),
         None if probe.action.is_some() => serde_json::from_slice(bytes)
@@ -354,6 +365,46 @@ mod tests {
         // as unclassifiable as garbage bytes: nothing here says what this
         // message even claims to be.
         assert!(decode_control_message(br#"{"version":1}"#).is_err());
+    }
+
+    #[test]
+    fn control_message_recognizes_uac_decisions_by_their_own_type() {
+        let decisions = [
+            UacDecisionV1::ApproveNative(crate::uac_v1::UacApproveNativeV1 {
+                version: crate::uac_v1::UAC_WIRE_VERSION,
+                request_id: "uac-1".into(),
+                device_fingerprint: "fp".into(),
+                signature: "c2ln".into(),
+            }),
+            UacDecisionV1::ApproveWebauthn(crate::uac_v1::UacApproveWebauthnV1 {
+                version: crate::uac_v1::UAC_WIRE_VERSION,
+                request_id: "uac-1".into(),
+                device_fingerprint: "fp".into(),
+                credential_id: "Y3JlZA".into(),
+                authenticator_data: "YXV0aA".into(),
+                client_data_json: "Y2xpZW50".into(),
+                signature: "c2ln".into(),
+            }),
+            UacDecisionV1::Deny(crate::uac_v1::UacDenyV1 {
+                version: crate::uac_v1::UAC_WIRE_VERSION,
+                request_id: "uac-1".into(),
+                device_fingerprint: "fp".into(),
+                mac: "bWFj".into(),
+            }),
+        ];
+        for decision in decisions {
+            let bytes = serde_json::to_vec(&decision).unwrap();
+            match decode_control_message(&bytes).unwrap() {
+                ControlMessageOutcome::Message(ControlMessageV1::UacDecision(decoded)) => {
+                    assert_eq!(decoded, decision);
+                }
+                other => panic!("expected a UAC decision, got {other:?}"),
+            }
+        }
+
+        // Recognized UAC decision type missing required fields is a decode fault.
+        let malformed = br#"{"type":"windows_uac_deny","request_id":"uac-1"}"#;
+        assert!(decode_control_message(malformed).is_err());
     }
 
     #[test]

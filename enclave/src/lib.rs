@@ -39,7 +39,9 @@ pub use preferences::{
     PreferencesHost, install_preferences, show_preferences, show_preferences_standalone,
 };
 #[cfg(target_os = "macos")]
-pub use window::{ReviewText, app_running, render_review, run_app, update_review_filter};
+pub use window::{
+    PromptKind, ReviewText, app_running, render_review, run_app, update_review_filter,
+};
 
 #[cfg(target_os = "macos")]
 mod ledger;

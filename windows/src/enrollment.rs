@@ -10,8 +10,9 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use oshioki_protocol::{
     ActivationV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1, EnrollmentIntentV1,
-    EnrollmentSubmissionV1, OwnerSecret, VERSION_V1, check_nats_url, decode_base64url,
-    encode_base64url, verify_native_enrollment_v1,
+    EnrollmentSubmissionV1, HookConfigV1, OwnerSecret, VERSION_V1, check_nats_url,
+    decode_base64url, encode_base64url, is_uac_device, verify_enrollment_v1,
+    verify_native_enrollment_v1,
 };
 use oshioki_transport::{HookTransport, NatsTransport, https};
 use serde::Deserialize;
@@ -138,11 +139,101 @@ impl Settings {
 
 pub fn configure(directory: &Path, settings: &Settings, reconfigure: bool) -> Result<()> {
     let _lock = lifecycle_lock(directory)?;
+    let config_path = directory.join("config.env");
+    let exists = config_path.try_exists()?;
     ensure!(
-        reconfigure || !directory.join("config.env").try_exists()?,
+        reconfigure || !exists,
         "already configured; use -Reconfigure to change the broker or caller"
     );
-    replace(directory, "config.env", settings.render()?.as_bytes())
+    let mut rendered = settings.render()?;
+    // Preserve optional additive UAC / WebAuthn keys across reconfiguration so
+    // rolling back or changing the broker does not discard UAC settings.
+    if reconfigure && exists {
+        let existing = fs::read_to_string(&config_path).context("read existing config.env")?;
+        for key in ["OSHIOKI_RP_ID=", "OSHIOKI_UAC_ADMIN="] {
+            if let Some(line) = existing.lines().find(|l| l.trim().starts_with(key)) {
+                rendered.push_str(line.trim());
+                rendered.push('\n');
+            }
+        }
+    }
+    replace(directory, "config.env", rendered.as_bytes())
+}
+
+fn read_config_value(directory: &Path, key: &str) -> Result<Option<String>> {
+    let path = directory.join("config.env");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path).context("read config.env")?;
+    let prefix = format!("{key}=");
+    Ok(text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&prefix))
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty()))
+}
+
+/// Returns the configured dedicated local admin account for Windows UAC, if any.
+pub fn read_uac_admin(directory: &Path) -> Result<Option<String>> {
+    let Some(account) = read_config_value(directory, "OSHIOKI_UAC_ADMIN")? else {
+        return Ok(None);
+    };
+    crate::uac_admin::validate_uac_admin_account_name(&account)?;
+    Ok(Some(account))
+}
+
+/// Builds a validated `HookConfigV1` for `WebAuthn` verification using the
+/// canonical `SERVER_URL` and optional additive `OSHIOKI_RP_ID` override.
+pub fn read_hook_config(directory: &Path) -> Result<HookConfigV1> {
+    let server_origin = server(directory)?;
+    let parsed = Url::parse(&server_origin).context("invalid SERVER_URL")?;
+    let rp_id = match read_config_value(directory, "OSHIOKI_RP_ID")? {
+        Some(custom) => custom,
+        None => parsed
+            .host_str()
+            .context("SERVER_URL has no hostname for WebAuthn rp_id")?
+            .to_owned(),
+    };
+    let config = HookConfigV1 {
+        version: VERSION_V1,
+        origin: server_origin.clone(),
+        rp_id,
+        server_base_url: server_origin,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+fn update_config_key(directory: &Path, key: &str, value: &str) -> Result<()> {
+    let path = directory.join("config.env");
+    ensure!(
+        path.try_exists()?,
+        "configure the host first before enabling Windows UAC"
+    );
+    let existing = fs::read_to_string(&path).context("read config.env")?;
+    let prefix = format!("{key}=");
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| !line.trim().starts_with(&prefix))
+        .map(ToOwned::to_owned)
+        .collect();
+    lines.push(format!("{key}={value}"));
+    let mut rendered = lines.join("\n");
+    rendered.push('\n');
+    replace(directory, "config.env", rendered.as_bytes())
+}
+
+/// Provisions the dedicated Windows UAC local admin account (on Windows) and
+/// atomically records `OSHIOKI_UAC_ADMIN` in `config.env`.
+pub fn configure_uac(directory: &Path, account: &str, allowed_sids: &[String]) -> Result<()> {
+    crate::uac_admin::validate_uac_admin_account_name(account)?;
+    let _lock = lifecycle_lock(directory)?;
+    #[cfg(windows)]
+    crate::uac_admin::provision_uac_admin(account, allowed_sids, None)?;
+    #[cfg(not(windows))]
+    let _ = allowed_sids;
+    update_config_key(directory, "OSHIOKI_UAC_ADMIN", account)
 }
 
 fn server(directory: &Path) -> Result<String> {
@@ -186,8 +277,8 @@ fn save(directory: &Path, registry: &Registry) -> Result<()> {
 fn confirm(device: &DevicePublicRecordV1, typed: &str) -> Result<()> {
     device.validate()?;
     ensure!(
-        device.kind == DeviceKindV1::SecureEnclave && device.active,
-        "only an active Secure Enclave device may be pinned"
+        is_uac_device(device) && device.active,
+        "only an active Secure Enclave or WebAuthn device may be pinned"
     );
     let text: String = typed.split_whitespace().collect();
     ensure!(
@@ -198,10 +289,27 @@ fn confirm(device: &DevicePublicRecordV1, typed: &str) -> Result<()> {
 }
 
 fn prompt(device: &DevicePublicRecordV1) -> Result<()> {
-    eprintln!("The Mac reports a Secure Enclave key. Check that on the Mac.");
-    eprint!(
-        "Type the first 12 fingerprint characters from the Mac, keeping case (Enter cancels): "
-    );
+    match device.kind {
+        DeviceKindV1::SecureEnclave => {
+            eprintln!(
+                "The Mac reports a Secure Enclave key (valid for osudo and Windows UAC). Check that on the Mac."
+            );
+            eprint!(
+                "Type the first 12 fingerprint characters from the Mac, keeping case (Enter cancels): "
+            );
+        }
+        DeviceKindV1::Webauthn => {
+            eprintln!(
+                "The browser/phone reports a WebAuthn passkey (valid for Windows UAC; osudo still requires a Mac Secure Enclave key)."
+            );
+            eprint!(
+                "Type the first 12 fingerprint characters shown on the device, keeping case (Enter cancels): "
+            );
+        }
+        DeviceKindV1::Software => {
+            bail!("software keys cannot be pinned on Windows");
+        }
+    }
     io::stderr().flush()?;
     let mut typed = String::new();
     io::stdin().read_line(&mut typed)?;
@@ -230,8 +338,8 @@ pub fn pin_record(directory: &Path, path: &Path) -> Result<()> {
     let device: DevicePublicRecordV1 = serde_json::from_slice(&fs::read(path)?)?;
     device.validate()?;
     ensure!(
-        device.kind == DeviceKindV1::SecureEnclave && device.active,
-        "expected an active Secure Enclave key"
+        is_uac_device(&device) && device.active,
+        "expected an active Secure Enclave or WebAuthn key"
     );
     prompt(&device)?;
     let _lock = lifecycle_lock(directory)?;
@@ -274,15 +382,27 @@ impl Invitation {
         }
     }
 
-    fn verify(&self, submission: &EnrollmentSubmissionV1) -> Result<DevicePublicRecordV1> {
+    fn verify(
+        &self,
+        submission: &EnrollmentSubmissionV1,
+        hook_config: &HookConfigV1,
+    ) -> Result<DevicePublicRecordV1> {
         ensure!(
             submission.enrollment_id() == self.intent.enrollment_id,
             "wrong enrollment"
         );
-        let EnrollmentSubmissionV1::SecureEnclave(submission) = submission else {
-            bail!("only a Mac with a Secure Enclave can enroll");
-        };
-        verify_native_enrollment_v1(submission, &self.secret).context("verify enrollment")
+        match submission {
+            EnrollmentSubmissionV1::SecureEnclave(submission) => {
+                verify_native_enrollment_v1(submission, &self.secret).context("verify enrollment")
+            }
+            EnrollmentSubmissionV1::Webauthn(submission) => {
+                verify_enrollment_v1(submission, &self.secret, hook_config)
+                    .context("verify WebAuthn enrollment")
+            }
+            EnrollmentSubmissionV1::Software(_) => {
+                bail!("only a Mac Secure Enclave or browser/phone WebAuthn passkey can enroll")
+            }
+        }
     }
 
     fn check_time(&self) -> Result<()> {
@@ -299,7 +419,8 @@ pub async fn enroll(directory: &Path) -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "enroll in a private terminal"
     );
-    let base = server(directory)?;
+    let hook_config = read_hook_config(directory)?;
+    let base = hook_config.server_base_url.clone();
     let transport = connect(directory).await?;
     let (invitation, epoch) = {
         let _lock = lifecycle_lock(directory)?;
@@ -315,13 +436,16 @@ pub async fn enroll(directory: &Path) -> Result<()> {
         transport.publish_enrollment_intent(&invitation.intent),
     )
     .await??;
-    println!(
-        "On your Mac run 'oshioki-agent pair - --label my-mac'. Paste this private link at its prompt within five minutes:\n{base}/enroll/{id}#{}",
+    let link = format!(
+        "{base}/enroll/{id}#{}",
         encode_base64url(&invitation.secret)
+    );
+    println!(
+        "Pair a Mac (osudo + Windows UAC) with:\n  oshioki-agent pair - --label my-mac\nOr open this private link on a phone or browser (Windows UAC) within five minutes:\n  {link}"
     );
     io::stdout().flush()?;
     let submission = transport.await_submission(id, stream, deadline).await?;
-    let device = invitation.verify(&submission)?;
+    let device = invitation.verify(&submission, &hook_config)?;
     invitation.check_time()?;
     prompt(&device)?;
     let _lock = lifecycle_lock(directory)?;
@@ -534,13 +658,23 @@ mod tests {
         record
     }
 
+    fn test_hook_config() -> HookConfigV1 {
+        HookConfigV1 {
+            version: VERSION_V1,
+            origin: "https://example.org:8443".into(),
+            rp_id: "example.org".into(),
+            server_base_url: "https://example.org:8443".into(),
+        }
+    }
+
     #[test]
     fn enrollment_requires_the_right_kind_transcript_time_and_fingerprint() {
         let mut invitation = Invitation::new(OwnerSecret([1; 32]));
         invitation.intent.validate().unwrap();
+        let cfg = test_hook_config();
         let mut record = submission(&invitation);
         let hardware = |record| EnrollmentSubmissionV1::SecureEnclave(record);
-        let device = invitation.verify(&hardware(record.clone())).unwrap();
+        let device = invitation.verify(&hardware(record.clone()), &cfg).unwrap();
         confirm(&device, &device.fingerprint[..12]).unwrap();
         confirm(&device, &device.fingerprint).unwrap();
         for code in ["", "wrong", &device.fingerprint[..11]] {
@@ -548,13 +682,45 @@ mod tests {
         }
         assert!(
             invitation
-                .verify(&EnrollmentSubmissionV1::Software(record.clone()))
+                .verify(&EnrollmentSubmissionV1::Software(record.clone()), &cfg)
                 .is_err()
         );
         record.label = "other".into();
-        assert!(invitation.verify(&hardware(record)).is_err());
+        assert!(invitation.verify(&hardware(record), &cfg).is_err());
         invitation.intent.expires_at = now();
         assert!(invitation.check_time().is_err());
+    }
+
+    #[test]
+    fn uac_admin_and_rp_id_survive_reconfigure() {
+        let root = std::env::temp_dir().join(format!("oshioki-uac-cfg-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        configure(&root, &settings(), false).unwrap();
+        assert_eq!(read_uac_admin(&root).unwrap(), None);
+        let cfg = read_hook_config(&root).unwrap();
+        assert_eq!(cfg.origin, "https://example.org:8443");
+        assert_eq!(cfg.rp_id, "example.org");
+
+        update_config_key(&root, "OSHIOKI_UAC_ADMIN", "oshioki-admin").unwrap();
+        update_config_key(&root, "OSHIOKI_RP_ID", "rp.example.org").unwrap();
+        assert_eq!(
+            read_uac_admin(&root).unwrap().as_deref(),
+            Some("oshioki-admin")
+        );
+        assert_eq!(read_hook_config(&root).unwrap().rp_id, "rp.example.org");
+
+        // Reconfiguring NATS preserves additive UAC/RP settings.
+        configure(&root, &settings(), true).unwrap();
+        assert_eq!(
+            read_uac_admin(&root).unwrap().as_deref(),
+            Some("oshioki-admin")
+        );
+        assert_eq!(read_hook_config(&root).unwrap().rp_id, "rp.example.org");
+
+        for name in ["config.env", ".lifecycle.lock"] {
+            let _ = fs::remove_file(root.join(name));
+        }
+        let _ = fs::remove_dir(&root);
     }
 
     #[test]
@@ -562,10 +728,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oshioki-revoke-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let invitation = Invitation::new(OwnerSecret([1; 32]));
+        let cfg = test_hook_config();
         let device = invitation
-            .verify(&EnrollmentSubmissionV1::SecureEnclave(submission(
-                &invitation,
-            )))
+            .verify(
+                &EnrollmentSubmissionV1::SecureEnclave(submission(&invitation)),
+                &cfg,
+            )
             .unwrap();
         let mut before = read_registry(&root).unwrap();
         add(&mut before, &device).unwrap();
@@ -603,10 +771,12 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let directory = root.as_path();
         let invitation = Invitation::new(owner(directory).unwrap());
+        let cfg = test_hook_config();
         let device = invitation
-            .verify(&EnrollmentSubmissionV1::SecureEnclave(submission(
-                &invitation,
-            )))
+            .verify(
+                &EnrollmentSubmissionV1::SecureEnclave(submission(&invitation)),
+                &cfg,
+            )
             .unwrap();
         let mut registry = read_registry(directory).unwrap();
         add(&mut registry, &device).unwrap();

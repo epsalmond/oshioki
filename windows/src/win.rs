@@ -43,13 +43,19 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         },
-        Pipes::ImpersonateNamedPipeClient,
+        Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient},
+        Services::{
+            ChangeServiceConfig2W, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_ACTION,
+            SC_ACTION_RESTART, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+            SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_START,
+        },
         SystemServices::ACCESS_ALLOWED_ACE_TYPE,
         Threading::{GetCurrentThread, OpenThreadToken},
     },
 };
 
-use crate::{PIPE_NAME, approval::Caller};
+use crate::{PIPE_NAME, UAC_PIPE_NAME, approval::Caller};
 
 /// Read and write, without `FILE_CREATE_PIPE_INSTANCE`: a caller that could
 /// create instances could impersonate the service to other callers.
@@ -57,6 +63,115 @@ const CLIENT_ACCESS: u32 = 0x0012_019b;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// Configures SCM restart-on-failure recovery actions for `service_name`
+/// (restarting after 5 s, 5 s, and 15 s with a 1-day failure counter reset on
+/// crash/abort, while disabling restarts on clean non-crash failures) so an
+/// unexpected abort never leaves Windows Desktop UAC or `osudo` permanently
+/// offline without infinite-looping on a persistent configuration error.
+pub fn configure_service_recovery(service_name: &str) -> Result<()> {
+    // SAFETY: read-only SCM connect on local machine.
+    let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return Err(io::Error::last_os_error()).context("OpenSCManagerW");
+    }
+    let name_w = wide(service_name);
+    // `SERVICE_START` is required by SCM alongside `SERVICE_CHANGE_CONFIG`
+    // whenever configuring `SC_ACTION_RESTART`.
+    // SAFETY: `scm` is live and `name_w` is NUL-terminated.
+    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_CHANGE_CONFIG | SERVICE_START) };
+    if svc.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: closing SCM handle.
+        unsafe {
+            CloseServiceHandle(scm);
+        }
+        return Err(err).context("OpenServiceW");
+    }
+
+    let mut actions = [
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 5_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 5_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 15_000,
+        },
+    ];
+    let failure_actions = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 86_400,
+        lpRebootMsg: null_mut(),
+        lpCommand: null_mut(),
+        cActions: u32::try_from(actions.len())?,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    // SAFETY: `svc` is live and `failure_actions` / `actions` outlive the call.
+    let ok = unsafe {
+        ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            (&raw const failure_actions).cast::<c_void>(),
+        )
+    };
+    let err = io::Error::last_os_error();
+    if ok != 0 {
+        let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+            fFailureActionsOnNonCrashFailures: 0,
+        };
+        // SAFETY: `svc` is live and `flag` outlives the call.
+        let _ = unsafe {
+            ChangeServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                (&raw const flag).cast::<c_void>(),
+            )
+        };
+    }
+    // SAFETY: closing service and SCM handles.
+    unsafe {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+    }
+    if ok == 0 {
+        return Err(err).context("ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS)");
+    }
+    Ok(())
+}
+
+/// Creates one `SYSTEM`-only pipe instance for the Windows Desktop UAC
+/// Credential Provider (`consent.exe`). Administrators (`BA`) are explicitly
+/// excluded from this DACL.
+pub fn create_uac_pipe(first: bool) -> Result<NamedPipeServer> {
+    with_security("O:SYD:P(A;;GA;;;SY)", |attributes| {
+        // SAFETY: the descriptor and attributes stay live through the call.
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(
+                    UAC_PIPE_NAME,
+                    std::ptr::from_mut(attributes).cast::<c_void>(),
+                )
+        }
+        .context("create the UAC approval pipe")
+    })
+}
+
+/// Queries the connected named-pipe client's process ID via
+/// `GetNamedPipeClientProcessId`.
+pub fn pipe_client_pid(pipe: &NamedPipeServer) -> Result<u32> {
+    let mut pid = 0_u32;
+    // SAFETY: `pipe` is a live connected named-pipe server handle and `pid` is a valid out pointer.
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle().cast(), &raw mut pid) } == 0 {
+        return Err(io::Error::last_os_error()).context("query UAC pipe client PID");
+    }
+    Ok(pid)
 }
 
 /// Creates one pipe instance that only `SYSTEM`, administrators, and the

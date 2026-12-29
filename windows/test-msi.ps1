@@ -12,6 +12,8 @@ $out = Join-Path $root 'target\windows-msi\debug'
 $bin = Join-Path $env:ProgramFiles 'OshiokiDev'
 $state = Join-Path $env:ProgramData 'OshiokiDev'
 $key = 'HKLM:\SOFTWARE\OshiokiDev'
+$cpKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{9F4D6B2A-7C31-4E8B-A102-5E9C3D8F41A9}'
+$clsidKey = 'HKLM:\SOFTWARE\Classes\CLSID\{9F4D6B2A-7C31-4E8B-A102-5E9C3D8F41A9}'
 $uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
 $service = 'OshiokiElevationDev'
 $meta = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
@@ -34,12 +36,15 @@ function Get-StateHashes {
 function Assert-Installation([string]$Version) {
     $product = @(Get-DevProduct)
     if (!$Version) {
-        if ($product.Count -or (Get-Service $service -ErrorAction SilentlyContinue) -or (Test-Path $bin)) {
-            throw 'Uninstall left an installed product, service or executable'
+        if ($product.Count -or (Get-Service $service -ErrorAction SilentlyContinue) -or (Test-Path $bin) -or
+            (Test-Path $cpKey) -or (Test-Path $clsidKey)) {
+            throw 'Uninstall left an installed product, service, executable or Credential Provider registration'
         }
     } else {
         if ($product.Count -ne 1 -or $product[0].DisplayVersion -cne $Version -or
-            (Get-Service $service).Status -ne 'Running') { throw "Expected running $Version" }
+            (Get-Service $service).Status -ne 'Running' -or
+            !(Test-Path -LiteralPath (Join-Path $bin 'oshioki_uac_cp.dll')) -or
+            !(Test-Path $cpKey) -or !(Test-Path $clsidKey)) { throw "Expected running $Version with Credential Provider" }
         $v = [version]$Version
         $expected = 'v{0:d3}.{1:d3}.{2:d5}' -f $v.Major,$v.Minor,$v.Build
         if ((Get-ItemProperty $key).Version -cne $expected) { throw 'Wrong persisted version marker' }

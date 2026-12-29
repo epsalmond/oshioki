@@ -80,6 +80,8 @@ pub enum SignError {
     /// same error either way, so the caller decides which of the two it was
     /// from its own deadline and lock state.
     Canceled,
+    /// The operator explicitly clicked the Deny control in the approval window.
+    ExplicitlyDenied,
     /// The native request expired before a signature could be returned.
     Expired,
     /// Anything else: a re-enrolled fingerprint invalidates the key, and a
@@ -91,6 +93,7 @@ impl std::fmt::Display for SignError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Canceled => write!(formatter, "the Touch ID prompt was dismissed"),
+            Self::ExplicitlyDenied => write!(formatter, "the request was explicitly denied"),
             Self::Expired => write!(formatter, "the Touch ID prompt expired"),
             Self::Failed(error) => write!(formatter, "{error}"),
         }
@@ -104,6 +107,7 @@ impl std::error::Error for SignError {}
 #[derive(Debug)]
 pub enum ApprovalSignError {
     Denied,
+    ExplicitlyDenied,
     Expired,
     Unavailable(anyhow::Error),
     Failed(anyhow::Error),
@@ -325,6 +329,7 @@ impl EnclaveSigner {
             ) {
                 Review::Locked | Review::Interrupted => continue,
                 Review::Denied => return Err(ApprovalSignError::Denied),
+                Review::ExplicitlyDenied => return Err(ApprovalSignError::ExplicitlyDenied),
                 Review::Expired => return Err(ApprovalSignError::Expired),
                 Review::Unavailable(error) => return Err(ApprovalSignError::Unavailable(error)),
                 Review::Failed(error) => return Err(ApprovalSignError::Failed(error)),

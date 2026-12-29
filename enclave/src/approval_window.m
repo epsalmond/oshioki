@@ -15,7 +15,7 @@ typedef int32_t (*AttemptState)(const void *);
 typedef void (*OpenOriginCallback)(const void *);
 typedef NS_ENUM(int32_t, ReviewResult) {
     ReviewAuthenticated, ReviewDenied, ReviewExpired, ReviewUnavailable,
-    ReviewFailed, ReviewLocked, ReviewInterrupted
+    ReviewFailed, ReviewLocked, ReviewInterrupted, ReviewExplicitlyDenied
 };
 typedef struct { ReviewResult result; int64_t code; } ReviewReply;
 // Keep this ABI aligned with window.rs.
@@ -394,7 +394,8 @@ static NSString *DetailSymbol(NSString *label, NSUInteger index) {
     if ([label isEqualToString:@"Host"]) return @"display";
     if ([label hasPrefix:@"Editor"]) return @"square.and.pencil";
     if ([label isEqualToString:@"Requested by"]) return @"person";
-    if ([label isEqualToString:@"Target account"] || [label isEqualToString:@"Sudo account"]) {
+    if ([label isEqualToString:@"Target account"] || [label isEqualToString:@"Sudo account"] ||
+        [label isEqualToString:@"Elevates as"]) {
         return @"person.crop.circle";
     }
     if ([label isEqualToString:@"Working folder"]) return @"folder";
@@ -402,6 +403,10 @@ static NSString *DetailSymbol(NSString *label, NSUInteger index) {
     if ([label isEqualToString:@"Terminal"]) return @"terminal";
     if ([label isEqualToString:@"Requester’s label"]) return @"tag";
     if ([label isEqualToString:@"PAM service"]) return @"gearshape";
+    if ([label isEqualToString:@"Publisher"]) return @"checkmark.seal";
+    if ([label isEqualToString:@"Application"]) return @"app";
+    if ([label isEqualToString:@"Origin"]) return @"globe";
+    if ([label isEqualToString:@"Prompt"]) return @"lock.shield";
     NSArray<NSString *> *fallback = @[@"display", @"person", @"person.crop.circle", @"folder",
                                       @"link", @"tag", @"gearshape"];
     return index < fallback.count ? fallback[index] : @"tag";
@@ -428,6 +433,23 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
     }
     [rows setFrameSize:NSMakeSize(width, rowTop)];
     return rows;
+}
+
+static BOOL UacPositiveShield(NSArray<NSString *> *copy) {
+    if (copy[FieldWarning].length > 0) return NO;
+    BOOL verifiedPublisher = NO;
+    for (NSUInteger i = 0; i < DetailCount; i++) {
+        NSString *label = copy[FieldFirstDetail + 2 * i];
+        if ([label isEqualToString:@"Publisher"]) {
+            verifiedPublisher = [copy[FieldFirstDetail + 2 * i + 1] hasPrefix:@"Verified: "];
+            break;
+        }
+    }
+    if (!verifiedPublisher) return NO;
+    for (NSString *line in [copy[FieldCommand] componentsSeparatedByString:@"\n"]) {
+        if ([line isEqualToString:@"UAC trust state: Trusted"]) return YES;
+    }
+    return NO;
 }
 
 @interface OshiokiReview : NSObject <NSWindowDelegate>
@@ -459,6 +481,8 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic, strong) NSView *disclosureRule;
 @property(nonatomic, copy) NSString *signatureScope;
 @property(nonatomic) BOOL fileEdit;
+@property(nonatomic) BOOL windowsUac;
+@property(nonatomic) BOOL positiveUacShield;
 @property(nonatomic) BOOL rendering;
 @property(nonatomic) CGFloat footerHeight;
 @property(nonatomic) CGFloat maxHeight;
@@ -534,6 +558,8 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     CGFloat contentWidth = width - 2 * inset;
     self.signatureScope = copy[FieldSignatureScope];
     self.fileEdit = [copy[FieldPromptKind] isEqualToString:@"edit"];
+    self.windowsUac = [copy[FieldPromptKind] isEqualToString:@"uac"];
+    self.positiveUacShield = NO;
     self.environmentText = copy[FieldEnvironment];
     self.surface = [[OshiokiSealSurface alloc] initWithFrame:NSMakeRect(0, 0, width, maxHeight)];
     self.surface.wantsLayer = YES;
@@ -626,6 +652,12 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     if (self.fileEdit) {
         Icon(self.commandBackground, @"square.and.pencil", Muted(),
              NSMakeRect(15, compact ? 12 : 18, 18, 18));
+    } else if (self.windowsUac) {
+        self.positiveUacShield = UacPositiveShield(copy);
+        Icon(self.commandBackground,
+             self.positiveUacShield ? @"checkmark.shield" : @"exclamationmark.shield",
+             self.positiveUacShield ? Muted() : Amber(),
+             NSMakeRect(15, compact ? 12 : 18, 18, 18));
     } else {
         [self.commandBackground addSubview:[[OshiokiCommandPrompt alloc]
             initWithFrame:NSMakeRect(15, compact ? 12 : 18, 18, 18)]];
@@ -689,7 +721,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         Ink(), NSZeroRect);
     self.instructions = Label(self.surface, @"", [NSFont systemFontOfSize:13.5], Muted(), NSZeroRect);
     self.status.alignment = self.instructions.alignment = NSTextAlignmentRight;
-    self.denyButton = [OshiokiDenyButton buttonWithTitle:@"Deny" target:self action:@selector(deny:)];
+    self.denyButton = [OshiokiDenyButton buttonWithTitle:@"Deny" target:self action:@selector(explicitDeny:)];
     self.denyButton.bordered = NO;
     self.denyButton.accessibilityLabel = @"Deny";
     [self.surface addSubview:self.denyButton];
@@ -1028,17 +1060,23 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     CGFloat inset = self.surface.inset;
     CGFloat midY = NSMidY(seal);
     BOOL key = self.window.keyWindow || self.rendering;
-    CGFloat buttonWidth = key ? 100 : 74;
+    BOOL showEsc = key && !self.windowsUac;
+    CGFloat buttonWidth = showEsc ? 100 : 74;
     self.denyButton.frame = NSMakeRect(inset, midY - 19, buttonWidth, 38);
-    if (self.denyButton.showsEscape != key || self.denyButton.attributedTitle.length == 0 ||
-        [self.denyButton.title isEqualToString:@"Deny"]) {
-        self.denyButton.showsEscape = key;
+    NSString *expectedHelp = self.windowsUac
+        ? @"Click Deny to reject this request, or press Escape to dismiss on this Mac."
+        : (showEsc ? @"Press Escape to deny." : nil);
+    BOOL helpChanged = (self.denyButton.accessibilityHelp != expectedHelp) &&
+        ![self.denyButton.accessibilityHelp isEqualToString:expectedHelp];
+    if (self.denyButton.showsEscape != showEsc || self.denyButton.attributedTitle.length == 0 ||
+        [self.denyButton.title isEqualToString:@"Deny"] || helpChanged) {
+        self.denyButton.showsEscape = showEsc;
         self.denyButton.attributedTitle = [[NSAttributedString alloc]
-            initWithString:key ? @"    Deny" : @"Deny"
+            initWithString:showEsc ? @"    Deny" : @"Deny"
                 attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold],
                              NSForegroundColorAttributeName:Ink()}];
-        self.denyButton.alignment = key ? NSTextAlignmentLeft : NSTextAlignmentCenter;
-        self.denyButton.accessibilityHelp = key ? @"Press Escape to deny." : nil;
+        self.denyButton.alignment = showEsc ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+        self.denyButton.accessibilityHelp = expectedHelp;
     }
     self.denyButton.needsDisplay = YES;
 
@@ -1082,7 +1120,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
 
 - (void)updateCommandHint {
     self.commandHint.stringValue = self.commandEndVisible
-        ? (self.fileEdit ? @"End of file list" : @"End of command")
+        ? (self.fileEdit ? @"End of file list" : self.windowsUac ? @"End of request" : @"End of command")
         : @"More below";
 }
 
@@ -1306,6 +1344,7 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
 }
 
 - (void)deny:(id)sender { (void)sender; [self finish:ReviewDenied code:0]; }
+- (void)explicitDeny:(id)sender { (void)sender; [self finish:ReviewExplicitlyDenied code:0]; }
 
 - (BOOL)commandEndVisible {
     NSRect visible = self.commandPane.documentVisibleRect;

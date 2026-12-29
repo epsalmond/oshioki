@@ -12,6 +12,7 @@ members = [
     "pam",
     "relay",
     "windows",
+    "windows-uac-cp",
 ]
 
 # All version numbers and shared features live here. Member crates reference

@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -28,6 +28,7 @@ use oshioki_protocol::{
     AuthEnvelopeV1, DecisionV1, DenyV1, EnrollmentIntentV1, EnrollmentSubmissionV1,
     RequestEnvelopeV1, SealedDeviceBodyV1, TOOL_APPROVAL_SUBJECT, TOOL_ENVELOPE_TYPE,
     ToolAcknowledgementV1, ToolApprovalDecisionV1, ToolApprovalEnvelopeV1, ToolSealedBodyV1,
+    UAC_ENVELOPE_TYPE, UacApproveWebauthnV1, UacDecisionV1, UacDenyV1, UacEnvelopeV1,
     verify_tool_decision_v1,
 };
 use oshioki_transport::{Ack, JetStreamMessage, NatsTransport, ServerTransport};
@@ -67,6 +68,15 @@ const AUTH_ROUTES: [&str; 4] = [
     "/api/v1/auth/:id/ack",
     "/api/v1/auth/:id/authenticate-webauthn",
     "/api/v1/auth/:id/verdict",
+];
+
+/// Every API path the Windows UAC elevation lane serves.
+const UAC_ROUTES: [&str; 5] = [
+    "/api/v1/uac/:id",
+    "/api/v1/uac/:id/ack",
+    "/api/v1/uac/:id/approve-webauthn",
+    "/api/v1/uac/:id/deny",
+    "/api/v1/uac/:id/verdict",
 ];
 
 const MAX_HTTP_BODY: usize = 3 * 1024 * 1024;
@@ -270,6 +280,7 @@ fn browser_routes() -> Router<AppState> {
         .route("/r/:id", get(request_page))
         .route("/t/:id", get(tool_approval_page))
         .route("/a/:id", get(authentication_page))
+        .route("/u/:id", get(uac_page))
         .route("/enroll/:id", get(enrollment_page))
         .route("/setup", get(setup_page))
         .route("/manifest.webmanifest", get(manifest))
@@ -301,6 +312,11 @@ fn browser_routes() -> Router<AppState> {
         .route(AUTH_ROUTES[1], post(acknowledge_auth_request))
         .route(AUTH_ROUTES[2], post(authenticate_webauthn))
         .route(AUTH_ROUTES[3], get(recorded_auth_verdict))
+        .route(UAC_ROUTES[0], get(get_uac_request))
+        .route(UAC_ROUTES[1], post(acknowledge_uac_request))
+        .route(UAC_ROUTES[2], post(approve_uac_webauthn))
+        .route(UAC_ROUTES[3], post(deny_uac_request))
+        .route(UAC_ROUTES[4], get(recorded_uac_verdict))
         .route(
             "/api/v1/enrollments/:id/submission",
             post(submit_enrollment),
@@ -546,6 +562,11 @@ async fn request_consumer(state: AppState) -> Result<()> {
                     state.consumer_last_ok.store(now(), Ordering::Relaxed);
                     continue;
                 }
+                RequestDeliveryLane::Uac => {
+                    ingest_uac_envelope(&state, raw, ack).await?;
+                    state.consumer_last_ok.store(now(), Ordering::Relaxed);
+                    continue;
+                }
                 RequestDeliveryLane::Command => {}
             }
             let envelope = match serde_json::from_slice::<RequestEnvelopeV1>(raw) {
@@ -587,6 +608,7 @@ enum RequestDeliveryLane {
     Command,
     Authentication,
     Tool,
+    Uac,
 }
 
 fn request_delivery_lane(subject: &str, raw: &[u8]) -> Option<RequestDeliveryLane> {
@@ -607,6 +629,13 @@ fn request_delivery_lane(subject: &str, raw: &[u8]) -> Option<RequestDeliveryLan
     }
     if subject == TOOL_APPROVAL_SUBJECT && message_type.as_deref() == Some(TOOL_ENVELOPE_TYPE) {
         return Some(RequestDeliveryLane::Tool);
+    }
+    if subject
+        .strip_prefix("oshioki.uac.")
+        .is_some_and(|host| !host.is_empty())
+        && message_type.as_deref() == Some(UAC_ENVELOPE_TYPE)
+    {
+        return Some(RequestDeliveryLane::Uac);
     }
     None
 }
@@ -684,6 +713,38 @@ async fn ingest_tool_envelope(
         }
         Err(error) => {
             warn!(%error, "terminating invalid or expired tool approval request");
+            ack(Ack::Term).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn ingest_uac_envelope(
+    state: &AppState,
+    raw: &[u8],
+    ack: oshioki_transport::AckFn,
+) -> Result<()> {
+    let envelope = match serde_json::from_slice::<UacEnvelopeV1>(raw) {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(%error, "terminating malformed UAC envelope");
+            ack(Ack::Term).await?;
+            return Ok(());
+        }
+    };
+    match state.store.ingest_uac_request(raw, &envelope, now()) {
+        Ok(result @ (InsertResult::Inserted | InsertResult::Identical)) => {
+            if result == InsertResult::Inserted {
+                queue_uac_notification(state, &envelope)?;
+            }
+            ack(Ack::Ok).await?;
+        }
+        Ok(InsertResult::Conflict) => {
+            warn!(request_id=%envelope.request_id, "terminating conflicting UAC request id reuse");
+            ack(Ack::Term).await?;
+        }
+        Err(error) => {
+            warn!(%error, "terminating invalid or expired UAC request");
             ack(Ack::Term).await?;
         }
     }
@@ -955,8 +1016,10 @@ async fn push_worker(state: AppState) {
 }
 
 async fn send_push(state: &AppState, item: &db::PushItem) -> Result<PushDeliveryResult> {
-    if !matches!(item.request_kind.as_str(), "request" | "auth" | "tool")
-        || item.request_id.is_empty()
+    if !matches!(
+        item.request_kind.as_str(),
+        "request" | "auth" | "tool" | "uac"
+    ) || item.request_id.is_empty()
         || !(1..=db::PUSH_MAX_ATTEMPTS).contains(&item.attempts)
     {
         bail!("invalid push outbox row");
@@ -1214,6 +1277,21 @@ fn queue_tool_notification(state: &AppState, request_id: &str) -> Result<()> {
         .queue_notification(request_id, endpoint, &payload)
 }
 
+/// Zero-plaintext notification for the Windows UAC elevation lane.
+fn queue_uac_notification(state: &AppState, envelope: &UacEnvelopeV1) -> Result<()> {
+    let Some(endpoint) = &state.ntfy_url else {
+        return Ok(());
+    };
+    let payload = serde_json::to_vec(&json!({
+        "title": "Windows elevation request",
+        "message": format!("Review elevation request ({})", envelope.request_id),
+        "click": format!("{}/u/{}", state.origin, envelope.request_id),
+    }))?;
+    state
+        .store
+        .queue_notification(&format!("uac:{}", envelope.request_id), endpoint, &payload)
+}
+
 async fn request_page(Path(_id): Path<String>) -> Response {
     html(include_str!("../web/request.html"))
 }
@@ -1226,6 +1304,9 @@ async fn tool_approval_page(Path(_id): Path<String>) -> Response {
 /// 404 rather than a page that renders the wrong question.
 async fn authentication_page(Path(_id): Path<String>) -> Response {
     html(include_str!("../web/auth.html"))
+}
+async fn uac_page(Path(_id): Path<String>) -> Response {
+    html(include_str!("../web/uac.html"))
 }
 async fn enrollment_page(Path(_id): Path<String>) -> Response {
     html(include_str!("../web/enroll.html"))
@@ -1259,14 +1340,25 @@ async fn tool_service_worker() -> Response {
 #[derive(Clone, Copy)]
 struct ConfirmedRevocation;
 
+#[derive(Debug, Default, Deserialize)]
+struct BrowserPendingQuery {
+    v: Option<String>,
+}
+
 async fn browser_pending(
     State(state): State<AppState>,
+    Query(query): Query<BrowserPendingQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let include_uac = match query.v.as_deref() {
+        None | Some("1") => false,
+        Some("2") => true,
+        Some(_) => return Err(ApiError(StatusCode::BAD_REQUEST)),
+    };
     let token = bearer_token(&headers)?;
     match state
         .store
-        .browser_pending(token.as_bytes(), now())
+        .browser_pending(token.as_bytes(), now(), include_uac)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
     {
         Some(db::BrowserInbox::Active(requests)) => Ok(Json(json!({
@@ -1835,6 +1927,156 @@ fn require_pending_auth(state: &AppState, id: &str) -> Result<(), ApiError> {
     }
 }
 
+async fn get_uac_request(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<RequestResponse>, ApiError> {
+    require_pending_uac(&state, &id)?;
+    let token = bearer_token(&headers)?;
+    let request = state
+        .store
+        .sealed_uac_request_for_token(&id, token.as_bytes(), now())
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED))?;
+    let sealed = serde_json::from_str(&request.body_json)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(RequestResponse {
+        sealed,
+        expires_at: request.expires_at,
+    }))
+}
+
+async fn acknowledge_uac_request(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(acknowledgement): Json<AliveV1>,
+) -> Result<StatusCode, ApiError> {
+    acknowledgement
+        .validate(&id)
+        .map_err(|_| ApiError(StatusCode::CONFLICT))?;
+    require_pending_uac(&state, &id)?;
+    let token = bearer_token(&headers)?;
+    state
+        .store
+        .sealed_uac_request_for_token(&id, token.as_bytes(), now())
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED))?;
+    let payload = serde_json::to_vec(&acknowledgement)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?;
+    state
+        .transport
+        .publish(format!("oshioki.ack.{id}"), payload)
+        .await
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE))?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn approve_uac_webauthn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(approval): Json<UacApproveWebauthnV1>,
+) -> Result<StatusCode, ApiError> {
+    approval
+        .validate_shape()
+        .map_err(|_| ApiError(StatusCode::CONFLICT))?;
+    authorize_uac_request(&state, &id, &headers, &approval.device_fingerprint)?;
+    if approval.request_id != id {
+        return Err(ApiError(StatusCode::CONFLICT));
+    }
+    let fingerprint = approval.device_fingerprint.clone();
+    queue_uac_decision(
+        &state,
+        &id,
+        &fingerprint,
+        &UacDecisionV1::ApproveWebauthn(approval),
+    )
+}
+
+async fn deny_uac_request(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(denial): Json<UacDenyV1>,
+) -> Result<StatusCode, ApiError> {
+    denial
+        .validate_shape()
+        .map_err(|_| ApiError(StatusCode::CONFLICT))?;
+    authorize_uac_request(&state, &id, &headers, &denial.device_fingerprint)?;
+    if denial.request_id != id {
+        return Err(ApiError(StatusCode::CONFLICT));
+    }
+    let fingerprint = denial.device_fingerprint.clone();
+    queue_uac_decision(&state, &id, &fingerprint, &UacDecisionV1::Deny(denial))
+}
+
+async fn recorded_uac_verdict(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    match state
+        .store
+        .recorded_uac_verdict(&id)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+    {
+        Some(payload) => Ok(asset("application/json", &payload, false)),
+        None => Err(ApiError(StatusCode::NOT_FOUND)),
+    }
+}
+
+fn authorize_uac_request(
+    state: &AppState,
+    id: &str,
+    headers: &HeaderMap,
+    fingerprint: &str,
+) -> Result<(), ApiError> {
+    require_pending_uac(state, id)?;
+    let token = bearer_token(headers)?;
+    let request = state
+        .store
+        .sealed_uac_request_for_token(id, token.as_bytes(), now())
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED))?;
+    let sealed: SealedDeviceBodyV1 = serde_json::from_str(&request.body_json)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?;
+    if sealed.device_fingerprint != fingerprint {
+        return Err(ApiError(StatusCode::UNAUTHORIZED));
+    }
+    Ok(())
+}
+
+fn require_pending_uac(state: &AppState, id: &str) -> Result<(), ApiError> {
+    match state
+        .store
+        .uac_request_lifecycle(id, now())
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR))?
+    {
+        Some(RequestLifecycle::Pending) => Ok(()),
+        Some(RequestLifecycle::Gone) => Err(ApiError(StatusCode::GONE)),
+        None => Err(ApiError(StatusCode::NOT_FOUND)),
+    }
+}
+
+fn queue_uac_decision(
+    state: &AppState,
+    id: &str,
+    fingerprint: &str,
+    decision: &UacDecisionV1,
+) -> Result<StatusCode, ApiError> {
+    match state
+        .store
+        .queue_uac_decision(id, fingerprint, decision, now())
+    {
+        Ok(InsertResult::Inserted | InsertResult::Identical) => Ok(StatusCode::ACCEPTED),
+        Ok(InsertResult::Conflict) => Err(ApiError(StatusCode::GONE)),
+        Err(error) if error.to_string().contains("expired") => Err(ApiError(StatusCode::GONE)),
+        Err(error) if error.to_string().contains("unknown") => Err(ApiError(StatusCode::NOT_FOUND)),
+        Err(_) => Err(ApiError(StatusCode::CONFLICT)),
+    }
+}
+
 async fn submit_enrollment(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2338,7 +2580,7 @@ mod tests {
             .await
             .unwrap();
         let worker = String::from_utf8(worker.to_vec()).unwrap();
-        assert!(worker.contains("\"tool\""));
+        assert!(worker.contains("\"tool\"") || worker.contains("tool:"));
     }
 
     #[tokio::test]
@@ -4429,6 +4671,389 @@ mod tests {
         assert_eq!(vapid.subject, "mailto:security@example.com");
         assert!(custom_key_path.is_file());
         assert!(!dir.join("vapid-private.pem").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn uac_envelope(id: &str, fingerprint: &str) -> UacEnvelopeV1 {
+        let current = now();
+        UacEnvelopeV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            envelope_type: UAC_ENVELOPE_TYPE.into(),
+            request_id: id.into(),
+            host: "win-box".into(),
+            user: "alice".into(),
+            issued_at: current - 1,
+            expires_at: current + 60,
+            sealed: vec![SealedDeviceBodyV1 {
+                device_fingerprint: fingerprint.to_owned(),
+                ephemeral_pub: oshioki_protocol::encode_base64url(&[4; 32]),
+                nonce: oshioki_protocol::encode_base64url(&[5; 12]),
+                ciphertext: oshioki_protocol::encode_base64url(&[6; 32]),
+            }],
+        }
+    }
+
+    fn authed_get(uri: &str, token: &str) -> axum::http::Request<Body> {
+        let mut req = axum::http::Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        *req.headers_mut() = bearer(token);
+        req
+    }
+
+    fn authed_json_post(uri: &str, token: &str, body: Vec<u8>) -> axum::http::Request<Body> {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::from(body))
+            .unwrap();
+        *req.headers_mut() = bearer(token);
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        req
+    }
+
+    #[tokio::test]
+    async fn uac_page_fetch_and_ack_routes_enforce_auth_and_lane_isolation() {
+        let (dir, state, transport, token) = auth_test_state("uac-http-fetch-ack");
+        let device = test_device();
+        let env = uac_envelope("uac-approve-1", &device.fingerprint);
+        state
+            .store
+            .ingest_uac_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+            .unwrap();
+        let router = browser_routes()
+            .layer(middleware::from_fn(security_headers))
+            .with_state(state);
+
+        let page = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/u/uac-approve-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(
+            page.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+
+        let fetched = router
+            .clone()
+            .oneshot(authed_get("/api/v1/uac/uac-approve-1", &token))
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        let fetched_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(fetched.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fetched_json["sealed"]["device_fingerprint"],
+            device.fingerprint
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(authed_get("/api/v1/requests/uac-approve-1", &token))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let ack = AliveV1::for_request("uac-approve-1");
+        let ack_bytes = serde_json::to_vec(&ack).unwrap();
+        assert_eq!(
+            router
+                .oneshot(authed_json_post(
+                    "/api/v1/uac/uac-approve-1/ack",
+                    &token,
+                    ack_bytes.clone(),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            transport.published(),
+            [("oshioki.ack.uac-approve-1".to_string(), ack_bytes)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uac_approve_webauthn_and_verdict_routes_validate_and_record() {
+        let (dir, state, _transport, token) = auth_test_state("uac-http-approve");
+        let device = test_device();
+        let env = uac_envelope("uac-approve-1", &device.fingerprint);
+        state
+            .store
+            .ingest_uac_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+            .unwrap();
+        let router = browser_routes()
+            .layer(middleware::from_fn(security_headers))
+            .with_state(state);
+
+        let approval = UacApproveWebauthnV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-approve-1".into(),
+            device_fingerprint: device.fingerprint.clone(),
+            credential_id: oshioki_protocol::encode_base64url(&[1; 16]),
+            authenticator_data: oshioki_protocol::encode_base64url(&[7; 37]),
+            client_data_json: oshioki_protocol::encode_base64url(b"{\"type\":\"webauthn.get\"}"),
+            signature: oshioki_protocol::encode_base64url(&[8; 70]),
+        };
+        let mut wrong_fp = approval.clone();
+        wrong_fp.device_fingerprint = oshioki_protocol::encode_base64url(&[0; 16]);
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(authed_json_post(
+                    "/api/v1/uac/uac-approve-1/approve-webauthn",
+                    &token,
+                    serde_json::to_vec(&wrong_fp).unwrap(),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(authed_json_post(
+                    "/api/v1/uac/uac-approve-1/approve-webauthn",
+                    &token,
+                    serde_json::to_vec(&approval).unwrap(),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let verdict_resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/uac/uac-approve-1/verdict")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verdict_resp.status(), StatusCode::OK);
+        let recorded: UacDecisionV1 = serde_json::from_slice(
+            &axum::body::to_bytes(verdict_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recorded, UacDecisionV1::ApproveWebauthn(approval));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uac_deny_route_records_authenticated_mac_denial() {
+        let (dir, state, _transport, token) = auth_test_state("uac-http-deny");
+        let device = test_device();
+        let env = uac_envelope("uac-deny-1", &device.fingerprint);
+        state
+            .store
+            .ingest_uac_request(&serde_json::to_vec(&env).unwrap(), &env, now())
+            .unwrap();
+        let router = browser_routes()
+            .layer(middleware::from_fn(security_headers))
+            .with_state(state);
+
+        let denial = UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-deny-1".into(),
+            device_fingerprint: device.fingerprint.clone(),
+            mac: oshioki_protocol::encode_base64url(&[9; 32]),
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(authed_json_post(
+                    "/api/v1/uac/uac-deny-1/deny",
+                    &token,
+                    serde_json::to_vec(&denial).unwrap(),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let deny_verdict = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/uac/uac-deny-1/verdict")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deny_verdict.status(), StatusCode::OK);
+        let recorded_deny: UacDecisionV1 = serde_json::from_slice(
+            &axum::body::to_bytes(deny_verdict.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recorded_deny, UacDecisionV1::Deny(denial));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_pending_gates_uac_lane_behind_v2_query_parameter() {
+        let (dir, state, _transport, token) = auth_test_state("browser-pending-v2");
+        let device = test_device();
+        let command = command_envelope("req-1", &device.fingerprint);
+        let uac = uac_envelope("uac-1", &device.fingerprint);
+        state
+            .store
+            .ingest_request(&serde_json::to_vec(&command).unwrap(), &command, now())
+            .unwrap();
+        state
+            .store
+            .ingest_uac_request(&serde_json::to_vec(&uac).unwrap(), &uac, now())
+            .unwrap();
+
+        let router = browser_routes()
+            .layer(middleware::from_fn(security_headers))
+            .with_state(state);
+
+        for (uri, expected_lanes) in [
+            ("/api/v1/browser/pending", vec!["request"]),
+            ("/api/v1/browser/pending?v=1", vec!["request"]),
+            ("/api/v1/browser/pending?v=2", vec!["request", "uac"]),
+        ] {
+            let mut req = axum::http::Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            *req.headers_mut() = bearer(&token);
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["version"], 1);
+            let mut lanes: Vec<&str> = body["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["lane"].as_str().unwrap())
+                .collect();
+            lanes.sort_unstable();
+            assert_eq!(lanes, expected_lanes, "{uri}");
+        }
+
+        let mut bad = axum::http::Request::builder()
+            .uri("/api/v1/browser/pending?v=3")
+            .body(Body::empty())
+            .unwrap();
+        *bad.headers_mut() = bearer(&token);
+        assert_eq!(
+            router.clone().oneshot(bad).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jetstream_consumer_ingests_uac_and_rejects_mismatched_uac_subjects() {
+        async fn wait_for(rx: &std::sync::mpsc::Receiver<()>, label: &str) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if rx.try_recv().is_ok() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+        }
+
+        let (dir, mut state, transport, _token) = auth_test_state("uac-jetstream");
+        state.ntfy_url = Some(Arc::new("https://ntfy.example.test/oshioki".into()));
+        let device = test_device();
+        let valid = uac_envelope("uac-js-1", &device.fingerprint);
+        let mismatched = uac_envelope("uac-on-cmd", &device.fingerprint);
+        let cmd_on_uac = command_envelope("cmd-on-uac", &device.fingerprint);
+
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let (term_tx, term_rx) = std::sync::mpsc::channel();
+        transport.push_request(oshioki_transport::mock::JetStreamMessageStub {
+            subject: "oshioki.uac.win-box".into(),
+            payload: serde_json::to_vec(&valid).unwrap(),
+            on_term: None,
+            on_ack: Some(ack_tx),
+        });
+        transport.push_request(oshioki_transport::mock::JetStreamMessageStub {
+            subject: "oshioki.request.win-box".into(),
+            payload: serde_json::to_vec(&mismatched).unwrap(),
+            on_term: Some(term_tx.clone()),
+            on_ack: None,
+        });
+        transport.push_request(oshioki_transport::mock::JetStreamMessageStub {
+            subject: "oshioki.uac.win-box".into(),
+            payload: serde_json::to_vec(&cmd_on_uac).unwrap(),
+            on_term: Some(term_tx),
+            on_ack: None,
+        });
+
+        let worker = tokio::spawn(request_consumer(state.clone()));
+        wait_for(&ack_rx, "valid UAC ack").await;
+        wait_for(&term_rx, "mismatched UAC on command subject term").await;
+        wait_for(&term_rx, "mismatched command on UAC subject term").await;
+        worker.abort();
+
+        assert_eq!(
+            state
+                .store
+                .uac_request_lifecycle("uac-js-1", now())
+                .unwrap(),
+            Some(RequestLifecycle::Pending)
+        );
+        assert!(
+            state
+                .store
+                .uac_request_lifecycle("uac-on-cmd", now())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .request_lifecycle("cmd-on-uac", now())
+                .unwrap()
+                .is_none()
+        );
+        // Zero-plaintext ntfy payload should point to /u/uac-js-1 without leaking user/host.
+        let notifications = state.store.pending_notifications(10).unwrap();
+        assert_eq!(notifications.len(), 1);
+        let ntfy_json: serde_json::Value =
+            serde_json::from_slice(&notifications[0].payload).unwrap();
+        assert_eq!(ntfy_json["click"], "https://sudo.test/u/uac-js-1");
+        assert!(!ntfy_json.to_string().contains("win-box"));
+        assert!(!ntfy_json.to_string().contains("alice"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

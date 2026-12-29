@@ -12,7 +12,7 @@ WEB = HERE.parent / "server/web"
 def export() -> str:
     icon = base64.b64encode((WEB / "assets/icon-192.png").read_bytes()).decode("ascii")
     templates = []
-    for page in ("setup", "enroll", "request", "auth", "tool-approval"):
+    for page in ("setup", "enroll", "request", "auth", "tool-approval", "uac"):
         html = (WEB / f"{page}.html").read_text()
         main = html[html.index("<main>") : html.index("</main>") + len("</main>")]
         main = main.replace("/assets/icon-192.png?seal=1", f"data:image/png;base64,{icon}")
@@ -41,6 +41,9 @@ def export() -> str:
 <option value="request">Sudo approval</option><option value="sudoedit">Sudo file edit</option>
 <option value="sudoedit-multi">Sudo multi-file edit</option><option value="auth">Sudo authentication</option>
 <option value="tool-approval">Tool permission</option>
+<option value="uac-signed">Windows UAC (signed)</option>
+<option value="uac-unsigned-internet">Windows UAC (unsigned Internet)</option>
+<option value="uac-com">Windows UAC (COM elevation)</option>
 </select><br>All data and actions are simulated.</footer>
 {"".join(templates)}
 <script>

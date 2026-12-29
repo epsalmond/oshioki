@@ -49,6 +49,17 @@
                           Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" Arguments="$(var.Arguments)" />
           <ServiceControl Id="Run" Name="$(var.Service)" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
+        <Component Id="CredentialProvider" Guid="*" Permanent="no">
+          <File Id="UacCpDll" Source="$(var.Bin)\oshioki_uac_cp.dll" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$(var.CpClsid)"
+                         Type="string" Value="$(var.Product) UAC Approval" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\CLSID\$(var.CpClsid)"
+                         Type="string" Value="$(var.Product) UAC Approval" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\CLSID\$(var.CpClsid)\InprocServer32"
+                         Type="string" Value="[#UacCpDll]" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\CLSID\$(var.CpClsid)\InprocServer32"
+                         Name="ThreadingModel" Type="string" Value="Apartment" />
+        </Component>
         <Component Id="Compatibility" Guid="*" Permanent="yes">
           <RegistryValue Root="HKLM" Key="Software\$(var.Product)" Name="Version" Type="string"
                          Value="$(var.VersionKey)" KeyPath="yes" />
@@ -61,6 +72,7 @@
       <ComponentRef Id="Client" />
       <ComponentRef Id="Setup" />
       <ComponentRef Id="Daemon" />
+      <ComponentRef Id="CredentialProvider" />
       <ComponentRef Id="Compatibility" />
     </Feature>
   </Package>

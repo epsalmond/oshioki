@@ -1,0 +1,50 @@
+{
+  "expires_at": 1090,
+  "issued_at": 1000,
+  "nonce": "BwcHBwcHBwcHBwcHBwcHBw",
+  "observed": {
+    "binary": {
+      "company_name": "Example Corp",
+      "file_description": "Installs Example",
+      "file_version": "1.2.3.4",
+      "host_url": "https://downloads.example/installer.exe",
+      "path": "C:\\Program Files\\Example\\installer.exe",
+      "product_name": "Example Installer",
+      "referrer_url": "https://downloads.example/",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "signature": {
+        "issuer": "Example Code Signing CA",
+        "publisher": "Example Corp",
+        "status": "verified",
+        "thumbprint": "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+      },
+      "zone_id": 3
+    },
+    "caller_chain": [
+      {
+        "image": "C:\\Windows\\explorer.exe",
+        "pid": 4200
+      }
+    ],
+    "caller_pid": 4200,
+    "is_shell_or_interpreter": false,
+    "request_kind": {
+      "application_name": "C:\\Program Files\\Example\\installer.exe",
+      "command_line": "\"C:\\Program Files\\Example\\installer.exe\" /quiet",
+      "kind": "exe"
+    },
+    "status": "available",
+    "trust_state": "trusted"
+  },
+  "request_id": "uac-1",
+  "trusted": {
+    "host": "win-host.example",
+    "requesting_sid": "S-1-5-21-0-0-0-1001",
+    "requesting_user": "WORKGROUP\\alice",
+    "secure_desktop": true,
+    "session_id": 1,
+    "target_admin_account": "BUILTIN\\Administrator"
+  },
+  "type": "windows_uac_elevation_request",
+  "version": 6
+}

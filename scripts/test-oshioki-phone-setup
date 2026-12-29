@@ -461,7 +461,7 @@ class PhoneSetupTests(unittest.TestCase):
         server = self._user_block(config, creds["server_user"])
         hook = self._user_block(config, creds["hook_user"])
         self.assertNotIn("oshioki.tool.", hook)
-        for forbidden in ("oshioki.request.", "oshioki.auth.", "$JS.", "oshioki.device.", '"oshioki.>"'):
+        for forbidden in ("oshioki.request.", "oshioki.auth.", "oshioki.uac.", "$JS.", "oshioki.device.", '"oshioki.>"'):
             self.assertNotIn(forbidden, tools)
         tool_pub, tool_sub = tools.split("subscribe:")
         server_pub, server_sub = server.split("subscribe:")
@@ -633,7 +633,10 @@ class PhoneSetupTests(unittest.TestCase):
         server_subscribe = server_block.split("subscribe:", 1)[1]
         self.assertIn('"oshioki.auth.>"', hook_publish)
         self.assertIn('"oshioki.auth.>"', server_subscribe)
+        self.assertIn('"oshioki.uac.>"', hook_publish)
+        self.assertIn('"oshioki.uac.>"', server_subscribe)
         hook_subscribe = hook_block.split("subscribe:", 1)[1]
+        self.assertNotIn('"oshioki.uac.>"', hook_subscribe)
         for subject in ("oshioki.enrollment.intent", "oshioki.device.revoke.>"):
             self.assertIn(f'"{subject}"', hook_publish)
             self.assertIn(f'"{subject}"', server_subscribe)
@@ -1911,9 +1914,9 @@ class RootManagedPhoneSetupTests(unittest.TestCase):
                 self.user_state, layout, invoking_uid=self.uid, service_uid=999, service_gid=999,
             )
 
-        # user_version > 5 fails closed.
+        # user_version > 6 fails closed.
         shutil.rmtree(self.user_state)
-        self._populate_legacy_080_state(user_version=6)
+        self._populate_legacy_080_state(user_version=7)
         with self.assertRaisesRegex(phone.SetupError, "user_version"):
             phone._migrate_legacy_state(
                 self.user_state, layout, invoking_uid=self.uid, service_uid=999, service_gid=999,

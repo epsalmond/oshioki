@@ -39,9 +39,9 @@ try {
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + " overflowed");
       if (output) await page.locator("main").screenshot({ path: join(output, name + "-" + width + ".png") });
     };
-    assert.equal(await page.locator("#pending a").count(), 3);
+    assert.equal(await page.locator("#pending a").count(), 4);
     await shot("inbox");
-    for (const [name, button] of [["request", "approve"], ["auth", "authenticate"], ["tool", "deny"]]) {
+    for (const [name, button] of [["request", "approve"], ["auth", "authenticate"], ["tool", "deny"], ["uac", "approve"]]) {
       await page.locator("#pending a").first().click();
       await shot(name);
       if (name === "request") {
@@ -52,13 +52,24 @@ try {
         assert.match(await page.locator("#title").innerText(), /Run as administrator on build/);
       }
       if (name === "auth") assert.match(await page.locator("#warning").innerText(), /partial command/);
+      if (name === "uac") {
+        assert(await page.locator("#shield-icon").isVisible());
+        assert(await page.locator("#warn-shield-icon").isHidden());
+        assert.match(await page.locator("#title").innerText(), /Approve Windows UAC on workstation-01/);
+        assert.match(await page.locator("#uac-publisher").innerText(), /Verified: Example Software Corp\./);
+        assert.match(await page.locator("#uac-target").innerText(), /Executable: C:\\Program Files\\Example\\ExampleSetup-2\.4\.exe/);
+        assert.match(await page.locator("#uac-target").innerText(), /Command line: "C:\\Program Files\\Example\\ExampleSetup-2\.4\.exe" \/install \/norestart/);
+        await page.locator("summary").click();
+        assert.match(await page.locator("#uac-technical").innerText(), /UAC trust state: Trusted/);
+        assert.match(await page.locator("#uac-technical").innerText(), /SHA-256:/);
+      }
       await page.locator("#" + button).click();
       assert(await page.locator("#actions").isHidden());
       await page.locator(".brand").click();
     }
     assert.equal(await page.locator("#pending a").count(), 0);
     await page.locator("#refresh").click();
-    assert.equal(await page.locator("#pending a").count(), 3);
+    assert.equal(await page.locator("#pending a").count(), 4);
     await page.locator("#add").click();
     assert(await page.locator("#enrollment-url").isVisible());
     await scenario.selectOption("sudoedit");
@@ -85,6 +96,26 @@ try {
     assert.match(await page.locator("#execution").innerText(), /Follows symbolic links/);
     assert.match(await page.locator("#editor").innerText(), /\/usr\/bin\/vim -u NONE/);
     assert.match(await page.locator("#signature-scope").innerText(), /Signs only editing these 2 files\./);
+    await scenario.selectOption("uac-unsigned-internet");
+    await shot("uac-unsigned-internet");
+    assert(await page.locator("#warn-shield-icon").isVisible());
+    assert(await page.locator("#shield-icon").isHidden());
+    assert.match(await page.locator("#warning").innerText(), /Unsigned application/);
+    assert.match(await page.locator("#warning").innerText(), /Windows marked this UAC prompt untrusted/);
+    assert.match(await page.locator("#warning").innerText(), /Downloaded from the Internet/);
+    assert.match(await page.locator("#uac-publisher").innerText(), /Unsigned/);
+    assert.match(await page.locator("#uac-origin").innerText(), /Internet \(Zone 3\)/);
+    assert.match(await page.locator("#uac-target").innerText(), /Executable: C:\\Users\\alex\\Downloads\\helper-setup\.exe/);
+    assert.match(await page.locator("#uac-target").innerText(), /Command line: "C:\\Users\\alex\\Downloads\\helper-setup\.exe" --elevate/);
+    await page.locator("summary").click();
+    assert.match(await page.locator("#uac-technical").innerText(), /UAC trust state: Untrusted/);
+    assert.match(await page.locator("#uac-technical").innerText(), /https:\/\/downloads\.example\/releases\/helper-setup\.exe/);
+    await scenario.selectOption("uac-com");
+    await shot("uac-com");
+    assert(await page.locator("#shield-icon").isVisible());
+    assert.match(await page.locator("#uac-target").innerText(), /\{3E5FC7F9-9A51-4367-9063-A120244FBEC7\}/);
+    assert.match(await page.locator("#uac-application").innerText(), /Network Configuration Manager/);
+    assert.match(await page.locator("#uac-origin").innerText(), /COM elevation/);
     await scenario.selectOption("setup");
     await shot("setup");
     await page.locator("#continue-enrollment").click();

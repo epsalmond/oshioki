@@ -67,7 +67,7 @@ pub use {
     outcome::{Decision, LocalOutcome, ReceiptOutcome},
     receipt::{
         Account, ActivityEntry, CapturedCommand, ClaimKey, ClaimedRequest, Delivery, DeliveryEvent,
-        Executable, Lane, Receipt, ReceiptEdit, Transport,
+        Executable, Lane, Receipt, ReceiptEdit, ReceiptUac, Transport,
     },
     recorder::{PendingReceipt, Recorder},
     settings::{MAX_RETENTION_DAYS, Settings},

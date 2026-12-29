@@ -9,7 +9,9 @@ param(
     [Parameter(Mandatory)][string] $Server,
     [Parameter(Mandatory)][string] $Broker,
     [pscredential] $Credential,
-    [switch] $Reconfigure
+    [switch] $Reconfigure,
+    [switch] $EnableUac,
+    [string] $UacAdminAccount = 'oshioki-admin'
 )
 $ErrorActionPreference = 'Stop'
 $service = if ((Split-Path $PSScriptRoot -Leaf) -eq 'OshiokiDev') { 'OshiokiElevationDev' } else { 'OshiokiElevation' }
@@ -31,8 +33,12 @@ try {
         password = $Credential.GetNetworkCredential().Password
     } | ConvertTo-Json -Compress | & $daemon $verb
     if ($LASTEXITCODE) { throw 'Oshioki configuration failed' }
+    if ($EnableUac) {
+        & $daemon configure-uac $UacAdminAccount
+        if ($LASTEXITCODE) { throw 'Oshioki Windows UAC configuration failed' }
+    }
 } finally {
     if ($running) { Start-Service $service }
 }
 if (!$running) { Start-Service $service }
-Write-Host "Configured $AllowedUser. To pair a Mac, run oshioki-elevation-service enroll."
+Write-Host "Configured $AllowedUser. To pair a Mac or phone/browser, run oshioki-elevation-service enroll."

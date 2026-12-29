@@ -5,6 +5,10 @@ pub mod approval;
 pub mod command;
 pub mod enrollment;
 pub mod frame;
+pub mod uac_admin;
+pub mod uac_context;
+pub mod uac_etw;
+pub mod uac_service;
 #[cfg(windows)]
 pub mod win;
 
@@ -22,3 +26,7 @@ pub const STATE_NAME: &str = "Oshioki";
 pub const PIPE_NAME: &str = r"\\.\pipe\oshioki-elevation-dev";
 #[cfg(not(debug_assertions))]
 pub const PIPE_NAME: &str = r"\\.\pipe\oshioki-elevation";
+#[cfg(debug_assertions)]
+pub const UAC_PIPE_NAME: &str = r"\\.\pipe\oshioki-uac-dev";
+#[cfg(not(debug_assertions))]
+pub const UAC_PIPE_NAME: &str = r"\\.\pipe\oshioki-uac";

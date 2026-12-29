@@ -11,6 +11,10 @@ const APPROVE_DOMAIN = enc.encode("oshioki/approve/v1\0");
 const AUTH_CHALLENGE_DOMAIN = enc.encode("oshioki/authenticate/sudo/v1\0");
 const TOOL_APPROVE_DOMAIN = enc.encode("oshioki/tool-approval/approve/v1\0");
 const TOOL_DENY_DOMAIN = enc.encode("oshioki/tool-approval/deny/v1\0");
+const UAC_WIRE_VERSION = 6;
+const UAC_APPROVE_CHALLENGE_DOMAIN = enc.encode("oshioki/uac/approve/v1\0");
+const UAC_DENY_KEY_DOMAIN = enc.encode("oshioki/uac/deny-key/v1\0");
+const UAC_DENY_MAC_DOMAIN = enc.encode("oshioki/uac/deny/v1\0");
 
 function b64(bytes) {
   return sodium.to_base64(new Uint8Array(bytes), sodium.base64_variants.URLSAFE_NO_PADDING);
@@ -38,6 +42,21 @@ async function enrollmentMac(secret, domain, fields) {
   return hmac(derived, concat(...fields.map(lengthPrefix)));
 }
 async function sha256(...parts) { return new Uint8Array(await crypto.subtle.digest("SHA-256", concat(...parts))); }
+async function uacApproveChallenge(raw) {
+  return sha256(UAC_APPROVE_CHALLENGE_DOMAIN, raw);
+}
+async function deriveUacDenyKey(sharedSecret) {
+  return hmac(UAC_DENY_KEY_DOMAIN, sharedSecret);
+}
+async function uacDenyMac(denyKey, raw, requestId, deviceFingerprint) {
+  const requestHash = await sha256(raw);
+  return hmac(denyKey, concat(
+    UAC_DENY_MAC_DOMAIN,
+    requestHash,
+    lengthPrefix(enc.encode(requestId)),
+    lengthPrefix(enc.encode(deviceFingerprint)),
+  ));
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -429,13 +448,15 @@ const pendingKinds = new Map([
   ["request", ["Sudo approval", "r"]],
   ["auth", ["Authenticate sudo", "a"]],
   ["tool", ["Tool permission request", "t"]],
+  ["uac", ["Windows UAC", "u"]],
 ]);
 
 function validatePending({ lane, request_id, expires_at }) {
-  if (!pendingKinds.has(lane) || typeof request_id !== "string" || !SAFE_PUSH_ID.test(request_id) ||
+  if (typeof lane !== "string" || !lane || typeof request_id !== "string" || !SAFE_PUSH_ID.test(request_id) ||
       !Number.isSafeInteger(expires_at) || !Number.isFinite(new Date(expires_at * 1000).getTime())) {
     throw new Error("invalid pending request");
   }
+  return pendingKinds.has(lane);
 }
 
 function pendingLink({ lane, request_id, expires_at }) {
@@ -529,7 +550,7 @@ async function loadInbox() {
     let removed = false;
     await Promise.all(devices.map(async device => {
       try {
-        const response = await fetch("/api/v1/browser/pending", {
+        const response = await fetch("/api/v1/browser/pending?v=2", {
           cache: "no-store", redirect: "error", headers: { authorization: "Bearer " + device.apiToken },
         });
         const data = await response.json();
@@ -540,7 +561,7 @@ async function loadInbox() {
         }
         if (!response.ok || data.version !== 1 || !Array.isArray(data.requests)) throw new Error();
         for (const entry of data.requests) {
-          validatePending(entry);
+          if (!validatePending(entry)) continue;
           requests.set(entry.lane + ":" + entry.request_id, entry);
         }
       } catch { incomplete = true; }
@@ -875,10 +896,14 @@ function reviewTitle(action, host) {
   for (const id of ["host", "host-label"]) document.getElementById(id).hidden = compact;
 }
 
+function hasHiddenChars(value) {
+  return typeof value === "string"
+    ? escapeHidden(value) !== value
+    : Boolean(value && typeof value === "object" && Object.values(value).some(hasHiddenChars));
+}
+
 function showReview(request, acknowledgement, warning = "") {
-  const hidden = value => typeof value === "string" ? escapeHidden(value) !== value :
-    value && typeof value === "object" && Object.values(value).some(hidden);
-  const message = [warning, hidden(request) ? "Hidden characters are shown as escapes." : ""].filter(Boolean).join(" ");
+  const message = [warning, hasHiddenChars(request) ? "Hidden characters are shown as escapes." : ""].filter(Boolean).join(" ");
   if (message) {
     text("warning", message);
     document.getElementById("warning").hidden = false;
@@ -1286,12 +1311,427 @@ async function authentication() {
   });
 }
 
+const WINDOWS_SHELL_BASENAMES = new Set([
+  "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+  "mshta.exe", "rundll32.exe", "regsvr32.exe", "wt.exe", "bash.exe", "wsl.exe",
+]);
+
+function windowsBasename(path) {
+  if (typeof path !== "string") return "";
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts.at(-1) || path;
+}
+
+function isUacShell(target) {
+  if (target.is_shell_or_interpreter) return true;
+  const kind = target.request_kind || {};
+  const candidates = [
+    target.binary?.path,
+    kind.kind === "exe" ? kind.application_name : null,
+    kind.kind === "com" ? kind.server_binary : null,
+    kind.kind === "packaged_app" ? kind.application_name : null,
+  ].filter(Boolean);
+  return candidates.some(path => WINDOWS_SHELL_BASENAMES.has(windowsBasename(path).toLowerCase()));
+}
+
+function isMsiexecBinary(binary) {
+  return Boolean(binary?.path && windowsBasename(binary.path).toLowerCase() === "msiexec.exe");
+}
+
+function isMsiexecExe(target) {
+  const kind = target.request_kind || {};
+  if (kind.kind !== "exe") return false;
+  return windowsBasename(kind.application_name).toLowerCase() === "msiexec.exe" || isMsiexecBinary(target.binary);
+}
+
+function hasMsiTransformsOrPatches(target) {
+  const kind = target.request_kind || {};
+  if (kind.kind !== "exe" || typeof kind.command_line !== "string") return false;
+  if (!isMsiexecExe(target) && !target.msi_package) return false;
+  const lower = kind.command_line.toLowerCase();
+  return lower.includes("transforms=") ||
+    lower.includes("patch=") ||
+    lower.includes(".mst") ||
+    lower.includes(".msp");
+}
+
+function uacPrimaryBinary(target) {
+  if (target.msi_package) return target.msi_package;
+  if (isMsiexecExe(target) || (target.request_kind?.kind === "msi" && isMsiexecBinary(target.binary))) {
+    // Never let msiexec.exe's Microsoft signature mask an uninspected .msi package.
+    return null;
+  }
+  return target.binary || null;
+}
+
+function uacEffectiveSignature(target) {
+  return uacPrimaryBinary(target)?.signature || { status: "unavailable" };
+}
+
+function uacTrustStateLabel(state) {
+  if (state === "trusted") return "Trusted";
+  if (state === "untrusted") return "Untrusted";
+  if (state === "blocked") return "Blocked";
+  return "Unknown";
+}
+
+function uacPublisherLabel(observed) {
+  if (observed.status !== "available") return "Unavailable";
+  const sig = uacEffectiveSignature(observed);
+  if (sig.status === "verified") return `Verified: ${sig.publisher}`;
+  if (sig.status === "unsigned") return "Unsigned";
+  if (sig.status === "invalid") return "Invalid signature";
+  if (observed.request_kind?.kind === "msi" && observed.request_kind.publisher) {
+    return `Unverified claim: ${observed.request_kind.publisher}`;
+  }
+  return "Unavailable";
+}
+
+function uacApplicationLabel(observed) {
+  if (observed.status !== "available") return "Unavailable";
+  const binName = bin => (bin?.product_name || bin?.file_description || "");
+  const kind = observed.request_kind || {};
+  if (kind.kind === "exe") {
+    if (observed.msi_package) return binName(observed.msi_package) || windowsBasename(observed.msi_package.path);
+    return binName(observed.binary) || windowsBasename(kind.application_name);
+  }
+  if (kind.kind === "msi") {
+    return kind.product_name || kind.package_name || binName(observed.msi_package) ||
+      windowsBasename(kind.path) || windowsBasename(observed.msi_package?.path) || "MSI installer";
+  }
+  if (kind.kind === "com") {
+    return kind.friendly_name || binName(observed.binary) || windowsBasename(kind.server_binary) || kind.clsid || "COM object";
+  }
+  if (kind.kind === "active_x") {
+    return binName(observed.binary) || windowsBasename(kind.local_install_source) || "ActiveX control";
+  }
+  if (kind.kind === "packaged_app") {
+    return kind.application_name || binName(observed.binary) || kind.package_family_name || "Packaged app";
+  }
+  return "Unavailable";
+}
+
+function uacOriginLabel(observed) {
+  if (observed.status !== "available") return "Unavailable";
+  const zone = uacPrimaryBinary(observed)?.zone_id;
+  if (zone === 0) return "Local (Zone 0)";
+  if (zone === 1) return "Local intranet (Zone 1)";
+  if (zone === 2) return "Trusted sites (Zone 2)";
+  if (zone === 3) return "Internet (Zone 3)";
+  if (zone === 4) return "Restricted sites (Zone 4)";
+  if (zone != null) return "External / unknown zone";
+  if (isMsiexecExe(observed) && !observed.msi_package) return "Unavailable";
+  const kind = observed.request_kind?.kind;
+  if (kind === "com") return "COM elevation";
+  if (kind === "msi") return "MSI installer";
+  if (kind === "active_x") return "ActiveX installer";
+  if (kind === "packaged_app") return "Packaged app";
+  return "Local (no Internet mark)";
+}
+
+function buildUacPresentation(request) {
+  const { trusted, observed } = request;
+  const warnings = [];
+  const targetLines = [];
+  const techLines = [`Session ID: ${trusted.session_id}`];
+  if (trusted.requesting_sid) techLines.push(`Requesting SID: ${escapeReview(trusted.requesting_sid)}`);
+
+  if (observed.status !== "available") {
+    warnings.push("Windows did not report the target application — approve only if you initiated this UAC prompt");
+    targetLines.push("Unavailable");
+    if (observed.reason) {
+      targetLines.push(`Reason: ${escapeReview(observed.reason)}`);
+      techLines.push(`Unavailable reason: ${escapeReview(observed.reason)}`);
+    }
+  } else {
+    if (isUacShell(observed)) {
+      warnings.push("Interactive shell or script host — grants full administrator control");
+    }
+    if (isMsiexecExe(observed) && !observed.msi_package) {
+      warnings.push("Installer package could not be inspected — verify the command line below");
+    }
+    if (hasMsiTransformsOrPatches(observed)) {
+      warnings.push("Installer command specifies transforms or patches — verify the full command line below");
+    }
+    const isMsiPayload = Boolean(observed.msi_package) || observed.request_kind?.kind === "msi";
+    const effectiveSig = uacEffectiveSignature(observed);
+    if (effectiveSig.status === "unsigned") {
+      warnings.push(isMsiPayload
+        ? "Unsigned MSI installer — verify source before approving"
+        : "Unsigned application — verify source before approving");
+    } else if (effectiveSig.status === "invalid") {
+      warnings.push(isMsiPayload
+        ? "Invalid MSI installer signature — verify source before approving"
+        : "Invalid digital signature — verify source before approving");
+    } else if (effectiveSig.status === "verified") {
+      if (observed.msi_package && observed.binary?.signature) {
+        if (observed.binary.signature.status === "unsigned") {
+          warnings.push("Unsigned application — verify source before approving");
+        } else if (observed.binary.signature.status === "invalid") {
+          warnings.push("Invalid digital signature — verify source before approving");
+        }
+      }
+    } else {
+      warnings.push("Digital signature could not be verified — verify source before approving");
+    }
+    if (observed.trust_state === "untrusted") {
+      warnings.push("Windows marked this UAC prompt untrusted");
+    } else if (observed.trust_state === "blocked") {
+      warnings.push("Windows marked this UAC prompt blocked");
+    } else if (observed.trust_state !== "trusted") {
+      warnings.push("Windows UAC trust state is unknown");
+    }
+    const isInternet = (observed.binary?.zone_id != null && observed.binary.zone_id >= 3) ||
+      (observed.msi_package?.zone_id != null && observed.msi_package.zone_id >= 3);
+    if (isInternet) {
+      warnings.push("Downloaded from the Internet — verify the source URL below");
+    }
+
+    const kind = observed.request_kind || {};
+    if (kind.kind === "exe") {
+      targetLines.push(`Executable: ${escapeReview(kind.application_name)}`);
+      if (kind.command_line) {
+        targetLines.push(`Command line: ${escapeReview(kind.command_line)}`);
+      }
+      if (kind.dll_param) targetLines.push(`DLL parameter: ${escapeReview(kind.dll_param)}`);
+    } else if (kind.kind === "msi") {
+      targetLines.push(escapeReview(kind.path || kind.package_name || kind.product_name || "MSI installer"));
+      if (kind.product_name) {
+        targetLines.push(`Product: ${escapeReview(kind.product_name)}${kind.version ? ` (${escapeReview(kind.version)})` : ""}`);
+      }
+      if (kind.action) targetLines.push(`MSI action: ${escapeReview(kind.action)}`);
+      if (kind.publisher) {
+        targetLines.push(effectiveSig.status === "verified"
+          ? `MSI publisher: ${escapeReview(kind.publisher)}`
+          : `MSI publisher: Unverified claim: ${escapeReview(kind.publisher)}`);
+      }
+    } else if (kind.kind === "com") {
+      targetLines.push(`COM CLSID ${escapeReview(kind.clsid)}`);
+      if (kind.friendly_name) targetLines.push(`Object: ${escapeReview(kind.friendly_name)}`);
+      if (kind.server_binary) targetLines.push(`Server binary: ${escapeReview(kind.server_binary)}`);
+      if (kind.requestor) targetLines.push(`Requestor: ${escapeReview(kind.requestor)}`);
+    } else if (kind.kind === "active_x") {
+      targetLines.push("ActiveX control installation");
+      if (kind.local_install_source) targetLines.push(`Install source: ${escapeReview(kind.local_install_source)}`);
+    } else if (kind.kind === "packaged_app") {
+      if (kind.application_name) {
+        targetLines.push(`Executable: ${escapeReview(kind.application_name)}`);
+      } else if (!kind.command_line && !kind.package_family_name) {
+        targetLines.push("Packaged app");
+      }
+      if (kind.command_line) {
+        targetLines.push(`Command line: ${escapeReview(kind.command_line)}`);
+      }
+      if (kind.package_family_name) targetLines.push(`Package: ${escapeReview(kind.package_family_name)}`);
+      if (kind.application_id) targetLines.push(`Application ID: ${escapeReview(kind.application_id)}`);
+    }
+
+    techLines.push(`UAC trust state: ${uacTrustStateLabel(observed.trust_state)}`);
+
+    if (observed.binary) {
+      const bin = observed.binary;
+      if (bin.sha256) techLines.push(`SHA-256: ${escapeReview(bin.sha256)}`);
+      if (bin.signature?.status === "verified") {
+        if (bin.signature.issuer) techLines.push(`Signature issuer: ${escapeReview(bin.signature.issuer)}`);
+        if (bin.signature.thumbprint) techLines.push(`Signature thumbprint: ${escapeReview(bin.signature.thumbprint)}`);
+      } else if (bin.signature?.status === "invalid") {
+        techLines.push(`Signature error: ${escapeReview(bin.signature.reason)}`);
+      }
+      if (bin.host_url) techLines.push(`Download URL: ${escapeReview(bin.host_url)}`);
+      if (bin.referrer_url) techLines.push(`Referrer URL: ${escapeReview(bin.referrer_url)}`);
+    }
+    if (Array.isArray(observed.caller_chain) && observed.caller_chain.length > 0) {
+      const chain = observed.caller_chain
+        .map(entry => `${escapeReview(windowsBasename(entry.image))} (${entry.pid})`)
+        .join("  →  ");
+      techLines.push(`Caller chain: ${chain}`);
+    }
+    if (observed.msi_package) {
+      const msi = observed.msi_package;
+      let sig = "Unavailable";
+      if (msi.signature?.status === "verified") sig = `Verified: ${escapeReview(msi.signature.publisher)}`;
+      else if (msi.signature?.status === "unsigned") sig = "Unsigned";
+      else if (msi.signature?.status === "invalid") sig = `Invalid (${escapeReview(msi.signature.reason)})`;
+      techLines.push(`MSI package: ${escapeReview(msi.path)} (${sig})`);
+      if (msi.sha256) techLines.push(`MSI SHA-256: ${escapeReview(msi.sha256)}`);
+      if (msi.host_url) techLines.push(`MSI Download URL: ${escapeReview(msi.host_url)}`);
+      if (msi.referrer_url) techLines.push(`MSI Referrer URL: ${escapeReview(msi.referrer_url)}`);
+    }
+  }
+
+  const warningText = warnings.join(". ");
+  const positiveShield = !warningText &&
+    !hasHiddenChars(request) &&
+    observed.status === "available" &&
+    uacEffectiveSignature(observed).status === "verified" &&
+    observed.trust_state === "trusted";
+
+  return {
+    warnings,
+    warningText,
+    targetLines,
+    techLines,
+    publisher: uacPublisherLabel(observed),
+    application: uacApplicationLabel(observed),
+    origin: uacOriginLabel(observed),
+    positiveShield,
+  };
+}
+
+function presentUac(request, acknowledgement) {
+  const { trusted } = request;
+  reviewTitle("Approve Windows UAC", trusted.host);
+  const view = buildUacPresentation(request);
+
+  const requester = trusted.requesting_user
+    ? (trusted.requesting_sid ? `${trusted.requesting_user} (${trusted.requesting_sid})` : trusted.requesting_user)
+    : (trusted.requesting_sid ? `Session ${trusted.session_id} (${trusted.requesting_sid})` : `Session ${trusted.session_id}`);
+  review("uac-requester", requester);
+  review("uac-target-admin", `${trusted.target_admin_account} (Administrator)`);
+  review("uac-publisher", view.publisher);
+  review("uac-application", view.application);
+  review("uac-origin", view.origin);
+  review("uac-prompt", trusted.secure_desktop ? "Secure desktop" : "Standard desktop");
+  reviewLines("uac-target", view.targetLines.join("\n"));
+  reviewLines("uac-technical", view.techLines.join("\n"));
+
+  setHidden(document.getElementById("shield-icon"), !view.positiveShield);
+  setHidden(document.getElementById("warn-shield-icon"), view.positiveShield);
+  showReview(request, acknowledgement, view.warningText);
+}
+
+async function uacApproval() {
+  await sodium.ready;
+  const id = requestId();
+  let selected;
+  for (const device of await allDevices()) {
+    const response = await fetch(`/api/v1/uac/${id}`, {
+      headers: { authorization: `Bearer ${device.apiToken}` },
+      cache: "no-store",
+    });
+    if (response.status === 401) continue;
+    if (!response.ok) throw new Error(`UAC request failed ${response.status}`);
+    selected = { device, payload: await response.json() };
+    break;
+  }
+  if (!selected) {
+    text("status", "No enrolled security key in this browser can approve this Windows UAC request.");
+    return;
+  }
+  const sealed = selected.payload.sealed;
+  const shared = sodium.crypto_scalarmult(unb64(selected.device.boxSecret), unb64(sealed.ephemeral_pub));
+  if (shared.every(value => value === 0)) throw new Error("invalid shared secret");
+  const raw = sodium.crypto_aead_chacha20poly1305_ietf_decrypt(
+    null, unb64(sealed.ciphertext), null, unb64(sealed.nonce), shared,
+  );
+  const request = JSON.parse(dec.decode(raw));
+  if (request.version !== UAC_WIRE_VERSION || request.type !== "windows_uac_elevation_request" ||
+      request.request_id !== id || !request.trusted || !request.observed) {
+    throw new Error("Windows UAC request mismatch");
+  }
+  const headers = {
+    authorization: `Bearer ${selected.device.apiToken}`,
+    "content-type": "application/json",
+  };
+  const acknowledgement = await fetch(`/api/v1/uac/${id}/ack`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ type: "alive", version: 1, request_id: id }),
+  });
+  if (!acknowledgement.ok) throw new Error(`UAC acknowledgement failed ${acknowledgement.status}`);
+  presentUac(request, acknowledgement);
+
+  const approveButton = document.getElementById("approve");
+  const denyButton = document.getElementById("deny");
+  let sending = false;
+
+  approveButton.addEventListener("click", async () => {
+    if (sending) return;
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      text("status", "This browser cannot use a passkey to approve this Windows UAC request.");
+      return;
+    }
+    sending = true;
+    approveButton.disabled = denyButton.disabled = true;
+    try {
+      const challenge = await uacApproveChallenge(raw);
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge,
+          rpId: location.hostname,
+          allowCredentials: [{ type: "public-key", id: unb64(selected.device.credentialId) }],
+          userVerification: "required",
+          timeout: 90000,
+        },
+      });
+      const body = {
+        type: "windows_uac_approve_webauthn",
+        version: UAC_WIRE_VERSION,
+        request_id: id,
+        device_fingerprint: selected.device.fingerprint,
+        credential_id: b64(assertion.rawId),
+        authenticator_data: b64(assertion.response.authenticatorData),
+        client_data_json: b64(assertion.response.clientDataJSON),
+        signature: b64(assertion.response.signature),
+      };
+      const response = await fetch(`/api/v1/uac/${id}/approve-webauthn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`UAC approval failed ${response.status}`);
+      text("status", "Approval sent.");
+      document.getElementById("actions").hidden = true;
+    } catch (error) {
+      console.error(error);
+      text("status", error?.name === "NotAllowedError" || error?.name === "AbortError"
+        ? "Passkey cancelled. No decision was sent. Try again or close this page."
+        : "Could not confirm delivery. Check Windows UAC before trying again.");
+      sending = false;
+      approveButton.disabled = denyButton.disabled = false;
+    }
+  });
+
+  denyButton.addEventListener("click", async () => {
+    if (sending) return;
+    sending = true;
+    approveButton.disabled = denyButton.disabled = true;
+    try {
+      const denyKey = await deriveUacDenyKey(shared);
+      const mac = await uacDenyMac(denyKey, raw, id, selected.device.fingerprint);
+      const body = {
+        type: "windows_uac_deny",
+        version: UAC_WIRE_VERSION,
+        request_id: id,
+        device_fingerprint: selected.device.fingerprint,
+        mac: b64(mac),
+      };
+      const response = await fetch(`/api/v1/uac/${id}/deny`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`UAC denial failed ${response.status}`);
+      text("status", "Denied.");
+      document.getElementById("actions").hidden = true;
+    } catch (error) {
+      console.error(error);
+      text("status", "Could not confirm delivery. Check Windows UAC before trying again.");
+      sending = false;
+      approveButton.disabled = denyButton.disabled = false;
+    }
+  });
+}
+
 // Keep the formatter available to the small, DOM-free unit test as well as
 // the page. The approval flow still starts only in a browser document.
 if (typeof globalThis !== "undefined") {
   globalThis.OshiokiApprovalReview = {
     escapeReview, formatEnvironment, quoteReviewString, formatInvocation,
     commandVersion, validateCommandRequest, executionDetails, formatEditEditor,
+    uacApproveChallenge, deriveUacDenyKey, uacDenyMac, validatePending, pendingKinds,
+    isUacShell, uacEffectiveSignature, uacTrustStateLabel, uacPublisherLabel,
+    uacApplicationLabel, uacOriginLabel, buildUacPresentation,
   };
   globalThis.OshiokiPush = {
     parseEnrollmentUrl, pushSupport, pushSubscriptionRequest, pushStatusText,
@@ -1306,6 +1746,7 @@ if (typeof document !== "undefined" && document.body) {
   else if (page === "enroll") flow = enrollment();
   else if (page === "auth") flow = authentication();
   else if (page === "tool") flow = toolApproval();
+  else if (page === "uac") flow = uacApproval();
   else flow = approval();
   flow?.catch(failure);
 }

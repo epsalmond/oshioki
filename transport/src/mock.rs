@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow};
 use oshioki_protocol::{
     ActivationV1, DecisionV1, EnrollmentIntentV1, EnrollmentSubmissionV1, ToolApprovalDecisionV1,
-    auth_v1::AuthDecisionV1,
+    UacDecisionV1, auth_v1::AuthDecisionV1,
 };
 
 use crate::{
@@ -39,6 +39,8 @@ struct MockState {
     hook_verdicts: VecDeque<Result<DecisionV1>>,
     /// Verdicts queued by the test for `request_authentication`.
     hook_auth_verdicts: VecDeque<Result<AuthDecisionV1>>,
+    /// Verdicts queued by the test for `request_uac`.
+    hook_uac_verdicts: VecDeque<Result<UacDecisionV1>>,
     /// Verdicts queued by the test for `request_tool_approval`.
     hook_tool_verdicts: VecDeque<Result<ToolApprovalDecisionV1>>,
     /// Submissions queued by the test for `publish_enrollment_intent`.
@@ -73,6 +75,11 @@ impl MockTransport {
     /// `request_authentication` call.
     pub fn push_auth_verdict(&self, decision: AuthDecisionV1) {
         self.lock().hook_auth_verdicts.push_back(Ok(decision));
+    }
+
+    /// Queues one Windows UAC verdict for the next `request_uac` call.
+    pub fn push_uac_verdict(&self, decision: UacDecisionV1) {
+        self.lock().hook_uac_verdicts.push_back(Ok(decision));
     }
 
     /// Queues one browser tool verdict for the next tool approval call.
@@ -164,6 +171,28 @@ impl HookTransport for MockTransport {
         Box::pin(async move {
             progress(HookProgress::WaitingForApproval);
             Ok(Box::pin(futures::stream::iter(outcomes)) as DecisionStream<AuthDecisionV1>)
+        })
+    }
+
+    fn request_uac(
+        &self,
+        host: &str,
+        _request_id: &str,
+        payload: Vec<u8>,
+        _timeout: std::time::Duration,
+        _has_browser_recipient: bool,
+        progress: std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
+    ) -> BoxFuture<'_, DecisionStream<UacDecisionV1>> {
+        let outcomes = {
+            let mut state = self.lock();
+            state
+                .published
+                .push((format!("oshioki.uac.{host}"), payload));
+            queued_candidates(&mut state.hook_uac_verdicts)
+        };
+        Box::pin(async move {
+            progress(HookProgress::WaitingForApproval);
+            Ok(Box::pin(futures::stream::iter(outcomes)) as DecisionStream<UacDecisionV1>)
         })
     }
 
@@ -394,6 +423,60 @@ mod tests {
             .request_authentication(
                 "host-1",
                 "req-1",
+                Vec::new(),
+                std::time::Duration::from_secs(1),
+                false,
+                std::sync::Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        assert!(decisions.next().await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn mock_carries_a_uac_verdict_on_its_own_subject() {
+        let transport = MockTransport::new();
+        let denial = oshioki_protocol::UacDenyV1 {
+            version: oshioki_protocol::UAC_WIRE_VERSION,
+            request_id: "uac-1".into(),
+            device_fingerprint: "fp-1".into(),
+            mac: "bWFj".into(),
+        };
+        transport.push_uac_verdict(UacDecisionV1::Deny(denial.clone()));
+        let mut decisions = transport
+            .request_uac(
+                "win-host",
+                &denial.request_id,
+                b"uac-sealed".to_vec(),
+                std::time::Duration::from_secs(1),
+                false,
+                std::sync::Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let decision = decisions.next().await.unwrap().unwrap();
+        assert_eq!(decision, UacDecisionV1::Deny(denial));
+        assert!(decisions.next().await.unwrap().is_err());
+        assert!(decisions.next().await.is_none());
+        assert_eq!(
+            transport.published(),
+            [("oshioki.uac.win-host".to_string(), b"uac-sealed".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_uac_without_a_queued_verdict_fails() {
+        let transport = MockTransport::new();
+        transport.push_verdict(DecisionV1::Deny(oshioki_protocol::DenyV1 {
+            version: VERSION_V1,
+            request_id: "uac-1".into(),
+            device_fingerprint: "fp-1".into(),
+            signature: None,
+        }));
+        let mut decisions = transport
+            .request_uac(
+                "win-host",
+                "uac-1",
                 Vec::new(),
                 std::time::Duration::from_secs(1),
                 false,

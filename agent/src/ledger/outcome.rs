@@ -5,7 +5,7 @@
 //! neither what is published nor how a claim is answered.
 
 use anyhow::Result;
-use oshioki_protocol::{AuthDecisionV1, DecisionV1};
+use oshioki_protocol::{AuthDecisionV1, DecisionV1, UacDecisionV1};
 use serde::{Deserialize, Serialize};
 
 use crate::touchid::Outcome;
@@ -35,7 +35,7 @@ impl<T> LocalOutcome<T> {
     pub fn from_prompt(result: Result<Outcome<T>>) -> Self {
         match result {
             Ok(Outcome::Approved(value)) => Self::Signed(value),
-            Ok(Outcome::Denied) => Self::Dismissed,
+            Ok(Outcome::Denied | Outcome::ExplicitlyDenied) => Self::Dismissed,
             Ok(Outcome::Expired) => Self::Expired,
             Ok(Outcome::Unreviewed) => Self::Unreviewed,
             Err(_) => Self::Failed,
@@ -122,6 +122,17 @@ impl From<&LocalOutcome<DecisionV1>> for ReceiptOutcome {
 impl From<&LocalOutcome<AuthDecisionV1>> for ReceiptOutcome {
     fn from(outcome: &LocalOutcome<AuthDecisionV1>) -> Self {
         outcome.receipt(|_| Decision::Authenticate)
+    }
+}
+
+impl From<&LocalOutcome<UacDecisionV1>> for ReceiptOutcome {
+    fn from(outcome: &LocalOutcome<UacDecisionV1>) -> Self {
+        outcome.receipt(|decision| match decision {
+            UacDecisionV1::ApproveNative(_) | UacDecisionV1::ApproveWebauthn(_) => {
+                Decision::Approve
+            }
+            UacDecisionV1::Deny(_) => Decision::Deny,
+        })
     }
 }
 

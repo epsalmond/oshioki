@@ -63,6 +63,8 @@ again to get a new token. Removing a push subscription leaves the token valid.
 
 ## Windows elevation
 
+### CLI elevation (`osudo`)
+
 Treat the caller, its process environment, working folder and pipe messages
 as untrusted. The service accepts only local connections, verifies the
 Windows token SID against its configured callers, and sends a sealed request
@@ -79,6 +81,69 @@ trust. The protected directory search and encoded PowerShell refusal help
 review commands. They cannot make a shell or arbitrary installer safe.
 Disconnects close the job. Effects that have already happened can persist.
 
+### Windows Desktop UAC
+
+Desktop UAC uses a separate `SYSTEM`-only named pipe whose DACL
+(`O:SYD:P(A;;GA;;;SY)`) excludes `BUILTIN\Administrators` (`BA`) and rejects
+remote clients. `OshiokiElevation` verifies via
+`GetNamedPipeClientProcessId` that the connected peer is
+`%SystemRoot%\System32\consent.exe` spawned directly by the `Appinfo`
+service; `oshioki_uac_cp.dll` likewise refuses every usage scenario except
+`CPUS_CREDUI` with `CREDUIWIN_ENUMERATE_ADMINS` running as `SYSTEM` inside
+`%SystemRoot%\System32\consent.exe`, rejecting `CPUS_LOGON`, non-admin
+CredUI, and non-`consent.exe` hosts. Together these checks mitigate
+`CREDUIWIN_SECURE_PROMPT` credential-harvesting attacks where an unprivileged
+or non-`Appinfo` caller invokes Credential UI to capture the ephemeral
+credential. `OshiokiElevation` also enforces `OSHIOKI_ALLOWED_SIDS` on the
+requesting user SID before inspecting target binaries or publishing to NATS,
+and applies a 5-second per-SID post-denial cooldown after an explicit
+**Deny** verdict to prevent back-to-back approver spam.
+
+The dedicated local administrator account (`oshioki-admin` by default) is
+never the built-in `Administrator` (RID 500 or other built-in RIDs), never
+the invoking administrator running `configure-uac`, never a pre-existing
+local account lacking Oshioki's ownership marker, and never any SID in
+`OSHIOKI_ALLOWED_SIDS`. It is hidden from the sign-in screen
+(`Winlogon\SpecialAccounts\UserList`), denied network and Remote Desktop
+logon rights (`SeDenyNetworkLogonRight`,
+`SeDenyRemoteInteractiveLogonRight`), and kept disabled with a freshly
+scrambled 32-character random password at rest and on service startup and
+shutdown. Teardown uses disable-first ordering (`UF_ACCOUNTDISABLE` before
+password scramble), logs teardown failures to `service.log`, and enforces
+startup lock verification: if startup disable/scramble fails, the service
+refuses all Desktop UAC requests while keeping `osudo` running. On a verified
+approval, a serialized lock rechecks the pin and enables the account under a
+drop-guarded lease that hands the one-time password directly to `consent.exe`
+and performs best-effort disable-first teardown when `consent.exe` exits or
+after a 10-second cap (teardown cannot run across a hard process abort or
+transient OS error, which startup locking and failure logging mitigate).
+
+Desktop UAC requires a pinned `SecureEnclave` or `Webauthn` approver (never
+`Software`). Neither kind provides hardware attestation: `SecureEnclave` is
+self-reported by the pairing client and `WebAuthn` is unattested, so a
+software or synced passkey qualifies if the operator enrolls it (see
+[enrollment trust](#enrollment-trust)). Enrolling a browser or phone for UAC
+carries the same [browser approval trust](#who-you-trust-for-browser-approvals)
+trade-off: you trust the `oshioki-server` operator and TLS terminators for
+what the approval page displays, whereas `osudo` remains `SecureEnclave`-only.
+Fast-fail **Deny** uses a per-request ECDH-MAC derived under separate HMAC
+domains (`oshioki/uac/deny-key/v1` and `oshioki/uac/deny/v1`); it can abort a
+pending prompt without enabling the admin account and prevents unauthenticated
+NATS co-tenants from injecting denials to cause denial of service.
+
+`Microsoft-Antimalware-UacScan` ETW records (filtered to live
+`SYSTEM`-owned `consent.exe` emitters and timestamps at or after the
+connecting `consent.exe` process creation time) and service enrichment
+(`WinVerifyTrust`, file SHA-256, `Zone.Identifier`, caller process chain,
+COM CLSID) are **observed context, not execution enforcement**.
+`WinVerifyTrust` performs local trust verification using cached trust data
+without online OCSP or CRL revocation enforcement (`WTD_REVOKE_NONE` /
+`WTD_CACHE_ONLY_URL_RETRIEVAL`), and target inspection rejects non-local-disk
+paths before touching the filesystem. Windows `AppInfo` launches the elevated
+process after `consent.exe` succeeds. Approving an interactive shell or an
+installer with file dialogs grants full local administrator reach inside that
+desktop session.
+
 Windows administrators and SYSTEM control the installation, pipe policy
 and private state. Protect backups of `%ProgramData%\Oshioki` the same way.
 Check the [signed release provenance](docs/windows.md#get-and-verify-the-installer)
@@ -87,9 +152,12 @@ See [Windows recovery and revocation](docs/windows.md#revoke-and-recover).
 
 ## Scope notes for reviewers
 
-- Plaintext sudo commands must never enter SQLite, logs, notifications, or
-  metrics. ntfy messages may carry host, user, request ID, and `/r/<id>` URL
-  only.
+- Plaintext sudo commands and encrypted Windows UAC target context must never
+  enter SQLite, logs, notifications, or metrics. As with command and auth
+  envelopes, unencrypted envelope routing headers (`host`, `user`,
+  `request_id`, and timestamps) are stored in SQLite for routing and
+  retention, and ntfy messages may carry host, user, request ID, and
+  `/r/<id>` (or `/u/<id>`) URL only.
 - The server alone must never be able to produce an approval the hook accepts.
   The hook must verify a pinned device's signature over the request, even
   when the server also delivers the browser's review page.
@@ -99,8 +167,11 @@ See [Windows recovery and revocation](docs/windows.md#revoke-and-recover).
   from `/etc/oshioki`, and run curl with `-q`. Command approval also checks
   whether `/etc/sudoers.d/oshioki` exists.
 - Release agent builds must offer no prompt bypass: `run --auto` exists only
-  under the `unattended` cargo feature.
+  under the `unattended` cargo feature (and never answers Windows UAC
+  requests).
 - Keep `unsafe` inside the macOS `enclave` crate, the sudo plugin and PAM
-  boundaries, and `windows/src/win.rs` for Win32 handles, ACLs, pipe
-  authentication and process jobs. Review every ownership, threading and
-  impersonation invariant. Keep Windows policy and parsing in safe Rust.
+  boundaries, `windows/src/win.rs` (Win32 handles, ACLs, pipe authentication
+  and process jobs), `windows/src/uac_*.rs` (ETW, Win32, NetAPI and LSA
+  boundaries), and `windows-uac-cp/` (COM/Win32 Credential Provider boundary).
+  Review every ownership, threading and impersonation invariant. Keep Windows
+  policy and parsing in safe Rust.

@@ -1866,6 +1866,17 @@ dependencies = [
  "windows-service",
  "windows-sys 0.61.2",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "oshioki-windows-uac-cp"
+version = "0.9.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
