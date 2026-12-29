@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-12-28
+## [0.9.1] - 2026-12-29
+
+Version 0.9.0 was never published. Its macOS release build failed a bundle
+integrity check because `scripts/mac/bundle-agent` ad-hoc signed `Oshioki.app`
+before `scripts/build-darwin-artifact` verified the copied agent binary. This
+release fixes that script and ships the same features.
 
 ### Added
 
