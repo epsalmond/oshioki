@@ -25,7 +25,7 @@ ARCH="${DEB_ARCH:-amd64}"
 for artifact in oshioki liboshioki_plugin.so liboshioki_pam.so oshioki-server oshioki-browser-relay oshioki-google-login-setup oshioki-browser-service SHA256SUMS; do
   [ -f "$STAGE_DIR/$artifact" ] || { echo "build-deb: missing $STAGE_DIR/$artifact" >&2; exit 1; }
 done
-for name in oshioki liboshioki_plugin.so liboshioki_pam.so oshioki-browser-relay oshioki-google-login-setup oshioki-browser-service; do
+for name in oshioki liboshioki_plugin.so liboshioki_pam.so oshioki-server oshioki-browser-relay oshioki-google-login-setup oshioki-browser-service; do
   awk -v name="$name" '$2 == name {found=1} END {exit !found}' "$STAGE_DIR/SHA256SUMS" \
     || { echo "build-deb: SHA256SUMS has no entry for $name" >&2; exit 1; }
 done
