@@ -1,7 +1,7 @@
 //! macOS manual approval window demo. --render never creates a key or window.
 
 #[cfg(any(target_os = "macos", test))]
-const SAMPLE_NAMES: [&str; 7] = [
+const SAMPLE_NAMES: [&str; 10] = [
     "short",
     "windows",
     "long",
@@ -9,6 +9,9 @@ const SAMPLE_NAMES: [&str; 7] = [
     "sudo",
     "sudoedit",
     "sudoedit-long",
+    "agent-caution",
+    "agent-ok",
+    "agent-checking",
 ];
 
 #[cfg(any(target_os = "macos", test))]
@@ -22,7 +25,7 @@ fn select_sample(names: &[std::ffi::OsString]) -> anyhow::Result<&'static str> {
                 anyhow::anyhow!("unknown sample {}", name.to_string_lossy().escape_debug())
             }),
         _ => anyhow::bail!(
-            "choose one sample: short, windows, long, escaped, sudo, sudoedit, or sudoedit-long"
+            "choose one sample: short, windows, long, escaped, sudo, sudoedit, sudoedit-long, agent-caution, agent-ok, or agent-checking"
         ),
     }
 }
@@ -39,6 +42,10 @@ mod tests {
         assert_eq!(
             select_sample(&["sudoedit-long".into()]).unwrap(),
             "sudoedit-long"
+        );
+        assert_eq!(
+            select_sample(&["agent-caution".into()]).unwrap(),
+            "agent-caution"
         );
         assert!(select_sample(&["typo".into()]).is_err());
         assert!(select_sample(&["short".into(), "long".into()]).is_err());
@@ -97,12 +104,14 @@ mod demo {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn samples(now: i64) -> Result<Vec<Sample>> {
         let nonce = encode_base64url(&[7; 16]);
         let mut samples = command_samples(now, &nonce)?;
         samples.push(sudo_sample(now, nonce.clone())?);
         samples.push(sudoedit_sample(now, nonce.clone())?);
-        samples.push(sudoedit_long_sample(now, nonce)?);
+        samples.push(sudoedit_long_sample(now, nonce.clone())?);
+        samples.extend(agent_samples(now, &nonce)?);
         Ok(samples)
     }
 
@@ -189,6 +198,9 @@ mod demo {
                     },
                 ],
                 session: Some(label.into()),
+                reason: None,
+                origin: None,
+                supports_filter_deny: false,
                 issued_at: now,
                 expires_at: now + 60,
             };
@@ -240,6 +252,9 @@ mod demo {
                 },
             ],
             session: Some("Check sudoers".into()),
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: now,
             expires_at: now + 60,
         };
@@ -298,6 +313,9 @@ mod demo {
                 },
             ],
             session: Some("Update nginx sites".into()),
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: now,
             expires_at: now + 60,
         };
@@ -308,6 +326,155 @@ mod demo {
             challenge: approve_challenge,
             raw: serde_json::to_vec(&request)?,
         })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn agent_samples(now: i64, nonce: &str) -> Result<Vec<Sample>> {
+        use oshioki_agent::safety_filter::{FilterEvaluation, FilterSignal, FilterVerdict};
+        use oshioki_protocol::OriginRefV1;
+
+        let make_req = |id: &str,
+                        host: &str,
+                        cwd: &str,
+                        command: &str,
+                        args: &[&str],
+                        reason: &str,
+                        origin_kind: &str,
+                        origin_target: &str|
+         -> Result<RequestV1> {
+            let req = RequestV1 {
+                version: VERSION_V1,
+                request_id: id.into(),
+                nonce: nonce.to_owned(),
+                host: host.into(),
+                user: "codex".into(),
+                uid: 501,
+                runas_uid: 0,
+                execution: None,
+                cwd: cwd.into(),
+                tty: None,
+                command: command.into(),
+                argv: std::iter::once(command.to_owned())
+                    .chain(args.iter().map(|s| (*s).to_owned()))
+                    .collect(),
+                pid_chain: vec!["sudo (2406)".into(), "codex (2383)".into()],
+                env: vec![EnvEntryV1 {
+                    name: "PATH".into(),
+                    value: "/usr/bin:/bin".into(),
+                }],
+                session: Some("Deploy helper".into()),
+                reason: Some(reason.into()),
+                origin: Some(OriginRefV1 {
+                    kind: origin_kind.into(),
+                    target: origin_target.into(),
+                }),
+                supports_filter_deny: true,
+                issued_at: now,
+                expires_at: now + 60,
+            };
+            req.validate()?;
+            Ok(req)
+        };
+
+        let caution_req = make_req(
+            "sample-agent-caution",
+            "web-01",
+            "/etc/caddy",
+            "/usr/bin/systemctl",
+            &["restart", "caddy"],
+            "Restart caddy after renewing the internal TLS certificate and validating Caddyfile syntax.",
+            "rex",
+            "block:01a2ba93-8f93-77e0-8247-54575521644e",
+        )?;
+        let caution_eval = FilterEvaluation {
+            filter_name: "jev".into(),
+            verdict: FilterVerdict::Warn,
+            summary: "Restarts a live network service; verify the unit name before approving."
+                .into(),
+            feedback: None,
+            signals: vec![
+                FilterSignal {
+                    label: "risk".into(),
+                    value: "caution (0.68)".into(),
+                },
+                FilterSignal {
+                    label: "matches".into(),
+                    value: "0.94".into(),
+                },
+            ],
+            elapsed_ms: 190,
+            deterministic: true,
+        };
+        let caution_view = ApprovalView::command(&caution_req)
+            .with_opener_label("Rex")
+            .with_filter_evaluation(&caution_eval);
+
+        let ok_req = make_req(
+            "sample-agent-ok",
+            "web-01",
+            "/etc/nginx",
+            "/usr/bin/systemctl",
+            &["reload", "nginx"],
+            "Gracefully reload nginx after testing upstream configuration with nginx -t.",
+            "rex",
+            "block:01a2ba93-8f93-77e0-8247-54575521644e",
+        )?;
+        let ok_eval = FilterEvaluation {
+            filter_name: "jev".into(),
+            verdict: FilterVerdict::Ok,
+            summary: "Graceful service reload aligns with the stated reason.".into(),
+            feedback: None,
+            signals: vec![
+                FilterSignal {
+                    label: "risk".into(),
+                    value: "allow (0.96)".into(),
+                },
+                FilterSignal {
+                    label: "matches".into(),
+                    value: "0.98".into(),
+                },
+            ],
+            elapsed_ms: 142,
+            deterministic: true,
+        };
+        let ok_view = ApprovalView::command(&ok_req)
+            .with_opener_label("Rex")
+            .with_filter_evaluation(&ok_eval);
+
+        let checking_req = make_req(
+            "sample-agent-checking",
+            "dev-box",
+            "/srv/app",
+            "/usr/bin/apt-get",
+            &["install", "-y", "ripgrep"],
+            "Install ripgrep so the investigation can search build logs quickly.",
+            "wezterm",
+            "pane-14",
+        )?;
+        let checking_view = ApprovalView::command(&checking_req)
+            .with_opener_label("WezTerm")
+            .with_filter_checking("claude");
+
+        Ok(vec![
+            Sample {
+                name: "agent-caution",
+                text: caution_view.into(),
+                challenge: approve_challenge,
+                raw: serde_json::to_vec(&caution_req)?,
+            },
+            Sample {
+                name: "agent-ok",
+                text: ok_view.into(),
+                challenge: approve_challenge,
+                raw: serde_json::to_vec(&ok_req)?,
+            },
+            Sample {
+                name: "agent-checking",
+                text: checking_view.into(),
+                challenge: approve_challenge,
+                raw: serde_json::to_vec(&checking_req)?,
+            },
+        ])
     }
 
     fn sudo_sample(now: i64, nonce: String) -> Result<Sample> {
@@ -330,6 +497,8 @@ mod demo {
             submitted: SubmittedAuthContextV1 {
                 session: Some("Build review".into()),
                 agent_label: None,
+                reason: None,
+                origin: None,
                 invocation: AuthInvocationV1::Truncated {
                     command: Some("/usr/bin/install".into()),
                     argv: vec!["/usr/bin/install".into(), "-m".into(), "0755".into()],

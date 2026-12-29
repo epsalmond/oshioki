@@ -8,8 +8,9 @@
 #![allow(dead_code)]
 
 use oshioki_agent::ledger_view::{
-    Account, CapturedCommand, Change, Decision, Delivery, EditReceipt, Executable, LedgerFacts,
-    LedgerView, Moment, Outcome, ReceiptFacts, Refusal, Service, Settings, ThisMac, Transport,
+    Account, CapturedCommand, Change, Decision, Delivery, EditReceipt, Executable, FilterFacts,
+    LedgerFacts, LedgerView, Moment, Outcome, ReceiptFacts, Refusal, Service, Settings, ThisMac,
+    Transport,
 };
 
 /// Where a prototype starts, or what a screenshot shows.
@@ -145,6 +146,9 @@ fn command(id: u64, ago: i64, host: &str, path: &str) -> ReceiptFacts {
         executable: Executable::Resolved(path.into()),
         captured: None,
         edit: None,
+        agent_reason: None,
+        origin: None,
+        filter: None,
         recipients: vec![MAC.into(), PHONE.into(), TABLET.into()],
     }
 }
@@ -185,6 +189,38 @@ fn everyday() -> Vec<ReceiptFacts> {
     local.transport = Transport::Socket;
     let mut database = command(7, DAY + 5 * HOUR, "nas", "/usr/bin/pg_dump");
     database.target = account("postgres", 113);
+    let mut auto_denied = ended(
+        command(14, 18 * MINUTE, "prod-web", "/usr/bin/rm"),
+        Outcome::AutoDenied,
+        Delivery::Sent,
+    );
+    auto_denied.captured = Some(CapturedCommand {
+        argv: vec![
+            "/usr/bin/rm".into(),
+            "-rf".into(),
+            "/var/lib/postgresql/data".into(),
+        ],
+        cwd: Some("/srv/app".into()),
+    });
+    auto_denied.agent_reason =
+        Some("Clean up temporary cache directory after failed migration.".into());
+    auto_denied.origin = Some((
+        "rex".into(),
+        "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
+    ));
+    auto_denied.filter = Some(FilterFacts {
+        filter_name: "jev".into(),
+        verdict_label: "Deny",
+        summary: Some("Destructive removal of PostgreSQL data directory mismatches stated reason.".into()),
+        feedback: Some(
+            "Target /var/lib/postgresql/data is a database directory, not a cache. Specify the exact cache subdirectory."
+                .into(),
+        ),
+        signals: vec![
+            ("risk".into(), "block (0.97)".into()),
+            ("matches_reason".into(), "0.08".into()),
+        ],
+    });
     vec![
         command(1, 0, "nas", "/usr/bin/systemctl"),
         sudoedit(13, 4 * MINUTE, "build", "/usr/bin/less", &["sudoers"]),
@@ -193,6 +229,7 @@ fn everyday() -> Vec<ReceiptFacts> {
             Outcome::Signed(Decision::Deny),
             Delivery::Sent,
         ),
+        auto_denied,
         local,
         ended(
             command(4, 4 * HOUR, "build-vm", "/usr/bin/docker"),

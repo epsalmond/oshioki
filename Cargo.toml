@@ -90,6 +90,7 @@ hmac = { version = "0.12" }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 rand = { version = "0.8" }
 chacha20poly1305 = { version = "0.10" }
+zeroize = { version = "1", features = ["derive"] }
 # coset = { version = "0.3" } # unused, we parse CBOR directly
 
 # Serde
@@ -100,6 +101,7 @@ ciborium = { version = "0.2.2" }
 # HTTP
 axum = { version = "0.7", features = ["http1", "tokio", "json"] }
 tower = { version = "0.4" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

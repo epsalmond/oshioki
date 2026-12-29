@@ -12,6 +12,7 @@
 #import "embedded_touch.h"
 
 typedef int32_t (*AttemptState)(const void *);
+typedef void (*OpenOriginCallback)(const void *);
 typedef NS_ENUM(int32_t, ReviewResult) {
     ReviewAuthenticated, ReviewDenied, ReviewExpired, ReviewUnavailable,
     ReviewFailed, ReviewLocked, ReviewInterrupted
@@ -29,7 +30,13 @@ enum { DetailCount = 7 };
 typedef NS_ENUM(NSUInteger, Field) {
     FieldTitle, FieldCommandLabel, FieldCommand, FieldWarning, FieldEnvironmentLabel,
     FieldEnvironment, FieldSignatureScope, FieldPromptKind, FieldFirstDetail,
-    FieldCount = FieldFirstDetail + 2 * DetailCount
+    FieldAgentReason = FieldFirstDetail + 2 * DetailCount,
+    FieldFilterTone,
+    FieldFilterTitle,
+    FieldFilterSummary,
+    FieldFilterSignals,
+    FieldOpenerLabel,
+    FieldCount
 };
 
 typedef NS_ENUM(NSInteger, SealPhase) { SealReview, SealScroll, SealReady, SealPaused };
@@ -53,6 +60,7 @@ static NSColor *Muted(void) { return Tone(0x595e69, 0xb6bbc7); }
 static NSColor *Edge(void) { return Tone(0xdcdde2, 0x383d47); }
 static NSColor *Accent(void) { return Tone(0xca271c, 0xff594b); }
 static NSColor *Amber(void) { return Tone(0x855000, 0xffd397); }
+static NSColor *GoodTone(void) { return Tone(0x1b6b3a, 0x6ee79c); }
 
 static void FillRounded(NSRect bounds, CGFloat radius, NSColor *fill, NSColor *stroke) {
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5)
@@ -234,6 +242,57 @@ static void StrokeArc(NSRect bounds, CGFloat fraction, CGFloat lineWidth, NSColo
 }
 @end
 
+@interface OshiokiOpenerButton : NSButton
+@end
+@implementation OshiokiOpenerButton
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect pill = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSColor *fill = self.highlighted ? Tone(0xe4e7ee, 0x343944) : Tone(0xf3f4f7, 0x262a33);
+    FillRounded(pill, NSHeight(pill) / 2, fill, Edge());
+    [super drawRect:dirtyRect];
+}
+@end
+
+@interface OshiokiAgentCard : OshiokiFlippedView
+@end
+@implementation OshiokiAgentCard
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect inset = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:inset xRadius:10 yRadius:10];
+    [Tone(0xf5f6f9, 0x161920) setFill];
+    [clip fill];
+    // Subordinate left accent bar signaling untrusted agent-supplied context, clipped to corners.
+    [NSGraphicsContext saveGraphicsState];
+    [clip addClip];
+    [Tone(0x8e95a3, 0x5c6370) setFill];
+    NSRectFill(NSMakeRect(NSMinX(inset), NSMinY(inset), 3.5, NSHeight(inset)));
+    [NSGraphicsContext restoreGraphicsState];
+    [Edge() setStroke];
+    clip.lineWidth = 1;
+    [clip stroke];
+}
+@end
+
+@interface OshiokiFilterCard : OshiokiFlippedView
+@property(nonatomic, copy) NSString *tone;
+@end
+@implementation OshiokiFilterCard
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSColor *fill = Tone(0xf4f5f8, 0x161920);
+    NSColor *stroke = Edge();
+    if ([self.tone isEqualToString:@"ok"]) {
+        fill = Tone(0xedf8f1, 0x13241a);
+        stroke = Tone(0xbbe3c8, 0x244933);
+    } else if ([self.tone isEqualToString:@"warn"]) {
+        fill = Tone(0xfff7e6, 0x292011);
+        stroke = Tone(0xf0cfa0, 0x59421d);
+    }
+    FillRounded(self.bounds, 10, fill, stroke);
+}
+@end
+
 @interface OshiokiDenyButton : NSButton
 @property(nonatomic) BOOL showsEscape;
 @end
@@ -378,6 +437,17 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic, strong) NSData *layoutLogo;
 @property(nonatomic) BOOL reflowingDisplay;
 @property(nonatomic, strong) OshiokiCommandBackground *commandBackground;
+@property(nonatomic, strong) OshiokiOpenerButton *openerButton;
+@property(nonatomic, strong) OshiokiAgentCard *agentCard;
+@property(nonatomic, strong) NSTextField *agentHeader;
+@property(nonatomic, strong) NSTextField *agentBadge;
+@property(nonatomic, strong) NSScrollView *agentPane;
+@property(nonatomic) BOOL agentDismissedForWarn;
+@property(nonatomic, strong) OshiokiFilterCard *filterCard;
+@property(nonatomic, strong) NSImageView *filterIcon;
+@property(nonatomic, strong) NSTextField *filterTitleLabel;
+@property(nonatomic, strong) NSTextField *filterSignalsLabel;
+@property(nonatomic, strong) NSTextField *filterSummaryLabel;
 @property(nonatomic, strong) OshiokiCountdownRing *countdownRing;
 @property(nonatomic, strong) OshiokiDenyButton *denyButton;
 @property(nonatomic, strong) NSTextField *commandHint;
@@ -410,6 +480,8 @@ static OshiokiFlippedView *DetailRows(NSArray<NSString *> *copy, CGFloat width, 
 @property(nonatomic, strong) id access;
 @property(nonatomic) uint64_t session;
 @property(nonatomic) AttemptState attemptState;
+@property(nonatomic) OpenOriginCallback openOrigin;
+@property(nonatomic) const void *openOriginCtx;
 @property(nonatomic) VisibilityDecision visibilityDecision;
 @property(nonatomic) void (*ledgerDidClose)(void);
 @property(nonatomic) BOOL wasVisible;
@@ -494,6 +566,39 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
         initWithFrame:NSMakeRect(width - inset - 87, logoTop + (logoSize - 18) / 2, 18, 18)];
     [self.surface addSubview:self.countdownRing];
 
+    self.openerButton = nil;
+    if (copy[FieldOpenerLabel].length > 0) {
+        NSString *pillTitle = [NSString stringWithFormat:@"Open in %@ (unverified) ↗", copy[FieldOpenerLabel]];
+        NSDictionary *pillAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: Ink(),
+        };
+        CGFloat brandEnd = inset + logoSize + 11 + 88;
+        CGFloat maxPillWidth = NSMinX(self.countdownRing.frame) - brandEnd - 10;
+        NSSize textSize = [pillTitle sizeWithAttributes:pillAttrs];
+        CGFloat pillWidth = ceil(textSize.width) + 18;
+        if (pillWidth > maxPillWidth) {
+            pillTitle = [NSString stringWithFormat:@"%@ (unverified) ↗", copy[FieldOpenerLabel]];
+            textSize = [pillTitle sizeWithAttributes:pillAttrs];
+            pillWidth = ceil(textSize.width) + 18;
+        }
+        pillWidth = MIN(maxPillWidth, MIN(240, pillWidth));
+        CGFloat pillX = NSMinX(self.countdownRing.frame) - pillWidth - 10;
+        if (pillWidth >= 80 && pillX >= brandEnd) {
+            OshiokiOpenerButton *pill = [OshiokiOpenerButton buttonWithTitle:pillTitle
+                                                                      target:self
+                                                                      action:@selector(openOriginAction:)];
+            pill.bordered = NO;
+            pill.attributedTitle = [[NSAttributedString alloc] initWithString:pillTitle attributes:pillAttrs];
+            pill.accessibilityLabel = pillTitle;
+            pill.toolTip = @"Agent-reported session locator (unverified)";
+            pill.accessibilityHelp = @"Opens the session locator reported by the requesting agent (unverified).";
+            pill.frame = NSMakeRect(pillX, logoTop + (logoSize - 24) / 2, pillWidth, 24);
+            [self.surface addSubview:pill];
+            self.openerButton = pill;
+        }
+    }
+
     CGFloat y = logoTop + logoSize + (compact || longCommand ? 11 : 19);
     NSTextField *title = Label(self.surface, @"", [NSFont systemFontOfSize:compact ? 22 : 28 weight:NSFontWeightSemibold],
         Ink(), NSZeroRect);
@@ -531,6 +636,35 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     self.scrollIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14
                                                                                          weight:NSFontWeightRegular];
 
+    self.agentCard = nil;
+    self.agentPane = nil;
+    self.agentDismissedForWarn = NO;
+    if (copy[FieldAgentReason].length > 0) {
+        self.agentCard = [OshiokiAgentCard new];
+        [self.surface addSubview:self.agentCard];
+        self.agentHeader = Label(self.agentCard, @"The agent says it wants to do this",
+            [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold], Muted(), NSZeroRect);
+        self.agentBadge = Label(self.agentCard, @"Unverified claim",
+            [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium], Muted(), NSZeroRect);
+        self.agentBadge.alignment = NSTextAlignmentRight;
+        NSTextView *agentDoc = DisplayDocument(copy[FieldAgentReason], @"Agent context",
+            [NSFont systemFontOfSize:compact ? 12.5 : 13], contentWidth - 26, 12, 2, 17);
+        self.agentPane = ScrollPane(agentDoc, @"Agent context");
+        [self.agentCard addSubview:self.agentPane];
+    }
+
+    self.filterCard = nil;
+    self.filterIcon = nil;
+    self.filterTitleLabel = nil;
+    self.filterSignalsLabel = nil;
+    self.filterSummaryLabel = nil;
+    if (copy[FieldFilterTone].length > 0) {
+        [self configureFilterCardWithTone:copy[FieldFilterTone]
+                                    title:copy[FieldFilterTitle]
+                                  summary:copy[FieldFilterSummary]
+                                  signals:copy[FieldFilterSignals]];
+    }
+
     self.detailsPane = ScrollPane(DetailRows(copy, contentWidth, compact), @"Request details");
     [self.surface addSubview:self.detailsPane];
     if (copy[FieldEnvironmentLabel].length > 0) {
@@ -563,40 +697,216 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     return [self layoutPanes];
 }
 
+- (void)configureFilterCardWithTone:(NSString *)tone
+                              title:(NSString *)title
+                            summary:(NSString *)summary
+                            signals:(NSString *)signals {
+    if (tone.length == 0) {
+        self.filterCard.hidden = YES;
+        return;
+    }
+    if (!self.filterCard) {
+        self.filterCard = [OshiokiFilterCard new];
+        if (self.detailsPane) {
+            [self.surface addSubview:self.filterCard positioned:NSWindowBelow relativeTo:self.detailsPane];
+        } else {
+            [self.surface addSubview:self.filterCard];
+        }
+        self.filterIcon = Icon(self.filterCard, @"ellipsis.circle", Muted(), NSMakeRect(12, 9, 16, 16));
+        self.filterTitleLabel = Label(self.filterCard, @"",
+            [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold], Ink(), NSZeroRect);
+        self.filterSignalsLabel = Label(self.filterCard, @"",
+            [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular], Muted(), NSZeroRect);
+        self.filterSignalsLabel.alignment = NSTextAlignmentRight;
+        self.filterSummaryLabel = Label(self.filterCard, @"",
+            [NSFont systemFontOfSize:12], Muted(), NSZeroRect);
+    }
+    self.filterCard.hidden = NO;
+    self.filterCard.tone = tone;
+    NSString *symbol = @"ellipsis.circle";
+    NSColor *accent = Muted();
+    if ([tone isEqualToString:@"ok"]) {
+        symbol = @"checkmark.shield";
+        accent = GoodTone();
+    } else if ([tone isEqualToString:@"warn"]) {
+        symbol = @"exclamationmark.shield";
+        accent = Amber();
+    }
+    self.filterIcon.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    self.filterIcon.contentTintColor = accent;
+    self.filterTitleLabel.textColor = [tone isEqualToString:@"checking"] ? Ink() : accent;
+    self.filterTitleLabel.stringValue = title ?: @"";
+    self.filterSignalsLabel.stringValue = signals ?: @"";
+    self.filterSummaryLabel.stringValue = summary ?: @"";
+    self.filterCard.needsDisplay = YES;
+}
+
+- (void)resizeWindowToSurface:(NSSize)size {
+    if (!self.window) return;
+    NSRect frame = self.window.frame;
+    frame.origin.y = NSMaxY(frame) - size.height;
+    NSRect available = self.displayVisibleFrame;
+    if (NSIsEmptyRect(available) && self.window.screen) available = self.window.screen.visibleFrame;
+    if (!NSIsEmptyRect(available)) {
+        frame.origin.y = MAX(NSMinY(available), MIN(NSMinY(frame), NSMaxY(available) - size.height));
+    }
+    frame.size = size;
+    [self.window setFrame:frame display:YES];
+}
+
+- (void)updateFilterTone:(NSString *)tone
+                   title:(NSString *)title
+                 summary:(NSString *)summary
+                 signals:(NSString *)signals {
+    if (self.closed) return;
+    if (self.layoutFields.count == FieldCount) {
+        NSMutableArray<NSString *> *updated = [self.layoutFields mutableCopy];
+        updated[FieldFilterTone] = tone ?: @"";
+        updated[FieldFilterTitle] = title ?: @"";
+        updated[FieldFilterSummary] = summary ?: @"";
+        updated[FieldFilterSignals] = signals ?: @"";
+        self.layoutFields = updated;
+    }
+    BOOL isWarn = [tone isEqualToString:@"warn"];
+    // Guard against synchronous AppKit occlusion/tick re-entry while reflowing,
+    // and reset sawEnd before the layout mutates the command viewport.
+    BOOL wasReflowing = self.reflowingDisplay;
+    self.reflowingDisplay = YES;
+    self.sawEnd = NO;
+    @try {
+        [self configureFilterCardWithTone:tone title:title summary:summary signals:signals];
+        if (![self layoutPanes]) {
+            // If an expanded environment or tall summary cannot fit a cramped
+            // display, collapse environment and/or hide summary before giving up.
+            if (self.disclosure && self.disclosure.state == NSControlStateValueOn) {
+                self.disclosure.state = NSControlStateValueOff;
+                self.environmentPane.hidden = YES;
+                self.disclosure.accessibilityExpanded = NO;
+                self.disclosureChevron.image = [NSImage imageWithSystemSymbolName:@"chevron.down"
+                                                         accessibilityDescription:nil];
+            }
+            if (![self layoutPanes]) {
+                self.filterSummaryLabel.stringValue = @"";
+                if (![self layoutPanes]) {
+                    if (isWarn && self.agentCard && !self.agentCard.hidden) {
+                        // Never hide a warn/recommends-deny banner: drop the
+                        // unverified agent context card first to keep the warn
+                        // strip visible on tight displays.
+                        self.agentDismissedForWarn = YES;
+                        self.agentCard.hidden = YES;
+                        [self layoutPanes];
+                    } else if (!isWarn) {
+                        self.filterCard.hidden = YES;
+                        [self layoutPanes];
+                    }
+                }
+            }
+        }
+        // layoutPanes skipped setFrame: while reflowingDisplay was YES; apply
+        // the new surface size to the panel window now before re-enabling ticks.
+        [self resizeWindowToSurface:self.surface.bounds.size];
+    } @finally {
+        self.reflowingDisplay = wasReflowing;
+    }
+    // Always re-arm the 1-second review gate on a late warn / recommends-deny
+    // verdict (or if the updated banner hid the end of the command) so an
+    // already-armed Touch ID context cannot approve without viewing the alert.
+    if (isWarn || !self.commandEndVisible) {
+        self.sawEnd = NO;
+        [self interrupt];
+    }
+}
+
+- (void)openOriginAction:(id)sender {
+    (void)sender;
+    if (self.closed || !self.openOrigin) return;
+    self.openOrigin(self.openOriginCtx);
+}
+
 - (BOOL)layoutPanes {
     CGFloat width = NSWidth(self.surface.bounds);
     CGFloat inset = self.surface.inset;
     CGFloat contentWidth = width - 2 * inset;
+    BOOL compact = width < 480 || self.maxHeight < 465;
     CGFloat documentHeight = NSHeight(self.commandPane.documentView.frame);
     CGFloat commandHeight = MIN(documentHeight, self.commandLimit);
     CGFloat fullDetailsHeight = NSHeight(self.detailsPane.documentView.frame);
     CGFloat detailsHeight = MIN(fullDetailsHeight, 174);
+    BOOL hasAgent = self.agentCard != nil && !self.agentDismissedForWarn;
+    CGFloat agentDocHeight = hasAgent ? NSHeight(self.agentPane.documentView.frame) : 0;
+    CGFloat agentHeight = hasAgent ? (26 + MIN(agentDocHeight, 64) + 8) : 0;
+    CGFloat agentGap = hasAgent ? (compact ? 6 : 10) : 0;
+    BOOL hasFilter = self.filterCard != nil && !self.filterCard.hidden;
+    CGFloat filterSummaryHeight = 0;
+    CGFloat filterHeight = 0;
+    CGFloat filterGap = 0;
+    if (hasFilter) {
+        NSString *summaryText = self.filterSummaryLabel.stringValue ?: @"";
+        if (summaryText.length > 0) {
+            filterSummaryHeight = WrappedLabel(self.filterSummaryLabel, summaryText, contentWidth - 46);
+            filterSummaryHeight = MIN(filterSummaryHeight, 52);
+        }
+        filterHeight = 26 + (filterSummaryHeight > 0 ? filterSummaryHeight + 8 : 4);
+        filterGap = compact ? 6 : 10;
+    }
     BOOL expanded = self.disclosure.state == NSControlStateValueOn;
     CGFloat envHeight = expanded ? MIN(NSHeight(self.environmentPane.documentView.frame), 106) : 0;
     CGFloat disclosureHeight = self.disclosure ? 36 : 0;
-    CGFloat visibleBudget = self.maxHeight - self.bodyTop - self.footerHeight - disclosureHeight - 30;
+    CGFloat outerPadding = (compact && (hasAgent || hasFilter)) ? 16 : 30;
+    CGFloat visibleBudget = self.maxHeight - self.bodyTop - self.footerHeight - disclosureHeight - outerPadding - agentGap - filterGap;
     CGFloat hintHeight = documentHeight > commandHeight ? 33 : 0;
-    CGFloat overflow = MAX(0, commandHeight + hintHeight + detailsHeight + envHeight - visibleBudget);
+    CGFloat overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
     detailsHeight -= MIN(overflow, MAX(0, detailsHeight - 56));
-    overflow = MAX(0, commandHeight + hintHeight + detailsHeight + envHeight - visibleBudget);
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
+    if (overflow > 0 && hasAgent && agentHeight > 46) {
+        agentHeight -= MIN(overflow, agentHeight - 46);
+    }
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
+    if (overflow > 0 && hasFilter && filterHeight > 28) {
+        filterHeight -= MIN(overflow, filterHeight - 28);
+    }
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
     if (overflow > 0 && commandHeight > 40) {
         commandHeight = MAX(40, commandHeight - overflow - (hintHeight == 0 ? 33 : 0));
         hintHeight = documentHeight > commandHeight ? 33 : 0;
     }
-    overflow = MAX(0, commandHeight + hintHeight + detailsHeight + envHeight - visibleBudget);
-    detailsHeight -= MIN(overflow, MAX(0, detailsHeight - 26));
-    overflow = MAX(0, commandHeight + hintHeight + detailsHeight + envHeight - visibleBudget);
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
+    detailsHeight -= MIN(overflow, MAX(0, detailsHeight - 24));
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
+    if (overflow > 0 && hasAgent && agentHeight > 36) {
+        agentHeight -= MIN(overflow, agentHeight - 36);
+    }
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
+    if (overflow > 0 && hasFilter && filterHeight > 24) {
+        filterHeight -= MIN(overflow, filterHeight - 24);
+    }
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
+    if (overflow > 0 && hasAgent) {
+        // Drop the unverified agent card entirely before ever hiding its
+        // "Unverified claim" header or crowding out a warning strip.
+        hasAgent = NO;
+        agentHeight = 0;
+        visibleBudget += agentGap;
+        agentGap = 0;
+        self.agentCard.hidden = YES;
+    }
+    overflow = MAX(0, commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight - visibleBudget);
     envHeight -= MIN(overflow, MAX(0, envHeight - 34));
-    if (commandHeight + hintHeight + detailsHeight + envHeight > visibleBudget) {
+    if (commandHeight + hintHeight + agentHeight + filterHeight + detailsHeight + envHeight > visibleBudget) {
         if (!expanded) return NO;
         // The collapsed layout fit. Share its details viewport in this
-        // case so every accepted panel can disclose all environment entries.
+        // case so every accepted panel can disclose all environment entries,
+        // while keeping the filter card positioned if it was updated.
         NSRect existing = self.detailsPane.frame;
+        if (hasFilter && NSIsEmptyRect(self.filterCard.frame) && ![self.filterCard.tone isEqualToString:@"warn"]) {
+            self.filterCard.hidden = YES;
+        }
         self.environmentPane.frame = NSMakeRect(NSMinX(existing) + 22, NSMinY(existing),
                                                  NSWidth(existing) - 22, NSHeight(existing));
         self.environmentPane.scrollerStyle = NSHeight(self.environmentPane.documentView.frame) > NSHeight(existing)
             ? NSScrollerStyleLegacy : NSScrollerStyleOverlay;
         self.detailsPane.hidden = YES;
+        [self updateCommandHint];
         return YES;
     }
 
@@ -611,7 +921,46 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     self.commandHint.frame = NSMakeRect(34, commandHeight + 8, contentWidth - 43, 22);
     self.scrollIcon.frame = NSMakeRect(14, commandHeight + 10, 14, 14);
     self.commandBackground.needsDisplay = YES;
-    y += commandHeight + hintHeight + 15;
+    y += commandHeight + hintHeight + 2;
+
+    if (hasAgent) {
+        y += agentGap;
+        self.agentCard.hidden = NO;
+        self.agentCard.frame = NSMakeRect(inset, y, contentWidth, agentHeight);
+        // Never hide the "Unverified claim" header while untrusted text is visible.
+        BOOL tightHeader = agentHeight < 44;
+        self.agentHeader.hidden = NO;
+        self.agentBadge.hidden = NO;
+        CGFloat headerY = tightHeader ? 3 : 6;
+        self.agentHeader.frame = NSMakeRect(14, headerY, contentWidth - 120, 15);
+        self.agentBadge.frame = NSMakeRect(contentWidth - 104, headerY, 94, 15);
+        CGFloat paneTop = tightHeader ? 18 : 24;
+        CGFloat paneH = MAX(16, agentHeight - paneTop - 2);
+        self.agentPane.frame = NSMakeRect(12, paneTop, contentWidth - 20, paneH);
+        self.agentPane.scrollerStyle = agentDocHeight > paneH ? NSScrollerStyleLegacy : NSScrollerStyleOverlay;
+        self.agentCard.needsDisplay = YES;
+        y += agentHeight;
+    }
+
+    if (hasFilter) {
+        y += filterGap;
+        self.filterCard.frame = NSMakeRect(inset, y, contentWidth, filterHeight);
+        CGFloat iconY = filterHeight < 28 ? 4 : 8;
+        CGFloat titleY = filterHeight < 28 ? 3 : 7;
+        self.filterIcon.frame = NSMakeRect(12, iconY, 16, 16);
+        BOOL hasSignals = self.filterSignalsLabel.stringValue.length > 0;
+        CGFloat signalsW = hasSignals ? MIN(220, contentWidth * 0.45) : 0;
+        self.filterTitleLabel.frame = NSMakeRect(34, titleY, contentWidth - 46 - signalsW, 17);
+        self.filterSignalsLabel.hidden = !hasSignals;
+        self.filterSignalsLabel.frame = NSMakeRect(contentWidth - 12 - signalsW, titleY + 1, signalsW, 15);
+        CGFloat availSummary = MAX(0, filterHeight - 25);
+        self.filterSummaryLabel.hidden = availSummary < 12 || self.filterSummaryLabel.stringValue.length == 0;
+        self.filterSummaryLabel.frame = NSMakeRect(34, 24, contentWidth - 46, availSummary);
+        self.filterCard.needsDisplay = YES;
+        y += filterHeight;
+    }
+
+    y += (compact && (hasAgent || hasFilter)) ? 6 : 13;
     self.detailsPane.frame = NSMakeRect(inset, y, contentWidth, detailsHeight);
     y += detailsHeight;
     if (self.disclosure) {
@@ -622,19 +971,11 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
             ? NSScrollerStyleLegacy : NSScrollerStyleOverlay;
         y += disclosureHeight + envHeight;
     }
-    y += 15;
+    y += (compact && (hasAgent || hasFilter)) ? 8 : 15;
     self.surface.footerTop = y;
     NSSize size = NSMakeSize(width, y + self.footerHeight);
     if (self.window && !self.reflowingDisplay) {
-        NSRect frame = self.window.frame;
-        frame.origin.y = NSMaxY(frame) - size.height;
-        NSRect available = self.displayVisibleFrame;
-        if (NSIsEmptyRect(available) && self.window.screen) available = self.window.screen.visibleFrame;
-        if (!NSIsEmptyRect(available)) {
-            frame.origin.y = MAX(NSMinY(available), MIN(NSMinY(frame), NSMaxY(available) - size.height));
-        }
-        frame.size = size;
-        [self.window setFrame:frame display:YES];
+        [self resizeWindowToSurface:size];
     } else {
         [self.surface setFrameSize:size];
     }
@@ -759,6 +1100,8 @@ static BOOL ReviewIsVisible(NSWindow *window, NSNumber *expectedDisplay) {
     void (^completion)(ReviewReply) = self.completion;
     self.completion = nil;
     self.attempt = NULL;
+    self.openOrigin = NULL;
+    self.openOriginCtx = NULL;
     if (completion) completion(reply);
 }
 
@@ -1101,8 +1444,18 @@ void oshioki_app_stop(void) {
     });
 }
 
+static uint64_t pendingFilterSession = 0;
+static NSString *pendingFilterTone = nil;
+static NSString *pendingFilterTitle = nil;
+static NSString *pendingFilterSummary = nil;
+static NSString *pendingFilterSignals = nil;
+
 void oshioki_close_review(uint64_t session) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (pendingFilterSession == session) {
+            pendingFilterSession = 0;
+            pendingFilterTone = pendingFilterTitle = pendingFilterSummary = pendingFilterSignals = nil;
+        }
         if (activeReview.session == session) {
             [activeReview finish:ReviewExpired code:0];
             activeReview = nil;
@@ -1110,10 +1463,39 @@ void oshioki_close_review(uint64_t session) {
     });
 }
 
+void oshioki_update_review_filter(uint64_t session, const char *tone, const char *title,
+                                  const char *summary, const char *signals) {
+    @autoreleasepool {
+        NSString *nsTone = tone ? @(tone) : @"";
+        NSString *nsTitle = title ? @(title) : @"";
+        NSString *nsSummary = summary ? @(summary) : @"";
+        NSString *nsSignals = signals ? @(signals) : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                if (activeReview && activeReview.session == session && !activeReview.closed) {
+                    [activeReview updateFilterTone:nsTone title:nsTitle summary:nsSummary signals:nsSignals];
+                } else if (!activeReview || activeReview.session != session) {
+                    // Buffer one pending update in case the background filter
+                    // completes between ReviewSession::new() and activeReview
+                    // assignment inside oshioki_show_review.
+                    pendingFilterSession = session;
+                    pendingFilterTone = nsTone;
+                    pendingFilterTitle = nsTitle;
+                    pendingFilterSummary = nsSummary;
+                    pendingFilterSignals = nsSignals;
+                }
+            } @catch (NSException *exception) {
+                (void)exception;
+            }
+        });
+    }
+}
+
 ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, size_t fieldCount,
                                const uint8_t *logo, size_t logoSize, void *contextPointer, SecKeyRef key, int64_t expiresAt,
                                AttemptState attemptState, const void *attempt,
-                               VisibilityDecision visibilityDecision, void (*beforeReview)(void), void (*afterReview)(void)) {
+                               VisibilityDecision visibilityDecision, void (*beforeReview)(void), void (*afterReview)(void),
+                               OpenOriginCallback openOrigin, const void *openOriginCtx) {
     @autoreleasepool {
         if ([NSThread isMainThread]) return (ReviewReply){ReviewUnavailable, 1};
         NSArray<NSString *> *copy;
@@ -1185,6 +1567,8 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
 #endif
                 review.attempt = attempt;
                 review.attemptState = attemptState;
+                review.openOrigin = openOrigin;
+                review.openOriginCtx = openOriginCtx;
                 review.expiresAt = expiresAt;
                 review.visibilityDecision = visibilityDecision;
                 review.interrupted = NO;
@@ -1251,6 +1635,15 @@ ReviewReply oshioki_show_review(uint64_t session, const char *const *fields, siz
                     NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorTransient;
                 [review.window setFrameOrigin:CenteredReviewFrame(screenFrame, review.window.frame.size).origin];
                 activeReview = review;
+                if (pendingFilterSession == session && pendingFilterTone) {
+                    [review updateFilterTone:pendingFilterTone
+                                       title:pendingFilterTitle ?: @""
+                                     summary:pendingFilterSummary ?: @""
+                                     signals:pendingFilterSignals ?: @""];
+                    pendingFilterSession = 0;
+                    pendingFilterTone = pendingFilterTitle = pendingFilterSummary = pendingFilterSignals = nil;
+                    [review.window setFrameOrigin:CenteredReviewFrame(screenFrame, review.window.frame.size).origin];
+                }
                 // Take key focus once for immediate Escape. Do not activate
                 // the app or reclaim the keyboard if the user switches away.
                 review.timer = [NSTimer timerWithTimeInterval:0.1 target:review

@@ -284,6 +284,11 @@ impl Inner {
             && !self.capture_commands.load(Ordering::SeqCst)
         {
             receipt.captured = None;
+            receipt.agent_reason = None;
+            receipt.origin = None;
+            if let Some(filter) = &mut receipt.filter {
+                filter.strip_captured();
+            }
         }
         match seal_and_append(&state, &record) {
             Ok(()) => state.fault = None,
@@ -379,6 +384,7 @@ impl Recorder {
             payload_hash,
             transport,
             owed: owner,
+            filter: None,
         }
     }
 
@@ -412,12 +418,24 @@ pub struct PendingReceipt<'a> {
     payload_hash: [u8; 32],
     transport: Transport,
     owed: bool,
+    filter: Option<crate::safety_filter::FilterEvaluation>,
 }
 
 impl PendingReceipt<'_> {
     /// This delivery took over a claim whose owner died.
     pub fn owns_claim(&mut self) {
         self.owed = true;
+    }
+
+    /// Attaches the safety-filter evaluation so it is recorded on the receipt.
+    pub fn set_filter(&mut self, evaluation: crate::safety_filter::FilterEvaluation) {
+        self.filter = Some(evaluation);
+    }
+
+    /// The view ID of this claim's receipt (for jumping directly to it from a
+    /// notification).
+    pub fn view_id(&self) -> u64 {
+        self.request.claim_key(&self.payload_hash).view_id()
     }
 
     /// The owner's prompt is over and its claim is answered.
@@ -427,9 +445,10 @@ impl PendingReceipt<'_> {
         }
         let (request, transport) = (self.request, self.transport);
         let key = request.claim_key(&self.payload_hash);
+        let filter = self.filter.as_ref();
         self.recorder.record(|at, capture| {
             Record::Receipt(Box::new(
-                request.receipt(key, at, outcome, transport, capture),
+                request.receipt(key, at, outcome, transport, capture, filter),
             ))
         });
     }

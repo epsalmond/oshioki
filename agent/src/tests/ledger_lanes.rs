@@ -371,12 +371,16 @@ async fn a_request_that_is_too_late_to_ask_about_expires() {
         Transport::Socket,
         true,
     );
+    let settings_generation = std::sync::atomic::AtomicU64::new(0);
     let resolved = resolve_command_claim(
         claim(),
         &lanes.identity,
         &prompt().0,
         &opened,
         hash,
+        None,
+        &settings_generation,
+        true,
         &mut receipt,
     )
     .await;

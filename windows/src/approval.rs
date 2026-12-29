@@ -112,6 +112,9 @@ pub fn build_request(
             })
             .collect(),
         session: session_label(session),
+        reason: None,
+        origin: None,
+        supports_filter_deny: false,
         issued_at,
         expires_at: issued_at.saturating_add(REQUEST_LIFETIME_SECS),
     };
@@ -167,6 +170,9 @@ pub fn judge(
             Verdict::Denied
         }
         DecisionV1::Approve(_) => Verdict::Ignored("browser approvals are not accepted here"),
+        DecisionV1::FilterDeny(_) => {
+            Verdict::Ignored("safety filter denials are not enabled on this requester")
+        }
     }
 }
 

@@ -94,6 +94,12 @@ pub(super) enum ApprovalCommand {
         /// Native agents to configure.
         #[arg(value_enum, required = true, num_args = 1..)]
         harnesses: Vec<HarnessArg>,
+        /// Also install the ~/.agents/skills/oshioki/SKILL.md stub without prompting.
+        #[arg(long, conflicts_with = "no_skill")]
+        install_skill: bool,
+        /// Skip offering to install the ~/.agents/skills/oshioki/SKILL.md stub.
+        #[arg(long)]
+        no_skill: bool,
     },
     /// Handle one native `PermissionRequest` event from stdin.
     Request {
@@ -120,7 +126,11 @@ pub(super) async fn run(command: ApprovalCommand) -> Result<()> {
             nats_config,
             tailscale: _,
         } => setup(&profile, &server_url, nats_config.as_deref()).await,
-        ApprovalCommand::Install { harnesses } => install(harnesses),
+        ApprovalCommand::Install {
+            harnesses,
+            install_skill,
+            no_skill,
+        } => install(harnesses, install_skill, no_skill),
         ApprovalCommand::Request {
             harness,
             managed_hook,
@@ -230,7 +240,7 @@ async fn setup(profile: &str, server_url: &str, nats_config: Option<&Path>) -> R
     Ok(())
 }
 
-fn install(harnesses: Vec<HarnessArg>) -> Result<()> {
+fn install(harnesses: Vec<HarnessArg>, install_skill: bool, no_skill: bool) -> Result<()> {
     require_user_session()?;
     for harness in unique_harnesses(harnesses) {
         let path = user_settings_path(harness)?;
@@ -243,6 +253,7 @@ fn install(harnesses: Vec<HarnessArg>) -> Result<()> {
     }
     println!("Restart the native agent to load the hook.");
     println!("Codex will ask you to review and trust the new hook in /hooks.");
+    super::skill::maybe_offer_interactive_install(install_skill, no_skill)?;
     Ok(())
 }
 

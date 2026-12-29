@@ -20,8 +20,8 @@ use crate::{
     Error,
     v1::{
         DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1, HookConfigV1, MAX_DEVICES,
-        MAX_REQUEST_BYTES, SealedDeviceBodyV1, decode_base64url, decode_exact, valid_fingerprint,
-        valid_id, validate_request_timing,
+        MAX_REQUEST_BYTES, OriginRefV1, SealedDeviceBodyV1, decode_base64url, decode_exact,
+        valid_fingerprint, valid_id, validate_reason, validate_request_timing,
     },
     webauthn_v1::{AssertionOutcomeV1, cose_p256_verifying_key},
 };
@@ -204,6 +204,10 @@ pub struct SubmittedAuthContextV1 {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<OriginRefV1>,
     pub invocation: AuthInvocationV1,
 }
 
@@ -229,6 +233,12 @@ impl SubmittedAuthContextV1 {
             return Err(Error::InvalidRequest(
                 "invalid submitted authentication context".into(),
             ));
+        }
+        if let Some(reason) = &self.reason {
+            validate_reason(reason)?;
+        }
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
         }
         self.invocation.validate()
     }
@@ -765,6 +775,8 @@ mod tests {
             submitted: SubmittedAuthContextV1 {
                 session: Some("session-1".into()),
                 agent_label: Some("agent".into()),
+                reason: None,
+                origin: None,
                 invocation: AuthInvocationV1::Available {
                     command: "/usr/bin/id".into(),
                     argv: vec!["id".into()],
@@ -837,6 +849,9 @@ mod tests {
             pid_chain: vec![],
             env: vec![],
             session: None,
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: NOW,
             expires_at: NOW + 60,
         };

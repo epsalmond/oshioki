@@ -187,6 +187,14 @@ Must keep working:
 - Previous-release enrolled hook with the candidate server and native or
   browser approver, including completing the same request across a server
   restart before its original expiry.
+- Additive agent context (`reason`, `origin`, `supports_filter_deny`) on
+  `RequestV1` and `SubmittedAuthContextV1`. Older approvers ignore the new
+  fields without changing `RequestV1.version` or `AuthRequestV1.version`.
+  Updated approvers only emit `DecisionV1::FilterDeny` (authenticated via a
+  per-request ECDH MAC) when the requester sets `supports_filter_deny: true`;
+  for older requesters, hosts configured for `auto_deny` automatically
+  downgrade to `annotate` so an older hook never waits out its deadline on an
+  unknown verdict variant.
 
 Must fail closed with an actionable diagnostic (not hang, not silent allow,
 not silent drop of an authentication lane):

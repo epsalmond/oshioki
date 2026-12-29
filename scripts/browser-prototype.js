@@ -62,6 +62,7 @@ function demo(page) {
     presentCommand({ ...time, host: "build", user: "alex", uid: 501, runas_uid: 0,
       command: command[0], argv: command, cwd: "/etc/caddy",
       pid_chain: ["sudo (2406)", "bash (2383)"], session: "Restart web proxy",
+      reason: "Reload Caddy after fixing the TLS redirect block in /etc/caddy/Caddyfile.",
       env: [{ name: "LANG", value: "C.UTF-8" }, { name: "TERM", value: "xterm-256color" }] });
   } else if (page === "sudoedit") {
     presentCommand({ ...time, version: 5, host: "build", user: "alex", uid: 501, runas_uid: 0,

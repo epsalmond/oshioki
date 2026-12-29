@@ -149,6 +149,10 @@ const MAX_USER_BYTES: usize = 256;
 const MAX_SERVICE_BYTES: usize = 32;
 const MAX_ARG_COUNT: usize = 64;
 const MAX_ARG_BYTES: usize = 4096;
+const MAX_ENVIRON_READ_BYTES: usize = 64 * 1024;
+const MAX_REASON_CHARS: usize = 512;
+const MAX_ORIGIN_KIND_LEN: usize = 32;
+const MAX_ORIGIN_TARGET_CHARS: usize = 256;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 /// Slack kept free below `MAX_REQUEST_BYTES` while advisory argv is trimmed,
 /// so a serialized request always lands clear of the hard cap.
@@ -181,6 +185,12 @@ struct AdvisoryArgv {
     values: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AdvisoryOrigin {
+    kind: String,
+    target: String,
+}
+
 #[derive(Debug, Serialize)]
 struct HelperRequest {
     pam_protocol_version: u8,
@@ -190,6 +200,10 @@ struct HelperRequest {
     tty: Option<String>,
     process_pid: u32,
     submitted_argv: AdvisoryArgv,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted_origin: Option<AdvisoryOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,6 +509,7 @@ fn collect_context<P: PamAccess>(pam: &P) -> Result<Context, c_int> {
     let process_pid = unsafe { libc::getpid() };
     let process_pid = u32::try_from(process_pid).map_err(|_| PAM_AUTH_ERR)?;
     let submitted_argv = capture_submitted_argv(std::env::args_os());
+    let (submitted_reason, submitted_origin) = capture_advisory_env();
 
     let key = ContextKey {
         principal_name: principal_name.clone(),
@@ -515,6 +530,8 @@ fn collect_context<P: PamAccess>(pam: &P) -> Result<Context, c_int> {
         tty,
         process_pid,
         submitted_argv,
+        submitted_reason,
+        submitted_origin,
     };
     let request = serialize_request(&mut request).map_err(|()| PAM_AUTH_ERR)?;
 
@@ -542,15 +559,206 @@ fn serialize_request(request: &mut HelperRequest) -> Result<Vec<u8>, ()> {
         if bytes.len().saturating_add(REQUEST_HEADROOM_BYTES) <= MAX_REQUEST_BYTES {
             return Ok(bytes);
         }
-        if request.submitted_argv.values.pop().is_none() {
-            // Nothing advisory is left: the mandatory fields alone exceed the
-            // cap, which the per-item bounds above should already prevent.
-            return Err(());
+        if request.submitted_argv.values.pop().is_some() {
+            // `available` stays as captured: the argv was readable, it simply
+            // did not fit.
+            request.submitted_argv.truncated = true;
+            continue;
         }
-        // `available` stays as captured: the argv was readable, it simply did
-        // not fit.
-        request.submitted_argv.truncated = true;
+        if request.submitted_origin.take().is_some() {
+            continue;
+        }
+        if request.submitted_reason.take().is_some() {
+            continue;
+        }
+        // Nothing advisory is left: the mandatory fields alone exceed the
+        // cap, which the per-item bounds above should already prevent.
+        return Err(());
     }
+}
+
+/// Captures optional advisory reason and origin locator from the invoking
+/// process environment. On Linux, reads `/proc/self/environ` (bounded to
+/// 64 KiB) because `sudo` resets user-space `environ` before calling
+/// `pam_sm_authenticate`. Never fails authentication on missing or malformed
+/// values.
+fn capture_advisory_env() -> (Option<String>, Option<AdvisoryOrigin>) {
+    let pairs = read_advisory_env_pairs();
+    parse_advisory_env(&pairs)
+}
+
+fn read_advisory_env_pairs() -> Vec<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(file) = fs::File::open("/proc/self/environ") {
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_ENVIRON_READ_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_ok()
+            {
+                // If we hit the cap mid-entry, drop the incomplete trailing entry
+                // so a truncated value is never parsed as a valid reason or origin.
+                if buf.len() == MAX_ENVIRON_READ_BYTES && !buf.ends_with(&[0]) {
+                    match buf.iter().rposition(|byte| *byte == 0) {
+                        Some(last_nul) => buf.truncate(last_nul + 1),
+                        None => buf.clear(),
+                    }
+                }
+                let mut pairs = Vec::new();
+                for entry in buf.split(|byte| *byte == 0) {
+                    if let Ok(text) = std::str::from_utf8(entry)
+                        && let Some((key, value)) = text.split_once('=')
+                    {
+                        pairs.push((key.to_owned(), value.to_owned()));
+                    }
+                }
+                return pairs;
+            }
+        }
+    }
+    let mut pairs = Vec::new();
+    let mut total = 0usize;
+    for (key, value) in std::env::vars_os() {
+        let Ok(key) = key.into_string() else { continue };
+        let Ok(value) = value.into_string() else {
+            continue;
+        };
+        total = total.saturating_add(key.len() + value.len() + 2);
+        if total > MAX_ENVIRON_READ_BYTES {
+            break;
+        }
+        pairs.push((key, value));
+    }
+    pairs
+}
+
+fn parse_advisory_env(pairs: &[(String, String)]) -> (Option<String>, Option<AdvisoryOrigin>) {
+    let last_value = |name: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+    };
+    let reason = last_value("OSHIOKI_REASON").and_then(normalize_advisory_reason);
+    let origin = extract_advisory_origin(last_value);
+    (reason, origin)
+}
+
+fn normalize_advisory_reason(raw: &str) -> Option<String> {
+    let mut folded = String::with_capacity(raw.len());
+    let mut last_was_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !last_was_space {
+                folded.push(' ');
+                last_was_space = true;
+            }
+        } else if ch.is_control() {
+            return None;
+        } else {
+            last_was_space = ch == ' ';
+            folded.push(ch);
+        }
+    }
+    let trimmed = folded.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_REASON_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_advisory_origin<'a>(
+    last_value: impl Fn(&str) -> Option<&'a str>,
+) -> Option<AdvisoryOrigin> {
+    let valid_kind = |kind: &str| {
+        !kind.is_empty()
+            && kind.len() <= MAX_ORIGIN_KIND_LEN
+            && !kind.starts_with('-')
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    };
+    let valid_target = |target: &str| {
+        !target.is_empty()
+            && target == target.trim()
+            && !target.starts_with('-')
+            && target.chars().count() <= MAX_ORIGIN_TARGET_CHARS
+            && !target.chars().any(char::is_control)
+    };
+    let valid_rex_block = |target: &str| {
+        target.strip_prefix("block:").is_some_and(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        })
+    };
+    if let Some(raw) = last_value("OSHIOKI_SESSION_ORIGIN")
+        && let Some((kind, target)) = raw.split_once(':')
+    {
+        let kind = kind.trim();
+        let target = target.trim();
+        let target_ok = if kind == "rex" {
+            valid_rex_block(target)
+        } else {
+            valid_target(target)
+        };
+        if valid_kind(kind) && target_ok {
+            return Some(AdvisoryOrigin {
+                kind: kind.to_owned(),
+                target: target.to_owned(),
+            });
+        }
+    }
+    if let Some(block) = last_value("REX_BLOCK").map(str::trim)
+        && valid_rex_block(block)
+    {
+        return Some(AdvisoryOrigin {
+            kind: "rex".to_owned(),
+            target: block.to_owned(),
+        });
+    }
+    if let Some(pane) = last_value("WEZTERM_PANE").map(str::trim)
+        && !pane.is_empty()
+        && pane.len() <= 32
+        && pane.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(AdvisoryOrigin {
+            kind: "wezterm".to_owned(),
+            target: pane.to_owned(),
+        });
+    }
+    if let Some(win) = last_value("KITTY_WINDOW_ID").map(str::trim)
+        && !win.is_empty()
+        && win.len() <= 32
+        && win.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(AdvisoryOrigin {
+            kind: "kitty".to_owned(),
+            target: win.to_owned(),
+        });
+    }
+    if let Some(pane) = last_value("TMUX_PANE").map(str::trim)
+        && let Some(digits) = pane.strip_prefix('%')
+        && !digits.is_empty()
+        && digits.len() <= 32
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(AdvisoryOrigin {
+            kind: "tmux".to_owned(),
+            target: pane.to_owned(),
+        });
+    }
+    if let Some(session) = last_value("ITERM_SESSION_ID").map(str::trim)
+        && valid_target(session)
+        && session.contains(':')
+    {
+        return Some(AdvisoryOrigin {
+            kind: "iterm2".to_owned(),
+            target: session.to_owned(),
+        });
+    }
+    None
 }
 
 fn pam_item_string(pamh: *mut PamHandle, item_type: c_int) -> Result<Option<String>, c_int> {
@@ -1904,6 +2112,8 @@ mod tests {
             tty: Some("/dev/ttys001".to_owned()),
             process_pid: 123,
             submitted_argv: argv,
+            submitted_reason: None,
+            submitted_origin: None,
         }
     }
 
@@ -3262,5 +3472,46 @@ mod tests {
             PAM_AUTHINFO_UNAVAIL
         );
         assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn advisory_env_parses_reason_and_origin_and_drops_before_overflow() {
+        let pairs = vec![
+            (
+                "OSHIOKI_REASON".to_owned(),
+                "  Check\nsystemd status  ".to_owned(),
+            ),
+            (
+                "REX_BLOCK".to_owned(),
+                "block:01a2ba93-8f93-77e0-8247-54575521644e".to_owned(),
+            ),
+        ];
+        let (reason, origin) = parse_advisory_env(&pairs);
+        assert_eq!(reason.as_deref(), Some("Check systemd status"));
+        assert_eq!(
+            origin,
+            Some(AdvisoryOrigin {
+                kind: "rex".into(),
+                target: "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
+            })
+        );
+
+        // Even with maximum-sized mandatory fields plus oversized advisory
+        // reason and origin, serialize_request trims/drops advisory context
+        // instead of failing authentication.
+        let mut req = sample_request(AdvisoryArgv {
+            available: true,
+            truncated: false,
+            values: vec!["a".repeat(4000); 4],
+        });
+        req.tty = Some("\u{001b}".repeat(0)); // leave valid
+        req.tty = Some("t".repeat(MAX_TEXT_BYTES));
+        req.submitted_reason = Some("r".repeat(MAX_REASON_CHARS));
+        req.submitted_origin = Some(AdvisoryOrigin {
+            kind: "rex".into(),
+            target: "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
+        });
+        let bytes = serialize_request(&mut req).expect("advisory fields must never fail serialize");
+        assert!(bytes.len() + REQUEST_HEADROOM_BYTES <= MAX_REQUEST_BYTES);
     }
 }

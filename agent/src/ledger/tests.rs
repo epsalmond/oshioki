@@ -244,6 +244,9 @@ fn command(id: &str) -> OpenedRequest {
             value: SECRET.into(),
         }],
         session: Some(SECRET.into()),
+        reason: None,
+        origin: None,
+        supports_filter_deny: false,
         issued_at: NOON,
         expires_at: NOON + 60,
     };
@@ -251,6 +254,7 @@ fn command(id: &str) -> OpenedRequest {
         raw: serde_json::to_vec(&request).unwrap(),
         request,
         recipients: vec!["this-mac".into(), "phone".into()],
+        filter_key: None,
     }
 }
 
@@ -274,6 +278,8 @@ fn authentication(argv: &[&str]) -> OpenedAuthRequestV1 {
         submitted: SubmittedAuthContextV1 {
             session: Some(SECRET.into()),
             agent_label: Some(SECRET.into()),
+            reason: None,
+            origin: None,
             invocation: AuthInvocationV1::Truncated {
                 command: None,
                 argv: argv.iter().map(|word| (*word).to_owned()).collect(),
@@ -326,6 +332,7 @@ fn command_receipt_records_the_effective_target() {
         SIGNED,
         Transport::Socket,
         false,
+        None,
     );
     assert_eq!(receipt.target.uid, 0);
 }
@@ -355,14 +362,14 @@ fn sudoedit_receipt_records_basenames_without_capture_and_full_paths_with_captur
     let claimed = ClaimedRequest::Command(&opened);
     let key = claimed.claim_key(&hash(&opened.raw));
 
-    let without_capture = claimed.receipt(key, NOON, SIGNED, Transport::Socket, false);
+    let without_capture = claimed.receipt(key, NOON, SIGNED, Transport::Socket, false, None);
     let edit_off = without_capture.edit.as_ref().unwrap();
     assert_eq!(edit_off.file_count, 2);
     assert_eq!(edit_off.editor, "/usr/bin/less");
     assert_eq!(edit_off.targets, ["sudoers", "nightly"]);
     assert!(without_capture.captured.is_none());
 
-    let with_capture = claimed.receipt(key, NOON, SIGNED, Transport::Socket, true);
+    let with_capture = claimed.receipt(key, NOON, SIGNED, Transport::Socket, true, None);
     let edit_on = with_capture.edit.as_ref().unwrap();
     assert_eq!(edit_on.file_count, 2);
     assert_eq!(edit_on.editor, "/usr/bin/less");
@@ -376,6 +383,7 @@ fn sudoedit_receipt_records_basenames_without_capture_and_full_paths_with_captur
         SIGNED,
         Transport::Socket,
         false,
+        None,
     );
     let json = serde_json::to_string(&ordinary).unwrap();
     assert!(!json.contains("\"edit\""), "{json}");
@@ -402,7 +410,7 @@ fn sudoedit_receipt_records_resolved_editor_command_path() {
     let claimed = ClaimedRequest::Command(&opened);
     let key = claimed.claim_key(&hash(&opened.raw));
 
-    let receipt = claimed.receipt(key, NOON, SIGNED, Transport::Socket, false);
+    let receipt = claimed.receipt(key, NOON, SIGNED, Transport::Socket, false, None);
     assert_eq!(
         receipt.executable,
         Executable::Resolved("/usr/bin/vim".into())

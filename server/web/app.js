@@ -996,6 +996,15 @@ function presentCommand(request, acknowledgement) {
     executionElement.classList?.remove("edit-details");
     executionElement.hidden = true;
   }
+  const reasonBox = document.getElementById("agent-reason");
+  if (reasonBox) {
+    if (request.reason) {
+      review("reason", request.reason);
+      reasonBox.hidden = false;
+    } else {
+      reasonBox.hidden = true;
+    }
+  }
   const environment = request.env ?? [];
   text("env-label", "Environment (" + environment.length + ")");
   reviewLines("env", formatEnvironment(environment));
@@ -1012,6 +1021,15 @@ function presentAuthentication(request, acknowledgement) {
   review("session", submitted.session ?? submitted.agent_label ?? "—");
   review("cwd", submitted.invocation.cwd ?? "Unavailable");
   reviewLines("invocation", formatInvocation(submitted.invocation), " ");
+  const reasonBox = document.getElementById("agent-reason");
+  if (reasonBox) {
+    if (submitted.reason) {
+      review("reason", submitted.reason);
+      reasonBox.hidden = false;
+    } else {
+      reasonBox.hidden = true;
+    }
+  }
   for (const id of ["invocation-note", "cancel-note"]) document.getElementById(id).hidden = false;
   const status = submitted.invocation.status;
   showReview(request, acknowledgement, status === "truncated" ? "Host supplied a partial command."

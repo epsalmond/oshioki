@@ -16,7 +16,9 @@ pub mod ledger_ui;
 pub mod ledger_view;
 #[cfg(target_os = "macos")]
 pub mod ledger_window;
+pub mod openers;
 pub mod prompt_lock;
+pub mod safety_filter;
 pub mod secret_store;
 pub mod touchid;
 
@@ -29,7 +31,10 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
+use p256::ecdsa::{
+    Signature, SigningKey, VerifyingKey,
+    signature::{Signer as _, Verifier as _},
+};
 use p256::elliptic_curve::Generate as _;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
@@ -38,14 +43,112 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use oshioki_protocol::{
     AUTH_WIRE_VERSION, ApproveNativeV1, AuthApproveNativeV1, AuthDecisionV1, AuthEnvelopeV1,
-    DecisionV1, DenyV1, DeviceKindV1, DevicePublicRecordV1, NativeEnrollmentSubmissionV1,
-    OpenedAuthRequestV1, RequestEnvelopeV1, RequestV1, VERSION_V1, approve_challenge,
-    auth_challenge, decode_base64url, deny_challenge, device_fingerprint, encode_base64url,
-    native_credential_id, native_enrollment_proof, native_transcript_hmac_for_kind, unseal_v1,
+    DecisionV1, DenyV1, DeviceKindV1, DevicePublicRecordV1, FilterDenyKey,
+    NativeEnrollmentSubmissionV1, OpenedAuthRequestV1, RequestEnvelopeV1, RequestV1, VERSION_V1,
+    approve_challenge, auth_challenge, build_filter_deny_v1, decode_base64url, deny_challenge,
+    device_fingerprint, encode_base64url, native_credential_id, native_enrollment_proof,
+    native_transcript_hmac_for_kind, unseal_v1_with_filter_key,
 };
 
 /// What the enrollment proof signature approves, for a backend that asks.
 const ENROLL_REASON: &str = "enroll this device with a host";
+
+/// Domain separator for signing local agent settings (`safety-filter.json` and
+/// `openers.json`). Strictly distinct from every protocol signing domain so a
+/// settings signature can never verify as an approval, denial, auth, or
+/// enrollment proof.
+const CONFIG_SIGN_DOMAIN: &[u8] = b"oshioki/agent-config/v1\0";
+
+/// Sidecar signature covering `safety-filter.json` and `openers.json` in the
+/// agent state directory.
+pub const SETTINGS_SIG_FILE_NAME: &str = "agent-settings.sig";
+
+/// What the agent asks Touch ID when persisting signed settings.
+const SETTINGS_SIGN_REASON: &str = "save Oshioki safety filter and opener settings";
+
+/// Integrity status of the local agent settings files (`safety-filter.json`
+/// and `openers.json`) against this device's signing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTrust {
+    /// Neither config file exists, no signature file exists, and no previous
+    /// signed generation is recorded.
+    Unconfigured,
+    /// The files match a valid signature at or above the generation floor.
+    Verified,
+    /// Software identity with no signature file present yet (allowed for
+    /// non-enclave setups where the signing key itself sits in `agent.json`).
+    UnsignedSoftware,
+    /// Signature is missing (on a Secure Enclave identity or after a prior
+    /// signed generation existed), rolled back, or does not match the on-disk
+    /// contents.
+    Untrusted,
+}
+
+/// Verified raw bytes of `safety-filter.json` and `openers.json` captured in
+/// the exact read that was hashed and checked against `agent-settings.sig`,
+/// eliminating any verify-then-load TOCTOU window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSettingsBytes {
+    pub filter_bytes: Option<Vec<u8>>,
+    pub openers_bytes: Option<Vec<u8>>,
+    pub generation: u64,
+}
+
+/// Result of reading and verifying local agent settings in a single pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadedSettings {
+    Unconfigured,
+    Verified(VerifiedSettingsBytes),
+    UnsignedSoftware(VerifiedSettingsBytes),
+    Untrusted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SettingsSignatureV1 {
+    version: u8,
+    generation: u64,
+    signature: String,
+}
+
+#[cfg(target_os = "macos")]
+const SETTINGS_GEN_KEYCHAIN_SERVICE: &str = "dev.oshioki.agent.settings-gen";
+
+/// Reads the persisted minimum signed-settings generation for `fingerprint`
+/// from the macOS login keychain (0 when absent or unavailable).
+#[cfg(target_os = "macos")]
+pub fn read_settings_generation_floor(fingerprint: &str) -> u64 {
+    match security_framework::passwords::get_generic_password(
+        SETTINGS_GEN_KEYCHAIN_SERVICE,
+        fingerprint,
+    ) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_settings_generation_floor(_fingerprint: &str) -> u64 {
+    0
+}
+
+/// Persists the monotonic signed-settings generation high-water mark in the
+/// macOS login keychain as defense-in-depth across restarts against plain file
+/// deletion or rollback (a same-user adversary with login-keychain access can
+/// still clear the keychain item before restarting the agent).
+#[cfg(target_os = "macos")]
+pub fn write_settings_generation_floor(fingerprint: &str, generation: u64) {
+    let _ = security_framework::passwords::set_generic_password(
+        SETTINGS_GEN_KEYCHAIN_SERVICE,
+        fingerprint,
+        generation.to_string().as_bytes(),
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_settings_generation_floor(_fingerprint: &str, _generation: u64) {}
 
 /// Display and lifecycle options for one Mac approval.
 #[cfg(target_os = "macos")]
@@ -54,6 +157,8 @@ pub struct MacApproval<'a> {
     pub sheet_reason: &'a str,
     pub expires_at: i64,
     pub attempt: u64,
+    pub on_open_origin: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pub on_session_ready: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 /// Signs approval challenges and enrollment proofs. DER ECDSA P-256 with
@@ -66,6 +171,13 @@ pub trait Signer {
     /// second person: a backend that asks the operator shows it, and one that
     /// does not ignores it.
     fn sign_der(&self, message: &[u8], reason: &str) -> Result<Vec<u8>>;
+
+    /// Signs `message` with a standalone context independent of the approval
+    /// prompt canceller, so a prior cancelled or expired approval cannot
+    /// cancel settings persistence.
+    fn sign_der_standalone(&self, message: &[u8], reason: &str) -> Result<Vec<u8>> {
+        self.sign_der(message, reason)
+    }
 
     /// Backends without a native prompt keep their existing signing behavior
     /// and their existing assurance level.
@@ -116,15 +228,22 @@ impl Signer for EnclaveBackend {
         // the prompt tells a dismissed sheet from an unusable key.
         self.0.sign_der(message, reason).map_err(anyhow::Error::new)
     }
+    fn sign_der_standalone(&self, message: &[u8], reason: &str) -> Result<Vec<u8>> {
+        self.0
+            .sign_der_standalone(message, reason)
+            .map_err(anyhow::Error::new)
+    }
     fn sign_mac_approval(&self, message: &[u8], prompt: MacApproval<'_>) -> Result<Vec<u8>> {
         use oshioki_enclave::{ApprovalSignError, SignError};
 
         if std::env::var_os("OSHIOKI_APPROVAL_UI").as_deref() != Some("sheet".as_ref()) {
-            match self.0.sign_review(
+            match self.0.sign_review_with_hooks(
                 message,
                 &prompt.view.into(),
                 prompt.expires_at,
                 prompt.attempt,
+                prompt.on_open_origin.as_ref(),
+                prompt.on_session_ready.as_ref(),
             ) {
                 Ok(signature) => return Ok(signature),
                 Err(ApprovalSignError::Denied) => return Err(SignError::Canceled.into()),
@@ -535,6 +654,138 @@ impl Identity {
         self.signer.cancel_prompt(attempt);
     }
 
+    /// Signs candidate serialized `safety-filter.json` and `openers.json`
+    /// bytes at `next_generation = max(current_sig_gen, min_generation) + 1`
+    /// BEFORE writing any file to disk, then writes the files and
+    /// `agent-settings.sig` atomically (mode `0600`).
+    ///
+    /// If Touch ID is dismissed or fails, nothing on disk is modified.
+    pub fn save_signed_settings(
+        &self,
+        state_dir: &Path,
+        filter_bytes: Option<&[u8]>,
+        openers_bytes: Option<&[u8]>,
+        min_generation: u64,
+    ) -> Result<u64> {
+        fs::create_dir_all(state_dir).with_context(|| format!("create {}", state_dir.display()))?;
+        // Only trust an existing on-disk generation counter if its signature
+        // actually verifies against this device's key; otherwise rely solely
+        // on `min_generation` so a forged `u64::MAX - 1` cannot saturate the counter.
+        let verified_disk_gen = match self.load_verified_settings(state_dir, min_generation) {
+            LoadedSettings::Verified(verified) => verified.generation,
+            LoadedSettings::Unconfigured
+            | LoadedSettings::UnsignedSoftware(_)
+            | LoadedSettings::Untrusted => 0,
+        };
+        let next_generation = verified_disk_gen
+            .max(min_generation)
+            .checked_add(1)
+            .context("signed settings generation counter exhausted")?;
+        let payload =
+            settings_manifest_payload_from_bytes(filter_bytes, openers_bytes, next_generation);
+        let signature = self
+            .signer
+            .sign_der_standalone(&payload, SETTINGS_SIGN_REASON)?;
+        let record = SettingsSignatureV1 {
+            version: VERSION_V1,
+            generation: next_generation,
+            signature: encode_base64url(&signature),
+        };
+        let mut sig_bytes = serde_json::to_vec_pretty(&record)?;
+        sig_bytes.push(b'\n');
+
+        if let Some(bytes) = filter_bytes {
+            write_private_settings_file(state_dir, safety_filter::SAFETY_FILTER_FILE_NAME, bytes)?;
+        }
+        if let Some(bytes) = openers_bytes {
+            write_private_settings_file(state_dir, openers::OPENERS_FILE_NAME, bytes)?;
+        }
+        write_private_settings_file(state_dir, SETTINGS_SIG_FILE_NAME, &sig_bytes)?;
+        Ok(next_generation)
+    }
+
+    /// Reads `safety-filter.json`, `openers.json`, and `agent-settings.sig`
+    /// once (refusing symlinks), verifies the P-256 signature and monotonic
+    /// `generation >= min_generation` over those exact bytes, and returns the
+    /// verified bytes directly so callers never re-read from disk.
+    pub fn load_verified_settings(&self, state_dir: &Path, min_generation: u64) -> LoadedSettings {
+        let Ok(filter_bytes) =
+            read_optional_regular_file(&state_dir.join(safety_filter::SAFETY_FILTER_FILE_NAME))
+        else {
+            return LoadedSettings::Untrusted;
+        };
+        let Ok(openers_bytes) =
+            read_optional_regular_file(&state_dir.join(openers::OPENERS_FILE_NAME))
+        else {
+            return LoadedSettings::Untrusted;
+        };
+        let sig_path = state_dir.join(SETTINGS_SIG_FILE_NAME);
+        let sig_bytes = match read_optional_regular_file(&sig_path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                if min_generation > 0 {
+                    return LoadedSettings::Untrusted;
+                }
+                if filter_bytes.is_none() && openers_bytes.is_none() {
+                    return LoadedSettings::Unconfigured;
+                }
+                return match self.signer_kind() {
+                    SignerKind::Enclave => LoadedSettings::Untrusted,
+                    SignerKind::Software => {
+                        LoadedSettings::UnsignedSoftware(VerifiedSettingsBytes {
+                            filter_bytes,
+                            openers_bytes,
+                            generation: 0,
+                        })
+                    }
+                };
+            }
+            Err(_) => return LoadedSettings::Untrusted,
+        };
+        let Ok(record): Result<SettingsSignatureV1, _> = serde_json::from_slice(&sig_bytes) else {
+            return LoadedSettings::Untrusted;
+        };
+        if record.version != VERSION_V1
+            || record.generation == 0
+            || record.generation < min_generation
+        {
+            return LoadedSettings::Untrusted;
+        }
+        let Ok(raw_sig) = decode_base64url(record.signature.trim()) else {
+            return LoadedSettings::Untrusted;
+        };
+        let Ok(signature) = Signature::from_der(&raw_sig) else {
+            return LoadedSettings::Untrusted;
+        };
+        let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(&self.public_key_sec1()) else {
+            return LoadedSettings::Untrusted;
+        };
+        let payload = settings_manifest_payload_from_bytes(
+            filter_bytes.as_deref(),
+            openers_bytes.as_deref(),
+            record.generation,
+        );
+        if verifying_key.verify(&payload, &signature).is_ok() {
+            LoadedSettings::Verified(VerifiedSettingsBytes {
+                filter_bytes,
+                openers_bytes,
+                generation: record.generation,
+            })
+        } else {
+            LoadedSettings::Untrusted
+        }
+    }
+
+    /// Convenience trust check wrapping [`Self::load_verified_settings`].
+    pub fn verify_settings_manifest(&self, state_dir: &Path, min_generation: u64) -> SettingsTrust {
+        match self.load_verified_settings(state_dir, min_generation) {
+            LoadedSettings::Unconfigured => SettingsTrust::Unconfigured,
+            LoadedSettings::Verified(_) => SettingsTrust::Verified,
+            LoadedSettings::UnsignedSoftware(_) => SettingsTrust::UnsignedSoftware,
+            LoadedSettings::Untrusted => SettingsTrust::Untrusted,
+        }
+    }
+
     /// Signs a relay-specific, already domain-separated challenge. This is
     /// distinct from command approval and contextual sudo authentication.
     /// Only the Secure Enclave identity may answer it.
@@ -642,7 +893,8 @@ impl Identity {
         else {
             return Ok(None);
         };
-        let raw = unseal_v1(sealed, &self.box_secret).context("open sealed body")?;
+        let (raw, filter_key) =
+            unseal_v1_with_filter_key(sealed, &self.box_secret).context("open sealed body")?;
         let request: RequestV1 = serde_json::from_slice(&raw).context("decode request")?;
         request.validate_at(now).context("request")?;
         if request.request_id != envelope.request_id
@@ -661,6 +913,7 @@ impl Identity {
                 .iter()
                 .map(|body| body.device_fingerprint.clone())
                 .collect(),
+            filter_key: Some(filter_key),
         }))
     }
 
@@ -711,6 +964,30 @@ impl Identity {
             device_fingerprint: self.fingerprint(),
             signature: Some(encode_base64url(&signature)),
         }))
+    }
+
+    /// Builds an ECDH-authenticated safety-filter denial without touching the
+    /// Secure Enclave or prompting Touch ID. Only valid when `opened` carries
+    /// the per-request derived [`FilterDenyKey`].
+    pub fn filter_deny(
+        &self,
+        opened: &OpenedRequest,
+        filter_name: &str,
+        feedback: &str,
+    ) -> Result<DecisionV1> {
+        let key = opened
+            .filter_key
+            .as_ref()
+            .context("opened request has no per-request filter deny key")?;
+        let denial = build_filter_deny_v1(
+            key,
+            &opened.raw,
+            &opened.request.request_id,
+            &self.fingerprint(),
+            filter_name,
+            feedback,
+        )?;
+        Ok(DecisionV1::FilterDeny(denial))
     }
 
     /// Finds this device's sealed body in a contextual sudo authentication
@@ -812,6 +1089,81 @@ pub struct OpenedRequest {
     /// Fingerprint of every device the envelope was sealed to, this one
     /// included. Unsigned routing data: a record of what the host sent.
     pub recipients: Vec<String>,
+    /// Per-request symmetric key derived during `unseal_v1_with_filter_key`
+    /// for authenticating unattended [`DecisionV1::FilterDeny`] replies.
+    pub filter_key: Option<FilterDenyKey>,
+}
+
+/// Builds the domain-separated manifest payload covering `generation`,
+/// `safety-filter.json`, and `openers.json`.
+fn settings_manifest_payload_from_bytes(
+    filter_bytes: Option<&[u8]>,
+    openers_bytes: Option<&[u8]>,
+    generation: u64,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(CONFIG_SIGN_DOMAIN.len() + 140);
+    payload.extend_from_slice(CONFIG_SIGN_DOMAIN);
+    payload.extend_from_slice(&generation.to_be_bytes());
+    for (file_name, bytes) in [
+        (safety_filter::SAFETY_FILTER_FILE_NAME, filter_bytes),
+        (openers::OPENERS_FILE_NAME, openers_bytes),
+    ] {
+        let name_bytes = file_name.as_bytes();
+        payload.extend_from_slice(
+            &u32::try_from(name_bytes.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        payload.extend_from_slice(name_bytes);
+        match bytes {
+            None => payload.push(0x00),
+            Some(content) => {
+                payload.push(0x01);
+                payload.extend_from_slice(&Sha256::digest(content));
+            }
+        }
+    }
+    payload
+}
+
+fn read_optional_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing symlinked settings file at {}", path.display());
+        }
+        Ok(_) => fs::read(path)
+            .with_context(|| format!("read {}", path.display()))
+            .map(Some),
+    }
+}
+
+fn write_private_settings_file(state_dir: &Path, file_name: &str, bytes: &[u8]) -> Result<()> {
+    let path = state_dir.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing to overwrite symlinked {}", path.display());
+    }
+    let tmp = state_dir.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, &path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
 }
 
 /// Parses the enrollment URL printed by `oshioki enroll`:
@@ -1092,6 +1444,7 @@ mod tests {
             raw: serde_json::to_vec(&request).unwrap(),
             request,
             recipients: vec![],
+            filter_key: None,
         };
         let stale = identity.begin_prompt();
         let current = identity.begin_prompt();
@@ -1102,6 +1455,8 @@ mod tests {
                 sheet_reason: "test",
                 expires_at,
                 attempt,
+                on_open_origin: None,
+                on_session_ready: None,
             };
             let error = identity.approve_mac(&opened, prompt).unwrap_err();
             assert!(matches!(
@@ -1128,6 +1483,9 @@ mod tests {
             pid_chain: vec![],
             env: vec![],
             session: None,
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: 1_000,
             expires_at: 1_090,
         }
@@ -1215,6 +1573,8 @@ mod tests {
             submitted: oshioki_protocol::SubmittedAuthContextV1 {
                 session: None,
                 agent_label: None,
+                reason: None,
+                origin: None,
                 invocation: oshioki_protocol::AuthInvocationV1::Truncated {
                     command: None,
                     argv: vec!["apt".into(), "upgrade".into()],
@@ -1690,6 +2050,103 @@ mod tests {
         };
         assert!(error.to_string().contains("macOS"));
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_manifest_detects_tampering_rollback_and_full_deletion() {
+        let dir = std::env::temp_dir().join(format!(
+            "oshioki-settings-sig-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let identity = Identity::from_material([0x21; 32], [0x22; 32], [0x23; 32]).unwrap();
+        let other = Identity::from_material([0x31; 32], [0x32; 32], [0x33; 32]).unwrap();
+
+        // Unconfigured directory with no files, no signature, and floor 0.
+        assert_eq!(
+            identity.verify_settings_manifest(&dir, 0),
+            SettingsTrust::Unconfigured
+        );
+
+        // Save and sign gen 1 (policy Off) and capture snapshot to test rollback later.
+        let mut cfg_off = safety_filter::SafetyFilterConfig::default();
+        cfg_off.filter.default_policy = safety_filter::FilterPolicy::Off;
+        let bytes_off = cfg_off.to_pretty_bytes().unwrap();
+        let gen1 = identity
+            .save_signed_settings(&dir, Some(&bytes_off), None, 0)
+            .unwrap();
+        assert_eq!(gen1, 1);
+        let sig_gen1 = fs::read(dir.join(SETTINGS_SIG_FILE_NAME)).unwrap();
+        assert_eq!(
+            identity.verify_settings_manifest(&dir, gen1),
+            SettingsTrust::Verified
+        );
+
+        // Another device key cannot verify the signature.
+        assert_eq!(
+            other.verify_settings_manifest(&dir, 0),
+            SettingsTrust::Untrusted
+        );
+
+        // Upgrade to gen 2 (AutoDeny).
+        let mut cfg_deny = cfg_off.clone();
+        cfg_deny.filter.default_policy = safety_filter::FilterPolicy::AutoDeny;
+        let bytes_deny = cfg_deny.to_pretty_bytes().unwrap();
+        let gen2 = identity
+            .save_signed_settings(&dir, Some(&bytes_deny), None, gen1)
+            .unwrap();
+        assert_eq!(gen2, 2);
+        match identity.load_verified_settings(&dir, gen2) {
+            LoadedSettings::Verified(loaded) => {
+                assert_eq!(loaded.generation, 2);
+                assert_eq!(loaded.filter_bytes.as_deref(), Some(bytes_deny.as_slice()));
+            }
+            other_state => panic!("expected Verified gen 2, got {other_state:?}"),
+        }
+
+        // Rolling back to the previously signed gen 1 snapshot is caught by floor gen2!
+        fs::write(safety_filter::SafetyFilterConfig::path(&dir), &bytes_off).unwrap();
+        fs::write(dir.join(SETTINGS_SIG_FILE_NAME), &sig_gen1).unwrap();
+        assert_eq!(
+            identity.verify_settings_manifest(&dir, gen2),
+            SettingsTrust::Untrusted
+        );
+
+        // Deleting ALL files (configs + signature) is caught whenever floor > 0!
+        let _ = fs::remove_file(safety_filter::SafetyFilterConfig::path(&dir));
+        let _ = fs::remove_file(openers::OpenersConfig::path(&dir));
+        let _ = fs::remove_file(dir.join(SETTINGS_SIG_FILE_NAME));
+        assert_eq!(
+            identity.verify_settings_manifest(&dir, gen2),
+            SettingsTrust::Untrusted
+        );
+
+        // A forged u64::MAX - 1 signature file must not poison/saturate the
+        // generation counter on the next legitimate Save (B2).
+        fs::write(
+            dir.join(SETTINGS_SIG_FILE_NAME),
+            format!(
+                "{{\"version\":1,\"generation\":{},\"signature\":\"AAAA\"}}\n",
+                u64::MAX - 1
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            identity.verify_settings_manifest(&dir, gen2),
+            SettingsTrust::Untrusted
+        );
+        let gen3 = identity
+            .save_signed_settings(&dir, Some(&bytes_deny), None, gen2)
+            .unwrap();
+        assert_eq!(gen3, gen2 + 1);
+        assert!(
+            identity
+                .save_signed_settings(&dir, Some(&bytes_deny), None, u64::MAX)
+                .is_err()
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1672,6 +1672,7 @@ dependencies = [
  "p256",
  "rand 0.8.8",
  "ratatui",
+ "reqwest",
  "security-framework",
  "serde",
  "serde_json",
@@ -1751,6 +1752,7 @@ dependencies = [
  "url",
  "uuid",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -1788,6 +1790,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.20",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

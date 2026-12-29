@@ -137,6 +137,8 @@ LOCAL=0
 PRIVILEGED=0
 VALUES_FILE=""
 PAM_AUTO=0
+INSTALL_SKILL=0
+NO_SKILL=0
 # Opt-in, never the default: the contextual PAM lane replaces the approval
 # plugin and the blanket NOPASSWD rule with a PAM auth entry, and a laptop
 # that gets it by surprise is a laptop whose sudo changed shape without its
@@ -151,21 +153,25 @@ while [ "$#" -gt 0 ]; do
     --local) LOCAL=1 ;;
     --privileged-phase) PRIVILEGED=1 ;;
     --contextual-pam) CONTEXTUAL_PAM=1 ;;
+    --install-skill) INSTALL_SKILL=1 ;;
+    --no-skill) NO_SKILL=1 ;;
     --update-pam) CONTEXTUAL_PAM=1; PAM_AUTO=1 ;; # internal, for the privileged phase
     --values-file)
       [ "$#" -ge 2 ] || die "--values-file requires a path"
       VALUES_FILE="$2"; shift
       ;;
     -h|--help)
-      echo "usage: oshioki-laptop-setup [--yes] [--reconfigure] [--local] [--contextual-pam]" >&2
-      echo "  --yes          accept defaults and prompts without asking" >&2
-      echo "  --reconfigure  re-enter /etc/oshioki/install.env from scratch;" >&2
-      echo "                 also rewrites the agent autostart (LaunchAgent" >&2
-      echo "                 plist / agent.env)" >&2
-      echo "  --local        pair this machine with itself; no server needed" >&2
-      echo "  --contextual-pam  after the install, migrate sudo to the PAM lane" >&2
-      echo "                    (same as OSHIOKI_CONTEXTUAL_PAM=1); keep a second" >&2
-      echo "                    root shell open while it runs" >&2
+      echo "usage: oshioki-laptop-setup [--yes] [--reconfigure] [--local] [--contextual-pam] [--install-skill|--no-skill]" >&2
+      echo "  --yes            accept defaults and prompts without asking" >&2
+      echo "  --reconfigure    re-enter /etc/oshioki/install.env from scratch;" >&2
+      echo "                   also rewrites the agent autostart (LaunchAgent" >&2
+      echo "                   plist / agent.env)" >&2
+      echo "  --local          pair this machine with itself; no server needed" >&2
+      echo "  --contextual-pam after the install, migrate sudo to the PAM lane" >&2
+      echo "                   (same as OSHIOKI_CONTEXTUAL_PAM=1); keep a second" >&2
+      echo "                   root shell open while it runs" >&2
+      echo "  --install-skill  install the ~/.agents/skills/oshioki/SKILL.md stub" >&2
+      echo "  --no-skill       skip offering to install the ~/.agents skill stub" >&2
       exit 0
       ;;
     *) echo "oshioki-laptop-setup: unknown argument: $1" >&2; exit 2 ;;
@@ -1670,13 +1676,50 @@ if command -v python3 >/dev/null 2>&1; then
 else
   agent_running() { false; }
 fi
+offer_agent_skill() {
+  [ "$NO_SKILL" -eq 0 ] || return 0
+  [ -x "${INSTALLED_HOOK:-}" ] || return 0
+  local target_home="$HOME"
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    local sudo_home=""
+    if command -v python3 >/dev/null 2>&1; then
+      sudo_home="$(python3 -c 'import pwd,sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$SUDO_USER" 2>/dev/null || true)"
+    fi
+    if [ -n "$sudo_home" ]; then
+      target_home="$sudo_home"
+    fi
+  fi
+  local skill_file="$target_home/.agents/skills/oshioki/SKILL.md"
+  if [ -f "$skill_file" ]; then
+    return 0
+  fi
+  if [ "$INSTALL_SKILL" -eq 1 ]; then
+    "$INSTALLED_HOOK" skill setup || info "warning: could not install ~/.agents skill stub"
+    return 0
+  fi
+  if [ "$YES" -eq 1 ] || [ ! -t 0 ] || [ ! -t 1 ]; then
+    return 0
+  fi
+  local answer=""
+  printf 'Install the Oshioki agent skill stub into %s? [Y/n] ' "$skill_file" >&2
+  if read -r answer; then
+    case "$answer" in
+      ""|y|Y|yes|YES|Yes)
+        "$INSTALLED_HOOK" skill setup || info "warning: could not install ~/.agents skill stub"
+        ;;
+    esac
+  fi
+}
+
 if [ "$(uname -s)" = Linux ] && ! agent_running "$AGENT_SOCKET_V"; then
   check_migration
+  offer_agent_skill
   info "install complete. Start the agent on a terminal (above); sudo works from then on."
   exit 0
 fi
 require_agent_socket
 check_migration
+offer_agent_skill
 if [ -t 0 ]; then
   # A warm timestamp can skip PAM while the approval plugin still prompts.
   # A failed noninteractive probe could also mean denial. Ask only once.

@@ -123,6 +123,7 @@ fn receipt(entry: &ledger::ActivityEntry) -> view::ReceiptFacts {
             ledger::Decision::Deny => view::Decision::Deny,
             ledger::Decision::Authenticate => view::Decision::Authenticate,
         }),
+        ledger::ReceiptOutcome::AutoDenied => view::Outcome::AutoDenied,
         ledger::ReceiptOutcome::Dismissed => view::Outcome::Dismissed,
         ledger::ReceiptOutcome::Expired => view::Outcome::Expired,
         ledger::ReceiptOutcome::NoDecision => view::Outcome::NoDecision,
@@ -168,6 +169,22 @@ fn receipt(entry: &ledger::ActivityEntry) -> view::ReceiptFacts {
             file_count: edit.file_count,
             editor: edit.editor.clone(),
             targets: edit.targets.clone(),
+        }),
+        agent_reason: receipt.agent_reason.clone(),
+        origin: receipt
+            .origin
+            .as_ref()
+            .map(|origin| (origin.kind.clone(), origin.target.clone())),
+        filter: receipt.filter.as_ref().map(|filter| view::FilterFacts {
+            filter_name: filter.filter_name.clone(),
+            verdict_label: filter.verdict.label(),
+            summary: filter.summary.clone(),
+            feedback: filter.feedback.clone(),
+            signals: filter
+                .signals
+                .iter()
+                .map(|signal| (signal.label.clone(), signal.value.clone()))
+                .collect(),
         }),
         recipients: receipt.recipients.clone(),
     }
@@ -229,6 +246,9 @@ mod tests {
                                 cwd: Some("/Users/operator/projects/deployment".into()),
                             }),
                             edit: None,
+                            agent_reason: None,
+                            origin: None,
+                            filter: None,
                         },
                         delivery: ledger::Delivery::NotRecorded,
                     }
@@ -347,6 +367,9 @@ mod tests {
                     recipients: vec!["local-device".into(), "remote-device".into()],
                     captured: None,
                     edit: None,
+                    agent_reason: None,
+                    origin: None,
+                    filter: None,
                 },
                 delivery: ledger::Delivery::Sent,
             }],

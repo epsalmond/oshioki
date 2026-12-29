@@ -36,7 +36,10 @@ static void Require(BOOL condition, const char *message) {
 - (BOOL)canReview { return !self.closed; }
 @end
 
-static OshiokiReview *Fixture(NSString *command, NSSize available) {
+static OshiokiReview *FixtureWithContext(NSString *command, NSSize available,
+                                         NSString *agentReason, NSString *filterTone,
+                                         NSString *filterTitle, NSString *filterSummary,
+                                         NSString *filterSignals, NSString *openerLabel) {
     OshiokiReview *review = [VisibleReview new];
     NSData *logo = [NSData dataWithContentsOfFile:@"assets/oshioki-cli.png"];
     NSArray *fields = @[
@@ -44,7 +47,9 @@ static OshiokiReview *Fixture(NSString *command, NSSize available) {
         @"PATH=one\nPATH=two", @"Signs only this command.", @"",
         @"", @"", @"Requested by", @"demo (UID 501)", @"Target account", @"UID 0",
         @"Working folder", @"/srv", @"Caller chain", @"sudo (123) → shell (122)",
-        @"Requester’s label", @"Example", @"", @""
+        @"Requester’s label", @"Example", @"", @"",
+        agentReason ?: @"", filterTone ?: @"", filterTitle ?: @"",
+        filterSummary ?: @"", filterSignals ?: @"", openerLabel ?: @""
     ];
     Require(logo.length && fields.count == FieldCount, "invalid fixture");
     Require([review layout:fields width:available.width maxHeight:available.height logo:logo],
@@ -52,6 +57,10 @@ static OshiokiReview *Fixture(NSString *command, NSSize available) {
     [review.surface layoutSubtreeIfNeeded];
     Require(NSHeight(review.surface.frame) <= available.height, "panel extended below the screen");
     return review;
+}
+
+static OshiokiReview *Fixture(NSString *command, NSSize available) {
+    return FixtureWithContext(command, available, @"", @"", @"", @"", @"", @"");
 }
 
 static void TestCommand(OshiokiReview *review, NSString *command, BOOL scrolls) {
@@ -345,12 +354,90 @@ static void TestSudoedit(void) {
         @"Target account", @"UID 0 · root",
         @"Working folder", @"/etc/nginx",
         @"Caller chain", @"sudoedit (123) → shell (122)",
-        @"Requester’s label", @"Update nginx"
+        @"Requester’s label", @"Update nginx",
+        @"",
+        @"",
+        @"",
+        @"",
+        @"",
+        @""
     ];
     Require(logo.length && fields.count == FieldCount, "invalid sudoedit fixture");
     Require([review layout:fields width:560 maxHeight:720 logo:logo], "sudoedit panel did not fit");
     Require(review.fileEdit, "sudoedit panel did not enable fileEdit mode");
     TestCommand(review, fileList, YES);
+}
+
+static BOOL openerClicked;
+
+static void RecordOpenerClick(const void *ctx) {
+    (void)ctx;
+    openerClicked = YES;
+}
+
+static void TestAgentContextFilterAndOpener(void) {
+    OshiokiReview *review = FixtureWithContext(
+        @"/usr/bin/systemctl restart nginx",
+        NSMakeSize(480, 400),
+        @"Restarting nginx after renewing the TLS certificate.",
+        @"checking",
+        @"Checking with jev…",
+        @"Annotating this request in the background.",
+        @"",
+        @"Rex");
+    Require(review.agentCard != nil && !review.agentCard.hidden, "agent card missing");
+    Require(!review.agentHeader.hidden && !review.agentBadge.hidden, "unverified header hidden");
+    Require(review.filterCard != nil && !review.filterCard.hidden, "filter card missing");
+    Require(review.openerButton != nil && [review.openerButton.title containsString:@"Rex"],
+            "header pill opener missing");
+    Require([review.openerButton.title containsString:@"unverified"],
+            "opener pill title must visibly mark locator as unverified");
+    Require([review.openerButton.toolTip containsString:@"unverified"],
+            "opener pill tooltip must warn locator is unverified");
+    openerClicked = NO;
+    review.openOrigin = RecordOpenerClick;
+    review.openOriginCtx = NULL;
+    [review openOriginAction:review.openerButton];
+    Require(openerClicked && !review.closed, "opener click did not run or closed the panel");
+
+    // Simulate async filter update expanding summary on an attached panel
+    // while Touch ID is already armed: window frame must resize, stay within
+    // bounds, AND invalidate the armed context so the operator gets a fresh
+    // 1-second review gate for the caution / recommends-deny banner.
+    TestKeyPanel *panel = AttachPanel(review);
+    EvaluationCounter *counter = Ready(review);
+    [review updateFilterTone:@"warn"
+                       title:@"jev: recommends deny"
+                     summary:@"Command restarts a system service; verify unit name before approving."
+                     signals:@"risk: block (92%)"];
+    Require(counter.invalidated && !review.visibleSince && !review.sawEnd,
+            "late warn filter update did not re-arm the review gate");
+    Require([review.filterCard.tone isEqualToString:@"warn"], "filter tone did not update");
+    Require(!review.filterCard.hidden, "warn filter card must not be hidden");
+    Require(NSEqualSizes(panel.frame.size, review.surface.bounds.size),
+            "panel window did not resize to match updated filter surface");
+    Require(NSHeight(review.surface.frame) <= 400, "async filter update exceeded compact height");
+    Require(NSContainsRect(review.surface.bounds, review.denyButton.frame), "Deny offscreen after filter update");
+    [review deny:nil];
+
+    // Minimum-height display (356 px): agent card must either keep its
+    // "Unverified claim" header visible or hide the entire card, and a warn
+    // filter strip must stay visible.
+    OshiokiReview *tight = FixtureWithContext(
+        @"/usr/bin/systemctl restart nginx",
+        NSMakeSize(480, 356),
+        @"Restarting nginx after renewing the TLS certificate.",
+        @"warn",
+        @"jev: recommends deny",
+        @"High operational risk.",
+        @"risk: block",
+        @"");
+    if (!tight.agentCard.hidden) {
+        Require(!tight.agentHeader.hidden && !tight.agentBadge.hidden,
+                "unverified claim header hidden while agent text remained visible");
+    }
+    Require(!tight.filterCard.hidden, "warn filter card hidden on minimum-height display");
+    [tight deny:nil];
 }
 
 int main(void) {
@@ -380,6 +467,7 @@ int main(void) {
         TestDisclosureAfterChange();
         TestDisplayMigration();
         TestSudoedit();
+        TestAgentContextFilterAndOpener();
         puts("Mac approval window checks passed");
     }
     return 0;

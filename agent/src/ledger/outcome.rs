@@ -15,6 +15,8 @@ use crate::touchid::Outcome;
 pub enum LocalOutcome<T> {
     /// This device signed an answer, which may be a denial.
     Signed(T),
+    /// A configured safety filter auto-denied the request without Touch ID.
+    AutoDenied(T),
     /// The prompt was dismissed. macOS reports a sheet the system took down
     /// the same way, so this can include one nobody touched.
     Dismissed,
@@ -43,7 +45,7 @@ impl<T> LocalOutcome<T> {
     /// The answer to publish, if there is one.
     pub fn into_signed(self) -> Option<T> {
         match self {
-            Self::Signed(value) => Some(value),
+            Self::Signed(value) | Self::AutoDenied(value) => Some(value),
             Self::Dismissed | Self::Expired | Self::Failed | Self::Unreviewed => None,
         }
     }
@@ -51,6 +53,7 @@ impl<T> LocalOutcome<T> {
     fn receipt(&self, decision: impl FnOnce(&T) -> Decision) -> ReceiptOutcome {
         match self {
             Self::Signed(value) => ReceiptOutcome::Signed(decision(value)),
+            Self::AutoDenied(_) => ReceiptOutcome::AutoDenied,
             Self::Dismissed => ReceiptOutcome::Dismissed,
             Self::Expired => ReceiptOutcome::Expired,
             Self::Failed | Self::Unreviewed => ReceiptOutcome::NoDecision,
@@ -72,6 +75,7 @@ pub enum Decision {
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptOutcome {
     Signed(Decision),
+    AutoDenied,
     Dismissed,
     Expired,
     NoDecision,
@@ -82,6 +86,7 @@ impl ReceiptOutcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::Signed(_) => "Signed here",
+            Self::AutoDenied => "Auto-denied",
             Self::Dismissed => "Dismissed here",
             Self::Expired => "Expired",
             Self::NoDecision => "No decision",
@@ -100,7 +105,7 @@ impl ReceiptOutcome {
         match self {
             Self::NoDecision => 0,
             Self::Dismissed | Self::Expired => 1,
-            Self::Signed(_) => 2,
+            Self::Signed(_) | Self::AutoDenied => 2,
         }
     }
 }
@@ -109,7 +114,7 @@ impl From<&LocalOutcome<DecisionV1>> for ReceiptOutcome {
     fn from(outcome: &LocalOutcome<DecisionV1>) -> Self {
         outcome.receipt(|decision| match decision {
             DecisionV1::Approve(_) | DecisionV1::ApproveNative(_) => Decision::Approve,
-            DecisionV1::Deny(_) => Decision::Deny,
+            DecisionV1::Deny(_) | DecisionV1::FilterDeny(_) => Decision::Deny,
         })
     }
 }

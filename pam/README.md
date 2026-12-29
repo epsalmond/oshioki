@@ -50,6 +50,8 @@ liveness descriptor. The module writes one UTF-8 JSON request and closes stdin:
 | `tty` | Nonempty tty or `null`. |
 | `process_pid` | PID of the PAM process collecting context. |
 | `submitted_argv: {available, truncated, values}` | Advisory UTF-8 process arguments, with explicit completeness flags. |
+| `submitted_reason` *(optional)* | Advisory single-line agent explanation from `OSHIOKI_REASON` (≤ 512 chars), omitted when absent. |
+| `submitted_origin` *(optional)* | Advisory `{kind, target}` session locator from `OSHIOKI_SESSION_ORIGIN` or a recognized terminal variable (`REX_BLOCK`, `WEZTERM_PANE`, `KITTY_WINDOW_ID`, `TMUX_PANE`, `ITERM_SESSION_ID`), omitted when absent. |
 
 Bounds:
 
@@ -58,7 +60,8 @@ Bounds:
 | Identity names / service | 256 / 32 bytes |
 | Other PAM text | 4096 bytes |
 | Submitted argv | 64 values, 4096 raw bytes |
-| Serialized request | 16 KiB after escaping; trim advisory argv with 1 KiB headroom |
+| Submitted reason / origin | 512 chars / 32-byte kind + 256-char target (read from ≤ 64 KiB of `/proc/self/environ` on Linux) |
+| Serialized request | 16 KiB after escaping; trim advisory argv, then drop `submitted_origin` and `submitted_reason`, with 1 KiB headroom |
 | Helper stdout / stderr | 16 KiB hard bound / 8 KiB buffered (excess discarded) |
 | Helper execution | 90 seconds |
 

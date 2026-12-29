@@ -196,6 +196,31 @@ impl EnclaveSigner {
         self.sign_sheet(message, reason, None)
     }
 
+    /// Signs `message` with a dedicated `LAContext` that does not touch the
+    /// approval `PromptCanceller`. Used for settings persistence so a
+    /// previously cancelled or expired approval prompt never cancels Save.
+    pub fn sign_der_standalone(&self, message: &[u8], reason: &str) -> Result<Vec<u8>, SignError> {
+        let context = fresh_context(reason);
+        let _guard = Invalidate(&context);
+        let key = self.checked_key(&context).map_err(SignError::Failed)?;
+        #[cfg(feature = "simulated-touch")]
+        let signed = match crate::simulated_touch::sheet(false, || false) {
+            crate::simulated_touch::Touch::Yes => {
+                key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message)
+            }
+            _ => return Err(SignError::Canceled),
+        };
+        #[cfg(not(feature = "simulated-touch"))]
+        let signed = key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, message);
+        signed.map_err(|error| {
+            if error.code() == ERR_SEC_USER_CANCELED || is_cancellation(&error) {
+                SignError::Canceled
+            } else {
+                SignError::Failed(anyhow!("SecKeyCreateSignature failed: {error}"))
+            }
+        })
+    }
+
     fn sign_sheet(
         &self,
         message: &[u8],
@@ -255,9 +280,27 @@ impl EnclaveSigner {
         expires_at: i64,
         attempt: u64,
     ) -> Result<Vec<u8>, ApprovalSignError> {
+        self.sign_review_with_hooks(message, text, expires_at, attempt, None, None)
+    }
+
+    /// Like [`Self::sign_review`], with optional session opener click callback
+    /// and a callback invoked immediately once the `ReviewSession` id is
+    /// assigned so async safety-filter updates can be delivered without polling.
+    pub fn sign_review_with_hooks(
+        &self,
+        message: &[u8],
+        text: &ReviewText,
+        expires_at: i64,
+        attempt: u64,
+        on_open_origin: Option<&Arc<dyn Fn() + Send + Sync>>,
+        on_session_ready: Option<&Arc<dyn Fn(u64) + Send + Sync>>,
+    ) -> Result<Vec<u8>, ApprovalSignError> {
         let expiry = UNIX_EPOCH + Duration::from_secs(u64::try_from(expires_at).unwrap_or(0));
         let current = || self.canceller.is_current(attempt) && SystemTime::now() < expiry;
         let session = ReviewSession::new();
+        if let Some(callback) = on_session_ready {
+            callback(session.id());
+        }
         loop {
             while current() && approval_screen_is_locked() {
                 std::thread::sleep(Duration::from_millis(100));
@@ -278,6 +321,7 @@ impl EnclaveSigner {
                 expires_at,
                 &self.canceller,
                 attempt,
+                on_open_origin,
             ) {
                 Review::Locked | Review::Interrupted => continue,
                 Review::Denied => return Err(ApprovalSignError::Denied),

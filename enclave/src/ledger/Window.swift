@@ -841,6 +841,14 @@ final class RootView: FlippedView {
             column.add(SettingRow(label: setting.label, help: setting.help, control: control))
         }
         column.add(Rule())
+        let prefs = Button("Safety filter & openers…", symbol: "slider.horizontal.3") { [weak self] in
+            self?.ask(OSHIOKI_LEDGER_REQUEST_PREFERENCES)
+        }
+        prefs.identifier = .init("preferences")
+        column.add(ButtonRow([prefs]), gap: 16)
+        column.add(Label("Configure safety filters, per-host auto-deny rules, Keychain API keys, and session openers in a separate window.",
+                         .systemFont(ofSize: 12), Palette.muted, wraps: true), gap: 8)
+        column.add(Rule(), gap: 16)
         if let confirmation = confirmation {
             column.add(box(confirmation), gap: 16)
         } else {

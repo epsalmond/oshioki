@@ -67,6 +67,7 @@ pub(crate) fn command_decision_for(bytes: &[u8], request_id: &str) -> Option<Dec
         DecisionV1::Approve(approval) => &approval.request_id,
         DecisionV1::ApproveNative(approval) => &approval.request_id,
         DecisionV1::Deny(denial) => &denial.request_id,
+        DecisionV1::FilterDeny(denial) => &denial.request_id,
     };
     (named == request_id).then_some(decision)
 }

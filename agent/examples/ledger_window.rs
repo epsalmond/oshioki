@@ -191,6 +191,7 @@ mod interactive {
         Pressed(Option<usize>),
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn run(scenario: Scenario) -> Result<()> {
         ensure!(oshioki_enclave::app_running(), "AppKit could not start");
         let (send, inputs) = mpsc::channel();
@@ -248,7 +249,9 @@ mod interactive {
                             });
                         }
                     }
-                    Input::Window(Request::Active | Request::ApprovalClosed) => continue,
+                    Input::Window(
+                        Request::Active | Request::ApprovalClosed | Request::Preferences,
+                    ) => continue,
                     Input::Window(Request::Unlock(new)) => {
                         attempt = Some(new);
                         last = attempt;
@@ -424,10 +427,18 @@ mod pictures {
                 },
             ),
             (
-                "05-activity-sudo-login",
+                "05-activity-auto-denied",
                 open(Scenario::Everyday),
                 Picture {
                     selected: 3,
+                    ..PLAIN
+                },
+            ),
+            (
+                "05-activity-sudo-login",
+                open(Scenario::Everyday),
+                Picture {
+                    selected: 4,
                     ..PLAIN
                 },
             ),
