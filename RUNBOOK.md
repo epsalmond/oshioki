@@ -156,6 +156,12 @@ before closing that shell. The PAM removal checks that no service still names
 the module before unlinking it. Plugin removal also removes its coupled
 sudoers rule. These operations retain identity and enrollment state.
 
+When re-running `--prelaunch` directly from a root shell (where `SUDO_USER` is
+unset) on a host with an existing managed `/etc/sudoers.d/oshioki` rule, the
+installer refuses to drop or reassign the rule unless you either set
+`OSHIOKI_SUDO_USER=<user>` to keep it or pass `--allow-sudo-user-change` with
+`--prelaunch` (without `--refresh-only`) to intentionally reassign or remove it.
+
 On Debian and Ubuntu, keep the root shell open through any package changes.
 To keep an inactive host on ordinary sudo through a rollback or reinstall,
 move `/etc/oshioki/install.env`, if present, to a new private root-only backup

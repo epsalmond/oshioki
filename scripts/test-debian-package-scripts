@@ -26,6 +26,23 @@ SH
 # names it).
 cat > "$TEST_ROOT/fake-bin/sudo" <<'SH'
 #!/usr/bin/env bash
+if [ "${1:-}" = -n ] && [ "${2:-}" = -l ] && [ "${3:-}" = -U ] && [ -n "${4:-}" ]; then
+  u="$4"
+  if [ "${FAKE_SUDO_LIST_EXIT:-0}" != 0 ]; then
+    [ -z "${FAKE_SUDO_LIST_OUTPUT:-}" ] || printf '%s\n' "$FAKE_SUDO_LIST_OUTPUT"
+    exit "$FAKE_SUDO_LIST_EXIT"
+  fi
+  if [ "${FAKE_SUDO_NO_OTHER_GRANT:-0}" = 1 ]; then
+    echo "User $u is not allowed to run sudo on host."
+    exit 1
+  fi
+  if [ -n "${FAKE_SUDO_LIST_OUTPUT+x}" ]; then
+    printf '%s\n' "$FAKE_SUDO_LIST_OUTPUT"
+    exit 0
+  fi
+  printf 'Matching Defaults entries for %s on host:\n    env_reset\n\nUser %s may run the following commands on host:\n    (ALL : ALL) ALL\n' "$u" "$u"
+  exit 0
+fi
 if [ "${1:-}" = -V ]; then
   echo 'Sudo version 1.9.15p5'
   if [ -f "${SUDO_CONF:-}" ] && grep -q '^Plugin approval_exec ' "$SUDO_CONF"; then
@@ -346,6 +363,55 @@ INSTALL_TRACE="$CASE_ROOT/trace" run_prerm
 cmp -s "$CASE_ROOT/pam.d/sudo" "$CASE_ROOT/sudo.expected" || fail "prerm edited an unmigrated PAM stack"
 [ -e "$CASE_ROOT/security/liboshioki_pam.so" ] || fail "prerm removed a module it had not disabled"
 [ ! -e "$CASE_ROOT/sudoers.d/oshioki" ] || fail "prerm left the drop-in"
+
+# prerm emits a prominent warning to stderr exactly once (without failing
+# removal) when removing the managed drop-in leaves the named account without
+# an unrestricted root sudo grant: via install-oshioki-hook --disable-prelaunch
+# when sudo.conf is present, or via prerm itself when sudo.conf is absent.
+new_case prerm-sole-sudo-grant-warning
+printf '%s\n' '# BEGIN oshioki' 'Plugin approval_exec /usr/local/libexec/sudo/oshioki.so' '# END oshioki' > "$CASE_ROOT/sudo.conf"
+printf 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL\n' > "$CASE_ROOT/sudoers.d/oshioki"
+FAKE_SUDO_NO_OTHER_GRANT=1 run_prerm >"$CASE_ROOT/out.log" 2>"$CASE_ROOT/err.log" ||
+  { cat "$CASE_ROOT/err.log" >&2; fail "prerm failed instead of warning when removing the sole sudo grant"; }
+[ ! -e "$CASE_ROOT/sudoers.d/oshioki" ] || fail "prerm did not remove the drop-in"
+grep -Fq 'install-oshioki-hook: warning: testuser no longer has unrestricted root sudo access' "$CASE_ROOT/err.log" ||
+  fail "prerm with sudo.conf omitted the sole-grant warning: $(cat "$CASE_ROOT/err.log")"
+if grep -Fq 'oshioki: WARNING: removing' "$CASE_ROOT/err.log"; then
+  fail "prerm emitted a duplicate sole-grant warning after --disable-prelaunch already warned: $(cat "$CASE_ROOT/err.log")"
+fi
+[ "$(grep -Fc 'unrestricted root sudo access' "$CASE_ROOT/err.log")" -eq 1 ] ||
+  fail "prerm emitted the sole-grant warning more than once: $(cat "$CASE_ROOT/err.log")"
+
+# Same warning emitted once by prerm when sudo.conf is absent (prerm removes
+# via --remove-sudoers-dropin) and only a narrow or NOEXEC grant remains.
+for grant_case in narrow noexec; do
+  new_case "prerm-sole-sudo-grant-no-conf-$grant_case"
+  printf 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL\n' > "$CASE_ROOT/sudoers.d/oshioki"
+  if [ "$grant_case" = narrow ]; then
+    grant_out=$'User testuser may run the following commands on host:\n    (root) /usr/bin/id'
+  else
+    grant_out=$'User testuser may run the following commands on host:\n    (ALL : ALL) NOEXEC: ALL'
+  fi
+  FAKE_SUDO_LIST_OUTPUT="$grant_out" \
+    run_prerm >"$CASE_ROOT/out.log" 2>"$CASE_ROOT/err.log" ||
+    { cat "$CASE_ROOT/err.log" >&2; fail "prerm without sudo.conf failed instead of warning on $grant_case grant"; }
+  [ ! -e "$CASE_ROOT/sudoers.d/oshioki" ] || fail "prerm without sudo.conf did not remove the drop-in ($grant_case)"
+  grep -Fq 'WARNING: removing' "$CASE_ROOT/err.log" ||
+    fail "prerm without sudo.conf omitted the sole-grant warning ($grant_case): $(cat "$CASE_ROOT/err.log")"
+  grep -Fq 'leaves testuser without unrestricted root sudo access' "$CASE_ROOT/err.log" ||
+    fail "prerm without sudo.conf warning did not name testuser ($grant_case): $(cat "$CASE_ROOT/err.log")"
+  [ "$(grep -Fc 'unrestricted root sudo access' "$CASE_ROOT/err.log")" -eq 1 ] ||
+    fail "prerm without sudo.conf emitted the sole-grant warning more than once ($grant_case): $(cat "$CASE_ROOT/err.log")"
+done
+
+# No lockout warning when the account retains an unrestricted root grant.
+new_case prerm-other-grant-no-warning
+printf 'testuser ALL=(ALL) NOSETENV: NOPASSWD: ALL\n' > "$CASE_ROOT/sudoers.d/oshioki"
+run_prerm >"$CASE_ROOT/out.log" 2>"$CASE_ROOT/err.log" ||
+  { cat "$CASE_ROOT/err.log" >&2; fail "prerm failed when another unrestricted grant remained"; }
+if grep -Fq 'without unrestricted root sudo access' "$CASE_ROOT/err.log"; then
+  fail "prerm emitted a lockout warning despite an existing unrestricted grant"
+fi
 
 # postrm purge is the final defensive cleanup opportunity after the installer
 # has otherwise been removed from dpkg's file list.

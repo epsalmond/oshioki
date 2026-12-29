@@ -187,6 +187,13 @@ directory or passwordless grants in other files.
 The opt-in [PAM mode](local-sudo.md#sudo-authentication-through-pam) uses
 sudo's authentication and timestamp behavior instead.
 
+When `/etc/sudoers.d/oshioki` already grants passwordless sudo to an account,
+direct `--prelaunch` refuses to drop or reassign that rule if neither
+`OSHIOKI_SUDO_USER` nor `SUDO_USER` matches the existing owner. Set
+`OSHIOKI_SUDO_USER=<user>` to keep the rule, or pass `--allow-sudo-user-change`
+with `--prelaunch` (without `--refresh-only`) to intentionally reassign or
+remove it.
+
 The passwordless rule is written only after root's `sudo -V` prints
 `Oshioki approval plugin version X.Y.Z`, which proves that this sudo loads
 the plugin. Without that line the installer writes no rule, removes an
