@@ -102,6 +102,9 @@ sudo -k
 sudo true
 ```
 
+The installer runs under `/bin/bash -p` with `PATH` pinned to standard system
+directories; for direct `sudo install-oshioki-hook` maintenance on macOS,
+use a trusted, root-owned copy (see [what setup verifies](install.md#what-setup-verifies)).
 The installer accepts only recognized stock sudo PAM layouts and requires
 a working hardware-backed device. A custom layout is a refusal to investigate,
 not a reason to edit PAM by hand. On Linux, use the packaged installer with

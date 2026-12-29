@@ -293,7 +293,9 @@ manifest, and repeat the [installation](install.md) using the existing state.
 
 ## Verify
 
-Use the appropriate installer path from [installation](install.md):
+Use the appropriate installer path from [installation](install.md) (on macOS
+or from a checkout, use a trusted, root-owned copy for direct `sudo` runs;
+the installer pins `PATH` to standard system directories under `/bin/bash -p`):
 
 ```sh
 sudo oshioki status

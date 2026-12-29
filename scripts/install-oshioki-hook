@@ -1,6 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Install, disable, or inspect the retained oshioki prelaunch block.
 set -euo pipefail
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+unset BASH_ENV ENV CDPATH
 
 MODE=""
 DRY_RUN=0

@@ -31,7 +31,12 @@ sha256_stream() {
   fi
 }
 mkdir -p "$TEST_ROOT/fake-bin" "$TEST_ROOT/service/scripts" "$TEST_ROOT/service/target/release"
-"$SCRIPT_DIR/../packaging/render-darwin-installer" > "$TEST_ROOT/service/scripts/install-oshioki-hook"
+"$SCRIPT_DIR/../packaging/render-darwin-installer" \
+  | sed "s|^export PATH=\"/usr/bin:/bin:/usr/sbin:/sbin\"$|export PATH=\"$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin\"|" \
+  > "$TEST_ROOT/service/scripts/install-oshioki-hook"
+grep -Fxq "export PATH=\"$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin\"" \
+  "$TEST_ROOT/service/scripts/install-oshioki-hook" ||
+  fail "failed to patch fake-bin PATH in test copy of install-oshioki-hook"
 case "$(uname -s)" in
   Darwin) BUILD_PLUGIN=liboshioki_plugin.dylib ;;
   Linux) BUILD_PLUGIN=liboshioki_plugin.so ;;
@@ -249,7 +254,18 @@ if [ -n "${INSTALL_TRACE:-}" ]; then
   fi
   printf 'mv:%s:%s\n' "$source" "$destination" >> "$INSTALL_TRACE"
 fi
+if [ -n "${INTERRUPT_AT:-}" ] && [ "$destination" = "$INTERRUPT_AT" ]; then
+  /bin/mv "$@" || exit
+  [ -z "${INTERRUPT_LOG:-}" ] || echo x >> "$INTERRUPT_LOG"
+  kill -TERM "$PPID"
+  exit 0
+fi
 exec /bin/mv "$@"
+SH
+cat > "$TEST_ROOT/fake-bin/readlink" <<'SH'
+#!/usr/bin/env bash
+[ "${FAIL_READLINK:-0}" = 1 ] && exit 1
+exec /usr/bin/readlink "$@"
 SH
 cat > "$TEST_ROOT/fake-bin/rm" <<'SH'
 #!/usr/bin/env bash
@@ -328,7 +344,7 @@ echo "$*" >> "${VISUDO_CALLS:-/dev/null}"
 exit 0
 SH
 chmod 0755 "$TEST_ROOT/fake-bin"/* "$TEST_ROOT/service/scripts/install-oshioki-hook"
-TEST_PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin"
+TEST_PATH="$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 # Only individual fixtures may override the module directory. An inherited
 # path or an empty override could send the installer to the system PAM tree.
@@ -343,7 +359,7 @@ run_installer() {
   fi
   root="$1"; shift
   mkdir -p "$root"
-  PATH="${EXTRA_PATH:+$EXTRA_PATH:}$TEST_PATH" SUDO_CONF="$root/sudo.conf" SUDO_PLUGIN_DIR="$root/plugin" SBIN_DIR="$root/sbin" \
+  PATH="$TEST_PATH" SUDO_CONF="$root/sudo.conf" SUDO_PLUGIN_DIR="$root/plugin" SBIN_DIR="$root/sbin" \
     SUDOERS_D="$root/sudoers.d" MAIN_SUDOERS="$root/sudoers" OSHIOKI_STATE_DIR="$root/state" \
     SUDO_USER="" VISUDO_CALLS="$root/visudo.calls" \
     OSHIOKI_SUDO_USER="$sudo_user" \
@@ -921,21 +937,13 @@ cmp "$REFRESH/state/hook.json" "$REFRESH/hook.before"
 
 # Interrupt the refresh right after each rename that matters, and again when
 # the rollback repeats that rename. Access and a clean retry must survive.
-mkdir "$REFRESH/interrupt"
-cat > "$REFRESH/interrupt/mv" <<SH
-#!/usr/bin/env bash
-"$TEST_ROOT/fake-bin/mv" "\$@" || exit
-if [ "\${!#}" = "\${INTERRUPT_AT:-}" ]; then echo x >> "$REFRESH/interrupts"; kill -TERM "\$PPID"; fi
-SH
-chmod 0755 "$REFRESH/interrupt/mv"
-[ -x "$TEST_ROOT/fake-bin/mv" ] || cp /bin/mv "$TEST_ROOT/fake-bin/mv"
 cp "$REFRESH/sudoers.d/oshioki" "$REFRESH/grant-before"
 cp "$REFRESH/sbin/oshioki" "$REFRESH/new-helper"
 printf '#!/bin/sh\necho old\n' > "$REFRESH/old-helper"
 for stop in "$pending" "$REFRESH/sbin/oshioki" "$REFRESH/sudoers.d/oshioki"; do
   cp "$REFRESH/old-helper" "$REFRESH/sbin/oshioki"
   : > "$REFRESH/interrupts"
-  if INTERRUPT_AT="$stop" EXTRA_PATH="$REFRESH/interrupt" \
+  if INTERRUPT_AT="$stop" INTERRUPT_LOG="$REFRESH/interrupts" \
      run_installer "$REFRESH" --prelaunch --refresh-only --keep-config >"$REFRESH/log" 2>&1; then
     fail "ignored TERM at $stop"
   fi
@@ -2416,13 +2424,7 @@ grep -q '^FAIL  module: .*no SHA256SUMS manifest was found' "$KEG_HOST/override.
 # A readlink that cannot answer is a hard stop, not a silent fallback to the
 # link's own directory: that would put the installer back on the #91 path
 # with nothing said about it.
-mkdir -p "$TEST_ROOT/brew-keg/broken-readlink"
-cat > "$TEST_ROOT/brew-keg/broken-readlink/readlink" <<'SH'
-#!/usr/bin/env bash
-exit 1
-SH
-chmod 0755 "$TEST_ROOT/brew-keg/broken-readlink/readlink"
-if INSTALLER_CMD="$KEG_INSTALLER" EXTRA_PATH="$TEST_ROOT/brew-keg/broken-readlink" \
+if INSTALLER_CMD="$KEG_INSTALLER" FAIL_READLINK=1 \
    PAM_MODULE_BIN="$KEG/libexec/$PAM_MODULE_ARTIFACT" \
    run_installer --sudo-user testuser "$KEG_HOST" --contextual-pam-status >"$KEG_HOST/readlink.log" 2>&1; then
   fail "a failing readlink did not stop the installer"
@@ -2904,5 +2906,43 @@ grep -Fxq 'auth       sufficient     pam_tid.so' "$MAC_ADOPTED/pam.d/sudo_local"
 if grep -Fq liboshioki_pam "$MAC_ADOPTED/pam.d/sudo_local"; then
   fail "macOS: disable left our module referenced in an adopted sudo_local"
 fi
+
+# Direct invocation of the unmodified installer must ignore decoy tools in
+# both caller PATH and OSHIOKI_INSTALLER_PATH, as well as startup files in
+# BASH_ENV/ENV, using /bin/bash -p and hardcoded system tool directories.
+DECOY="$TEST_ROOT/decoy-path"
+mkdir -p "$DECOY/bin" "$DECOY/pam.d" "$DECOY/sudoers.d" "$DECOY/state"
+for tool in bash uname id dirname basename grep awk stat sudo; do
+  cat > "$DECOY/bin/$tool" <<SH
+#!/bin/sh
+: > "$DECOY/pwned-$tool"
+exit 99
+SH
+  chmod 0755 "$DECOY/bin/$tool"
+done
+cat > "$DECOY/bash-env.sh" <<SH
+: > "$DECOY/pwned-bash-env"
+SH
+chmod 0755 "$DECOY/bash-env.sh"
+decoy_rc=0
+env \
+  OSHIOKI_INSTALLER_PATH="$DECOY/bin" \
+  PATH="$DECOY/bin:/usr/bin:/bin" \
+  BASH_ENV="$DECOY/bash-env.sh" \
+  ENV="$DECOY/bash-env.sh" \
+  SUDO_CONF="$DECOY/sudo.conf" \
+  SUDO_PLUGIN_DIR="$DECOY/plugin" \
+  SBIN_DIR="$DECOY/sbin" \
+  SUDOERS_D="$DECOY/sudoers.d" \
+  MAIN_SUDOERS="$DECOY/sudoers" \
+  OSHIOKI_STATE_DIR="$DECOY/state" \
+  PAM_D="$DECOY/pam.d" \
+  "$SCRIPT_DIR/install-oshioki-hook" --prelaunch-status >"$DECOY/log" 2>&1 || decoy_rc=$?
+[ "$decoy_rc" -ne 99 ] || fail "installer executed a decoy tool from caller PATH or OSHIOKI_INSTALLER_PATH"
+for tool in bash uname id dirname basename grep awk stat sudo; do
+  [ ! -e "$DECOY/pwned-$tool" ] || fail "installer resolved decoy $tool from caller PATH or OSHIOKI_INSTALLER_PATH"
+done
+[ ! -e "$DECOY/pwned-bash-env" ] || fail "installer executed BASH_ENV/ENV"
+grep -Fq 'disabled' "$DECOY/log" || fail "decoy-PATH run did not reach normal status output: $(cat "$DECOY/log")"
 
 echo "test-install-oshioki-hook: PASS"

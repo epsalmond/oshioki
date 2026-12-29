@@ -4,13 +4,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 work="$(cd "$work" && pwd -P)"
-mkdir "$work/sbin"
+mkdir -p "$work/sbin" "$work/repo/scripts" "$work/repo/packaging"
 cleanup() {
-  rm -f "$work/preinst" "$work/prerm" "$work/log" "$work/uname" "$work/stat" "$work/sbin/oshioki" "$work/installer"
-  rmdir "$work/sbin" "$work"
+  rm -f "$work/preinst" "$work/prerm" "$work/log" "$work/uname" "$work/stat" \
+    "$work/sbin/oshioki" "$work/installer" \
+    "$work/repo/scripts/install-oshioki-hook" \
+    "$work/repo/packaging/oldest-direct-upgrade" "$work/repo/Cargo.toml"
+  rmdir "$work/repo/scripts" "$work/repo/packaging" "$work/repo" "$work/sbin" "$work"
 }
 trap cleanup EXIT
 fail() { echo "test-upgrade-guards: $*" >&2; exit 1; }
+patch_installer_path() {
+  local src="$1" dst="$2"
+  sed "s|^export PATH=\"/usr/bin:/bin:/usr/sbin:/sbin\"$|export PATH=\"$work:/usr/bin:/bin:/usr/sbin:/sbin\"|" \
+    "$src" > "$dst"
+  grep -Fxq "export PATH=\"$work:/usr/bin:/bin:/usr/sbin:/sbin\"" "$dst" ||
+    fail "failed to patch fake-bin PATH in $dst"
+  chmod +x "$dst"
+}
 floor="$(cat packaging/oldest-direct-upgrade)"
 refused() {
   if "$@" >"$work/log" 2>&1; then fail "accepted $*"; fi
@@ -36,9 +47,12 @@ fi
 printf '#!/bin/sh\necho Darwin\n' > "$work/uname"
 printf '#!/bin/sh\nif [ "$3" = "$UNSAFE" ]; then echo 501; exit; fi\ncase "$2" in %%u) echo 0;; *) echo 755;; esac\n' > "$work/stat"
 chmod +x "$work/uname" "$work/stat"
+cp packaging/oldest-direct-upgrade "$work/repo/packaging/oldest-direct-upgrade"
+cp Cargo.toml "$work/repo/Cargo.toml"
+installer="$work/repo/scripts/install-oshioki-hook"
+patch_installer_path scripts/install-oshioki-hook "$installer"
 export PATH="$work:$PATH" SBIN_DIR="$work/sbin" SUDO_PLUGIN_DIR="$work/plugin"
 export OSHIOKI_STATE_DIR="$work/state" SUDO_CONF="$work/sudo.conf" PAM_D="$work/pam"
-installer=scripts/install-oshioki-hook
 "$installer" --check-upgrade
 cat > "$work/sbin/oshioki" <<'SH'
 #!/bin/sh
@@ -55,10 +69,12 @@ for mode in --prelaunch --contextual-pam --check-upgrade; do
   refused "$installer" "$mode" --dry-run
 done
 for mode in --local --reconfigure; do
-  INSTALLED_HOOK="$SBIN_DIR/oshioki" AGENT_BIN=/usr/bin/true SUDO=/usr/bin/false \
+  INSTALLER="$installer" INSTALLED_HOOK="$SBIN_DIR/oshioki" AGENT_BIN=/usr/bin/true SUDO=/usr/bin/false \
     refused scripts/oshioki-laptop-setup "$mode" --yes
 done
 packaging/render-darwin-installer > "$work/installer"
+patch_installer_path "$work/installer" "$work/installer.patched"
+mv -f "$work/installer.patched" "$work/installer"
 refused /bin/bash "$work/installer" --check-upgrade
 INSTALLED="$floor" "$installer" --check-upgrade
 INSTALLED=10.10.0 OLD_FLOOR="$floor" "$installer" --check-upgrade

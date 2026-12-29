@@ -112,7 +112,11 @@ done
 exec /bin/rm "$@"
 SH
 chmod 0755 "$TEST_ROOT/fake-bin"/*
-cp "$SCRIPT_DIR/install-oshioki-hook" "$TEST_ROOT/installer"
+sed "s|^export PATH=\"/usr/bin:/bin:/usr/sbin:/sbin\"$|export PATH=\"$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin\"|" \
+  "$SCRIPT_DIR/install-oshioki-hook" > "$TEST_ROOT/installer"
+grep -Fxq "export PATH=\"$TEST_ROOT/fake-bin:/usr/bin:/bin:/usr/sbin:/sbin\"" \
+  "$TEST_ROOT/installer" ||
+  fail "failed to patch fake-bin PATH in test copy of install-oshioki-hook"
 chmod 0755 "$TEST_ROOT/installer"
 
 new_case() {

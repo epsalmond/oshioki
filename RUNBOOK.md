@@ -21,7 +21,10 @@ synthetic command-approval request; it does not exercise the PAM stack.
 
 The installer is `install-oshioki-hook` on Homebrew,
 `/usr/share/oshioki/install-oshioki-hook` on Debian, and
-`scripts/install-oshioki-hook` in a checkout:
+`scripts/install-oshioki-hook` in a checkout. The installer runs under
+`/bin/bash -p` with `PATH` pinned to standard system directories; on macOS
+or from a checkout, prefer a trusted, root-owned copy for direct `sudo`
+maintenance (see [what setup verifies](docs/install.md#what-setup-verifies)):
 
 ```sh
 sudo install-oshioki-hook --prelaunch-status
