@@ -971,7 +971,10 @@ mod native_approval {
         };
         match prompt.ask(&attempt.attempt, expires, sign).await? {
             Outcome::Approved(signature) => Ok(Some(signature)),
-            Outcome::Denied | Outcome::Expired | Outcome::Unreviewed => Ok(None),
+            Outcome::Denied
+            | Outcome::ExplicitlyDenied
+            | Outcome::Expired
+            | Outcome::Unreviewed => Ok(None),
         }
     }
 
