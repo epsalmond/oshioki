@@ -82,6 +82,9 @@ fn request() -> RequestV1 {
         pid_chain: vec![],
         env: vec![],
         session: None,
+        reason: None,
+        origin: None,
+        supports_filter_deny: false,
         issued_at: 1_000,
         expires_at: 1_090,
     }
@@ -439,6 +442,8 @@ fn device_and_auth_goldens_round_trip() {
         submitted: SubmittedAuthContextV1 {
             session: None,
             agent_label: None,
+            reason: None,
+            origin: None,
             invocation: AuthInvocationV1::Available {
                 command: "/usr/bin/true".into(),
                 argv: vec!["true".into()],
@@ -574,4 +579,71 @@ fn private_owner_fields_preserve_legacy_readers() {
             .owner_secret,
         revoke.owner_secret
     );
+}
+
+#[test]
+fn agent_context_and_filter_deny_preserve_legacy_readers() {
+    use oshioki_protocol::{
+        OriginRefV1, build_filter_deny_v1, seal_v1_with_filter_key, unseal_v1_with_filter_key,
+        verify_filter_deny_v1,
+    };
+
+    // Default RequestV1 omits all three additive fields so request-v1.json is unchanged.
+    let baseline = serde_json::to_value(request()).unwrap();
+    let baseline_obj = baseline.as_object().unwrap();
+    assert!(!baseline_obj.contains_key("reason"));
+    assert!(!baseline_obj.contains_key("origin"));
+    assert!(!baseline_obj.contains_key("supports_filter_deny"));
+
+    // Extended RequestV1 still decodes cleanly on a previous-release reader.
+    let mut with_context = request();
+    with_context.reason = Some("Restart caddy after TLS renewal".into());
+    with_context.origin = Some(OriginRefV1 {
+        kind: "rex".into(),
+        target: "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
+    });
+    with_context.supports_filter_deny = true;
+    with_context.validate().unwrap();
+    let wire = serde_json::to_value(&with_context).unwrap();
+    let old_reader: PreSessionRequest = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(old_reader.version, VERSION_V1);
+    assert_eq!(old_reader.request_id, "req-1");
+    let round_trip: RequestV1 = serde_json::from_value(wire).unwrap();
+    assert_eq!(round_trip, with_context);
+
+    // DecisionV1::FilterDeny is authenticated with the per-request ECDH key.
+    let raw = with_context.raw_json().unwrap();
+    let box_secret = x25519_dalek::StaticSecret::from([9; 32]);
+    let box_public = x25519_dalek::PublicKey::from(&box_secret);
+    let mut device = webauthn_device();
+    device.box_public_key = encode_base64url(box_public.as_bytes());
+    device.fingerprint = device_fingerprint(
+        &decode_base64url(&device.credential_id).unwrap(),
+        &decode_base64url(&device.credential_public_key).unwrap(),
+        box_public.as_bytes(),
+    );
+    let (sealed, sender_key) = seal_v1_with_filter_key(&raw, &device).unwrap();
+    let (opened, receiver_key) = unseal_v1_with_filter_key(&sealed, &box_secret).unwrap();
+    assert_eq!(opened, raw);
+    let deny = build_filter_deny_v1(
+        &receiver_key,
+        &opened,
+        &with_context.request_id,
+        &device.fingerprint,
+        "jev",
+        "Specify the exact cache path.",
+    )
+    .unwrap();
+    let wire_decision = serde_json::to_vec(&DecisionV1::FilterDeny(deny)).unwrap();
+    let DecisionV1::FilterDeny(decoded) = serde_json::from_slice(&wire_decision).unwrap() else {
+        panic!("expected filter_deny variant");
+    };
+    verify_filter_deny_v1(
+        &decoded,
+        &raw,
+        &with_context.request_id,
+        &device,
+        &sender_key,
+    )
+    .unwrap();
 }

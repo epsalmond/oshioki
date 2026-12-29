@@ -12,6 +12,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/simulated_touch.h");
     println!("cargo:rerun-if-changed=src/simulated_touch.m");
     println!("cargo:rerun-if-changed=src/ledger_terminal.m");
+    println!("cargo:rerun-if-changed=src/notifications.m");
+    println!("cargo:rerun-if-changed=src/preferences.m");
     println!("cargo:rerun-if-changed=src/ledger");
     println!("cargo:rerun-if-changed=prototype");
     let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
@@ -35,6 +37,8 @@ fn main() {
             .file("src/approval_window.m")
             .file("src/history_prompt.m")
             .file("src/ledger_terminal.m")
+            .file("src/notifications.m")
+            .file("src/preferences.m")
             .file("src/ledger/safety.m")
             .flag("-fobjc-arc")
             .flag("-mmacosx-version-min=11.0")
@@ -45,6 +49,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=LocalAuthentication");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
         swift_search_paths();
         compile_swift("OshiokiLedger", Path::new("src/ledger"), simulated);
         // The prototype controls are a second library, so no build without

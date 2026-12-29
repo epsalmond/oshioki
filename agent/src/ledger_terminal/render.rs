@@ -80,7 +80,7 @@ impl Theme {
     fn outcome(self, outcome: Outcome) -> Style {
         match outcome {
             // The Mac window's tones.
-            Outcome::Signed(Decision::Deny) => self.accent(),
+            Outcome::Signed(Decision::Deny) | Outcome::AutoDenied => self.accent(),
             Outcome::Signed(_) => self.colored(Color::Green).add_modifier(Modifier::BOLD),
             Outcome::Expired => self.caution(),
             Outcome::Dismissed | Outcome::NoDecision => Style::new(),

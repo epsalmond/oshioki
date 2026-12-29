@@ -24,12 +24,22 @@ pub use history::{HistoryCanceller, HistoryKey, HistoryKeyError, HistoryTouch, I
 pub use mac::{EnclaveSigner, PromptCanceller, SignError, screen_is_locked};
 
 #[cfg(target_os = "macos")]
+mod notifications;
+#[cfg(target_os = "macos")]
+mod preferences;
+#[cfg(target_os = "macos")]
 mod window;
 
 #[cfg(target_os = "macos")]
 pub use mac::{ApprovalSignError, approval_screen_is_locked};
 #[cfg(target_os = "macos")]
-pub use window::{ReviewText, app_running, render_review, run_app};
+pub use notifications::{install_notifications, post_auto_deny_notification};
+#[cfg(target_os = "macos")]
+pub use preferences::{
+    PreferencesHost, install_preferences, show_preferences, show_preferences_standalone,
+};
+#[cfg(target_os = "macos")]
+pub use window::{ReviewText, app_running, render_review, run_app, update_review_filter};
 
 #[cfg(target_os = "macos")]
 mod ledger;
@@ -42,7 +52,8 @@ pub mod ledger_terminal;
 pub use ledger::{
     Ledger, LedgerCard, LedgerChoice, LedgerConfirmation, LedgerContents, LedgerCopy, LedgerCover,
     LedgerGroup, LedgerLock, LedgerMessage, LedgerReceipt, LedgerRender, LedgerRequest, LedgerRow,
-    LedgerSetting, LedgerState, LedgerText, LedgerTone, render_ledger, render_ledger_menu_bar,
+    LedgerSetting, LedgerState, LedgerText, LedgerTone, open_ledger, render_ledger,
+    render_ledger_menu_bar,
 };
 #[cfg(target_os = "macos")]
 pub use ledger_session::UnlockAttempt;

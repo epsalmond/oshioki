@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Attach an optional agent explanation (`OSHIOKI_REASON`) to sudo requests and
+  display it separately from the signed command under an **"Unverified claim"**
+  card in the Mac approval window, browser approval page, and terminal prompt.
+- Install a version-matched agent skill stub into `~/.agents/skills/oshioki/SKILL.md`
+  with `oshioki skill setup` (offered interactively during setup), backed by
+  `oshioki __internal skill`.
+- Jump from a Mac approval window to the originating terminal or harness with
+  opt-in session openers (`oshioki-agent openers ...`, built-in Rex preset with
+  strict `block:<hex>` targets and explicit per-host remote allow-listing, plus
+  custom JSON-on-stdin `execve` openers).
+- Run an approver-side safety filter (`oshioki-agent filter ...` and the macOS
+  **Settings…** window) in `annotate` or `auto_deny` mode using TypeSafe AI Jev
+  (recommended), tool-less `claude -p --tools ""`, or a custom command/HTTPS
+  adapter. Safety filters never auto-approve; `auto_deny` returns an
+  ECDH-authenticated `FilterDenyV1` rejection, records an **Auto-denied**
+  Ledger receipt, and posts a coalesced macOS notification.
+- Sign `safety-filter.json` and `openers.json` with the device's Secure Enclave
+  key (`agent-settings.sig`) on save so external edits cannot forge green
+  safety banners or silently enable openers.
+
+### Notes
+
+- A built-in Codex CLI filter preset is intentionally omitted because
+  `codex exec` retains local read-only shell access even under
+  `--sandbox read-only`, which would allow a prompt-injected remote requester
+  to inspect files on the approver's machine. Codex support will be revisited
+  if a tool-less mode becomes available. See
+  [agent context and safety filters](docs/agent-context.md) for details.
+
 ## [0.8.1] - 2026-12-28
 
 ### Security

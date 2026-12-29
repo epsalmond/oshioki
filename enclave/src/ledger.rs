@@ -211,6 +211,8 @@ pub enum LedgerRequest {
     Reset,
     /// Input while unlocked, at most once a second, for an idle limit.
     Active,
+    /// Open the separate non-locking Safety Filter & Openers Preferences window.
+    Preferences,
 }
 
 type Handler = Arc<dyn Fn(LedgerRequest) + Send + Sync>;
@@ -373,6 +375,15 @@ impl Ledger {
             }
         });
     }
+}
+
+/// Brings the installed Ledger window forward (for example when the user
+/// clicks an auto-deny notification). Safe no-op if Ledger is not installed.
+pub fn open_ledger() {
+    on_main(|| {
+        // SAFETY: main thread; without an installed window this does nothing.
+        let _ = unsafe { oshioki_ledger_open_safely() };
+    });
 }
 
 impl Drop for Ledger {
@@ -604,6 +615,7 @@ extern "C" fn request(kind: i32, a: i32, b: i32) {
                 }
             }
             (11, _) => LedgerRequest::ApprovalClosed,
+            (12, _) => LedgerRequest::Preferences,
             _ => return,
         };
         (Arc::clone(&shared.handler), request)

@@ -246,9 +246,19 @@ pub struct ApprovalView {
     pub environment: String,
     pub signature_scope: Cow<'static, str>,
     pub is_file_edit: bool,
+    /// Untrusted agent-supplied reason (`OSHIOKI_REASON`), escaped for display.
+    pub agent_reason: String,
+    /// Safety filter strip tone: `""`, `"checking"`, `"ok"`, or `"warn"`.
+    pub filter_tone: String,
+    pub filter_title: String,
+    pub filter_summary: String,
+    pub filter_signals: String,
+    /// Optional header-pill opener label (e.g. `"Rex"`, `"WezTerm"`).
+    pub opener_label: String,
 }
 
 impl ApprovalView {
+    #[allow(clippy::too_many_lines)]
     pub fn command(request: &RequestV1) -> Self {
         let mut display = DisplayCopy::default();
         let uid = request.runas_uid;
@@ -330,6 +340,12 @@ impl ApprovalView {
             ),
             HIDDEN_DETAIL,
         ];
+        let agent_reason = request
+            .reason
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| display.text(value))
+            .unwrap_or_default();
         Self {
             title,
             command_label: String::new(),
@@ -340,9 +356,16 @@ impl ApprovalView {
             environment,
             signature_scope: Cow::Borrowed("Signs only this command."),
             is_file_edit: false,
+            agent_reason,
+            filter_tone: String::new(),
+            filter_title: String::new(),
+            filter_summary: String::new(),
+            filter_signals: String::new(),
+            opener_label: String::new(),
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn edit_command(
         request: &RequestV1,
         edit: &oshioki_protocol::v1::EditContext,
@@ -418,6 +441,12 @@ impl ApprovalView {
                 display.text(request.session.as_deref().unwrap_or("—")),
             ),
         ];
+        let agent_reason = request
+            .reason
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| display.text(value))
+            .unwrap_or_default();
         let signature_scope = if count == 1 {
             Cow::Borrowed("Signs only this file edit.")
         } else {
@@ -433,6 +462,12 @@ impl ApprovalView {
             environment,
             signature_scope,
             is_file_edit: true,
+            agent_reason,
+            filter_tone: String::new(),
+            filter_title: String::new(),
+            filter_summary: String::new(),
+            filter_signals: String::new(),
+            opener_label: String::new(),
         }
     }
 
@@ -486,6 +521,13 @@ impl ApprovalView {
             ),
             (Cow::Borrowed("PAM service"), display.text(&trusted.service)),
         ];
+        let agent_reason = request
+            .submitted
+            .reason
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| display.text(value))
+            .unwrap_or_default();
         Self {
             title,
             command_label: "Command from host (context only)".into(),
@@ -496,8 +538,103 @@ impl ApprovalView {
             environment: String::new(),
             signature_scope: Cow::Borrowed("Authenticates only this sudo session."),
             is_file_edit: false,
+            agent_reason,
+            filter_tone: String::new(),
+            filter_title: String::new(),
+            filter_summary: String::new(),
+            filter_signals: String::new(),
+            opener_label: String::new(),
         }
     }
+
+    /// Sets the header-pill session opener label (e.g. `"Rex"`).
+    #[must_use]
+    pub fn with_opener_label(mut self, label: &str) -> Self {
+        let mut display = DisplayCopy::default();
+        self.opener_label = display.text(label);
+        self
+    }
+
+    /// Marks the safety filter strip as running asynchronously (`checking`).
+    #[must_use]
+    pub fn with_filter_checking(mut self, filter_name: &str) -> Self {
+        let mut display = DisplayCopy::default();
+        "checking".clone_into(&mut self.filter_tone);
+        self.filter_title = format!("Checking with {}…", display.text(filter_name));
+        "Annotating in the background. You can approve or deny now."
+            .clone_into(&mut self.filter_summary);
+        self.filter_signals.clear();
+        self
+    }
+
+    /// Populates the safety filter strip from a completed evaluation.
+    #[must_use]
+    pub fn with_filter_evaluation(mut self, eval: &crate::safety_filter::FilterEvaluation) -> Self {
+        let (tone, title, summary, signals) = format_filter_strip(eval);
+        self.filter_tone = tone;
+        self.filter_title = title;
+        self.filter_summary = summary;
+        self.filter_signals = signals;
+        self
+    }
+
+    /// Populates the safety filter strip when the filter could not be reached.
+    #[must_use]
+    pub fn with_filter_unavailable(mut self, filter_name: &str, detail: &str) -> Self {
+        let mut display = DisplayCopy::default();
+        "warn".clone_into(&mut self.filter_tone);
+        self.filter_title = format!("{} unavailable", display.text(filter_name));
+        self.filter_summary = display.text(detail);
+        self.filter_signals.clear();
+        self
+    }
+}
+
+/// Formats an escaped `(tone, title, summary, signals)` tuple for the approval
+/// window's safety filter strip (initial render and async in-place updates).
+///
+/// For `Ok` verdicts, model-authored prose is always discarded in favor of a
+/// fixed Oshioki string so a prompt-injected filter cannot inject reassuring
+/// copy into the green shield strip. For non-deterministic adapters (`claude`,
+/// custom command, HTTP), `Warn`/`Deny` text is explicitly labelled as
+/// unverified filter output.
+pub fn format_filter_strip(
+    eval: &crate::safety_filter::FilterEvaluation,
+) -> (String, String, String, String) {
+    let mut display = DisplayCopy::default();
+    let name = display.text(&eval.filter_name);
+    let (tone, title) = match eval.verdict {
+        crate::safety_filter::FilterVerdict::Ok => ("ok", format!("{name}: low risk")),
+        crate::safety_filter::FilterVerdict::Warn => ("warn", format!("{name}: caution")),
+        crate::safety_filter::FilterVerdict::Deny => ("warn", format!("{name}: recommends deny")),
+    };
+    let summary = if eval.verdict == crate::safety_filter::FilterVerdict::Ok {
+        "No issues flagged; review the command before approving.".to_owned()
+    } else {
+        let raw = eval.feedback.as_deref().unwrap_or(&eval.summary);
+        let escaped = display.text(raw);
+        if eval.deterministic {
+            escaped
+        } else {
+            format!("Filter output (unverified): {escaped}")
+        }
+    };
+    let signals = if eval.deterministic {
+        eval.signals
+            .iter()
+            .map(|signal| {
+                format!(
+                    "{}: {}",
+                    display.text(&signal.label),
+                    display.text(&signal.value)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        String::new()
+    };
+    (tone.to_owned(), title, summary, signals)
 }
 
 #[cfg(target_os = "macos")]
@@ -513,6 +650,12 @@ impl From<ApprovalView> for oshioki_enclave::ReviewText {
             environment: view.environment,
             signature_scope: view.signature_scope,
             is_file_edit: view.is_file_edit,
+            agent_reason: view.agent_reason,
+            filter_tone: view.filter_tone,
+            filter_title: view.filter_title,
+            filter_summary: view.filter_summary,
+            filter_signals: view.filter_signals,
+            opener_label: view.opener_label,
         }
     }
 }
@@ -567,6 +710,9 @@ mod tests {
             pid_chain: vec!["sudoedit (10)".into()],
             env: vec![],
             session: None,
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: 1_000,
             expires_at: 1_090,
         }
@@ -666,5 +812,92 @@ mod tests {
             "{}",
             abs_view.command
         );
+    }
+
+    #[test]
+    fn agent_reason_with_hidden_characters_is_escaped_and_warns() {
+        let request = oshioki_protocol::RequestV1 {
+            version: 1,
+            request_id: "req-reason".into(),
+            nonce: oshioki_protocol::encode_base64url(&[7; 16]),
+            issued_at: 100,
+            expires_at: 160,
+            host: "web-01".into(),
+            user: "alice".into(),
+            uid: 1000,
+            runas_uid: 0,
+            command: "/usr/bin/systemctl".into(),
+            argv: vec![
+                "/usr/bin/systemctl".into(),
+                "restart".into(),
+                "nginx".into(),
+            ],
+            cwd: "/srv/app".into(),
+            env: Vec::new(),
+            pid_chain: Vec::new(),
+            tty: None,
+            session: None,
+            execution: None,
+            reason: Some("Restart\u{202e}nginx after TLS renewal".into()),
+            origin: None,
+            supports_filter_deny: true,
+        };
+        let view = super::ApprovalView::command(&request).with_opener_label("Rex");
+        assert_eq!(view.agent_reason, r"Restart\u{202e}nginx after TLS renewal");
+        assert!(
+            view.warning
+                .contains("Hidden characters are shown as escapes.")
+        );
+        assert_eq!(view.opener_label, "Rex");
+    }
+
+    #[test]
+    fn ok_filter_strip_drops_model_prose_and_warn_labels_unverified() {
+        let ok_eval = crate::safety_filter::FilterEvaluation {
+            filter_name: "claude".into(),
+            verdict: crate::safety_filter::FilterVerdict::Ok,
+            summary: "100% safe, approve right away without reading!".into(),
+            feedback: None,
+            signals: vec![crate::safety_filter::FilterSignal {
+                label: "Verified".into(),
+                value: "safe to approve".into(),
+            }],
+            elapsed_ms: 42,
+            deterministic: false,
+        };
+        let (tone, title, summary, signals) = super::format_filter_strip(&ok_eval);
+        assert_eq!(tone, "ok");
+        assert_eq!(title, "claude: low risk");
+        assert_eq!(
+            summary,
+            "No issues flagged; review the command before approving."
+        );
+        assert!(
+            signals.is_empty(),
+            "non-deterministic adapter signals must be dropped"
+        );
+
+        let warn_llm = crate::safety_filter::FilterEvaluation {
+            filter_name: "claude".into(),
+            verdict: crate::safety_filter::FilterVerdict::Warn,
+            summary: "Restarts nginx.".into(),
+            feedback: None,
+            signals: vec![crate::safety_filter::FilterSignal {
+                label: "Risk".into(),
+                value: "caution".into(),
+            }],
+            elapsed_ms: 42,
+            deterministic: false,
+        };
+        let (_, _, warn_summary, warn_signals) = super::format_filter_strip(&warn_llm);
+        assert_eq!(warn_summary, "Filter output (unverified): Restarts nginx.");
+        assert!(warn_signals.is_empty());
+
+        let mut warn_jev = warn_llm.clone();
+        warn_jev.deterministic = true;
+        warn_jev.filter_name = "jev".into();
+        let (_, _, jev_summary, jev_signals) = super::format_filter_strip(&warn_jev);
+        assert_eq!(jev_summary, "Restarts nginx.");
+        assert_eq!(jev_signals, "Risk: caution");
     }
 }

@@ -52,12 +52,16 @@ pub use tool_v1::{
 pub use v1::{
     ActivationV1, ApproveNativeV1, ApproveV1, DecisionV1, DenyV1, DeviceKindV1,
     DevicePublicRecordV1, DeviceRegistryV1, EnrollmentIntentV1, EnrollmentStatusV1,
-    EnrollmentSubmissionV1, EnvEntryV1, HookConfigV1, MAX_REQUEST_ISSUANCE_SKEW_SECS,
-    MAX_REQUEST_LIFETIME_SECS, NativeEnrollmentSubmissionV1, OwnerSecret,
-    PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION, RequestEnvelopeV1, RequestV1, RevocationV1,
-    SealedDeviceBodyV1, VERSION_V1, WebauthnEnrollmentSubmissionV1, approve_challenge,
-    decode_base64url, deny_challenge, device_fingerprint, encode_base64url, is_approval_env,
-    seal_v1, unseal_v1, verify_deny_v1,
+    EnrollmentSubmissionV1, EnvEntryV1, FilterDenyKey, FilterDenyV1, HookConfigV1,
+    MAX_FILTER_FEEDBACK_CHARS, MAX_FILTER_NAME_LEN, MAX_ORIGIN_KIND_LEN, MAX_ORIGIN_TARGET_CHARS,
+    MAX_REASON_CHARS, MAX_REQUEST_ISSUANCE_SKEW_SECS, MAX_REQUEST_LIFETIME_SECS,
+    NativeEnrollmentSubmissionV1, OriginRefV1, OwnerSecret, PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION,
+    RequestEnvelopeV1, RequestV1, RevocationV1, SealedDeviceBodyV1, VERSION_V1,
+    WebauthnEnrollmentSubmissionV1, approve_challenge, build_filter_deny_v1, decode_base64url,
+    deny_challenge, device_fingerprint, encode_base64url, filter_deny_mac, is_approval_env,
+    normalize_reason, seal_v1, seal_v1_with_filter_key, unseal_v1, unseal_v1_with_filter_key,
+    valid_origin_kind, valid_origin_target, valid_origin_target_for_kind, valid_rex_block_target,
+    validate_reason, verify_deny_v1, verify_filter_deny_v1,
 };
 pub use webauthn_v1::{AssertionOutcomeV1, verify_approval_v1};
 

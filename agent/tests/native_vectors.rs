@@ -51,6 +51,9 @@ fn request() -> RequestV1 {
         pid_chain: vec!["1 systemd".into()],
         env: vec![],
         session: None,
+        reason: None,
+        origin: None,
+        supports_filter_deny: false,
         issued_at: 1_700_000_000,
         expires_at: 1_700_000_090,
     }
@@ -73,6 +76,7 @@ fn generate() -> Vectors {
                 request: request(),
                 raw: raw.clone(),
                 recipients: vec![],
+                filter_key: None,
             },
             // The reason reaches a backend that asks the operator, and never
             // the signature: the vectors below must not move when it changes.

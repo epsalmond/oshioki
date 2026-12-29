@@ -13,6 +13,9 @@ For setup commands, use [local sudo](local-sudo.md),
 | `/etc/oshioki/devices.json` | Pinned device registry |
 | `/etc/oshioki/owner.json` | Private host secret for server enrollment and revocation, root-owned 0600 |
 | `~/.config/oshioki/agent.json` | User-owned, mode 0600; native identity |
+| `~/.config/oshioki/safety-filter.json` | User-owned, mode 0600; approver safety filter & per-host policies/opener aliases ([guide](agent-context.md)) |
+| `~/.config/oshioki/openers.json` | User-owned, mode 0600; opt-in session openers ([guide](agent-context.md)) |
+| `~/.config/oshioki/agent-settings.sig` | User-owned, mode 0600; device signature over `safety-filter.json` and `openers.json` |
 | `~/.config/oshioki/agent.env` | Agent environment for terminal startup |
 | `${XDG_CONFIG_HOME:-~/.config}/oshioki/approvals/<profile>/` | User-owned, mode 0700; browser approval profile and pinned browser devices |
 | Mac LaunchAgent plist | Agent environment for autostart; private because it can contain credentials |
@@ -159,7 +162,7 @@ These are binary defaults, not Compose test values:
 `/healthz` reports server and Web Push readiness; it cannot prove delivery to a
 phone. See [server requirements](requirements.md) for infrastructure.
 
-## Session labels
+## Session labels and agent context
 
 Set a label in the shell invoking sudo:
 
@@ -168,6 +171,11 @@ export OSHIOKI_SESSION=maintenance
 # Or, inside tmux:
 export OSHIOKI_SESSION=$(tmux display-message -p '#S:#W')
 ```
+
+For agent-supplied explanations (`OSHIOKI_REASON`), session jump links
+(`OSHIOKI_SESSION_ORIGIN`, `REX_BLOCK`, `WEZTERM_PANE`, `KITTY_WINDOW_ID`,
+`TMUX_PANE`, `ITERM_SESSION_ID`), and approver-side safety filters, see the
+[agent context and safety filters guide](agent-context.md).
 
 The plugin captures it before sudo's environment reset. Labels are limited to
 64 printable characters after trimming; invalid values are ignored.

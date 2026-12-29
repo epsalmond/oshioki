@@ -27,6 +27,7 @@ rand = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
+zeroize = { workspace = true }
 time = { workspace = true }
 nix = { workspace = true }
 # Only for the dlopen/dlsym self-test of the built PAM module

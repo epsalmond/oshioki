@@ -84,6 +84,8 @@ impl Decision {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Signed(Decision),
+    /// A configured safety filter rejected the request before Touch ID.
+    AutoDenied,
     /// macOS reports its own cancellation the same way as the user's.
     Dismissed,
     Expired,
@@ -94,6 +96,7 @@ impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::Signed(_) => "Signed here",
+            Self::AutoDenied => "Auto-denied",
             Self::Dismissed => "Dismissed here",
             Self::Expired => "Expired",
             Self::NoDecision => "No decision",
@@ -108,6 +111,9 @@ impl Outcome {
             Self::Signed(Decision::Deny) => "This Mac signed a denial for this request.",
             Self::Signed(Decision::Authenticate) => {
                 "This Mac signed this sudo login. Oshioki can’t tell what ran afterwards."
+            }
+            Self::AutoDenied => {
+                "A safety filter rejected this request before prompting Touch ID and sent feedback to the agent."
             }
             Self::Dismissed => {
                 "You or macOS closed the request on this Mac. No signed denial was sent."
@@ -181,8 +187,36 @@ pub struct ReceiptFacts {
     pub executable: Executable,
     pub captured: Option<CapturedCommand>,
     pub edit: Option<EditReceipt>,
+    /// Agent-supplied reason (`OSHIOKI_REASON`), present only when command capture was on.
+    pub agent_reason: Option<String>,
+    /// Origin locator (`kind`, `target`), present only when command capture was on.
+    pub origin: Option<(String, String)>,
+    /// Safety filter result summary `(filter_name, verdict_label, summary, feedback, signals)`.
+    pub filter: Option<FilterFacts>,
     /// Fingerprints of the devices the host sent the request to.
     pub recipients: Vec<String>,
+}
+
+/// Recorded safety-filter details before escaping.
+#[derive(Clone)]
+pub struct FilterFacts {
+    pub filter_name: String,
+    pub verdict_label: &'static str,
+    pub summary: Option<String>,
+    pub feedback: Option<String>,
+    pub signals: Vec<(String, String)>,
+}
+
+impl Drop for FilterFacts {
+    fn drop(&mut self) {
+        self.filter_name.zeroize();
+        self.summary.zeroize();
+        self.feedback.zeroize();
+        for (label, value) in &mut self.signals {
+            label.zeroize();
+            value.zeroize();
+        }
+    }
 }
 
 impl Drop for ReceiptFacts {
@@ -202,6 +236,12 @@ impl Drop for ReceiptFacts {
             edit.editor.zeroize();
             edit.targets.zeroize();
         }
+        self.agent_reason.zeroize();
+        if let Some((kind, target)) = &mut self.origin {
+            kind.zeroize();
+            target.zeroize();
+        }
+        self.filter = None;
         self.recipients.zeroize();
     }
 }
@@ -640,6 +680,7 @@ pub struct Query {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OutcomeFilter {
     Signed,
+    AutoDenied,
     Dismissed,
     Expired,
     NoDecision,
@@ -647,16 +688,18 @@ pub enum OutcomeFilter {
 
 impl OutcomeFilter {
     /// The order both viewers list outcome filters in.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Signed,
         Self::Dismissed,
         Self::Expired,
         Self::NoDecision,
+        Self::AutoDenied,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Signed => Outcome::Signed(Decision::Approve).label(),
+            Self::AutoDenied => Outcome::AutoDenied.label(),
             Self::Dismissed => Outcome::Dismissed.label(),
             Self::Expired => Outcome::Expired.label(),
             Self::NoDecision => Outcome::NoDecision.label(),
@@ -750,6 +793,7 @@ impl Receipt {
     pub fn matches(&self, query: &Query) -> bool {
         let outcome = match self.outcome {
             Outcome::Signed(_) => OutcomeFilter::Signed,
+            Outcome::AutoDenied => OutcomeFilter::AutoDenied,
             Outcome::Dismissed => OutcomeFilter::Dismissed,
             Outcome::Expired => OutcomeFilter::Expired,
             Outcome::NoDecision => OutcomeFilter::NoDecision,
@@ -873,6 +917,7 @@ fn command(facts: &ReceiptFacts) -> (Cow<'static, str>, String) {
 }
 
 /// The receipt's rows, in the approval window's order and then the Ledger's.
+#[allow(clippy::too_many_lines)]
 fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
     let mut fields = vec![
         field("Host", host),
@@ -902,6 +947,48 @@ fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
             })
             .unwrap_or_else(|| escape_for_terminal(&edit.editor));
         fields.push(field("Editor (as caller)", editor));
+    }
+    if let Some(reason) = &facts.agent_reason {
+        fields.push(field("Agent said", escape_for_terminal(reason)));
+    }
+    if let Some(filter) = &facts.filter {
+        let mut summary = format!(
+            "{} · {}",
+            escape_for_terminal(&filter.filter_name),
+            filter.verdict_label
+        );
+        if let Some(text) = &filter.summary {
+            summary.push_str(" — ");
+            summary.push_str(&escape_for_terminal(text));
+        }
+        if !filter.signals.is_empty() {
+            let joined = filter
+                .signals
+                .iter()
+                .map(|(k, v)| format!("{}: {}", escape_for_terminal(k), escape_for_terminal(v)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            summary.push_str(" (");
+            summary.push_str(&joined);
+            summary.push(')');
+        }
+        fields.push(field("Safety filter", summary));
+        if let Some(feedback) = &filter.feedback {
+            fields.push(field(
+                "Feedback sent to agent",
+                escape_for_terminal(feedback),
+            ));
+        }
+    }
+    if let Some((kind, target)) = &facts.origin {
+        fields.push(field(
+            "Origin session",
+            format!(
+                "{}:{}",
+                escape_for_terminal(kind),
+                escape_for_terminal(target)
+            ),
+        ));
     }
     if let Some(captured) = &facts.captured {
         fields.push(field(
@@ -1318,6 +1405,9 @@ mod tests {
             executable: Executable::Resolved("/usr/bin/systemctl".into()),
             captured: None,
             edit: None,
+            agent_reason: None,
+            origin: None,
+            filter: None,
             recipients: vec!["mac".into()],
         }
     }

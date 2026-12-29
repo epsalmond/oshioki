@@ -11,7 +11,7 @@ use std::{
     future::Future,
     io::{self, BufRead, IsTerminal as _, Write as _},
     os::unix::fs::{FileTypeExt as _, PermissionsExt as _},
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -27,7 +27,7 @@ use oshioki_agent::approval_view::{
     runas_label,
 };
 use oshioki_agent::{
-    Identity, OpenedRequest, SignerKind,
+    Identity, LoadedSettings, OpenedRequest, SignerKind, VerifiedSettingsBytes,
     ledger::{
         ClaimedRequest, Ledger, LocalOutcome, PendingReceipt, ReceiptOutcome, Recorder, Transport,
     },
@@ -45,6 +45,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
+mod cli_config;
+mod preferences_ui;
 #[path = "../../cli/terminal_logo.rs"]
 mod terminal_logo;
 
@@ -79,6 +81,8 @@ struct RequestAdmission {
     /// it or asks it anything.
     recorder: Recorder,
     gate: Option<Arc<Gate>>,
+    state_dir: Option<PathBuf>,
+    settings_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// What a lane produced for one claimed request.
@@ -134,6 +138,7 @@ enum Claim {
 struct RequestLease {
     _permit: OwnedSemaphorePermit,
     outcome: watch::Sender<Option<Arc<RequestOutcome>>>,
+    gate: Option<Arc<Gate>>,
     approval: Option<PendingApproval>,
 }
 
@@ -143,6 +148,8 @@ struct RequestWaiter {
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
     outcome: watch::Receiver<Option<Arc<RequestOutcome>>>,
     gate: Option<Arc<Gate>>,
+    state_dir: Option<PathBuf>,
+    settings_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// What a waiting delivery learned from the lane that owns its request.
@@ -160,6 +167,8 @@ struct RequestPermit {
     request_ids: Arc<StdMutex<HashMap<String, SeenRequest>>>,
     recorder: Recorder,
     gate: Option<Arc<Gate>>,
+    state_dir: Option<PathBuf>,
+    settings_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 // Track only live deliveries, including retries attached to an existing prompt.
@@ -192,6 +201,8 @@ impl RequestAdmission {
             request_ids: Arc::new(StdMutex::new(HashMap::new())),
             recorder,
             gate: None,
+            state_dir: None,
+            settings_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -257,6 +268,8 @@ impl RequestAdmission {
             request_ids: Arc::clone(&self.request_ids),
             recorder: self.recorder.clone(),
             gate: self.gate.clone(),
+            state_dir: self.state_dir.clone(),
+            settings_generation: Arc::clone(&self.settings_generation),
         })
     }
 }
@@ -301,6 +314,8 @@ impl RequestPermit {
                     request_ids: Arc::clone(&self.request_ids),
                     outcome: seen.outcome.clone(),
                     gate: self.gate,
+                    state_dir: self.state_dir,
+                    settings_generation: self.settings_generation,
                 });
             }
             // The owner dropped its lease without answering. Nothing decided
@@ -328,13 +343,24 @@ impl RequestPermit {
         Claim::Owner(RequestLease {
             _permit: self.permit,
             outcome: sender,
-            approval: self.gate.as_ref().map(Gate::register),
+            gate: self.gate,
+            approval: None,
         })
     }
 }
 
 impl RequestLease {
-    async fn readiness(&self, expires_at: i64) -> ApprovalReady {
+    /// Registers with Ledger's approval gate when an interactive prompt will
+    /// be shown. Auto-denied requests never call this, so they neither lock an
+    /// open Ledger window nor stall behind an active unlock handoff.
+    fn register_prompt(&mut self) {
+        if self.approval.is_none() {
+            self.approval = self.gate.as_ref().map(Gate::register);
+        }
+    }
+
+    async fn readiness(&mut self, expires_at: i64) -> ApprovalReady {
+        self.register_prompt();
         match &self.approval {
             Some(approval) => approval.ready(expires_at).await,
             None => ApprovalReady::Prompt,
@@ -394,6 +420,8 @@ impl RequestWaiter {
             // The delivery that is reclaiming already follows its receipt.
             recorder: Recorder::disabled(),
             gate: self.gate,
+            state_dir: self.state_dir,
+            settings_generation: self.settings_generation,
         }
         .claim(request_id, payload_hash)
     }
@@ -474,6 +502,18 @@ enum Verb {
         #[arg(long)]
         label: String,
     },
+    /// Configure and test the approver-side safety filter (Jev, Claude CLI, custom).
+    Filter {
+        #[command(subcommand)]
+        command: cli_config::FilterCommand,
+    },
+    /// Configure interoperable session openers (Rex built-in + custom terminals/harnesses).
+    Openers {
+        #[command(subcommand)]
+        command: cli_config::OpenersCommand,
+    },
+    /// Open the Safety Filter & Session Openers preferences window (macOS) or print config paths.
+    Preferences,
 }
 
 #[cfg(feature = "unattended")]
@@ -537,7 +577,7 @@ fn main() -> Result<()> {
         bail!("Simulated Touch ID requires a local-only VM identity");
     }
     #[cfg(target_os = "macos")]
-    if matches!(cli.verb, Verb::Run { .. })
+    if matches!(cli.verb, Verb::Run { .. } | Verb::Preferences)
         && std::env::var_os("OSHIOKI_APPROVAL_UI").as_deref() != Some("sheet".as_ref())
     {
         return oshioki_enclave::run_app(move || run_cli(cli));
@@ -605,7 +645,58 @@ async fn run_cli(cli: Cli) -> Result<()> {
             println!("signer: {}", identity.signer_kind());
             Ok(())
         }
+        Verb::Filter { command } => {
+            let dir = identity_path
+                .parent()
+                .context("identity path has no parent")?;
+            cli_config::run_filter(&identity_path, dir, command).await
+        }
+        Verb::Openers { command } => {
+            let dir = identity_path
+                .parent()
+                .context("identity path has no parent")?;
+            cli_config::run_openers(&identity_path, dir, command).await
+        }
+        Verb::Preferences => {
+            let dir = identity_path
+                .parent()
+                .context("identity path has no parent")?;
+            cmd_preferences(&identity_path, dir).await
+        }
     }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(clippy::unused_async))]
+async fn cmd_preferences(identity_path: &Path, state_dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if oshioki_enclave::app_running() {
+            let identity = Identity::load(identity_path).ok().map(Arc::new);
+            let floor = identity.as_ref().map_or(0, |id| {
+                oshioki_agent::read_settings_generation_floor(&id.fingerprint())
+            });
+            let settings_generation = Arc::new(std::sync::atomic::AtomicU64::new(floor));
+            oshioki_enclave::install_preferences(preferences_ui::MacPreferencesHost::new(
+                state_dir.to_path_buf(),
+                identity_path.to_path_buf(),
+                identity,
+                settings_generation,
+                tokio::runtime::Handle::current(),
+            ));
+            oshioki_enclave::show_preferences_standalone();
+            while oshioki_enclave::app_running() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return Ok(());
+        }
+    }
+    let _ = identity_path;
+    println!(
+        "Safety filter config: {}\nSession openers config: {}\nUse `oshioki-agent filter status` or `oshioki-agent openers list` to edit from the terminal.",
+        oshioki_agent::safety_filter::SafetyFilterConfig::path(state_dir).display(),
+        oshioki_agent::openers::OpenersConfig::path(state_dir).display()
+    );
+    Ok(())
 }
 
 fn state_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
@@ -873,12 +964,40 @@ async fn cmd_run(
     let recorder = ledger
         .as_ref()
         .map_or_else(Recorder::disabled, Ledger::recorder);
-    let admission = RequestAdmission::with_recorder(recorder);
-    #[cfg(target_os = "macos")]
-    let admission = RequestAdmission {
-        gate: start_ledger_views(&identity, identity_path, ledger, auto.is_some()),
-        ..admission
+    let mut admission = RequestAdmission::with_recorder(recorder);
+    admission.state_dir = identity_path.parent().map(Path::to_path_buf);
+    let initial_floor = {
+        let mut floor = oshioki_agent::read_settings_generation_floor(&identity.fingerprint());
+        if let Some(dir) = admission.state_dir.as_deref()
+            && let LoadedSettings::Verified(verified) = identity.load_verified_settings(dir, floor)
+            && verified.generation > floor
+        {
+            floor = verified.generation;
+            oshioki_agent::write_settings_generation_floor(&identity.fingerprint(), floor);
+        }
+        floor
     };
+    admission
+        .settings_generation
+        .store(initial_floor, std::sync::atomic::Ordering::Release);
+    #[cfg(target_os = "macos")]
+    {
+        admission.gate = start_ledger_views(&identity, identity_path, ledger, auto.is_some());
+        if oshioki_enclave::app_running() {
+            if let Some(dir) = identity_path.parent() {
+                oshioki_enclave::install_preferences(preferences_ui::MacPreferencesHost::new(
+                    dir.to_path_buf(),
+                    identity_path.to_path_buf(),
+                    Some(Arc::clone(&identity)),
+                    Arc::clone(&admission.settings_generation),
+                    tokio::runtime::Handle::current(),
+                ));
+            }
+            oshioki_enclave::install_notifications(|_view_id| {
+                oshioki_enclave::open_ledger();
+            });
+        }
+    }
     let admission = Arc::new(admission);
     tokio::spawn(serve_socket(
         socket,
@@ -1057,6 +1176,8 @@ fn dispatch_nats_command(
     let identity = Arc::clone(identity);
     let decider = Arc::clone(decider);
     let recorder = admission.recorder.clone();
+    let state_dir = admission.state_dir.clone();
+    let settings_generation = Arc::clone(&admission.settings_generation);
     tokio::spawn(async move {
         let _slot = slot;
         let mut receipt = recorder.follow(
@@ -1081,6 +1202,9 @@ fn dispatch_nats_command(
             &decider,
             &opened,
             payload_hash,
+            state_dir.as_deref(),
+            &settings_generation,
+            false,
             &mut receipt,
         )
         .await;
@@ -1115,19 +1239,23 @@ fn dispatch_nats_command(
 /// without answering takes the claim over: a request nobody answered is
 /// still unanswered, and this is what keeps the hook's socket-to-NATS
 /// fallback answerable after a late acknowledgement (#64).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn resolve_command_claim(
     claim: Claim,
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedRequest,
     payload_hash: [u8; 32],
+    state_dir: Option<&Path>,
+    settings_generation: &std::sync::atomic::AtomicU64,
+    is_local_socket: bool,
     receipt: &mut PendingReceipt<'_>,
 ) -> Result<Option<DecisionV1>> {
     // Each turn of this loop either ends with an answer or hands the claim on.
     // Taking a claim over needs the previous owner to have died holding it, so
     // the loop cannot spin: it follows the request, it does not retry it.
     let mut claim = claim;
-    let lease = loop {
+    let mut lease = loop {
         match claim {
             Claim::Duplicate => return Ok(None),
             Claim::Owner(lease) => break lease,
@@ -1158,11 +1286,184 @@ async fn resolve_command_claim(
     if opened.request.expires_at <= now() {
         receipt.ended(ReceiptOutcome::Expired);
     }
+
+    // Read and verify safety-filter.json + openers.json in a single pass
+    // (eliminating verify-then-read TOCTOU). Never swallow config parse or
+    // signature errors silently: surface an amber warning strip so tampered,
+    // deleted, rolled-back, or unreadable settings are visible to the human.
+    let (verified_settings, filter_config, mut initial_filter) = match state_dir {
+        Some(dir) => match load_verified_settings_once(dir, identity, settings_generation) {
+            VerifiedSettingsRead::Unconfigured => (None, None, PromptFilterState::None),
+            VerifiedSettingsRead::Verified {
+                settings,
+                filter_cfg,
+            } => (Some(settings), filter_cfg, PromptFilterState::None),
+            VerifiedSettingsRead::Tampered => {
+                warn!(
+                    request_id = %escape_for_terminal(&opened.request.request_id),
+                    "safety filter settings failed signature verification; ignoring untrusted config"
+                );
+                (
+                    None,
+                    None,
+                    PromptFilterState::Unavailable {
+                        filter_name: "Safety filter".to_owned(),
+                        detail: "Settings were modified outside Oshioki; re-save in Preferences."
+                            .to_owned(),
+                    },
+                )
+            }
+            VerifiedSettingsRead::Unreadable { settings, error } => {
+                warn!(
+                    request_id = %escape_for_terminal(&opened.request.request_id),
+                    error = %escape_for_terminal(&error),
+                    "safety filter config could not be loaded"
+                );
+                (
+                    Some(settings),
+                    None,
+                    PromptFilterState::Unavailable {
+                        filter_name: "Safety filter".to_owned(),
+                        detail: "Safety filter config is unreadable; check Preferences.".to_owned(),
+                    },
+                )
+            }
+        },
+        None => (None, None, PromptFilterState::None),
+    };
+    let raw_policy = filter_config
+        .as_ref()
+        .map_or(oshioki_agent::safety_filter::FilterPolicy::Off, |cfg| {
+            cfg.policy_for_host(&opened.request.host)
+        });
+    let effective_policy = match raw_policy {
+        oshioki_agent::safety_filter::FilterPolicy::AutoDeny
+            if !opened.request.supports_filter_deny =>
+        {
+            oshioki_agent::safety_filter::FilterPolicy::Annotate
+        }
+        other => other,
+    };
+
+    if effective_policy == oshioki_agent::safety_filter::FilterPolicy::AutoDeny
+        && let Some(config) = &filter_config
+        && let Some(remaining) = remaining_until(opened.request.expires_at)
+    {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let eval_result = tokio::time::timeout(
+            remaining,
+            oshioki_agent::safety_filter::evaluate_with_options(
+                config,
+                &opened.request,
+                Some(Arc::clone(&cancel)),
+                None,
+            ),
+        )
+        .await;
+        match eval_result {
+            Ok(Ok(eval))
+                if eval.verdict == oshioki_agent::safety_filter::FilterVerdict::Deny
+                    && opened.request.expires_at > now() =>
+            {
+                let filter_name = eval.filter_name.clone();
+                // Only deterministic Oshioki-formatted feedback (Jev) is sent
+                // verbatim over FilterDenyV1. Free-text LLM/command/HTTP
+                // adapter text stays in the approver's local Ledger so a
+                // misconfigured or prompt-injected filter can never leak
+                // approver data to the requester.
+                let wire_feedback = if eval.deterministic {
+                    eval.feedback
+                        .as_deref()
+                        .unwrap_or(eval.summary.as_str())
+                        .to_owned()
+                } else {
+                    format!(
+                        "Refused by safety filter ({filter_name}). Review the command, target paths, and OSHIOKI_REASON before retrying."
+                    )
+                };
+                match identity.filter_deny(opened, &filter_name, &wire_feedback) {
+                    Ok(decision) => {
+                        receipt.set_filter(eval);
+                        let view_id = receipt.view_id();
+                        let outcome = ReceiptOutcome::AutoDenied;
+                        lease.answered(RequestOutcome::Command(Box::new(decision.clone())));
+                        receipt.ended(outcome);
+                        notify_auto_denied(
+                            &opened.request.command,
+                            &opened.request.host,
+                            &filter_name,
+                            view_id,
+                        );
+                        return Ok(Some(decision));
+                    }
+                    Err(error) => {
+                        warn!(
+                            request_id = %escape_for_terminal(&opened.request.request_id),
+                            error = %escape_for_terminal(&error.to_string()),
+                            "failed to authenticate filter-deny decision; falling back to human approval"
+                        );
+                        receipt.set_filter(eval.clone());
+                        initial_filter = PromptFilterState::Evaluated(eval);
+                    }
+                }
+            }
+            Ok(Ok(eval)) => {
+                receipt.set_filter(eval.clone());
+                initial_filter = PromptFilterState::Evaluated(eval);
+            }
+            Ok(Err(error)) => {
+                warn!(
+                    request_id = %escape_for_terminal(&opened.request.request_id),
+                    error = %escape_for_terminal(&error.to_string()),
+                    "safety filter check unavailable; continuing to human approval"
+                );
+                initial_filter = PromptFilterState::Unavailable {
+                    filter_name: config.filter.name.clone(),
+                    detail: "Safety filter unavailable; review carefully.".to_owned(),
+                };
+            }
+            Err(_) => {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                warn!(
+                    request_id = %escape_for_terminal(&opened.request.request_id),
+                    "safety filter exceeded request deadline"
+                );
+            }
+        }
+    } else if effective_policy == oshioki_agent::safety_filter::FilterPolicy::Annotate
+        && let Some(config) = filter_config.clone()
+        && opened.request.expires_at > now()
+    {
+        initial_filter = PromptFilterState::AnnotateAsync(config);
+    }
+
+    let async_eval_slot = Arc::new(StdMutex::new(None));
+    let prompt_context = CommandPromptContext {
+        verified_settings,
+        is_local_socket,
+        filter: initial_filter,
+        async_eval_slot: Arc::clone(&async_eval_slot),
+    };
+
     let local = match lease.readiness(opened.request.expires_at).await {
         ApprovalReady::Unreviewed => LocalOutcome::Unreviewed,
         ApprovalReady::Expired => LocalOutcome::Expired,
-        ApprovalReady::Prompt => decide(identity, decider, opened, lease.approval.as_ref()).await?,
+        ApprovalReady::Prompt => {
+            decide_with_context(
+                identity,
+                decider,
+                opened,
+                lease.approval.as_ref(),
+                prompt_context,
+            )
+            .await?
+        }
     };
+    if let Ok(mut guard) = async_eval_slot.lock()
+        && let Some(eval) = guard.take()
+    {
+        receipt.set_filter(eval);
+    }
     let outcome = (&local).into();
     let decision = local.into_signed();
     lease.answered(match &decision {
@@ -1171,6 +1472,165 @@ async fn resolve_command_claim(
     });
     receipt.ended(outcome);
     Ok(decision)
+}
+
+enum VerifiedSettingsRead {
+    Unconfigured,
+    Verified {
+        settings: VerifiedSettingsBytes,
+        filter_cfg: Option<oshioki_agent::safety_filter::SafetyFilterConfig>,
+    },
+    Tampered,
+    Unreadable {
+        settings: VerifiedSettingsBytes,
+        error: String,
+    },
+}
+
+fn load_verified_settings_once(
+    dir: &Path,
+    identity: &Identity,
+    settings_generation: &std::sync::atomic::AtomicU64,
+) -> VerifiedSettingsRead {
+    let min_gen = settings_generation.load(std::sync::atomic::Ordering::Acquire);
+    match identity.load_verified_settings(dir, min_gen) {
+        LoadedSettings::Unconfigured => VerifiedSettingsRead::Unconfigured,
+        LoadedSettings::Untrusted => VerifiedSettingsRead::Tampered,
+        LoadedSettings::Verified(bytes) | LoadedSettings::UnsignedSoftware(bytes) => {
+            if bytes.generation > min_gen {
+                settings_generation
+                    .fetch_max(bytes.generation, std::sync::atomic::Ordering::AcqRel);
+                oshioki_agent::write_settings_generation_floor(
+                    &identity.fingerprint(),
+                    bytes.generation,
+                );
+            }
+            match bytes.filter_bytes.as_deref() {
+                None => VerifiedSettingsRead::Verified {
+                    settings: bytes,
+                    filter_cfg: None,
+                },
+                Some(raw) => {
+                    match oshioki_agent::safety_filter::SafetyFilterConfig::from_verified_bytes(raw)
+                    {
+                        Ok(cfg) => VerifiedSettingsRead::Verified {
+                            settings: bytes,
+                            filter_cfg: Some(cfg),
+                        },
+                        Err(error) => VerifiedSettingsRead::Unreadable {
+                            settings: bytes,
+                            error: format!("{error:#}"),
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+enum PromptFilterState {
+    #[default]
+    None,
+    Evaluated(oshioki_agent::safety_filter::FilterEvaluation),
+    Unavailable {
+        filter_name: String,
+        detail: String,
+    },
+    AnnotateAsync(oshioki_agent::safety_filter::SafetyFilterConfig),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct CommandPromptContext {
+    verified_settings: Option<VerifiedSettingsBytes>,
+    is_local_socket: bool,
+    filter: PromptFilterState,
+    async_eval_slot: Arc<StdMutex<Option<oshioki_agent::safety_filter::FilterEvaluation>>>,
+}
+
+#[cfg(target_os = "macos")]
+fn truncate_notification_token(value: &str, max_chars: usize) -> String {
+    let escaped = escape_for_terminal(value);
+    let mut out: String = escaped.chars().take(max_chars).collect();
+    if escaped.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn notify_auto_denied(command: &str, host: &str, filter_name: &str, view_id: u64) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::collections::VecDeque;
+        use std::sync::OnceLock;
+        const COOLDOWN: Duration = Duration::from_secs(5);
+        const GLOBAL_WINDOW: Duration = Duration::from_secs(10);
+        const GLOBAL_MAX_PER_WINDOW: usize = 3;
+
+        struct NotificationLimiter {
+            per_key: HashMap<(String, String), Instant>,
+            recent_all: VecDeque<Instant>,
+        }
+
+        static LIMITER: OnceLock<StdMutex<NotificationLimiter>> = OnceLock::new();
+
+        let exec_base = Path::new(command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("command");
+        let host_label = truncate_notification_token(host, 48);
+        let cmd_label = truncate_notification_token(exec_base, 64);
+        let filter_label = truncate_notification_token(filter_name, 32);
+
+        let key = (host_label.clone(), cmd_label.clone());
+        let now_instant = Instant::now();
+        let limiter = LIMITER.get_or_init(|| {
+            StdMutex::new(NotificationLimiter {
+                per_key: HashMap::new(),
+                recent_all: VecDeque::new(),
+            })
+        });
+        if let Ok(mut guard) = limiter.lock() {
+            if let Some(prev) = guard.per_key.get(&key)
+                && now_instant.saturating_duration_since(*prev) < COOLDOWN
+            {
+                return;
+            }
+            while guard
+                .recent_all
+                .front()
+                .is_some_and(|ts| now_instant.saturating_duration_since(*ts) >= GLOBAL_WINDOW)
+            {
+                let _ = guard.recent_all.pop_front();
+            }
+            if guard.recent_all.len() >= GLOBAL_MAX_PER_WINDOW {
+                return;
+            }
+            if guard.per_key.len() >= 64 {
+                guard
+                    .per_key
+                    .retain(|_, ts| now_instant.saturating_duration_since(*ts) < COOLDOWN);
+            }
+            guard.per_key.insert(key, now_instant);
+            guard.recent_all.push_back(now_instant);
+        }
+
+        let mut digest = Sha256::new();
+        digest.update(host.as_bytes());
+        digest.update([0]);
+        digest.update(exec_base.as_bytes());
+        let coalesce_id = format!("oshioki-autodenied-{:x}", digest.finalize())[..35].to_owned();
+        let title = format!("Auto-denied sudo on {host_label}");
+        let body = format!("{cmd_label} blocked by {filter_label}. Click to open Oshioki.");
+        oshioki_enclave::post_auto_deny_notification(&coalesce_id, &title, &body, view_id);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (command, host, filter_name, view_id);
+    }
 }
 
 /// Decodes and admits one contextual sudo authentication delivery. It mirrors
@@ -1229,6 +1689,8 @@ fn dispatch_nats_authentication(
     let identity = Arc::clone(identity);
     let decider = Arc::clone(decider);
     let recorder = admission.recorder.clone();
+    let state_dir = admission.state_dir.clone();
+    let settings_generation = Arc::clone(&admission.settings_generation);
     tokio::spawn(async move {
         let _slot = slot;
         let mut receipt = recorder.follow(
@@ -1247,12 +1709,15 @@ fn dispatch_nats_authentication(
             );
             return;
         }
-        let assertion = resolve_authentication_claim(
+        let assertion = resolve_authentication_claim_with_state(
             claim,
             &identity,
             &decider,
             &opened,
             payload_hash,
+            state_dir.as_deref(),
+            &settings_generation,
+            false,
             &mut receipt,
         )
         .await;
@@ -1281,6 +1746,7 @@ fn dispatch_nats_authentication(
 /// The authentication lane's half of [`resolve_command_claim`], with the
 /// same rule: one prompt per request, whatever carried it, and a request an
 /// abandoned lane never answered stays answerable.
+#[cfg(test)]
 async fn resolve_authentication_claim(
     claim: Claim,
     identity: &Arc<Identity>,
@@ -1289,8 +1755,35 @@ async fn resolve_authentication_claim(
     payload_hash: [u8; 32],
     receipt: &mut PendingReceipt<'_>,
 ) -> Result<Option<AuthDecisionV1>> {
+    let settings_generation = std::sync::atomic::AtomicU64::new(0);
+    resolve_authentication_claim_with_state(
+        claim,
+        identity,
+        decider,
+        opened,
+        payload_hash,
+        None,
+        &settings_generation,
+        false,
+        receipt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_authentication_claim_with_state(
+    claim: Claim,
+    identity: &Arc<Identity>,
+    decider: &Decider,
+    opened: &OpenedAuthRequestV1,
+    payload_hash: [u8; 32],
+    state_dir: Option<&Path>,
+    settings_generation: &std::sync::atomic::AtomicU64,
+    is_local_socket: bool,
+    receipt: &mut PendingReceipt<'_>,
+) -> Result<Option<AuthDecisionV1>> {
     let mut claim = claim;
-    let lease = loop {
+    let mut lease = loop {
         match claim {
             Claim::Duplicate => return Ok(None),
             Claim::Owner(lease) => break lease,
@@ -1317,11 +1810,26 @@ async fn resolve_authentication_claim(
     if opened.request.expires_at <= now() {
         receipt.ended(ReceiptOutcome::Expired);
     }
+    let verified_settings = state_dir.and_then(|dir| {
+        match load_verified_settings_once(dir, identity, settings_generation) {
+            VerifiedSettingsRead::Verified { settings, .. }
+            | VerifiedSettingsRead::Unreadable { settings, .. } => Some(settings),
+            VerifiedSettingsRead::Unconfigured | VerifiedSettingsRead::Tampered => None,
+        }
+    });
     let local = match lease.readiness(opened.request.expires_at).await {
         ApprovalReady::Unreviewed => LocalOutcome::Unreviewed,
         ApprovalReady::Expired => LocalOutcome::Expired,
         ApprovalReady::Prompt => {
-            decide_authentication(identity, decider, opened, lease.approval.as_ref()).await?
+            decide_authentication_with_state(
+                identity,
+                decider,
+                opened,
+                lease.approval.as_ref(),
+                verified_settings.as_ref(),
+                is_local_socket,
+            )
+            .await?
         }
     };
     let outcome = (&local).into();
@@ -1367,13 +1875,27 @@ fn identity_may_authenticate(identity: &Identity, request_id: &str) -> bool {
 /// the host's PAM stack then asks for a password, which is the outcome the
 /// operator wanted. A signed "no" would only add a way to turn a request
 /// nobody read into a failure nobody chose.
+#[cfg(test)]
 async fn decide_authentication(
+    identity: &Arc<Identity>,
+    decider: &Decider,
+    opened: &OpenedAuthRequestV1,
+    approval: Option<&PendingApproval>,
+) -> Result<LocalOutcome<AuthDecisionV1>> {
+    decide_authentication_with_state(identity, decider, opened, approval, None, false).await
+}
+
+async fn decide_authentication_with_state(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedAuthRequestV1,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] approval: Option<
         &PendingApproval,
     >,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] verified_settings: Option<
+        &VerifiedSettingsBytes,
+    >,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] is_local_socket: bool,
 ) -> Result<LocalOutcome<AuthDecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1381,7 +1903,17 @@ async fn decide_authentication(
     }
     match decider {
         #[cfg(target_os = "macos")]
-        Decider::TouchId(prompt) => mac::authenticate(prompt, identity, opened, approval).await,
+        Decider::TouchId(prompt) => {
+            mac::authenticate_with_state(
+                prompt,
+                identity,
+                opened,
+                approval,
+                verified_settings,
+                is_local_socket,
+            )
+            .await
+        }
         // Decision: `run --auto` does not answer this lane, in either
         // direction. The flag exists so end-to-end tests can drive the
         // command lane without a human, and its `deny` arm has no meaning
@@ -1456,6 +1988,7 @@ fn authentication_summary(request: &AuthRequestV1) -> String {
         ("cwd", cwd),
         ("session", submitted.session.as_ref()),
         ("agent", submitted.agent_label.as_ref()),
+        ("agent says (unverified)", submitted.reason.as_ref()),
     ] {
         if let Some(value) = value {
             use std::fmt::Write as _;
@@ -1600,13 +2133,31 @@ async fn subscribe_requests(identity: &Identity) -> Result<Option<(async_nats::C
 /// Touch ID sheet was dismissed — and the caller must not publish anything.
 /// Delivery (NATS or socket) is the caller's job, so every transport shares
 /// this decider.
+#[cfg(test)]
 async fn decide(
+    identity: &Arc<Identity>,
+    decider: &Decider,
+    opened: &OpenedRequest,
+    approval: Option<&PendingApproval>,
+) -> Result<LocalOutcome<DecisionV1>> {
+    decide_with_context(
+        identity,
+        decider,
+        opened,
+        approval,
+        CommandPromptContext::default(),
+    )
+    .await
+}
+
+async fn decide_with_context(
     identity: &Arc<Identity>,
     decider: &Decider,
     opened: &OpenedRequest,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] approval: Option<
         &PendingApproval,
     >,
+    context: CommandPromptContext,
 ) -> Result<LocalOutcome<DecisionV1>> {
     let request = &opened.request;
     if request.expires_at <= now() {
@@ -1617,12 +2168,30 @@ async fn decide(
         Decider::TouchId(prompt) => {
             // The signature is the approval here, so this path builds the
             // whole decision rather than answering yes or no.
-            return mac::decide(prompt, identity, opened, approval).await;
+            return mac::decide_with_context(prompt, identity, opened, approval, context).await;
         }
         Decider::Auto(answer) => *answer,
         Decider::Prompt(prompter) => {
+            use std::fmt::Write as _;
+            let mut extra = String::new();
+            if let Some(reason) = request.reason.as_deref().filter(|s| !s.is_empty()) {
+                let _ = writeln!(
+                    extra,
+                    "  agent says (unverified): {}",
+                    escape_for_terminal(reason)
+                );
+            }
+            if let PromptFilterState::Evaluated(eval) = &context.filter {
+                let _ = writeln!(
+                    extra,
+                    "  safety filter ({}): {} — {}",
+                    escape_for_terminal(&eval.filter_name),
+                    eval.verdict.label(),
+                    escape_for_terminal(&eval.summary)
+                );
+            }
             let summary = format!(
-                "{}  #{}\n",
+                "{}{extra}  #{}\n",
                 terminal_approval_summary(request),
                 request_digest(&opened.raw)
             );
@@ -1697,6 +2266,7 @@ async fn publish(
         DecisionV1::ApproveNative(_) => "approved",
         DecisionV1::Approve(_) => unreachable!("agent never builds WebAuthn approvals"),
         DecisionV1::Deny(_) => "denied",
+        DecisionV1::FilterDeny(_) => "filter-denied",
     };
     info!(
         request_id = %escape_for_terminal(&request.request_id),
@@ -1877,6 +2447,8 @@ async fn handle_socket(
     };
     let payload_hash = payload_hash(&opened.raw);
     let recorder = permit.recorder.clone();
+    let state_dir = permit.state_dir.clone();
+    let settings_generation = Arc::clone(&permit.settings_generation);
     let claim = permit.claim(&envelope.request_id, payload_hash);
     if matches!(claim, Claim::Duplicate) {
         warn!(
@@ -1908,6 +2480,9 @@ async fn handle_socket(
         decider,
         &opened,
         payload_hash,
+        state_dir.as_deref(),
+        &settings_generation,
+        true,
         &mut receipt,
     )
     .await?
@@ -1955,6 +2530,8 @@ async fn handle_socket_authentication(
     };
     let payload_hash = payload_hash(&opened.raw);
     let recorder = permit.recorder.clone();
+    let state_dir = permit.state_dir.clone();
+    let settings_generation = Arc::clone(&permit.settings_generation);
     let claim = permit.claim(&auth_dedupe_key(&envelope.request_id), payload_hash);
     if matches!(claim, Claim::Duplicate) {
         warn!(
@@ -1980,12 +2557,15 @@ async fn handle_socket_authentication(
         .flush()
         .await
         .context("flush socket acknowledgement")?;
-    let Some(decision) = resolve_authentication_claim(
+    let Some(decision) = resolve_authentication_claim_with_state(
         claim,
         identity,
         decider,
         &opened,
         payload_hash,
+        state_dir.as_deref(),
+        &settings_generation,
+        true,
         &mut receipt,
     )
     .await?
@@ -2566,23 +3146,179 @@ mod mac {
 
     /// Asks for one command approval. Only a completed signature produces
     /// a decision to publish.
+    #[cfg(test)]
     pub async fn decide(
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedRequest,
         approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<DecisionV1>> {
+        decide_with_context(
+            prompt,
+            identity,
+            opened,
+            approval,
+            super::CommandPromptContext::default(),
+        )
+        .await
+    }
+
+    enum AsyncFilterOutcome {
+        Evaluated(oshioki_agent::safety_filter::FilterEvaluation),
+        Unavailable { filter_name: String, detail: String },
+    }
+
+    #[derive(Default)]
+    struct SharedAsyncFilter {
+        outcome: Option<AsyncFilterOutcome>,
+        applied_to_initial_view: bool,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn decide_with_context(
+        prompt: &TouchIdPrompt,
+        identity: &Arc<Identity>,
+        opened: &OpenedRequest,
+        approval: Option<&PendingApproval>,
+        context: super::CommandPromptContext,
+    ) -> Result<LocalOutcome<DecisionV1>> {
+        use std::sync::atomic::Ordering;
+
         let request = &opened.request;
         let reason = approval_reason_for_raw(request, &opened.raw);
         let expires_at = request.expires_at;
+        let resolved_opener = resolve_opener_action(
+            context.verified_settings.as_ref(),
+            context.is_local_socket,
+            request.origin.as_ref(),
+            &request.host,
+            &request.user,
+            request.session.as_deref(),
+        );
+        let mut initial_view = ApprovalView::command(request);
+        if let Some((label, _)) = &resolved_opener {
+            initial_view = initial_view.with_opener_label(label);
+        }
+        let shared_async = Arc::new(std::sync::Mutex::new(SharedAsyncFilter::default()));
+        let (session_tx, mut session_rx) = tokio::sync::watch::channel(0u64);
+        let mut session_tx_opt = None;
+        let annotate_task = match context.filter {
+            super::PromptFilterState::None => None,
+            super::PromptFilterState::Evaluated(eval) => {
+                initial_view = initial_view.with_filter_evaluation(&eval);
+                None
+            }
+            super::PromptFilterState::Unavailable {
+                filter_name,
+                detail,
+            } => {
+                initial_view = initial_view.with_filter_unavailable(&filter_name, &detail);
+                None
+            }
+            super::PromptFilterState::AnnotateAsync(config) => {
+                initial_view = initial_view.with_filter_checking(&config.filter.name);
+                session_tx_opt = Some(session_tx);
+                let req_clone = request.clone();
+                let shared_for_task = Arc::clone(&shared_async);
+                let eval_slot = Arc::clone(&context.async_eval_slot);
+                let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let task_cancel = Arc::clone(&cancel_flag);
+                let handle = tokio::spawn(async move {
+                    let outcome = oshioki_agent::safety_filter::evaluate_with_options(
+                        &config,
+                        &req_clone,
+                        Some(task_cancel),
+                        None,
+                    )
+                    .await;
+                    let update_payload = match outcome {
+                        Ok(eval) => {
+                            let strip = oshioki_agent::approval_view::format_filter_strip(&eval);
+                            if let Ok(mut guard) = eval_slot.lock() {
+                                *guard = Some(eval.clone());
+                            }
+                            if let Ok(mut guard) = shared_for_task.lock() {
+                                guard.outcome = Some(AsyncFilterOutcome::Evaluated(eval));
+                            }
+                            strip
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                filter = %escape_for_terminal(&config.filter.name),
+                                error = %escape_for_terminal(&error.to_string()),
+                                "background safety filter annotation unavailable"
+                            );
+                            let detail = "Safety filter unavailable; review carefully.".to_owned();
+                            let title =
+                                format!("{} unavailable", escape_for_terminal(&config.filter.name));
+                            if let Ok(mut guard) = shared_for_task.lock() {
+                                guard.outcome = Some(AsyncFilterOutcome::Unavailable {
+                                    filter_name: config.filter.name.clone(),
+                                    detail: detail.clone(),
+                                });
+                            }
+                            ("warn".to_owned(), title, detail, String::new())
+                        }
+                    };
+                    // Event-driven wait (zero polling): wakes immediately when
+                    // `ReviewSession::new()` fires `on_session_ready(id)` or
+                    // exits cleanly if the request ends before presenting.
+                    let mut session_id = *session_rx.borrow_and_update();
+                    while session_id == 0 {
+                        if session_rx.changed().await.is_err() {
+                            return;
+                        }
+                        session_id = *session_rx.borrow_and_update();
+                    }
+                    let already_rendered = shared_for_task
+                        .lock()
+                        .is_ok_and(|guard| guard.applied_to_initial_view);
+                    if !already_rendered {
+                        let (tone, title, summary, signals) = update_payload;
+                        oshioki_enclave::update_review_filter(
+                            session_id, &tone, &title, &summary, &signals,
+                        );
+                    }
+                });
+                Some((handle, cancel_flag))
+            }
+        };
+        let opener_callback = resolved_opener.map(|(_, cb)| cb);
+        let initial_view = std::sync::Mutex::new(Some(initial_view));
         let sign = {
             let (identity, opened) = (Arc::clone(identity), opened.clone());
+            let shared_for_sign = Arc::clone(&shared_async);
+            let on_session_ready: Option<Arc<dyn Fn(u64) + Send + Sync>> =
+                session_tx_opt.map(|tx| {
+                    Arc::new(move |id: u64| {
+                        let _ = tx.send(id);
+                    }) as Arc<dyn Fn(u64) + Send + Sync>
+                });
             move |attempt| {
+                let mut view = initial_view
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    .unwrap_or_else(|| ApprovalView::command(&opened.request));
+                if let Ok(mut guard) = shared_for_sign.lock()
+                    && let Some(outcome) = &guard.outcome
+                {
+                    view = match outcome {
+                        AsyncFilterOutcome::Evaluated(eval) => view.with_filter_evaluation(eval),
+                        AsyncFilterOutcome::Unavailable {
+                            filter_name,
+                            detail,
+                        } => view.with_filter_unavailable(filter_name, detail),
+                    };
+                    guard.applied_to_initial_view = true;
+                }
                 let prompt = MacApproval {
-                    view: ApprovalView::command(&opened.request),
+                    view,
                     sheet_reason: &reason,
                     expires_at,
                     attempt,
+                    on_open_origin: opener_callback.clone(),
+                    on_session_ready: on_session_ready.clone(),
                 };
                 identity.approve_mac(&opened, prompt).map_err(classify)
             }
@@ -2590,6 +3326,10 @@ mod mac {
         let result = prompt
             .ask_gated(&request.request_id, expires_at, approval, sign)
             .await;
+        if let Some((handle, cancel_flag)) = annotate_task {
+            cancel_flag.store(true, Ordering::Release);
+            handle.abort();
+        }
         match &result {
             // Dismissal carries no signature, and an unsigned denial is
             // indistinguishable from a forgery: the hook fails closed at
@@ -2616,23 +3356,55 @@ mod mac {
 
     /// Asks for contextual sudo authentication. A dismissal publishes
     /// nothing and the host's PAM stack can ask for a password.
+    #[cfg(test)]
     pub async fn authenticate(
         prompt: &TouchIdPrompt,
         identity: &Arc<Identity>,
         opened: &OpenedAuthRequestV1,
         approval: Option<&PendingApproval>,
     ) -> Result<LocalOutcome<AuthDecisionV1>> {
+        authenticate_with_state(prompt, identity, opened, approval, None, false).await
+    }
+
+    pub async fn authenticate_with_state(
+        prompt: &TouchIdPrompt,
+        identity: &Arc<Identity>,
+        opened: &OpenedAuthRequestV1,
+        approval: Option<&PendingApproval>,
+        verified_settings: Option<&oshioki_agent::VerifiedSettingsBytes>,
+        is_local_socket: bool,
+    ) -> Result<LocalOutcome<AuthDecisionV1>> {
         let request = &opened.request;
         let reason = authentication_reason_for_raw(request, &opened.raw);
         let expires_at = request.expires_at;
+        let resolved_opener = resolve_opener_action(
+            verified_settings,
+            is_local_socket,
+            request.submitted.origin.as_ref(),
+            &request.trusted.host,
+            request
+                .trusted
+                .invoking_user
+                .as_deref()
+                .unwrap_or(&request.trusted.pam_user),
+            request.submitted.session.as_deref(),
+        );
+        let opener_label = resolved_opener.as_ref().map(|(label, _)| label.clone());
+        let opener_callback = resolved_opener.map(|(_, cb)| cb);
         let sign = {
             let (identity, opened) = (Arc::clone(identity), opened.clone());
             move |attempt| {
+                let mut view = ApprovalView::authentication(&opened.request);
+                if let Some(label) = &opener_label {
+                    view = view.with_opener_label(label);
+                }
                 let prompt = MacApproval {
-                    view: ApprovalView::authentication(&opened.request),
+                    view,
                     sheet_reason: &reason,
                     expires_at,
                     attempt,
+                    on_open_origin: opener_callback.clone(),
+                    on_session_ready: None,
                 };
                 identity.authenticate_mac(&opened, prompt).map_err(classify)
             }
@@ -2658,6 +3430,62 @@ mod mac {
             }
         }
         Ok(LocalOutcome::from_prompt(result))
+    }
+
+    fn resolve_opener_action(
+        verified_settings: Option<&oshioki_agent::VerifiedSettingsBytes>,
+        is_local_socket: bool,
+        origin: Option<&oshioki_protocol::OriginRefV1>,
+        host: &str,
+        user: &str,
+        session: Option<&str>,
+    ) -> Option<(String, Arc<dyn Fn() + Send + Sync>)> {
+        let verified = verified_settings?;
+        let origin = origin?;
+        let openers_bytes = verified.openers_bytes.as_deref()?;
+        let openers_cfg =
+            oshioki_agent::openers::OpenersConfig::from_verified_bytes(openers_bytes).ok()?;
+        let resolved = openers_cfg.resolve(origin)?;
+        let explicit_alias = verified
+            .filter_bytes
+            .as_deref()
+            .and_then(|raw| {
+                oshioki_agent::safety_filter::SafetyFilterConfig::from_verified_bytes(raw).ok()
+            })
+            .and_then(|cfg| cfg.explicit_opener_host(host));
+        // Only requests arriving over this approver's own local Unix socket
+        // count as local (preventing a remote NATS requester from spoofing
+        // `request.host` to match this Mac's hostname). Every remote NATS
+        // request requires an explicit `opener_host` entry in the signed config.
+        let mapped_host = if is_local_socket {
+            explicit_alias.unwrap_or_else(|| host.to_owned())
+        } else {
+            explicit_alias?
+        };
+        if !oshioki_agent::openers::valid_mapped_host(&mapped_host) {
+            return None;
+        }
+        let label = resolved.label.clone();
+        let payload = oshioki_agent::openers::OpenerPayload {
+            version: 1,
+            kind: origin.kind.clone(),
+            target: origin.target.clone(),
+            host: host.to_owned(),
+            mapped_host,
+            user: user.to_owned(),
+            session: session.map(str::to_owned),
+            is_local: is_local_socket,
+        };
+        let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Err(error) = oshioki_agent::openers::invoke_opener(&resolved, &payload) {
+                tracing::warn!(
+                    opener = %escape_for_terminal(&resolved.kind),
+                    error = %escape_for_terminal(&format!("{error:#}")),
+                    "session opener failed"
+                );
+            }
+        });
+        Some((label, callback))
     }
 
     /// Distinguish dismissal and expiry from a presentation or signing error.
@@ -2824,9 +3652,10 @@ mod tests {
             ..RequestAdmission::new()
         };
         let body = payload_hash(b"one body");
-        let Claim::Owner(lease) = admission.reserve().unwrap().claim("held", body) else {
+        let Claim::Owner(mut lease) = admission.reserve().unwrap().claim("held", body) else {
             panic!("first delivery owns its claim");
         };
+        lease.register_prompt();
         let Claim::Attach(mut retry) = admission.reserve().unwrap().claim("held", body) else {
             panic!("second transport must attach");
         };
@@ -3503,6 +4332,8 @@ mod tests {
             submitted: oshioki_protocol::SubmittedAuthContextV1 {
                 session: None,
                 agent_label: None,
+                reason: None,
+                origin: None,
                 invocation: oshioki_protocol::AuthInvocationV1::Truncated {
                     command: None,
                     argv: vec!["apt".into(), "upgrade".into()],
@@ -3694,6 +4525,9 @@ mod tests {
             pid_chain: vec![],
             env: vec![],
             session: None,
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: 1_000,
             expires_at: 1_090,
         }
@@ -4171,6 +5005,7 @@ mod tests {
                 request,
                 raw,
                 recipients: vec![],
+                filter_key: None,
             };
             match identity
                 .approve(&opened, &approval_reason(&opened.request))
@@ -4569,6 +5404,9 @@ mod tests {
             pid_chain: vec![format!("{LOG_PROBE}:4242")],
             env: vec![],
             session: None,
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: now(),
             expires_at: now() + 60,
         }

@@ -1,20 +1,26 @@
 //! What the Ledger stores about a request, and how stored records combine.
 //!
 //! These types have no field for the environment, nonce, signature, session
-//! label, process chain or terminal, so none of those can be stored. `Debug`
-//! prints no contents, which keeps receipts out of logs and panics.
+//! label, process chain or terminal, so none of those can be stored. Optional
+//! agent context (`agent_reason`, `origin`, and free-form safety-filter
+//! `summary`/`feedback`) is stored only when `capture_commands` is enabled;
+//! otherwise only the filter's name and verdict tag are kept. `Debug` prints
+//! no contents, which keeps receipts out of logs and panics.
 
 use std::{
     collections::{HashMap, HashSet},
     fmt,
 };
 
-use oshioki_protocol::{AuthInvocationV1, OpenedAuthRequestV1};
+use oshioki_protocol::{AuthInvocationV1, OpenedAuthRequestV1, OriginRefV1};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::{command_word::typed_command, outcome::ReceiptOutcome};
-use crate::OpenedRequest;
+use crate::{
+    OpenedRequest,
+    safety_filter::{FilterEvaluation, FilterSignal, FilterVerdict},
+};
 
 const CLAIM_KEY_DOMAIN: &[u8] = b"oshioki/ledger/claim-key/v1\0";
 
@@ -98,6 +104,65 @@ pub struct ReceiptEdit {
     pub targets: Vec<String>,
 }
 
+/// Safety-filter record kept on a receipt. Free-form `summary` and `feedback`
+/// are retained only when `capture_commands` is turned on.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterReceipt {
+    pub filter_name: String,
+    pub verdict: FilterVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<FilterSignal>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+impl FilterReceipt {
+    pub fn from_evaluation(eval: &FilterEvaluation, capture: bool) -> Self {
+        Self {
+            filter_name: eval.filter_name.clone(),
+            verdict: eval.verdict,
+            summary: capture.then(|| eval.summary.clone()),
+            feedback: capture.then(|| eval.feedback.clone()).flatten(),
+            signals: if capture {
+                eval.signals.clone()
+            } else {
+                Vec::new()
+            },
+            elapsed_ms: eval.elapsed_ms,
+        }
+    }
+
+    pub(super) fn strip_captured(&mut self) {
+        use zeroize::Zeroize as _;
+        self.summary.zeroize();
+        self.summary = None;
+        self.feedback.zeroize();
+        self.feedback = None;
+        for signal in &mut self.signals {
+            signal.label.zeroize();
+            signal.value.zeroize();
+        }
+        self.signals.clear();
+    }
+}
+
+impl Drop for FilterReceipt {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.filter_name.zeroize();
+        self.summary.zeroize();
+        self.feedback.zeroize();
+        for signal in &mut self.signals {
+            signal.label.zeroize();
+            signal.value.zeroize();
+        }
+    }
+}
+
 /// One request this device claimed, and how it ended here.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -124,6 +189,17 @@ pub struct Receipt {
     pub captured: Option<CapturedCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<ReceiptEdit>,
+    /// Agent-supplied reason (`OSHIOKI_REASON`), stored only when
+    /// `capture_commands` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_reason: Option<String>,
+    /// Origin session locator (`REX_BLOCK`, etc.), stored only when
+    /// `capture_commands` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<OriginRefV1>,
+    /// Safety filter evaluation outcome, if a filter ran for this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterReceipt>,
 }
 
 impl Drop for Receipt {
@@ -145,6 +221,12 @@ impl Drop for Receipt {
             edit.editor.zeroize();
             edit.targets.zeroize();
         }
+        self.agent_reason.zeroize();
+        if let Some(origin) = &mut self.origin {
+            origin.kind.zeroize();
+            origin.target.zeroize();
+        }
+        self.filter = None;
         self.recipients.zeroize();
     }
 }
@@ -191,6 +273,7 @@ redacted_debug!(
     Executable,
     CapturedCommand,
     ReceiptEdit,
+    FilterReceipt,
     Receipt,
     DeliveryEvent,
     Record,
@@ -232,6 +315,7 @@ impl ClaimedRequest<'_> {
         outcome: ReceiptOutcome,
         transport: Transport,
         capture: bool,
+        filter: Option<&FilterEvaluation>,
     ) -> Receipt {
         match self {
             Self::Command(opened) => {
@@ -276,6 +360,9 @@ impl ClaimedRequest<'_> {
                         cwd: Some(request.cwd.clone()),
                     }),
                     edit,
+                    agent_reason: capture.then(|| request.reason.clone()).flatten(),
+                    origin: capture.then(|| request.origin.clone()).flatten(),
+                    filter: filter.map(|eval| FilterReceipt::from_evaluation(eval, capture)),
                 }
             }
             Self::Authentication(opened) => {
@@ -311,6 +398,13 @@ impl ClaimedRequest<'_> {
                         cwd: cwd.cloned(),
                     }),
                     edit: None,
+                    agent_reason: capture
+                        .then(|| opened.request.submitted.reason.clone())
+                        .flatten(),
+                    origin: capture
+                        .then(|| opened.request.submitted.origin.clone())
+                        .flatten(),
+                    filter: None,
                 }
             }
         }

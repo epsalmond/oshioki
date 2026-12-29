@@ -38,12 +38,13 @@ chacha20poly1305 = { workspace = true }
 hmac = { workspace = true }
 # Wipes the Ledger's unlocked key and plaintext, and what its viewer shows.
 # x25519-dalek already needs it.
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { workspace = true }
+reqwest = { workspace = true }
 futures = { workspace = true }
 time = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
-nix = { workspace = true, features = ["poll"] }
+nix = { workspace = true, features = ["poll", "signal"] }
 signal-hook = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }

@@ -30,6 +30,10 @@ pub fn start(agent: Agent, ledger: Option<Ledger>, signer: SignerKind, auto: boo
         let (events, inbox) = mpsc::unbounded_channel();
         let input = events.clone();
         let Ok(window) = LedgerWindow::install(move |request| {
+            if matches!(request, Request::Preferences) {
+                oshioki_enclave::show_preferences();
+                return;
+            }
             let _ = input.send(convert(request));
         }) else {
             warn!(kind = "window-install", "Oshioki window unavailable");
@@ -52,7 +56,7 @@ fn convert(event: Request) -> Input {
         Request::Handoff { token, skip } => {
             return Input::Request(Command::HandoffAction { token, skip });
         }
-        Request::Active => return Input::Request(Command::Active),
+        Request::Active | Request::Preferences => return Input::Request(Command::Active),
         Request::Unlock(attempt) => SessionRequest::Unlock(Attempt(attempt.number())),
         Request::Change(change) => SessionRequest::Change(change),
         Request::DeleteHistory => SessionRequest::DeleteHistory,

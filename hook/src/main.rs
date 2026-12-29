@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 mod approvals;
 mod registry;
+mod skill;
 mod sudo_lane;
 #[path = "../../cli/terminal_logo.rs"]
 mod terminal_logo;
@@ -42,10 +43,11 @@ use oshioki_protocol::v1::{
 };
 use oshioki_protocol::{
     ActivationV1, DecisionV1, DeviceKindV1, DevicePublicRecordV1, DeviceRegistryV1,
-    EnrollmentIntentV1, EnrollmentSubmissionV1, EnvEntryV1, HookConfigV1,
-    PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION, RequestEnvelopeV1, RequestV1, VERSION_V1,
-    escape_for_terminal, verify_approval_v1, verify_deny_v1, verify_enrollment_v1,
-    verify_native_approval_v1, verify_native_enrollment_v1, verify_software_native_enrollment_v1,
+    EnrollmentIntentV1, EnrollmentSubmissionV1, EnvEntryV1, FilterDenyKey, HookConfigV1,
+    OriginRefV1, PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION, RequestEnvelopeV1, RequestV1, VERSION_V1,
+    escape_for_terminal, normalize_reason, seal_v1_with_filter_key, verify_approval_v1,
+    verify_deny_v1, verify_enrollment_v1, verify_filter_deny_v1, verify_native_approval_v1,
+    verify_native_enrollment_v1, verify_software_native_enrollment_v1,
 };
 use oshioki_transport::https::device_lookup_status;
 use oshioki_transport::tailscale::{Scope, TailscaleTransport};
@@ -200,6 +202,17 @@ enum Verb {
         #[command(subcommand)]
         command: approvals::ApprovalCommand,
     },
+    /// Install, remove, or inspect the ~/.agents skill stub for coding agents.
+    Skill {
+        #[command(subcommand)]
+        command: skill::SkillCommand,
+    },
+    /// Internal commands invoked by installed stubs.
+    #[command(name = "__internal", hide = true)]
+    Internal {
+        #[command(subcommand)]
+        command: skill::InternalCommand,
+    },
     /// Send a synthetic request through the approval flow.
     Test,
     /// Private installer verb. `scripts/install-oshioki-hook --contextual-pam`
@@ -288,6 +301,11 @@ async fn run(cli: Cli, checking: bool, lane: Result<()>) -> Result<()> {
         Ok(Verb::CheckUpdate) => oshioki_transport::releases::check().await,
         Ok(Verb::Watch) => cmd_watch().await,
         Ok(Verb::Approvals { command }) => approvals::run(command).await,
+        Ok(Verb::Skill { command }) => skill::run_skill(command),
+        Ok(Verb::Internal { command }) => {
+            skill::run_internal(command);
+            Ok(())
+        }
         Ok(Verb::Test) => cmd_test().await,
         Ok(Verb::PamSelftest { module }) => pam_selftest::run(&module),
     };
@@ -1053,9 +1071,10 @@ async fn execute_request_at(
     let has_browser_recipient = active
         .iter()
         .any(|device| device.kind == DeviceKindV1::Webauthn);
-    let payload = seal_request(&request, &raw_request, &active)
-        .and_then(|envelope| Ok(serde_json::to_vec(&envelope)?))
+    let (envelope, filter_keys) = seal_request_with_filter_keys(&request, &raw_request, &active)
         .map_err(|error| host_fault("seal the approval envelope", &error))?;
+    let payload = serde_json::to_vec(&envelope)
+        .map_err(|error| host_fault("seal the approval envelope", &error.into()))?;
     if payload.len() > oshioki_protocol::v1::MAX_ENVELOPE_BYTES {
         bail!("request envelope exceeds 3 MiB");
     }
@@ -1115,6 +1134,7 @@ async fn execute_request_at(
                     &request,
                     &raw_request,
                     &active,
+                    &filter_keys,
                     snapshot.revocation_epoch,
                     directory,
                 )
@@ -1237,6 +1257,7 @@ async fn execute_request_at(
             &request,
             &raw_request,
             &active,
+            &filter_keys,
             snapshot.revocation_epoch,
             directory,
         )
@@ -1966,20 +1987,46 @@ async fn final_authorization(
 /// unsigned denial naming a pinned browser device over a remote transport
 /// cannot be cryptographically verified by the device, so it ends the wait as
 /// unavailable (exit 2, keeping password fallback eligible) without contacting
-/// the server. A verified signed denial, a late verified verdict, and a
-/// revocation found at final authorization are ordinary errors and deny. Host
-/// faults are unavailable.
-#[allow(clippy::too_many_lines)]
+/// the server. A verified signed denial, an ECDH-authenticated safety-filter
+/// denial, a late verified verdict, and a revocation found at final
+/// authorization are ordinary errors and deny. Host faults are unavailable.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn apply_decision(
     decision: DecisionV1,
     lane: DecisionLane,
     request: &RequestV1,
     raw_request: &[u8],
     active: &[DevicePublicRecordV1],
+    filter_keys: &HashMap<String, FilterDenyKey>,
     snapshot_epoch: u64,
     directory: &Path,
 ) -> Result<()> {
     match decision {
+        DecisionV1::FilterDeny(denial) => {
+            denial
+                .validate_shape()
+                .map_err(|error| invalid_because("validate filter deny decision", error))?;
+            if denial.version != VERSION_V1 || denial.request_id != request.request_id {
+                return Err(invalid_decision("malformed filter deny decision"));
+            }
+            let device = active
+                .iter()
+                .find(|device| device.fingerprint == denial.device_fingerprint)
+                .ok_or_else(|| invalid_decision("filter deny from unpinned device"))?;
+            let key = filter_keys
+                .get(&device.fingerprint)
+                .ok_or_else(|| invalid_decision("missing per-request filter deny key"))?;
+            verify_filter_deny_v1(&denial, raw_request, &request.request_id, device, key)
+                .map_err(|error| invalid_because("filter deny verification failed", error))?;
+            if request.expires_at <= now() {
+                bail!("request expired before its verdict was applied");
+            }
+            bail!(
+                "sudo request denied by safety filter ({}): {}",
+                sanitize_terminal_text(&denial.filter_name),
+                sanitize_terminal_text(&denial.feedback)
+            );
+        }
         DecisionV1::Deny(denial) => {
             denial
                 .validate_shape()
@@ -2171,6 +2218,12 @@ struct PamArgvV1 {
 /// module revision inside protocol version 2 stays readable; the version
 /// field itself is checked explicitly.
 #[derive(Debug, Clone, Deserialize)]
+struct PamOriginV1 {
+    kind: String,
+    target: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct PamAuthRequestV1 {
     pam_protocol_version: u8,
     principal: PamNameV1,
@@ -2181,6 +2234,10 @@ struct PamAuthRequestV1 {
     process_pid: i64,
     #[serde(default)]
     submitted_argv: PamArgvV1,
+    #[serde(default)]
+    submitted_reason: Option<String>,
+    #[serde(default)]
+    submitted_origin: Option<PamOriginV1>,
 }
 
 /// What one name resolved to. An unknown name is an answer about the
@@ -2460,6 +2517,14 @@ fn build_auth_request(
             // trusted agent label of its own, so neither is claimed.
             session: None,
             agent_label: None,
+            reason: pam.submitted_reason.as_deref().and_then(normalize_reason),
+            origin: pam.submitted_origin.as_ref().and_then(|origin| {
+                let candidate = OriginRefV1 {
+                    kind: origin.kind.clone(),
+                    target: origin.target.clone(),
+                };
+                candidate.validate().ok().map(|()| candidate)
+            }),
             invocation: auth_invocation(&pam.submitted_argv),
         },
     };
@@ -4311,6 +4376,9 @@ fn build_request(values: &[(String, String)]) -> Result<RequestV1> {
         argv,
         pid_chain: pid_chain(),
         session: session_label(values),
+        reason: reason_label(values),
+        origin: origin_locator(values),
+        supports_filter_deny: true,
         env,
         issued_at,
         expires_at: issued_at + 90,
@@ -4344,6 +4412,33 @@ fn session_label(values: &[(String, String)]) -> Option<String> {
             .find_map(|(candidate, value)| (candidate == key).then_some(value.as_str()))
     };
     last_value("session.OSHIOKI_SESSION").and_then(normalize_session_label)
+}
+
+fn reason_label(values: &[(String, String)]) -> Option<String> {
+    values
+        .iter()
+        .rev()
+        .find_map(|(candidate, value)| {
+            (candidate == "session.OSHIOKI_REASON").then_some(value.as_str())
+        })
+        .and_then(normalize_reason)
+}
+
+fn origin_locator(values: &[(String, String)]) -> Option<OriginRefV1> {
+    let last_value = |key: &str| {
+        values
+            .iter()
+            .rev()
+            .find_map(|(candidate, value)| (candidate == key).then_some(value.as_str()))
+    };
+    let kind = last_value("session.OSHIOKI_ORIGIN_KIND")?;
+    let target = last_value("session.OSHIOKI_ORIGIN_TARGET")?;
+    let origin = OriginRefV1 {
+        kind: kind.to_owned(),
+        target: target.to_owned(),
+    };
+    origin.validate().ok()?;
+    Some(origin)
 }
 
 /// Bounds and trims a candidate session label to the limits
@@ -4381,18 +4476,37 @@ fn build_synthetic_request() -> RequestV1 {
         pid_chain: pid_chain(),
         env: vec![],
         session: None,
+        reason: None,
+        origin: None,
+        supports_filter_deny: true,
         issued_at,
         expires_at: issued_at + 90,
     }
 }
 
+#[cfg(test)]
 fn seal_request(
     request: &RequestV1,
     raw: &[u8],
     devices: &[DevicePublicRecordV1],
 ) -> Result<RequestEnvelopeV1> {
+    seal_request_with_filter_keys(request, raw, devices).map(|(envelope, _)| envelope)
+}
+
+fn seal_request_with_filter_keys(
+    request: &RequestV1,
+    raw: &[u8],
+    devices: &[DevicePublicRecordV1],
+) -> Result<(RequestEnvelopeV1, HashMap<String, FilterDenyKey>)> {
     if devices.len() > oshioki_protocol::v1::MAX_DEVICES {
         bail!("more than eight active devices");
+    }
+    let mut sealed = Vec::with_capacity(devices.len());
+    let mut filter_keys = HashMap::with_capacity(devices.len());
+    for device in devices {
+        let (body, key) = seal_v1_with_filter_key(raw, device)?;
+        filter_keys.insert(device.fingerprint.clone(), key);
+        sealed.push(body);
     }
     let envelope = RequestEnvelopeV1 {
         version: VERSION_V1,
@@ -4401,13 +4515,10 @@ fn seal_request(
         user: request.user.clone(),
         issued_at: request.issued_at,
         expires_at: request.expires_at,
-        sealed: devices
-            .iter()
-            .map(|device| oshioki_protocol::seal_v1(raw, device))
-            .collect::<Result<Vec<_>, _>>()?,
+        sealed,
     };
     envelope.validate()?;
-    Ok(envelope)
+    Ok((envelope, filter_keys))
 }
 
 fn parse_sudo_stdin() -> Result<Vec<(String, String)>> {
@@ -5959,6 +6070,7 @@ mod tests {
                 &request,
                 &raw,
                 std::slice::from_ref(&device),
+                &HashMap::new(),
                 0,
                 Path::new("/nonexistent"),
             )
@@ -6001,6 +6113,7 @@ mod tests {
                 &request,
                 &raw,
                 std::slice::from_ref(&device),
+                &HashMap::new(),
                 0,
                 Path::new("/nonexistent"),
             )
@@ -6101,6 +6214,7 @@ mod tests {
                 request,
                 &[],
                 active,
+                &HashMap::new(),
                 0,
                 Path::new("/nonexistent"),
             )
@@ -6617,6 +6731,7 @@ mod tests {
             &request,
             &raw,
             std::slice::from_ref(&device),
+            &HashMap::new(),
             0,
             &dir,
         )
@@ -7588,12 +7703,123 @@ mod tests {
             &request,
             &[],
             &[device],
+            &HashMap::new(),
             0,
             Path::new("/nonexistent"),
         )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("explicitly denied"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn filter_deny_verifies_ecdh_mac_and_rejects_forgeries() {
+        let box_secret = x25519_dalek::StaticSecret::from([42; 32]);
+        let box_public = x25519_dalek::PublicKey::from(&box_secret).to_bytes();
+        let (mut device, _) = deny_test_device();
+        device.box_public_key = URL_SAFE_NO_PAD.encode(box_public);
+        device.fingerprint = oshioki_protocol::device_fingerprint(
+            &oshioki_protocol::decode_base64url(&device.credential_id).unwrap(),
+            &oshioki_protocol::decode_base64url(&device.credential_public_key).unwrap(),
+            &box_public,
+        );
+
+        let request = build_synthetic_request();
+        assert!(request.supports_filter_deny);
+        let raw = request.raw_json().unwrap();
+        let (envelope, filter_keys) =
+            seal_request_with_filter_keys(&request, &raw, std::slice::from_ref(&device)).unwrap();
+        let (opened_raw, agent_key) =
+            oshioki_protocol::unseal_v1_with_filter_key(&envelope.sealed[0], &box_secret).unwrap();
+        let denial = oshioki_protocol::build_filter_deny_v1(
+            &agent_key,
+            &opened_raw,
+            &request.request_id,
+            &device.fingerprint,
+            "jev",
+            "Refused: destructive path.",
+        )
+        .unwrap();
+
+        let error = apply_decision(
+            DecisionV1::FilterDeny(denial.clone()),
+            DecisionLane::Remote,
+            &request,
+            &raw,
+            std::slice::from_ref(&device),
+            &filter_keys,
+            0,
+            Path::new("/nonexistent"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(check_error_exit_code(&error), CHECK_RC_DENIED);
+        assert!(
+            error
+                .to_string()
+                .contains("denied by safety filter (jev): Refused: destructive path."),
+            "{error:#}"
+        );
+
+        // Tampered feedback must be treated as InvalidDecision (never a hard denial).
+        let mut forged = denial;
+        forged.feedback.push('!');
+        let forged_err = apply_decision(
+            DecisionV1::FilterDeny(forged),
+            DecisionLane::Remote,
+            &request,
+            &raw,
+            std::slice::from_ref(&device),
+            &filter_keys,
+            0,
+            Path::new("/nonexistent"),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_invalid_decision(&forged_err), "{forged_err:#}");
+    }
+
+    #[test]
+    fn build_request_extracts_reason_and_origin_from_session_prefix() {
+        let values = vec![
+            ("meta.env_complete".into(), "1".into()),
+            (
+                "meta.protocol_version".into(),
+                PRIVATE_PLUGIN_HOOK_PROTOCOL_VERSION.to_string(),
+            ),
+            ("meta.env_count".into(), "1".into()),
+            ("info.command".into(), "/usr/bin/systemctl".into()),
+            ("info.cwd".into(), "/etc/caddy".into()),
+            ("info.runas_uid".into(), "0".into()),
+            ("caller.user".into(), "codex".into()),
+            ("caller.uid".into(), "501".into()),
+            ("argv.1".into(), "/usr/bin/systemctl".into()),
+            ("argv.2".into(), "reload".into()),
+            ("argv.3".into(), "caddy".into()),
+            ("env.PATH".into(), "/usr/bin:/bin".into()),
+            (
+                "session.OSHIOKI_REASON".into(),
+                "Reload caddy after TLS update".into(),
+            ),
+            ("session.OSHIOKI_ORIGIN_KIND".into(), "rex".into()),
+            (
+                "session.OSHIOKI_ORIGIN_TARGET".into(),
+                "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
+            ),
+        ];
+        let request = build_request(&values).unwrap();
+        assert_eq!(
+            request.reason.as_deref(),
+            Some("Reload caddy after TLS update")
+        );
+        assert_eq!(
+            request.origin,
+            Some(OriginRefV1 {
+                kind: "rex".into(),
+                target: "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
+            })
+        );
+        assert!(request.supports_filter_deny);
     }
 
     /// A device-signed native approval carried by the mock transport
@@ -7645,6 +7871,7 @@ mod tests {
             &request,
             &raw,
             std::slice::from_ref(&device),
+            &HashMap::new(),
             0,
             &directory,
         )
@@ -9381,6 +9608,7 @@ mod auth_tests {
         );
         let request = build_synthetic_request();
         let raw = request.raw_json().unwrap();
+        let empty_keys = HashMap::new();
         let approve = || {
             apply_decision(
                 h2_native_approval(&key, &device, &request),
@@ -9388,6 +9616,7 @@ mod auth_tests {
                 &request,
                 &raw,
                 std::slice::from_ref(&device),
+                &empty_keys,
                 0,
                 &directory,
             )
@@ -9632,6 +9861,7 @@ mod auth_tests {
             &request,
             &raw,
             std::slice::from_ref(&browser),
+            &HashMap::new(),
             0,
             &directory,
         )
@@ -9659,6 +9889,7 @@ mod auth_tests {
             &expired,
             &raw,
             std::slice::from_ref(&browser),
+            &HashMap::new(),
             0,
             &directory,
         )
@@ -9703,6 +9934,7 @@ mod auth_tests {
         let stream: oshioki_transport::DecisionStream<DecisionV1> =
             Box::pin(futures::stream::iter(candidates));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let no_filter_keys = HashMap::new();
         let error = first_valid_decision(stream, deadline, |decision| {
             apply_decision(
                 decision,
@@ -9710,6 +9942,7 @@ mod auth_tests {
                 &request,
                 &raw,
                 std::slice::from_ref(&device),
+                &no_filter_keys,
                 0,
                 &directory,
             )
@@ -9755,6 +9988,7 @@ mod auth_tests {
                 }))
             })
             .collect();
+        let no_filter_keys = HashMap::new();
         let started = std::time::Instant::now();
         let error = first_valid_decision(
             Box::pin(futures::stream::iter(browser_flood)),
@@ -9766,6 +10000,7 @@ mod auth_tests {
                     &request,
                     &raw,
                     &active,
+                    &no_filter_keys,
                     0,
                     &directory,
                 )
@@ -9813,6 +10048,7 @@ mod auth_tests {
                     &request,
                     &raw,
                     &active,
+                    &no_filter_keys,
                     0,
                     &directory,
                 )

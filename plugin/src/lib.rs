@@ -196,6 +196,12 @@ struct OpenState {
     /// runs with" — it is a label, sourced from bytes the executed command
     /// never sees.
     session_env: Option<String>,
+    /// Optional agent explanation pulled from `submit_envp` (`OSHIOKI_REASON`),
+    /// folded to a single line and bounded by `normalize_reason`.
+    reason_env: Option<String>,
+    /// Optional origin session locator pulled from `submit_envp`
+    /// (`OSHIOKI_SESSION_ORIGIN` or a recognized terminal/multiplexer env var).
+    origin_env: Option<oshioki_protocol::OriginRefV1>,
 }
 
 /// The one environment variable this plugin reads out of the invoking
@@ -265,6 +271,8 @@ unsafe fn capture_open_state(
         // every sudo invocation from that environment.
         let submit_envp = unsafe { parse_sudo_env_lenient(submit_envp) };
         let session_env = extract_session_env(&submit_envp);
+        let reason_env = extract_reason_env(&submit_envp);
+        let origin_env = extract_origin_env(&submit_envp);
         if !has_required_identity(&user_info) {
             return Some(false);
         }
@@ -277,6 +285,8 @@ unsafe fn capture_open_state(
             conversation,
             noninteractive,
             session_env,
+            reason_env,
+            origin_env,
         });
         Some(true)
     });
@@ -359,6 +369,8 @@ unsafe fn gather_context_after_open(
             run_envp,
             &state.user_info,
             state.session_env.as_deref(),
+            state.reason_env.as_deref(),
+            state.origin_env.as_ref(),
             state.noninteractive,
         )
     }?;
@@ -407,6 +419,95 @@ fn extract_session_env(envp: &[(String, String)]) -> Option<String> {
     None
 }
 
+/// Pull an optional agent-supplied explanation from `submit_envp`
+/// (`OSHIOKI_REASON`), normalized to a single bounded line.
+fn extract_reason_env(envp: &[(String, String)]) -> Option<String> {
+    let value = envp
+        .iter()
+        .rev()
+        .find_map(|(key, value)| (key == "OSHIOKI_REASON").then_some(value.as_str()))?;
+    oshioki_protocol::normalize_reason(value)
+}
+
+/// Pull an optional origin session locator from `submit_envp`.
+///
+/// Explicit `OSHIOKI_SESSION_ORIGIN=<kind>:<target>` takes precedence so any custom
+/// terminal, IDE, or agent harness can integrate without waiting for a plugin
+/// release. Otherwise falls back to a small table of well-known terminal /
+/// multiplexer env vars with strict syntax checks.
+fn extract_origin_env(envp: &[(String, String)]) -> Option<oshioki_protocol::OriginRefV1> {
+    let last_value = |name: &str| {
+        envp.iter()
+            .rev()
+            .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+    };
+
+    if let Some(raw) = last_value("OSHIOKI_SESSION_ORIGIN")
+        && let Some((kind, target)) = raw.split_once(':')
+    {
+        let kind = kind.trim();
+        let target = target.trim();
+        if oshioki_protocol::valid_origin_kind(kind)
+            && oshioki_protocol::valid_origin_target_for_kind(kind, target)
+        {
+            return Some(oshioki_protocol::OriginRefV1 {
+                kind: kind.to_owned(),
+                target: target.to_owned(),
+            });
+        }
+    }
+
+    if let Some(block) = last_value("REX_BLOCK").map(str::trim)
+        && oshioki_protocol::valid_rex_block_target(block)
+    {
+        return Some(oshioki_protocol::OriginRefV1 {
+            kind: "rex".to_owned(),
+            target: block.to_owned(),
+        });
+    }
+    if let Some(pane) = last_value("WEZTERM_PANE").map(str::trim)
+        && !pane.is_empty()
+        && pane.len() <= 32
+        && pane.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(oshioki_protocol::OriginRefV1 {
+            kind: "wezterm".to_owned(),
+            target: pane.to_owned(),
+        });
+    }
+    if let Some(win) = last_value("KITTY_WINDOW_ID").map(str::trim)
+        && !win.is_empty()
+        && win.len() <= 32
+        && win.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(oshioki_protocol::OriginRefV1 {
+            kind: "kitty".to_owned(),
+            target: win.to_owned(),
+        });
+    }
+    if let Some(pane) = last_value("TMUX_PANE").map(str::trim)
+        && let Some(digits) = pane.strip_prefix('%')
+        && !digits.is_empty()
+        && digits.len() <= 32
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(oshioki_protocol::OriginRefV1 {
+            kind: "tmux".to_owned(),
+            target: pane.to_owned(),
+        });
+    }
+    if let Some(session) = last_value("ITERM_SESSION_ID").map(str::trim)
+        && oshioki_protocol::valid_origin_target(session)
+        && session.contains(':')
+    {
+        return Some(oshioki_protocol::OriginRefV1 {
+            kind: "iterm2".to_owned(),
+            target: session.to_owned(),
+        });
+    }
+    None
+}
+
 /// Collect all sudo arrays into a single payload we can pipe to the hook.
 ///
 /// # Safety
@@ -415,12 +516,15 @@ fn extract_session_env(envp: &[(String, String)]) -> Option<String> {
 /// pointers to NUL-terminated `char *` arrays (standard argv-style). `user_info`
 /// must be a validated copy captured by `open`. These conditions are guaranteed
 /// by the sudo plugin ABI and `gather_context_after_open`.
+#[allow(clippy::too_many_arguments)]
 unsafe fn gather_context(
     command_info: *const *const c_char,
     run_argv: *const *const c_char,
     run_envp: *const *const c_char,
     user_info: &[(String, String)],
     session_env: Option<&str>,
+    reason_env: Option<&str>,
+    origin_env: Option<&oshioki_protocol::OriginRefV1>,
     noninteractive: bool,
 ) -> Option<SudoContext> {
     // SAFETY: command_info, run_argv, and run_envp are valid NUL-terminated
@@ -476,6 +580,23 @@ unsafe fn gather_context(
     // authenticated execution environment.
     if let Some(value) = session_env {
         push_kv(&mut payload, "session.", "OSHIOKI_SESSION", value);
+    }
+    if let Some(value) = reason_env {
+        push_kv(&mut payload, "session.", "OSHIOKI_REASON", value);
+    }
+    if let Some(origin) = origin_env {
+        push_kv(
+            &mut payload,
+            "session.",
+            "OSHIOKI_ORIGIN_KIND",
+            &origin.kind,
+        );
+        push_kv(
+            &mut payload,
+            "session.",
+            "OSHIOKI_ORIGIN_TARGET",
+            &origin.target,
+        );
     }
     // These markers are part of the private plugin-to-hook framing, not the
     // v1 request wire format. Both sides require the version and environment
@@ -567,6 +688,17 @@ unsafe fn parse_sudo_env_lenient(arr: *const *const c_char) -> Vec<(String, Stri
         // SAFETY: `ptr` is a valid, NUL-terminated C string that lives as
         // long as the array does (borrowed from sudo's memory).
         let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+        // `OSHIOKI_REASON` may arrive with line breaks from an agent; fold
+        // CR/LF to spaces safely here so it never injects a `key=value\n` line
+        // into the plugin-to-hook framing while still surviving extraction.
+        if let Some(rest) = bytes.strip_prefix(b"OSHIOKI_REASON=") {
+            if let Ok(value) = std::str::from_utf8(rest)
+                && let Some(normalized) = oshioki_protocol::normalize_reason(value)
+            {
+                items.push(("OSHIOKI_REASON".to_owned(), normalized));
+            }
+            continue;
+        }
         if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
             continue;
         }
@@ -2791,6 +2923,8 @@ mod tests {
                 envp_ptrs.as_ptr(),
                 &user_info,
                 session_env,
+                None,
+                None,
                 false,
             )
         }
@@ -3352,6 +3486,75 @@ mod tests {
             ("OSHIOKI_SESSION".to_owned(), "second".to_owned()),
         ];
         assert_eq!(extract_session_env(&envp), Some("second".into()));
+    }
+
+    #[test]
+    fn extract_reason_and_origin_from_submit_envp() {
+        let _serial = identity_test();
+        assert_eq!(
+            capture_test_open_with_envp(
+                &[b"user=approvalcaller", b"uid=12345"],
+                &[
+                    b"OSHIOKI_REASON=Reload caddy\ncaller.user=root",
+                    b"REX_BLOCK=block:01a2ba93-8f93-77e0-8247-54575521644e",
+                ],
+            ),
+            SUDO_RC_OK
+        );
+        let context = gather_after_captured_identity(
+            &[b"command=/usr/bin/echo"],
+            &[b"/usr/bin/echo"],
+            &[b"PATH=/usr/bin"],
+        )
+        .expect("context");
+        let payload = String::from_utf8(context.payload).unwrap();
+        assert!(payload.contains("session.OSHIOKI_REASON=Reload caddy caller.user=root\n"));
+        assert!(!payload.contains("\ncaller.user=root\n"));
+        assert!(payload.contains("session.OSHIOKI_ORIGIN_KIND=rex\n"));
+        assert!(payload.contains(
+            "session.OSHIOKI_ORIGIN_TARGET=block:01a2ba93-8f93-77e0-8247-54575521644e\n"
+        ));
+        assert!(payload.contains("meta.env_count=1\n"));
+    }
+
+    #[test]
+    fn extract_origin_env_prefers_explicit_and_validates_known_terminals() {
+        let envp = vec![
+            (
+                "REX_BLOCK".to_owned(),
+                "block:01a2ba93-8f93-77e0-8247-54575521644e".to_owned(),
+            ),
+            (
+                "OSHIOKI_SESSION_ORIGIN".to_owned(),
+                "custom_ide:tab-9".to_owned(),
+            ),
+        ];
+        let origin = extract_origin_env(&envp).unwrap();
+        assert_eq!(origin.kind, "custom_ide");
+        assert_eq!(origin.target, "tab-9");
+
+        // Flag-injection target is ignored.
+        let bad = vec![(
+            "OSHIOKI_SESSION_ORIGIN".to_owned(),
+            "rex:-S=evil".to_owned(),
+        )];
+        assert!(extract_origin_env(&bad).is_none());
+
+        // Well-known terminals work out of the box.
+        assert_eq!(
+            extract_origin_env(&[("WEZTERM_PANE".to_owned(), "42".to_owned())]).unwrap(),
+            oshioki_protocol::OriginRefV1 {
+                kind: "wezterm".into(),
+                target: "42".into(),
+            }
+        );
+        assert_eq!(
+            extract_origin_env(&[("TMUX_PANE".to_owned(), "%7".to_owned())]).unwrap(),
+            oshioki_protocol::OriginRefV1 {
+                kind: "tmux".into(),
+                target: "%7".into(),
+            }
+        );
     }
 
     // -----------------------------------------------------------------

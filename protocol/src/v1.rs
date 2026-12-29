@@ -8,11 +8,13 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
     aead::{Aead, KeyInit},
 };
+use hmac::{Hmac, Mac as _};
 use p256::ecdsa::{Signature, signature::Verifier as _};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{Error, native_v1::sec1_p256_verifying_key, webauthn_v1::cose_p256_verifying_key};
 
@@ -37,7 +39,124 @@ pub const MAX_REQUEST_LIFETIME_SECS: i64 = 90;
 pub const MAX_REQUEST_ISSUANCE_SKEW_SECS: i64 = 30;
 const CHALLENGE_DOMAIN: &[u8] = b"oshioki/approve/v1\0";
 const DENY_DOMAIN: &[u8] = b"oshioki/deny/v1\0";
+const FILTER_DENY_KEY_DOMAIN: &[u8] = b"oshioki/filter-deny-key/v1\0";
+const FILTER_DENY_MAC_DOMAIN: &[u8] = b"oshioki/filter-deny/v1\0";
 const FINGERPRINT_DOMAIN: &[u8] = b"oshioki/fingerprint/v1\0";
+
+/// Maximum Unicode scalar values in a caller-supplied agent explanation.
+pub const MAX_REASON_CHARS: usize = 512;
+/// Maximum byte length of an origin kind identifier (`rex`, `wezterm`, etc.).
+pub const MAX_ORIGIN_KIND_LEN: usize = 32;
+/// Maximum Unicode scalar values of an origin target locator.
+pub const MAX_ORIGIN_TARGET_CHARS: usize = 256;
+/// Maximum byte length of a safety filter name in `FilterDenyV1`.
+pub const MAX_FILTER_NAME_LEN: usize = 64;
+/// Maximum Unicode scalar values of safety-filter feedback returned to the agent.
+pub const MAX_FILTER_FEEDBACK_CHARS: usize = 512;
+
+/// Identifies the terminal, multiplexer, or harness session that originated a
+/// request so an approver with a matching opener can jump to it.
+///
+/// Both fields are untrusted display/routing hints captured from the caller's
+/// environment; approvers must never pass them through a shell or open
+/// unvalidated URI schemes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginRefV1 {
+    pub kind: String,
+    pub target: String,
+}
+
+impl OriginRefV1 {
+    pub fn validate(&self) -> Result<(), Error> {
+        if !valid_origin_kind(&self.kind) || !valid_origin_target_for_kind(&self.kind, &self.target)
+        {
+            return Err(Error::InvalidRequest("invalid origin locator".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Validates an origin kind identifier: 1–32 ASCII lowercase alphanumerics,
+/// `-`, or `_`, never starting with `-`.
+pub fn valid_origin_kind(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= MAX_ORIGIN_KIND_LEN
+        && !kind.starts_with('-')
+        && kind.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+/// Validates an origin target locator: 1–256 non-control characters, trimmed,
+/// never starting with `-` (preventing flag injection into opener CLIs).
+pub fn valid_origin_target(target: &str) -> bool {
+    !target.is_empty()
+        && target == target.trim()
+        && !target.starts_with('-')
+        && target.chars().count() <= MAX_ORIGIN_TARGET_CHARS
+        && !target.chars().any(char::is_control)
+}
+
+/// Validates a strict Rex block target (`block:<hex-or-hyphen>`, 1..=64 chars).
+/// Rejects arbitrary Rex session labels, window indices, or ID suffixes.
+pub fn valid_rex_block_target(target: &str) -> bool {
+    let Some(id) = target.strip_prefix("block:") else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+/// Validates `target` with kind-specific constraints (e.g. `kind == "rex"`
+/// strictly requires `block:<hex-or-hyphen>`).
+pub fn valid_origin_target_for_kind(kind: &str, target: &str) -> bool {
+    if kind == "rex" {
+        valid_rex_block_target(target)
+    } else {
+        valid_origin_target(target)
+    }
+}
+
+/// Validates a caller-supplied reason string: 1–512 printable non-control
+/// characters.
+pub fn validate_reason(reason: &str) -> Result<(), Error> {
+    if reason.is_empty()
+        || reason.chars().count() > MAX_REASON_CHARS
+        || reason.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidRequest("invalid agent reason".into()));
+    }
+    Ok(())
+}
+
+/// Normalizes a candidate caller-supplied reason: folds `\r`, `\n`, and `\t`
+/// into single spaces, trims whitespace, and rejects other control characters,
+/// empty strings, or values longer than [`MAX_REASON_CHARS`].
+pub fn normalize_reason(raw: &str) -> Option<String> {
+    let mut folded = String::with_capacity(raw.len());
+    let mut last_was_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !last_was_space {
+                folded.push(' ');
+                last_was_space = true;
+            }
+        } else if ch.is_control() {
+            return None;
+        } else {
+            last_was_space = ch == ' ';
+            folded.push(ch);
+        }
+    }
+    let trimmed = folded.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_REASON_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvEntryV1 {
@@ -248,6 +367,23 @@ pub struct RequestV1 {
     /// this protocol).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Optional untrusted explanation supplied by the requesting agent
+    /// (`OSHIOKI_REASON` from `submit_envp`). Shown separately from the signed
+    /// command as an unverified claim. Absent when omitted so older payloads
+    /// stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional origin session locator (e.g. `{ kind: "rex", target: "block:..." }`)
+    /// so an approver with a matching local opener can jump to the originating
+    /// terminal or harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<OriginRefV1>,
+    /// Advertises that the requesting host understands [`DecisionV1::FilterDeny`].
+    /// When false/absent (older requesters), approvers downgrade `auto_deny` to
+    /// `annotate` so the request never hangs for 90s waiting on an unrecognized
+    /// decision variant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_filter_deny: bool,
     pub issued_at: i64,
     pub expires_at: i64,
 }
@@ -333,6 +469,12 @@ impl RequestV1 {
             return Err(Error::InvalidRequest(
                 "session label contains control characters".into(),
             ));
+        }
+        if let Some(reason) = &self.reason {
+            validate_reason(reason)?;
+        }
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
         }
         Ok(())
     }
@@ -819,6 +961,174 @@ pub enum DecisionV1 {
     Approve(ApproveV1),
     ApproveNative(ApproveNativeV1),
     Deny(DenyV1),
+    FilterDeny(FilterDenyV1),
+}
+
+/// An unattended denial emitted by a configured approver-side safety filter.
+///
+/// Authenticated with a per-request MAC key derived from the request's X25519
+/// ECDH shared secret (`oshioki/filter-deny-key/v1\0`) rather than a biometric
+/// Secure Enclave signature. It can only ever reject a request and deliver
+/// actionable feedback to the requesting terminal; it can never authorize a
+/// command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterDenyV1 {
+    pub version: u8,
+    pub request_id: String,
+    pub device_fingerprint: String,
+    pub filter_name: String,
+    pub feedback: String,
+    /// Base64url 32-byte HMAC-SHA256 over [`filter_deny_mac`].
+    pub mac: String,
+}
+
+impl FilterDenyV1 {
+    pub fn validate_shape(&self) -> Result<(), Error> {
+        if self.version != VERSION_V1
+            || !valid_id(&self.request_id)
+            || !valid_fingerprint(&self.device_fingerprint)
+            || self.filter_name.is_empty()
+            || self.filter_name.len() > MAX_FILTER_NAME_LEN
+            || self.filter_name.chars().any(char::is_control)
+            || self.feedback.is_empty()
+            || self.feedback.chars().count() > MAX_FILTER_FEEDBACK_CHARS
+            || self.feedback.chars().any(char::is_control)
+            || decode_exact(&self.mac, 32).is_err()
+        {
+            return Err(Error::BadVerdict("invalid filter denial shape".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Per-request symmetric key derived from the X25519 shared secret for
+/// authenticating [`FilterDenyV1`] replies without reusing the AEAD key.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct FilterDenyKey([u8; 32]);
+
+impl std::fmt::Debug for FilterDenyKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FilterDenyKey([redacted])")
+    }
+}
+
+impl FilterDenyKey {
+    fn derive(shared_secret: &[u8; 32]) -> Self {
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = <HmacSha256 as hmac::Mac>::new_from_slice(FILTER_DENY_KEY_DOMAIN)
+            .expect("HMAC accepts any key size");
+        mac.update(shared_secret);
+        let bytes: [u8; 32] = mac.finalize().into_bytes().into();
+        Self(bytes)
+    }
+}
+
+fn filter_deny_hmac(
+    key: &FilterDenyKey,
+    raw_request_json: &[u8],
+    request_id: &str,
+    device_fingerprint: &str,
+    filter_name: &str,
+    feedback: &str,
+) -> Hmac<Sha256> {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac =
+        <HmacSha256 as hmac::Mac>::new_from_slice(&key.0).expect("HMAC accepts any key size");
+    mac.update(FILTER_DENY_MAC_DOMAIN);
+    let request_hash = Sha256::digest(raw_request_json);
+    mac.update(&request_hash);
+    for field in [
+        request_id.as_bytes(),
+        device_fingerprint.as_bytes(),
+        filter_name.as_bytes(),
+        feedback.as_bytes(),
+    ] {
+        mac.update(&(field.len() as u64).to_be_bytes());
+        mac.update(field);
+    }
+    mac
+}
+
+/// Computes the 32-byte MAC authenticating a [`FilterDenyV1`] for one exact
+/// request and device.
+pub fn filter_deny_mac(
+    key: &FilterDenyKey,
+    raw_request_json: &[u8],
+    request_id: &str,
+    device_fingerprint: &str,
+    filter_name: &str,
+    feedback: &str,
+) -> [u8; 32] {
+    filter_deny_hmac(
+        key,
+        raw_request_json,
+        request_id,
+        device_fingerprint,
+        filter_name,
+        feedback,
+    )
+    .finalize()
+    .into_bytes()
+    .into()
+}
+
+/// Constructs a validated, authenticated [`FilterDenyV1`].
+pub fn build_filter_deny_v1(
+    key: &FilterDenyKey,
+    raw_request_json: &[u8],
+    request_id: &str,
+    device_fingerprint: &str,
+    filter_name: &str,
+    feedback: &str,
+) -> Result<FilterDenyV1, Error> {
+    let mac = filter_deny_mac(
+        key,
+        raw_request_json,
+        request_id,
+        device_fingerprint,
+        filter_name,
+        feedback,
+    );
+    let denial = FilterDenyV1 {
+        version: VERSION_V1,
+        request_id: request_id.to_owned(),
+        device_fingerprint: device_fingerprint.to_owned(),
+        filter_name: filter_name.to_owned(),
+        feedback: feedback.to_owned(),
+        mac: encode_base64url(&mac),
+    };
+    denial.validate_shape()?;
+    Ok(denial)
+}
+
+/// Verifies a [`FilterDenyV1`] using constant-time HMAC verification against
+/// the per-request key retained by the host when sealing to `device`.
+pub fn verify_filter_deny_v1(
+    denial: &FilterDenyV1,
+    raw_request_json: &[u8],
+    request_id: &str,
+    device: &DevicePublicRecordV1,
+    key: &FilterDenyKey,
+) -> Result<(), Error> {
+    device.validate()?;
+    denial.validate_shape()?;
+    if denial.request_id != request_id || denial.device_fingerprint != device.fingerprint {
+        return Err(Error::BadVerdict(
+            "filter denial does not match request or pinned device".into(),
+        ));
+    }
+    let received_mac = decode_exact(&denial.mac, 32)?;
+    let verifier = filter_deny_hmac(
+        key,
+        raw_request_json,
+        &denial.request_id,
+        &denial.device_fingerprint,
+        &denial.filter_name,
+        &denial.feedback,
+    );
+    verifier
+        .verify_slice(&received_mac)
+        .map_err(|_| Error::InvalidSignature)
 }
 
 /// A native approval: DER ECDSA P-256 over the 32 challenge bytes.
@@ -987,6 +1297,16 @@ pub fn seal_v1(
     raw_request_json: &[u8],
     device: &DevicePublicRecordV1,
 ) -> Result<SealedDeviceBodyV1, Error> {
+    seal_v1_with_filter_key(raw_request_json, device).map(|(body, _)| body)
+}
+
+/// Seals `raw_request_json` to `device` and also returns the derived
+/// per-request [`FilterDenyKey`] so the requester can verify an unattended
+/// [`FilterDenyV1`] reply from that device without reusing the AEAD key.
+pub fn seal_v1_with_filter_key(
+    raw_request_json: &[u8],
+    device: &DevicePublicRecordV1,
+) -> Result<(SealedDeviceBodyV1, FilterDenyKey), Error> {
     if raw_request_json.len() > MAX_REQUEST_BYTES {
         return Err(Error::InvalidRequest("request exceeds 256 KiB".into()));
     }
@@ -994,15 +1314,25 @@ pub fn seal_v1(
     let secret = StaticSecret::from(rand::random::<[u8; 32]>());
     let mut nonce = [0_u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
-    seal_v1_with_material(raw_request_json, device, &secret, nonce)
+    seal_v1_with_material_and_key(raw_request_json, device, &secret, nonce)
 }
 
+#[cfg(test)]
 fn seal_v1_with_material(
     raw_request_json: &[u8],
     device: &DevicePublicRecordV1,
     secret: &StaticSecret,
     nonce: [u8; 12],
 ) -> Result<SealedDeviceBodyV1, Error> {
+    seal_v1_with_material_and_key(raw_request_json, device, secret, nonce).map(|(body, _)| body)
+}
+
+fn seal_v1_with_material_and_key(
+    raw_request_json: &[u8],
+    device: &DevicePublicRecordV1,
+    secret: &StaticSecret,
+    nonce: [u8; 12],
+) -> Result<(SealedDeviceBodyV1, FilterDenyKey), Error> {
     let peer: [u8; 32] = decode_exact(&device.box_public_key, 32)?
         .try_into()
         .map_err(|_| Error::Decode("box key length".into()))?;
@@ -1013,21 +1343,34 @@ fn seal_v1_with_material(
             "all-zero X25519 shared secret".into(),
         ));
     }
+    let filter_key = FilterDenyKey::derive(shared.as_bytes());
     let cipher = ChaCha20Poly1305::new(shared.as_bytes().into());
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), raw_request_json)
         .map_err(|_| Error::InvalidRequest("seal encryption failed".into()))?;
-    Ok(SealedDeviceBodyV1 {
-        device_fingerprint: device.fingerprint.clone(),
-        ephemeral_pub: encode_base64url(public.as_bytes()),
-        nonce: encode_base64url(&nonce),
-        ciphertext: encode_base64url(&ciphertext),
-    })
+    Ok((
+        SealedDeviceBodyV1 {
+            device_fingerprint: device.fingerprint.clone(),
+            ephemeral_pub: encode_base64url(public.as_bytes()),
+            nonce: encode_base64url(&nonce),
+            ciphertext: encode_base64url(&ciphertext),
+        },
+        filter_key,
+    ))
 }
 
 /// Opens a sealed body with the device's X25519 secret and returns the raw
 /// request bytes. The caller must still parse and validate them.
 pub fn unseal_v1(sealed: &SealedDeviceBodyV1, box_secret: &StaticSecret) -> Result<Vec<u8>, Error> {
+    unseal_v1_with_filter_key(sealed, box_secret).map(|(raw, _)| raw)
+}
+
+/// Opens a sealed body and returns both the raw request bytes and the
+/// per-request [`FilterDenyKey`] derived from the same X25519 shared secret.
+pub fn unseal_v1_with_filter_key(
+    sealed: &SealedDeviceBodyV1,
+    box_secret: &StaticSecret,
+) -> Result<(Vec<u8>, FilterDenyKey), Error> {
     let ephemeral: [u8; 32] = decode_exact(&sealed.ephemeral_pub, 32)?
         .try_into()
         .map_err(|_| Error::Decode("ephemeral key length".into()))?;
@@ -1039,6 +1382,7 @@ pub fn unseal_v1(sealed: &SealedDeviceBodyV1, box_secret: &StaticSecret) -> Resu
             "all-zero X25519 shared secret".into(),
         ));
     }
+    let filter_key = FilterDenyKey::derive(shared.as_bytes());
     let cipher = ChaCha20Poly1305::new(shared.as_bytes().into());
     let raw = cipher
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
@@ -1046,7 +1390,7 @@ pub fn unseal_v1(sealed: &SealedDeviceBodyV1, box_secret: &StaticSecret) -> Resu
     if raw.len() > MAX_REQUEST_BYTES {
         return Err(Error::InvalidRequest("request exceeds 256 KiB".into()));
     }
-    Ok(raw)
+    Ok((raw, filter_key))
 }
 
 pub(crate) fn decode_exact(value: &str, length: usize) -> Result<Vec<u8>, Error> {
@@ -1100,6 +1444,9 @@ mod tests {
             pid_chain: vec![],
             env: vec![],
             session: None,
+            reason: None,
+            origin: None,
+            supports_filter_deny: false,
             issued_at: 1_000,
             expires_at: 1_090,
         }
@@ -1619,5 +1966,110 @@ mod tests {
             invalid.command = bad.into();
             assert!(invalid.validate().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn reason_and_origin_round_trip_and_validate() {
+        let mut request = minimal_request();
+        let plain = serde_json::to_string(&request).unwrap();
+        assert!(!plain.contains("\"reason\""), "{plain}");
+        assert!(!plain.contains("\"origin\""), "{plain}");
+        assert!(!plain.contains("\"supports_filter_deny\""), "{plain}");
+
+        request.reason = normalize_reason("  Reload caddy\n\tafter TLS fix  ");
+        assert_eq!(
+            request.reason.as_deref(),
+            Some("Reload caddy after TLS fix")
+        );
+        request.origin = Some(OriginRefV1 {
+            kind: "rex".into(),
+            target: "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
+        });
+        request.supports_filter_deny = true;
+        request.validate().unwrap();
+        let raw = request.raw_json().unwrap();
+        let decoded: RequestV1 = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, request);
+
+        // Reject control characters and overlong reasons.
+        let mut bad = request.clone();
+        bad.reason = Some("line1\nline2".into());
+        assert!(bad.validate().is_err());
+        bad.reason = Some("x".repeat(MAX_REASON_CHARS + 1));
+        assert!(bad.validate().is_err());
+
+        // Reject flag-injection leading '-', uppercase kinds, and non-block Rex targets.
+        let mut bad_origin = request.clone();
+        bad_origin.origin = Some(OriginRefV1 {
+            kind: "rex".into(),
+            target: "-S=evil.example".into(),
+        });
+        assert!(bad_origin.validate().is_err());
+        bad_origin.origin = Some(OriginRefV1 {
+            kind: "rex".into(),
+            target: "my-benign-session".into(),
+        });
+        assert!(bad_origin.validate().is_err());
+        bad_origin.origin = Some(OriginRefV1 {
+            kind: "Rex".into(),
+            target: "block:123".into(),
+        });
+        assert!(bad_origin.validate().is_err());
+        assert_eq!(normalize_reason("bad\u{0007}bell"), None);
+    }
+
+    #[test]
+    fn filter_deny_verifies_with_derived_ecdh_key_and_rejects_forgeries() {
+        let box_secret = StaticSecret::from([42; 32]);
+        let box_public = PublicKey::from(&box_secret).to_bytes();
+        let (mut device, _) = deny_fixture(DeviceKindV1::SecureEnclave);
+        device.box_public_key = encode_base64url(&box_public);
+        device.fingerprint = device_fingerprint(
+            &decode_base64url(&device.credential_id).unwrap(),
+            &decode_base64url(&device.credential_public_key).unwrap(),
+            &box_public,
+        );
+
+        let mut request = minimal_request();
+        request.supports_filter_deny = true;
+        let raw = request.raw_json().unwrap();
+        let (sealed, host_key) = seal_v1_with_filter_key(&raw, &device).unwrap();
+        let (opened_raw, agent_key) = unseal_v1_with_filter_key(&sealed, &box_secret).unwrap();
+        assert_eq!(opened_raw, raw);
+
+        let denial = build_filter_deny_v1(
+            &agent_key,
+            &opened_raw,
+            &request.request_id,
+            &device.fingerprint,
+            "jev",
+            "Target directory is the live database.",
+        )
+        .unwrap();
+        verify_filter_deny_v1(&denial, &raw, &request.request_id, &device, &host_key).unwrap();
+
+        // Tampered feedback, filter_name, request_id, raw bytes, or wrong key must fail.
+        let mut tampered = denial.clone();
+        tampered.feedback.push('!');
+        assert!(
+            verify_filter_deny_v1(&tampered, &raw, &request.request_id, &device, &host_key)
+                .is_err()
+        );
+        let mut wrong_filter = denial.clone();
+        wrong_filter.filter_name = "other".into();
+        assert!(
+            verify_filter_deny_v1(&wrong_filter, &raw, &request.request_id, &device, &host_key)
+                .is_err()
+        );
+        let mut other_raw = raw.clone();
+        other_raw.push(b' ');
+        assert!(
+            verify_filter_deny_v1(&denial, &other_raw, &request.request_id, &device, &host_key)
+                .is_err()
+        );
+        let wrong_key = FilterDenyKey([9; 32]);
+        assert!(
+            verify_filter_deny_v1(&denial, &raw, &request.request_id, &device, &wrong_key).is_err()
+        );
     }
 }

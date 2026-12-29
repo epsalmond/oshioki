@@ -96,6 +96,7 @@ async fn revocation_stale_command_and_auth_cannot_restore_or_accept_positive_or_
                 &command,
                 &command_raw,
                 &snapshot.registry.devices,
+                &HashMap::new(),
                 snapshot.revocation_epoch,
                 &dir,
             )
@@ -157,6 +158,7 @@ async fn revocation_stale_native_both_command_kinds_and_auth_fail_without_write(
                     &command,
                     &raw,
                     &snapshot.registry.devices,
+                    &HashMap::new(),
                     snapshot.revocation_epoch,
                     &dir
                 )
@@ -206,6 +208,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
         &command,
         &raw,
         &old.registry.devices,
+        &HashMap::new(),
         old.revocation_epoch,
         &dir,
     )
@@ -222,6 +225,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
             &command,
             &raw,
             &old.registry.devices,
+            &HashMap::new(),
             old.revocation_epoch,
             &dir
         )
@@ -249,6 +253,7 @@ async fn revocation_epoch_blocks_identical_record_aba_and_fresh_requests_work() 
         &next,
         &next_raw,
         &fresh.registry.devices,
+        &HashMap::new(),
         fresh.revocation_epoch,
         &dir,
     )
@@ -304,6 +309,7 @@ async fn failed_direct_activation_keeps_the_first_browser_working() {
         &command,
         &raw,
         &snapshot.registry.devices,
+        &HashMap::new(),
         snapshot.revocation_epoch,
         &dir,
     )
@@ -331,6 +337,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
             &command,
             &raw,
             &snapshot.registry.devices,
+            &HashMap::new(),
             snapshot.revocation_epoch,
             &dir,
         )
@@ -401,6 +408,7 @@ async fn revocation_counters_merge_current_rows_and_pin_enroll_preserve_high_wat
             &command,
             &raw,
             &snapshot.registry.devices,
+            &HashMap::new(),
             snapshot.revocation_epoch,
             &dir
         )
@@ -465,6 +473,7 @@ async fn revocation_exact_identity_gate_rejects_token_kind_and_key_changes_but_a
             &command,
             &raw,
             &snapshot.registry.devices,
+            &HashMap::new(),
             snapshot.revocation_epoch,
             &dir,
         )
@@ -493,6 +502,7 @@ async fn revocation_exact_identity_gate_rejects_token_kind_and_key_changes_but_a
         &command,
         &raw,
         &snapshot.registry.devices,
+        &HashMap::new(),
         0,
         &dir,
     )

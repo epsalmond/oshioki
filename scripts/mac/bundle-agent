@@ -155,6 +155,10 @@ if [ -n "$SIGN" ]; then
     --sign "$SIGN" "$APP/Contents/MacOS/oshioki-agent" "$APP"
   rm -f "$entitlements"
   codesign --verify --strict --verbose=1 "$APP"
+else
+  # Ad-hoc sign so LaunchServices provides a valid bundle proxy for
+  # UNUserNotificationCenter on local installs without a Developer ID cert.
+  codesign --force --sign - "$APP/Contents/MacOS/oshioki-agent" "$APP"
 fi
 
 echo "$APP/Contents/MacOS/oshioki-agent"

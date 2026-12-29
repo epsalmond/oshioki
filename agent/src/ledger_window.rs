@@ -42,6 +42,8 @@ pub enum Request {
     ResetHistory,
     /// The user is still reading. Sent at most once a second.
     Active,
+    /// Open the separate non-locking Preferences window.
+    Preferences,
 }
 
 /// The window and its menu bar item. Dropping it removes both.
@@ -69,6 +71,7 @@ impl LedgerWindow {
                 LedgerRequest::Delete => Request::DeleteHistory,
                 LedgerRequest::Reset => Request::ResetHistory,
                 LedgerRequest::Active => Request::Active,
+                LedgerRequest::Preferences => Request::Preferences,
             });
         })
         .map(Self)
@@ -309,6 +312,7 @@ fn picked<T: Copy>(all: &[T], index: usize) -> Option<T> {
 fn receipt(receipt: &Receipt) -> LedgerReceipt {
     let (symbol, tone) = match receipt.outcome {
         Outcome::Signed(Decision::Deny) => ("nosign", LedgerTone::Alert),
+        Outcome::AutoDenied => ("shield.slash", LedgerTone::Alert),
         Outcome::Signed(_) => ("checkmark.circle", LedgerTone::Good),
         Outcome::Dismissed => ("xmark.circle", LedgerTone::Plain),
         Outcome::Expired => ("clock", LedgerTone::Caution),
@@ -358,6 +362,10 @@ fn symbol(label: &str) -> &'static str {
         "Delivery" => "paperplane",
         "Received over" => "network",
         "Fingerprint" => "number",
+        "Agent said" => "bubble.left",
+        "Safety filter" => "shield",
+        "Feedback sent to agent" => "arrow.uturn.left",
+        "Origin session" => "link",
         _ => "tag",
     }
 }

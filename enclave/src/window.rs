@@ -5,7 +5,10 @@
 use std::borrow::Cow;
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use core_foundation::base::TCFType as _;
@@ -31,6 +34,12 @@ pub struct ReviewText {
     pub environment: String,
     pub signature_scope: Cow<'static, str>,
     pub is_file_edit: bool,
+    pub agent_reason: String,
+    pub filter_tone: String,
+    pub filter_title: String,
+    pub filter_summary: String,
+    pub filter_signals: String,
+    pub opener_label: String,
 }
 
 impl ReviewText {
@@ -53,6 +62,14 @@ impl ReviewText {
                 .iter()
                 .flat_map(|(label, value)| [label.as_ref(), value.as_str()]),
         )
+        .chain([
+            self.agent_reason.as_str(),
+            self.filter_tone.as_str(),
+            self.filter_title.as_str(),
+            self.filter_summary.as_str(),
+            self.filter_signals.as_str(),
+            self.opener_label.as_str(),
+        ])
         .map(|field| CString::new(field).context("review text contains a NUL"))
         .collect()
     }
@@ -145,6 +162,47 @@ impl ReviewSession {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Updates the safety filter strip on an open approval window in place.
+/// No-ops if `session_id` is no longer the active panel.
+pub fn update_review_filter(
+    session_id: u64,
+    tone: &str,
+    title: &str,
+    summary: &str,
+    signals: &str,
+) {
+    if session_id == 0 || !app_running() {
+        return;
+    }
+    let Ok(tone) = CString::new(tone) else {
+        return;
+    };
+    let Ok(title) = CString::new(title) else {
+        return;
+    };
+    let Ok(summary) = CString::new(summary) else {
+        return;
+    };
+    let Ok(signals) = CString::new(signals) else {
+        return;
+    };
+    // SAFETY: NUL-terminated UTF-8 strings copied synchronously on the caller
+    // thread before dispatching the UI update to the main queue.
+    unsafe {
+        oshioki_update_review_filter(
+            session_id,
+            tone.as_ptr(),
+            title.as_ptr(),
+            summary.as_ptr(),
+            signals.as_ptr(),
+        );
+    }
 }
 
 impl Drop for ReviewSession {
@@ -157,6 +215,7 @@ impl Drop for ReviewSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_review(
     session: &ReviewSession,
     text: &ReviewText,
@@ -165,6 +224,7 @@ pub(crate) fn show_review(
     expires_at: i64,
     canceller: &PromptCanceller,
     attempt: u64,
+    on_open_origin: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Review {
     if !app_running() {
         return Review::Unavailable(anyhow!("AppKit has no running window session"));
@@ -175,6 +235,10 @@ pub(crate) fn show_review(
     };
     let pointers: Vec<_> = fields.iter().map(|field| field.as_ptr()).collect();
     let attempt = Attempt { canceller, attempt };
+    let open_origin_ctx: *const c_void = match on_open_origin {
+        Some(callback) => (&raw const *callback).cast(),
+        None => std::ptr::null(),
+    };
     // SAFETY: the native call blocks until this authentication round ends.
     // The borrowed pointers live that long. Native code clears the callback
     // data before signaling completion, including when the panel stays open.
@@ -193,6 +257,8 @@ pub(crate) fn show_review(
             visibility_action,
             crate::ledger::before_review,
             crate::ledger::after_review,
+            open_origin_trampoline,
+            open_origin_ctx,
         )
     };
     match reply.result {
@@ -227,6 +293,20 @@ pub(crate) fn show_review(
 struct Attempt<'a> {
     canceller: &'a PromptCanceller,
     attempt: u64,
+}
+
+extern "C" fn open_origin_trampoline(ctx: *const c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `show_review` passes a live `&Arc<dyn Fn() + Send + Sync>` and
+    // clears the callback pointer in `completeRound:` before returning. We
+    // clone the Arc synchronously and run the opener on a worker thread so the
+    // AppKit main thread never blocks.
+    let callback = unsafe { Arc::clone(&*ctx.cast::<Arc<dyn Fn() + Send + Sync>>()) };
+    std::thread::spawn(move || {
+        callback();
+    });
 }
 
 extern "C" fn attempt_state(attempt: *const c_void) -> i32 {
@@ -323,6 +403,13 @@ unsafe extern "C" {
     fn oshioki_app_run();
     fn oshioki_app_stop();
     fn oshioki_close_review(session: u64);
+    fn oshioki_update_review_filter(
+        session: u64,
+        tone: *const c_char,
+        title: *const c_char,
+        summary: *const c_char,
+        signals: *const c_char,
+    );
     fn oshioki_show_review(
         session: u64,
         fields: *const *const c_char,
@@ -337,6 +424,8 @@ unsafe extern "C" {
         visibility_action: extern "C" fn(bool, bool, bool, bool) -> VisibilityAction,
         before_review: extern "C" fn(),
         after_review: extern "C" fn(),
+        open_origin: extern "C" fn(*const c_void),
+        open_origin_ctx: *const c_void,
     ) -> Reply;
     fn oshioki_render_review(
         fields: *const *const c_char,

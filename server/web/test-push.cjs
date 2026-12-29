@@ -483,7 +483,7 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   h.stores.devices.set("second", { fingerprint: "second", apiToken: "second-token", boxSecret: encode(secondBox.privateKey), credentialId: encode([2, 2]) });
   const request = { version: 1, request_id: "second-request", host: "second-host", user: "eric", uid: 1000, runas_uid: 0,
     command: "/usr/\u202ebin", argv: ["true", "a\u200bb", "שלום"], cwd: "/tmp\u2029\u3164\u115f\u034f", pid_chain: ["a\nb", "c"],
-    session: "\\u{202e}", expires_at: 1900000000 };
+    session: "\\u{202e}", reason: "Restart\u202ecaddy after cert renewal", expires_at: 1900000000 };
   if (execution) Object.assign(request, { version, runas_uid: version === 4 ? 501 : 0, execution });
   const raw = Buffer.from(JSON.stringify(request));
   function seal(bytes) {
@@ -548,6 +548,8 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   assert.equal(elements.get("process-chain").textContent, "a\\u{000a}b  →  c");
   assert.equal(elements.get("session").textContent, "\\u\\u{007b}202e}");
   assert.equal(elements.get("cwd").textContent, "/tmp\\u{2029}\\u{3164}\\u{115f}\\u{034f}");
+  assert.equal(elements.get("agent-reason").hidden, false);
+  assert.equal(elements.get("reason").textContent, "Restart\\u{202e}caddy after cert renewal");
   assert.equal(elements.get("argv").children.length, 3);
   if (execution?.runas_euid === 0) {
     assert.equal(elements.get("runas").textContent, "Real UID 501 · effective UID 0");
@@ -570,7 +572,7 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
     version: 2, type: "sudo_authentication_request", request_id: "second-request", expires_at: 1900000000,
     trusted: { host: "host\u2066", pam_user: "אב גד", pam_uid: 42, invoking_uid: 7,
       service: "sudo\u200f", tty: "tty\u2028" },
-    submitted: { session: "a\u202eb", invocation: { status: "available", argv: ["sudo", "x\u200dy"] } },
+    submitted: { session: "a\u202eb", reason: "Check\u200bservice status", invocation: { status: "available", argv: ["sudo", "x\u200dy"] } },
   })));
   await vm.runInContext("authentication()", h.sandbox);
   assert.equal(elements.get("host").textContent, "host\\u{2066}");
@@ -585,6 +587,8 @@ async function testApprovalUsesAuthorizedEnrollment(execution, version = 4, reje
   assert.equal(elements.get("tty").textContent, "tty\\u{2028}");
   assert.equal(elements.get("session").textContent, "a\\u{202e}b");
   assert.equal(elements.get("invocation").textContent, "sudo 'x\\u{200d}y'");
+  assert.equal(elements.get("agent-reason").hidden, false);
+  assert.equal(elements.get("reason").textContent, "Check\\u{200b}service status");
   h.sandbox.location.pathname = "/t/second-request";
   const native = '{"hook_event_name":"PermissionRequest","tool_name":"Bash","cwd":"/tmp",' +
     '"tool_input":{"line":"one\\ntwo\\\\u{202e}\u202e","id":9007199254740993}}';
