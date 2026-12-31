@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sudo hosts can reach a paired Mac directly over Tailscale, so remote
+  approvals keep working while the NATS broker is down. It is off by default
+  and needs no new pairing. The host tries the local socket, then the Mac,
+  then NATS, and a Mac that does not answer costs two seconds. See the
+  [direct Mac guide](docs/direct-mac.md).
+- `oshioki status` lists the approval routes in order and tries the local
+  ones. On a host with a direct Mac, `sudo` says which route answered and why
+  one was skipped.
+
 ## [0.10.2] - 2026-12-29
 
 ### Security

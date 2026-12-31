@@ -12,10 +12,12 @@ For setup commands, use [local sudo](local-sudo.md),
 | `/etc/oshioki/hook.json` | Hook origin, RP ID, and server URL |
 | `/etc/oshioki/devices.json` | Pinned device registry |
 | `/etc/oshioki/owner.json` | Private host secret for server enrollment and revocation, root-owned 0600 |
+| `/etc/oshioki/direct.json` | Address and private key for the [direct Mac](direct-mac.md) route, root-owned 0600. Written by `oshioki direct setup` |
 | `~/.config/oshioki/agent.json` | User-owned, mode 0600; native identity |
 | `~/.config/oshioki/safety-filter.json` | User-owned, mode 0600; approver safety filter & per-host policies/opener aliases ([guide](agent-context.md)) |
 | `~/.config/oshioki/openers.json` | User-owned, mode 0600; opt-in session openers ([guide](agent-context.md)) |
 | `~/.config/oshioki/agent-settings.sig` | User-owned, mode 0600; device signature over `safety-filter.json` and `openers.json` |
+| `~/.config/oshioki/direct.json` | User-owned, mode 0600; [direct listener](direct-mac.md) settings and the hosts it allows. Written by `oshioki-agent direct` |
 | `~/.config/oshioki/agent.env` | Agent environment for terminal startup |
 | `${XDG_CONFIG_HOME:-~/.config}/oshioki/approvals/<profile>/` | User-owned, mode 0700; browser approval profile and pinned browser devices |
 | Mac LaunchAgent plist | Agent environment for autostart; private because it can contain credentials |
@@ -97,10 +99,12 @@ These apply separately to the hook, server, and native agent:
 | `OSHIOKI_ALLOW_PLAINTEXT_NATS` | Development-only override: `1`, `true`, or `yes`. |
 | `OSHIOKI_TRANSPORT` | Defaults to `nats`. Set `tailscale` on a fresh Linux server and its browser requesters for [direct HTTPS](tailscale.md#direct-https). |
 
-In the default mode, a hook without `NATS_URL` must have a local socket.
+In the default mode, a hook without `NATS_URL` must have a local socket or a
+[direct Mac](direct-mac.md).
 An agent without it serves only the socket. Direct HTTPS uses the server
 origin in `hook.json` and the requester's private `owner.json`. Leave NATS
-settings out of a direct profile. Native remote agents still use NATS.
+settings out of a direct profile. Native remote agents use NATS, a direct
+Mac connection, or both.
 
 Laptop setup takes the **agent's** role from `OSHIOKI_AGENT_NATS_URL`,
 `OSHIOKI_AGENT_NATS_USER`, and `OSHIOKI_AGENT_NATS_PASS`. In server mode those

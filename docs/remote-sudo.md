@@ -110,6 +110,11 @@ The Mac must be awake, reachable, and have a graphical login session.
 If delivery fails, check the agent's credentials and subscriptions first:
 using the hook's NATS role on the Mac causes subscription permission errors.
 
+## Without the broker
+
+The Mac can also take requests [directly over Tailscale](direct-mac.md), so
+sudo on the host keeps working while the broker is down.
+
 ## Local and remote together
 
 A Mac already configured with `oshioki-laptop-setup --local` can keep using

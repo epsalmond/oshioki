@@ -95,23 +95,32 @@ impl LifecycleGuard {
 
 // Read only under the lifecycle lock. A missing key must never delay local revoke.
 pub(super) fn owner_secret(directory: &Path) -> Result<Option<oshioki_protocol::OwnerSecret>> {
+    private_json(directory, "owner.json")
+}
+
+/// Reads a file that holds a secret. Refuses one that anybody else could have
+/// written or read, and never repeats its contents in an error.
+pub(super) fn private_json<T: serde::de::DeserializeOwned>(
+    directory: &Path,
+    name: &str,
+) -> Result<Option<T>> {
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(directory.join("owner.json"))
+        .open(directory.join(name))
     {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error).with_context(|| format!("open {name}")),
     };
     let metadata = file.metadata()?;
     protected(&metadata, false)?;
     if metadata.nlink() != 1 || metadata.mode() & 0o777 != 0o600 {
-        bail!("owner.json must be a private 0600 file with one link");
+        bail!("{name} must be a private 0600 file with one link");
     }
     serde_json::from_reader(file)
         .map(Some)
-        .map_err(|_| anyhow::anyhow!("invalid owner.json"))
+        .map_err(|_| anyhow::anyhow!("invalid {name}"))
 }
 
 pub(super) fn enrollment_owner(directory: &Path) -> Result<oshioki_protocol::OwnerSecret> {

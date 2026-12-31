@@ -5,6 +5,8 @@
 //! `OSHIOKI_TRANSPORT` selects the backend at startup; `nats` is the default
 //! and the direct HTTPS client is available with the `tailscale` feature.
 
+#[cfg(feature = "direct")]
+pub mod direct;
 pub mod https;
 pub mod mock;
 pub mod nats;

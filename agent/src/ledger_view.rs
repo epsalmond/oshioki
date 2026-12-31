@@ -140,6 +140,7 @@ pub enum Delivery {
 pub enum Transport {
     Socket,
     Nats,
+    Direct,
 }
 
 #[derive(Clone)]
@@ -1113,6 +1114,7 @@ fn fields(facts: &ReceiptFacts, host: String) -> Vec<Field> {
         match facts.transport {
             Transport::Socket => "Local socket",
             Transport::Nats => "NATS",
+            Transport::Direct => "Direct (Tailscale)",
         },
     ));
     fields

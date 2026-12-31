@@ -25,6 +25,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 mod approvals;
+mod direct;
 mod registry;
 mod skill;
 mod sudo_lane;
@@ -193,8 +194,13 @@ enum Verb {
         #[arg(value_name = "FINGERPRINT", allow_hyphen_values = true)]
         fingerprint: String,
     },
-    /// Show sudo authentication and enrolled devices.
+    /// Show sudo authentication, enrolled devices, and approval routes.
     Status,
+    /// Reach a paired Mac over Tailscale without a broker.
+    Direct {
+        #[command(subcommand)]
+        command: direct::DirectCommand,
+    },
     /// Open browser approval pages for incoming requests.
     Watch,
     /// Configure browser approvals for native coding-agent permission prompts.
@@ -299,7 +305,8 @@ async fn run(cli: Cli, checking: bool, lane: Result<()>) -> Result<()> {
             print!("{}", include_str!("../../packaging/oldest-direct-upgrade"));
             Ok(())
         }
-        Ok(Verb::Status) => cmd_status(),
+        Ok(Verb::Status) => cmd_status().await,
+        Ok(Verb::Direct { command }) => direct::run(&config_dir(), command).await,
         Ok(Verb::CheckUpdate) => oshioki_transport::releases::check().await,
         Ok(Verb::Watch) => cmd_watch().await,
         Ok(Verb::Approvals { command }) => approvals::run(command).await,
@@ -1032,7 +1039,7 @@ fn command_announcement(request: &RequestV1, raw: &[u8]) -> String {
 
 // The transport state matrix is kept in one place so each outcome maps to a
 // distinct user-visible status and exit classification.
-#[allow(clippy::single_match_else, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn execute_request_at(
     request: RequestV1,
     timeout: Duration,
@@ -1109,30 +1116,30 @@ async fn execute_request_at(
                 );
             }
         });
-    // One deadline covers both transports: whatever the socket attempt
-    // consumes comes out of the NATS fallback's budget, so a dead agent can
-    // never stretch one sudo invocation past the approval timeout. With no
-    // NATS fallback configured the socket answer is final: silence denies at
-    // once instead of waiting out a deadline nobody else can meet.
+    // One deadline covers every route: whatever an earlier one consumes comes
+    // out of the next one's budget, so a dead agent can never stretch one
+    // sudo invocation past the approval timeout. With no route left, silence
+    // is unavailable at once instead of waiting out a deadline nobody can
+    // meet.
     let deadline = tokio::time::Instant::now() + timeout;
-    let decisions = match try_agent_socket(
+    let answer = ask_native_agent(
         directory,
         &request.request_id,
         &payload,
         deadline,
+        &active,
         &progress,
     )
-    .await?
-    {
-        // The socket carries one decision. An agent that acknowledged and
-        // then sent something this host cannot authenticate is treated like
-        // one that dropped the connection: unavailable, no NATS retry.
-        SocketOutcome::Verdict(bytes) => {
-            let decision = decode_socket_command_decision(&bytes)?;
-            return socket_decision_outcome(
+    .await?;
+    match answer {
+        // An agent answers once. One that acknowledged and then sent
+        // something this host cannot authenticate is treated like one that
+        // dropped the connection: unavailable, and no other route.
+        NativeAnswer::Verdict { bytes, route } => {
+            let result = socket_decision_outcome(
                 apply_decision(
-                    decision,
-                    DecisionLane::Socket,
+                    decode_agent_command_decision(&bytes)?,
+                    DecisionLane::Native,
                     &request,
                     &raw_request,
                     &active,
@@ -1142,142 +1149,177 @@ async fn execute_request_at(
                 )
                 .await,
             );
+            report_route(directory, &request.request_id, &route, &result);
+            result
         }
-        SocketOutcome::Unconfigured => match &remote {
-            Some(url) => {
-                debug!("no agent socket configured; trying the remote transport");
-                remote_fallback(
-                    directory,
+        NativeAnswer::Skipped(skipped) => {
+            let Some(remote) = &remote else {
+                return Err(no_fallback(&skipped, &request.request_id));
+            };
+            debug!("no agent took the request; trying the remote transport");
+            let decisions = remote_fallback(
+                directory,
+                &request,
+                payload,
+                deadline,
+                remote,
+                RemoteFallbackOptions {
+                    announce_url,
+                    has_browser_recipient,
+                },
+                progress.clone(),
+            )
+            .await?;
+            let result = first_valid_decision(decisions, deadline, |decision| {
+                apply_decision(
+                    decision,
+                    DecisionLane::Remote,
                     &request,
-                    payload,
-                    deadline,
-                    url,
-                    RemoteFallbackOptions {
-                        announce_url,
-                        has_browser_recipient,
-                    },
-                    progress.clone(),
-                )
-                .await?
-            }
-            // The transport check above guarantees a fallback here.
-            None => {
-                return Err(approval_unavailable(format!(
-                    "no approval transports configured: OSHIOKI_AGENT_SOCKET is unset and NATS_URL is not set in {}",
-                    directory.join("config.env").display()
-                )));
-            }
-        },
-        SocketOutcome::Silent(SocketSilence::NoAgent { path, error }) => match &remote {
-            Some(url) => {
-                eprintln!(
-                    "Transport failed: socket {}: {}",
-                    sanitize_terminal_text(&path.display().to_string()),
-                    sanitize_terminal_text(&error)
-                );
-                debug!(path = %path.display(), "no agent on the socket; trying the remote transport");
-                remote_fallback(
+                    &raw_request,
+                    &active,
+                    &filter_keys,
+                    snapshot.revocation_epoch,
                     directory,
-                    &request,
-                    payload,
-                    deadline,
-                    url,
-                    RemoteFallbackOptions {
-                        announce_url,
-                        has_browser_recipient,
-                    },
-                    progress.clone(),
                 )
-                .await?
-            }
-            None => {
-                eprintln!(
-                    "Transport failed: socket {}: {}",
-                    sanitize_terminal_text(&path.display().to_string()),
-                    sanitize_terminal_text(&error)
-                );
-                return Err(approval_unavailable(format!(
-                    "no agent on {} ({error}) and no NATS fallback configured — denying request {}",
-                    path.display(),
-                    request.request_id
-                )));
-            }
-        },
-        SocketOutcome::Silent(SocketSilence::NoAck { path, error }) => match &remote {
-            Some(url) => {
-                eprintln!(
-                    "Daemon not responding: socket {}: {}",
-                    sanitize_terminal_text(&path.display().to_string()),
-                    sanitize_terminal_text(&error)
-                );
-                remote_fallback(
-                    directory,
-                    &request,
-                    payload,
-                    deadline,
-                    url,
-                    RemoteFallbackOptions {
-                        announce_url,
-                        has_browser_recipient,
-                    },
-                    progress.clone(),
-                )
-                .await?
-            }
-            None => {
-                eprintln!(
-                    "Daemon not responding: socket {}: {}",
-                    sanitize_terminal_text(&path.display().to_string()),
-                    sanitize_terminal_text(&error)
-                );
-                return Err(approval_unavailable(format!(
-                    "daemon not responding on {} ({error}) and no NATS fallback configured — denying request {}",
-                    path.display(),
-                    request.request_id
-                )));
-            }
-        },
-        // Same exit class as the authentication lane now (`await_auth_decision`):
-        // an agent that acknowledged and then produced no confirmed verdict --
-        // a hangup, a truncated frame, a claimed length this build refuses --
-        // is a host-local fault, not evidence the command was denied. Denying
-        // it here used to be cheap (the command simply does not run, costing
-        // only a retry), but that made an honest hangup strictly worse for the
-        // agent than sending garbage, which this PR's decode-fault handling
-        // left mapped to unavailable: a socket squatter could always get the
-        // more favorable outcome by never hanging up cleanly. The two must
-        // agree, so `Dropped` is unavailable on both lanes; only a decoded,
-        // validated decision approves or denies. Issues #66 and #68.
-        SocketOutcome::Dropped { error, .. } => {
-            return Err(approval_unavailable(error));
+            })
+            .await;
+            report_route(directory, &request.request_id, &remote.route(), &result);
+            result
         }
-    };
-    first_valid_decision(decisions, deadline, |decision| {
-        apply_decision(
-            decision,
-            DecisionLane::Remote,
-            &request,
-            &raw_request,
-            &active,
-            &filter_keys,
-            snapshot.revocation_epoch,
-            directory,
+    }
+}
+
+/// What the routes that reach one agent, the local socket and the direct
+/// Mac, concluded together.
+enum NativeAnswer {
+    /// An agent took the request and this is its decision. Kept undecoded so
+    /// each lane decodes its own type.
+    Verdict { bytes: Vec<u8>, route: String },
+    /// No agent took it, and here is why for each configured route. The
+    /// remote transport may still answer.
+    Skipped(Vec<String>),
+}
+
+/// Asks the local agent, then the direct Mac, within the request's deadline.
+///
+/// The one rule for both: an agent that never took the request is skipped,
+/// and an agent that took it is the only one asked. If that agent then fails,
+/// the request is unavailable, which keeps the password path. It is never a
+/// denial, and it never moves on to a route that could ask someone twice.
+async fn ask_native_agent(
+    directory: &Path,
+    request_id: &str,
+    payload: &[u8],
+    deadline: tokio::time::Instant,
+    recipients: &[DevicePublicRecordV1],
+    progress: &std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
+) -> Result<NativeAnswer> {
+    let mut skipped = Vec::new();
+    match try_agent_socket(directory, request_id, payload, deadline, progress).await? {
+        SocketOutcome::Verdict(bytes) => {
+            return Ok(NativeAnswer::Verdict {
+                bytes,
+                route: "local socket".into(),
+            });
+        }
+        SocketOutcome::Unconfigured => {}
+        SocketOutcome::Silent(SocketSilence::NoAgent { path, error }) => {
+            eprintln!(
+                "Transport failed: socket {}: {}",
+                sanitize_terminal_text(&path.display().to_string()),
+                sanitize_terminal_text(&error)
+            );
+            skipped.push(format!("no agent on {} ({error})", path.display()));
+        }
+        SocketOutcome::Silent(SocketSilence::NoAck { path, error }) => {
+            eprintln!(
+                "Daemon not responding: socket {}: {}",
+                sanitize_terminal_text(&path.display().to_string()),
+                sanitize_terminal_text(&error)
+            );
+            skipped.push(format!(
+                "daemon not responding on {} ({error})",
+                path.display()
+            ));
+        }
+        // An agent acknowledged and then produced no confirmed verdict: a
+        // hangup, a truncated frame, or a length this build refuses. None of
+        // them is evidence about the request, so none may deny it. On the
+        // authentication lane a PAM stack written as `default=die` would turn
+        // a denial into a lockout over an agent restart. Issues #66 and #68.
+        SocketOutcome::Dropped { path, error } => {
+            eprintln!(
+                "Transport failed: socket {}: {}",
+                sanitize_terminal_text(&path.display().to_string()),
+                sanitize_terminal_text(&error)
+            );
+            return Err(approval_unavailable(format!(
+                "{error} on {}",
+                path.display()
+            )));
+        }
+    }
+    match direct::ask(
+        directory, request_id, payload, deadline, recipients, progress,
+    )
+    .await
+    {
+        direct::Outcome::Unconfigured => {}
+        direct::Outcome::Verdict { bytes, to } => {
+            return Ok(NativeAnswer::Verdict {
+                bytes,
+                route: format!("direct Mac {to}"),
+            });
+        }
+        direct::Outcome::Skipped { to, reason } => {
+            let detail = format!("direct Mac {to}: {reason}");
+            eprintln!("Transport failed: {}", sanitize_terminal_text(&detail));
+            skipped.push(detail);
+        }
+        direct::Outcome::Dropped { to, error } => {
+            let detail = format!("direct Mac {to}: {error}");
+            eprintln!("Transport failed: {}", sanitize_terminal_text(&detail));
+            return Err(approval_unavailable(detail));
+        }
+    }
+    Ok(NativeAnswer::Skipped(skipped))
+}
+
+fn no_fallback(skipped: &[String], request_id: &str) -> anyhow::Error {
+    approval_unavailable(if skipped.is_empty() {
+        "no approval transports configured".to_owned()
+    } else {
+        format!(
+            "{} and no NATS fallback configured. Nobody was asked about request {request_id}",
+            skipped.join("; ")
         )
     })
-    .await
+}
+
+/// Says which route a verified answer came over, on a host that has the
+/// direct route. Other hosts have at most the choice they always had.
+fn report_route(directory: &Path, request_id: &str, route: &str, result: &Result<()>) {
+    let answered = match result {
+        Ok(()) => true,
+        Err(error) => check_error_exit_code(error) == CHECK_RC_DENIED,
+    };
+    if answered && direct::configured(directory) {
+        eprintln!("Answered over: {}", sanitize_terminal_text(route));
+        info!(target: "audit", request_id = %request_id, route = %route, "sudo request answered");
+    }
 }
 
 /// Where a decision came from. Native agents always sign and the server never
-/// writes to the local socket, so an unsigned denial is only recognized as a
-/// browser denial (ending as unavailable) when it arrives over a remote
-/// transport (NATS or direct HTTPS).
+/// writes to the local socket or the direct Mac's connection, so an unsigned
+/// denial is only recognized as a browser denial (ending as unavailable) when
+/// it arrives over a remote transport (NATS or direct HTTPS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecisionLane {
-    Socket,
+    Native,
     Remote,
 }
 
-/// The socket lane's answer for a decision it carried. An authenticated
+/// The answer for a decision one agent sent, over the socket or directly. An authenticated
 /// decision stands; one that fails authentication is unavailable, like a
 /// connection that dropped after acknowledging. Only a signed, verified
 /// decision may end a request as denied.
@@ -1285,7 +1327,7 @@ fn socket_decision_outcome(result: Result<()>) -> Result<()> {
     result.map_err(|error| {
         if is_invalid_decision(&error) {
             approval_unavailable(format!(
-                "the local agent sent a decision this host cannot authenticate: {}",
+                "the agent sent a decision this host cannot authenticate: {}",
                 display_error(&error)
             ))
         } else {
@@ -1374,6 +1416,9 @@ impl RemoteTarget {
             Self::Tailscale(origin) => origin.clone(),
         }
     }
+    fn route(&self) -> String {
+        format!("{} {}", self.name(), self.display())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1405,7 +1450,8 @@ fn transports_from(directory: &Path) -> Result<Transports> {
                 .map(RemoteTarget::Nats),
         },
     };
-    if transports.socket.is_none() && transports.remote.is_none() {
+    if transports.socket.is_none() && transports.remote.is_none() && !direct::configured(directory)
+    {
         bail!(
             "no approval transports configured: OSHIOKI_AGENT_SOCKET is unset and NATS_URL is not set in {}",
             directory.join("config.env").display()
@@ -1543,8 +1589,7 @@ enum SocketOutcome {
     /// decision, so it is exactly as inconclusive as silence. The one rule:
     /// a host-local fault falls back; only a decoded, validated decision
     /// terminates a request as approved or denied. Both hook lanes now
-    /// agree on `Dropped`'s exit class; see the `SocketOutcome::Dropped`
-    /// arms in `execute_request_at` and `await_auth_decision`.
+    /// agree on `Dropped`'s exit class; see `ask_native_agent`.
     Dropped { path: PathBuf, error: String },
 }
 
@@ -1583,10 +1628,7 @@ enum SocketSilence {
 /// unavailable (`socket_decision_outcome`).
 ///
 /// A post-ack hangup or framing fault is reported as `Dropped` rather than
-/// decided here; the two lanes answer it identically (both fall back), but
-/// each does so at its own call site: see the `SocketOutcome::Dropped` arms
-/// in `execute_request_at` and
-/// `await_auth_decision`.
+/// decided here; `ask_native_agent` makes it unavailable for both lanes.
 #[allow(clippy::too_many_lines)]
 async fn try_agent_socket(
     directory: &Path,
@@ -1907,50 +1949,48 @@ async fn read_frame(reader: &mut tokio::net::unix::OwnedReadHalf) -> Result<Fram
     Ok(Frame::Payload(payload))
 }
 
-/// Decode the socket's post-ack verdict as a command-approval `DecisionV1`.
+/// Decode an agent's post-ack verdict as a command-approval `DecisionV1`.
 ///
 /// Nothing but a decoded decision of this lane's kind is a decision. A
 /// message of another kind (an authentication decision on the command lane),
 /// a kind this build does not recognize, or bytes that fail to decode are
 /// all unavailable (issues #66 and #68): whoever holds the socket path can
 /// send any of them, so none may fail closed and take the password away.
-fn decode_socket_command_decision(bytes: &[u8]) -> Result<DecisionV1> {
+fn decode_agent_command_decision(bytes: &[u8]) -> Result<DecisionV1> {
     match oshioki_protocol::decode_control_message(bytes) {
         Ok(oshioki_protocol::ControlMessageOutcome::Message(
             oshioki_protocol::ControlMessageV1::Decision(decision),
         )) => Ok(decision),
         Ok(oshioki_protocol::ControlMessageOutcome::Message(_)) => Err(approval_unavailable(
-            "expected a socket decision but got a different control message",
+            "expected a decision but got a different control message",
         )),
         Ok(oshioki_protocol::ControlMessageOutcome::UnknownKind(kind)) => {
             Err(approval_unavailable(format!(
-                "socket agent sent an unrecognized control message kind {kind:?} instead of a decision"
+                "the agent sent an unrecognized control message kind {kind:?} instead of a decision"
             )))
         }
-        Err(error) => Err(approval_unavailable(format!(
-            "decode socket decision: {error}"
-        ))),
+        Err(error) => Err(approval_unavailable(format!("decode decision: {error}"))),
     }
 }
 
-/// Decode the socket's post-ack verdict as a contextual `AuthDecisionV1`.
-/// See [`decode_socket_command_decision`] for the same reasoning applied to
+/// Decode an agent's post-ack verdict as a contextual `AuthDecisionV1`.
+/// See [`decode_agent_command_decision`] for the same reasoning applied to
 /// the authentication lane.
-fn decode_socket_auth_decision(bytes: &[u8]) -> Result<AuthDecisionV1> {
+fn decode_agent_auth_decision(bytes: &[u8]) -> Result<AuthDecisionV1> {
     match oshioki_protocol::decode_control_message(bytes) {
         Ok(oshioki_protocol::ControlMessageOutcome::Message(
             oshioki_protocol::ControlMessageV1::AuthDecision(decision),
         )) => Ok(decision),
         Ok(oshioki_protocol::ControlMessageOutcome::Message(_)) => Err(approval_unavailable(
-            "expected a socket authentication decision but got a different control message",
+            "expected an authentication decision but got a different control message",
         )),
         Ok(oshioki_protocol::ControlMessageOutcome::UnknownKind(kind)) => {
             Err(approval_unavailable(format!(
-                "socket agent sent an unrecognized control message kind {kind:?} instead of an authentication decision"
+                "the agent sent an unrecognized control message kind {kind:?} instead of an authentication decision"
             )))
         }
         Err(error) => Err(approval_unavailable(format!(
-            "decode socket authentication decision: {error}"
+            "decode authentication decision: {error}"
         ))),
     }
 }
@@ -2057,7 +2097,7 @@ async fn apply_decision(
                 // the server, so unsigned denials there are invalid candidates.
                 if lane != DecisionLane::Remote {
                     return Err(invalid_decision(
-                        "unsigned denial on the local socket; only remote transports carry browser denials",
+                        "unsigned denial from an agent; only remote transports carry browser denials",
                     ));
                 }
                 if device.kind != DeviceKindV1::Webauthn {
@@ -2700,130 +2740,45 @@ async fn execute_auth_request_at(
     // verification, stays under the liveness watch: a PAM caller that goes
     // away ends it as unavailable.
     Box::pin(with_liveness(liveness, async {
-        match await_auth_decision(
+        let answer = ask_native_agent(
             directory,
-            &request,
-            payload,
+            &request.request_id,
+            &payload,
             deadline,
-            remote.as_ref(),
-            has_browser_recipient,
+            &recipients,
             &progress,
         )
-        .await?
-        {
-            // See `socket_decision_outcome`: a socket decision this host
-            // cannot authenticate is unavailable, never `PAM_AUTH_ERR`.
-            PendingDecision::Socket(decision) => socket_decision_outcome(apply(decision).await),
-            PendingDecision::Remote(decisions) => {
-                first_valid_decision(decisions, deadline, &apply).await
+        .await?;
+        match answer {
+            // See `socket_decision_outcome`: a decision this host cannot
+            // authenticate is unavailable, never `PAM_AUTH_ERR`.
+            NativeAnswer::Verdict { bytes, route } => {
+                let decision = decode_agent_auth_decision(&bytes)?;
+                let result = socket_decision_outcome(apply(decision).await);
+                report_route(directory, &request.request_id, &route, &result);
+                result
+            }
+            NativeAnswer::Skipped(skipped) => {
+                let Some(remote) = &remote else {
+                    return Err(no_fallback(&skipped, &request.request_id));
+                };
+                let decisions = remote_auth_fallback(
+                    directory,
+                    &request,
+                    payload,
+                    deadline,
+                    remote,
+                    has_browser_recipient,
+                    progress.clone(),
+                )
+                .await?;
+                let result = first_valid_decision(decisions, deadline, &apply).await;
+                report_route(directory, &request.request_id, &remote.route(), &result);
+                result
             }
         }
     }))
     .await
-}
-
-/// Where a lane's decision will come from once a transport has taken the
-/// request: the one decision the local socket carried, or the remote
-/// candidates to read until one is valid.
-enum PendingDecision<T> {
-    Socket(T),
-    Remote(oshioki_transport::DecisionStream<T>),
-}
-
-/// The same two-transport matrix `execute_request_at` uses, on the
-/// authentication lane. A configured socket is tried first and the remote transport picks up
-/// whatever budget is left, so one PAM call can never outlive its deadline.
-async fn await_auth_decision(
-    directory: &Path,
-    request: &AuthRequestV1,
-    payload: Vec<u8>,
-    deadline: tokio::time::Instant,
-    remote: Option<&RemoteTarget>,
-    has_browser_recipient: bool,
-    progress: &std::sync::Arc<dyn Fn(HookProgress) + Send + Sync>,
-) -> Result<PendingDecision<AuthDecisionV1>> {
-    let silence =
-        match try_agent_socket(directory, &request.request_id, &payload, deadline, progress).await?
-        {
-            SocketOutcome::Verdict(bytes) => {
-                return decode_socket_auth_decision(&bytes).map(PendingDecision::Socket);
-            }
-            SocketOutcome::Unconfigured => None,
-            SocketOutcome::Silent(SocketSilence::NoAgent { path, error }) => {
-                eprintln!(
-                    "Transport failed: socket {}: {}",
-                    sanitize_terminal_text(&path.display().to_string()),
-                    sanitize_terminal_text(&error)
-                );
-                Some(format!("no agent on {} ({error})", path.display()))
-            }
-            SocketOutcome::Silent(SocketSilence::NoAck { path, error }) => {
-                eprintln!(
-                    "Daemon not responding: socket {}: {}",
-                    sanitize_terminal_text(&path.display().to_string()),
-                    sanitize_terminal_text(&error)
-                );
-                Some(format!(
-                    "daemon not responding on {} ({error})",
-                    path.display()
-                ))
-            }
-            // An agent acknowledged and then produced no confirmed verdict: a
-            // clean hangup, a truncated frame, or a claimed length this build
-            // refuses (`try_agent_socket`'s `Dropped` arms). On this lane that
-            // must not become exit 1: a PAM stack written as `default=die`
-            // turns a hard failure into "sudo is denied and there is no
-            // password prompt", so any of these would lock the operator out
-            // over an agent crash, a restart, or a corrupted write. None of
-            // them is evidence about the request, so all of them are
-            // unavailable and the stack keeps its password path -- the
-            // command-approval lane now agrees (see its own `Dropped` arm).
-            //
-            // A message that decodes as something other than the expected
-            // `AuthDecisionV1`, or a decision that fails verification, is
-            // unavailable too (`decode_socket_auth_decision`,
-            // `socket_decision_outcome`): whoever holds the socket path can
-            // send one.
-            //
-            // NATS is not tried afterwards. An agent that answered the socket
-            // is the transport this host is using, and re-publishing would
-            // spend the rest of the PAM deadline on a lane this deployment
-            // does not use; the prompt answer is the password prompt.
-            SocketOutcome::Dropped { path, error } => {
-                eprintln!(
-                    "Transport failed: socket {}: {}",
-                    sanitize_terminal_text(&path.display().to_string()),
-                    sanitize_terminal_text(&error)
-                );
-                return Err(approval_unavailable(format!(
-                    "{error} on {} — abandoning authentication request {}",
-                    path.display(),
-                    request.request_id
-                )));
-            }
-        };
-    let Some(remote) = remote else {
-        return Err(approval_unavailable(match silence {
-            Some(detail) => format!(
-                "{detail} and no NATS fallback is configured — abandoning authentication request {}",
-                request.request_id
-            ),
-            // `transports_from` refuses an empty transport set, so this is
-            // only reachable if that contract ever changes.
-            None => "no authentication transport is configured".to_owned(),
-        }));
-    };
-    remote_auth_fallback(
-        directory,
-        request,
-        payload,
-        deadline,
-        remote,
-        has_browser_recipient,
-        progress.clone(),
-    )
-    .await
-    .map(PendingDecision::Remote)
 }
 
 async fn remote_auth_fallback(
@@ -4052,7 +4007,7 @@ fn describe_sudo_authentication(pam_d: &Path, sudo_conf: &Path, module_dirs: &[P
     }
 }
 
-fn cmd_status() -> Result<()> {
+async fn cmd_status() -> Result<()> {
     println!(
         "sudo authentication: {}",
         describe_sudo_authentication(
@@ -4073,7 +4028,41 @@ fn cmd_status() -> Result<()> {
             device.active
         );
     }
+    print_routes(&config_dir()).await;
     Ok(())
+}
+
+/// Lists the approval routes in the order a request tries them. The local
+/// socket and the direct Mac are tried now, without a prompt.
+async fn print_routes(directory: &Path) {
+    let transports = match transports_from(directory) {
+        Ok(transports) => transports,
+        Err(error) => {
+            println!("Approval routes: {}", display_error(&error));
+            return;
+        }
+    };
+    let mut routes = Vec::new();
+    if let Some(path) = transports.socket {
+        let connected =
+            tokio::time::timeout(AGENT_SOCKET_CONNECT_TIMEOUT, UnixStream::connect(&path)).await;
+        let state = match connected {
+            Ok(Ok(_)) => "ready".to_owned(),
+            Ok(Err(error)) => format!("skipped: {error}"),
+            Err(_) => "skipped: no answer".to_owned(),
+        };
+        routes.push(format!("local socket {}: {state}", path.display()));
+    }
+    if direct::configured(directory) {
+        routes.push(direct::describe(directory).await);
+    }
+    if let Some(remote) = transports.remote {
+        routes.push(format!("{}: configured, not tested", remote.route()));
+    }
+    println!("Approval routes, in order:");
+    for (index, route) in routes.iter().enumerate() {
+        println!("  {}. {}", index + 1, sanitize_terminal_text(route));
+    }
 }
 
 async fn cmd_test() -> Result<()> {
@@ -6841,7 +6830,7 @@ mod tests {
         {
             SocketOutcome::Verdict(bytes) => {
                 let decision =
-                    decode_socket_command_decision(&bytes).expect("the real decision still wins");
+                    decode_agent_command_decision(&bytes).expect("the real decision still wins");
                 assert!(matches!(decision, DecisionV1::Deny(_)));
             }
             other => panic!("expected the verdict past the unrecognized kind, got {other:?}"),
@@ -6967,7 +6956,7 @@ mod tests {
         {
             SocketOutcome::Verdict(bytes) => {
                 let decision =
-                    decode_socket_command_decision(&bytes).expect("the real verdict still wins");
+                    decode_agent_command_decision(&bytes).expect("the real verdict still wins");
                 assert!(matches!(decision, DecisionV1::Deny(_)));
             }
             other => panic!("expected the verdict past the unrecognized kind, got {other:?}"),
@@ -8124,7 +8113,7 @@ mod auth_tests {
         device
     }
 
-    fn auth_request() -> AuthRequestV1 {
+    pub(super) fn auth_request() -> AuthRequestV1 {
         let pam = parse_pam_request(argv_json(false, false, "").as_bytes()).unwrap();
         build_auth_request(&pam, &identities()).unwrap()
     }
@@ -9625,7 +9614,7 @@ mod auth_tests {
         let approve = || {
             apply_decision(
                 h2_native_approval(&key, &device, &request),
-                DecisionLane::Socket,
+                DecisionLane::Native,
                 &request,
                 &raw,
                 std::slice::from_ref(&device),

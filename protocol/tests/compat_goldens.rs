@@ -6,11 +6,12 @@ use std::{fs, path::PathBuf};
 use oshioki_protocol::{
     AUTH_ENVELOPE_TYPE, AUTH_REQUEST_TYPE, AUTH_WIRE_VERSION, AliveV1, AuthEnvelopeV1,
     AuthInvocationV1, AuthRequestV1, DecisionV1, DeliveryV1, DenyV1, DeviceKindV1,
-    DevicePublicRecordV1, DeviceRegistryV1, ObservedUacTargetV1, RequestV1, SealedDeviceBodyV1,
-    SubmittedAuthContextV1, TrustedAuthContextV1, TrustedUacContextV1, UAC_ENVELOPE_TYPE,
-    UAC_REQUEST_TYPE, UAC_WIRE_VERSION, UacBinaryInfoV1, UacDecisionV1, UacDenyV1, UacEnvelopeV1,
-    UacProcessEntryV1, UacRequestKindV1, UacRequestV1, UacSignatureStatusV1, UacTargetV1,
-    UacTrustStateV1, VERSION_V1, decode_base64url, device_fingerprint, encode_base64url,
+    DevicePublicRecordV1, DeviceRegistryV1, DirectControlV1, ObservedUacTargetV1, RequestV1,
+    RequesterRecordV1, SealedDeviceBodyV1, SubmittedAuthContextV1, TrustedAuthContextV1,
+    TrustedUacContextV1, UAC_ENVELOPE_TYPE, UAC_REQUEST_TYPE, UAC_WIRE_VERSION, UacBinaryInfoV1,
+    UacDecisionV1, UacDenyV1, UacEnvelopeV1, UacProcessEntryV1, UacRequestKindV1, UacRequestV1,
+    UacSignatureStatusV1, UacTargetV1, UacTrustStateV1, VERSION_V1, decode_base64url,
+    device_fingerprint, encode_base64url,
 };
 use p256::ecdsa::SigningKey;
 use serde::Deserialize;
@@ -369,6 +370,23 @@ fn request_and_control_goldens_round_trip() {
     alive.validate("req-1").unwrap();
     write_or_compare("alive-v1.json", &serde_json::to_value(&alive).unwrap());
 
+    let record = RequesterRecordV1 {
+        version: VERSION_V1,
+        host: "host.example".into(),
+        requester_key: encode_base64url(&[7; 32]),
+    };
+    record.validate().unwrap();
+    write_or_compare(
+        "direct-v1.json",
+        &serde_json::json!({
+            "requester_record": record,
+            "check": DirectControlV1::check(),
+            "ready": DirectControlV1::ready("host.example"),
+            "refused": DirectControlV1::refused("busy"),
+            "commit": DirectControlV1::commit("req-1"),
+        }),
+    );
+
     let delivery = DeliveryV1::for_request("req-1");
     delivery.validate("req-1").unwrap();
     write_or_compare(
@@ -515,6 +533,14 @@ fn stored_goldens_decode_as_current_types() {
         .unwrap()
         .validate("req-1")
         .unwrap();
+    let direct: serde_json::Value = serde_json::from_str(&read_golden("direct-v1.json")).unwrap();
+    serde_json::from_value::<RequesterRecordV1>(direct["requester_record"].clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    for kind in ["check", "ready", "refused", "commit"] {
+        assert!(DirectControlV1::parse(direct[kind].to_string().as_bytes()).is_some());
+    }
     serde_json::from_str::<DeliveryV1>(&read_golden("delivery-v1.json"))
         .unwrap()
         .validate("req-1")

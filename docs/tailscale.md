@@ -7,10 +7,11 @@ Choose the path that fits the machines you already have.
 | One Mac or Linux host | [Managed phone server](phone-enrollment.md) | Tailscale Serve, Oshioki and a private loopback NATS broker |
 | A Codex or Claude Code account on that host | [Managed server only](harness-approvals.md) | The same local services, with separate tool credentials and no sudo changes |
 | One or more machines using a separate Linux server | [Direct HTTPS](#direct-https) | Oshioki and the existing Tailscale daemon |
+| One or more hosts, approved on a paired Mac | [Direct Mac](direct-mac.md) | Nothing. The Mac answers, with the broker as the next route |
 
-Use the existing broker for native Mac agents and Windows `osudo`. An
-upgrade keeps those connections. Use a fresh browser profile for direct
-HTTPS. Keep working sudo access while you test it.
+Use the existing broker for Windows `osudo`, and for native Mac agents as the
+route behind a direct Mac. An upgrade keeps those connections. Use a fresh
+browser profile for direct HTTPS. Keep working sudo access while you test it.
 
 ## Direct HTTPS
 

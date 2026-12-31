@@ -67,6 +67,7 @@ See [installation](docs/install.md) for source builds and host activation.
 | Approve a Windows command from my Mac | [Windows](docs/windows.md) |
 | Approve sudo from a phone or desktop browser | [Browser enrollment](docs/phone-enrollment.md) |
 | Connect my machines over Tailscale | [Tailscale setup](docs/tailscale.md) |
+| Keep remote sudo working when the broker is down | [Direct Mac](docs/direct-mac.md) |
 | Approve Codex or Claude Code permission prompts from a browser | [Harness approvals](docs/harness-approvals.md) |
 | Add agent context, session jump links, or a safety filter to sudo approvals | [Agent context & safety filters](docs/agent-context.md) |
 | Approve a Google CLI login with Touch ID, locally or remotely | [Browser ceremonies](docs/browser-ceremony-relay.md) |

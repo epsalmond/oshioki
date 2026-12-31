@@ -45,6 +45,9 @@ pub enum Lane {
 pub enum Transport {
     Socket,
     Nats,
+    /// The direct connection over Tailscale. Agents before 0.11 cannot read a
+    /// receipt that says so and count it as unreadable.
+    Direct,
 }
 
 /// Identifies one claimed request: its lane, its id and its exact contents.

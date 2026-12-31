@@ -57,7 +57,9 @@ The hook checks both, so an older plugin cannot silently omit environment data.
 Display emphasis and truncated prompt summaries do not limit signature coverage.
 
 Locally the hook can send the envelope over the agent's Unix socket.
-Remote approvals use NATS/JetStream or [direct HTTPS over Tailscale](tailscale.md)
+It can also send it straight to a paired Mac over an
+[authenticated connection on Tailscale](direct-mac.md).
+Other remote approvals use NATS/JetStream or [direct HTTPS over Tailscale](tailscale.md)
 for browser-only profiles. The server commits the envelope and each
 recipient's sealed body to SQLite before acknowledging delivery. Repeated
 identical request IDs are idempotent; different bytes under the same ID are

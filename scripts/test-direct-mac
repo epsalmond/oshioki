@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Exercise direct Mac approvals with real sudo in disposable containers.
+
+One container is the sudo host and one stands in for the Mac. Both get
+Tailscale-like addresses on an interface of their own. No real tailnet, key or
+host sudo is used, and the addresses exist only inside the containers.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+IMAGE = "ubuntu:24.04"
+NATS_IMAGE = "nats:2.11-alpine"
+PORT = 18445
+MAC = ("100.64.0.9", "fd7a:115c:a1e0::9")
+HOST = ("100.64.0.10", "fd7a:115c:a1e0::10")
+STATE = "/home/approver/state"
+AGENT = f"/fixture/oshioki-agent --state {STATE}"
+
+
+def binary(variable, default):
+    path = Path(os.environ.get(variable, ROOT / default)).resolve()
+    if not path.is_file():
+        raise SystemExit(f"missing {path}. See CONTRIBUTING.md for the build commands")
+    return path
+
+
+class Fixture:
+    def __init__(self):
+        run = "oshioki-direct-" + uuid.uuid4().hex[:12]
+        self.lan, self.tailnet = run + "-lan", run + "-tailnet"
+        self.mac, self.host, self.nats = run + "-mac", run + "-host", run + "-nats"
+
+    def docker(self, *args, check=True, timeout=240, **kwargs):
+        done = subprocess.run(["docker", *args], text=True, capture_output=True,
+                              timeout=timeout, **kwargs)
+        if check and done.returncode:
+            raise AssertionError(f"docker {args[0]} failed:\n{done.stdout}\n{done.stderr}")
+        return done
+
+    def on(self, container, script, check=True, user="root", **kwargs):
+        return self.docker("exec", "-i", "--user", user, container, "bash", "-ceu", script,
+                           check=check, **kwargs)
+
+    def agent(self, script, **kwargs):
+        return self.on(self.mac, script, user="approver", **kwargs)
+
+    def start(self):
+        mounts = []
+        for variable, default, name in (
+                ("OSHIOKI_HOOK", "target/release/oshioki", "oshioki"),
+                ("OSHIOKI_PLUGIN", "target/release/liboshioki_plugin.so", "liboshioki_plugin.so"),
+                ("OSHIOKI_AGENT", "target/unattended/release/oshioki-agent", "oshioki-agent")):
+            mounts += ["-v", f"{binary(variable, default)}:/fixture/{name}:ro"]
+        mounts += ["-v", f"{ROOT}/scripts/install-oshioki-hook:/fixture/install-oshioki-hook:ro"]
+        self.docker("network", "create", self.lan)
+        # IPv6 only to let the containers use it. Docker's own addresses are
+        # replaced, and Tailscale's never reach the host's routing table.
+        prefix = f"fd{uuid.uuid4().hex[:2]}:{uuid.uuid4().hex[:4]}:{uuid.uuid4().hex[:4]}"
+        self.docker("network", "create", "--ipv6", "--subnet", f"{prefix}::/64", self.tailnet)
+        self.docker("run", "-d", "--name", self.nats, "--network", self.lan, NATS_IMAGE,
+                    "-js", "--user", "oshioki", "--pass", "test")
+        for container in (self.mac, self.host):
+            self.docker("run", "-d", "--name", container, "--hostname", container[-4:],
+                        "--network", self.lan, "--cap-add", "NET_ADMIN",
+                        "--sysctl", "net.ipv6.conf.all.disable_ipv6=0",
+                        "--sysctl", "net.ipv6.conf.default.disable_ipv6=0",
+                        *mounts, IMAGE, "sleep", "infinity")
+            self.on(container, "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; "
+                    "apt-get install -y -qq sudo file iproute2 procps python3 >/dev/null")
+        self.connect(self.mac, MAC)
+        self.connect(self.host, HOST)
+
+    def connect(self, container, addresses):
+        """Adds a new interface and gives it Tailscale's name and addresses."""
+        before = self.on(container, "ls /sys/class/net").stdout.split()
+        self.docker("network", "connect", self.tailnet, container)
+        after = self.on(container, "ls /sys/class/net").stdout.split()
+        (interface,) = set(after) - set(before)
+        v4, v6 = addresses
+        self.on(container, f"""
+            ip link set {interface} down
+            ip link set {interface} name tailscale0
+            ip addr flush dev tailscale0
+            ip link set tailscale0 up
+            ip addr add {v4}/10 dev tailscale0
+            ip -6 addr add {v6}/48 dev tailscale0 nodad
+        """)
+
+    def stop(self):
+        self.docker("rm", "-f", self.mac, self.host, self.nats, check=False)
+        self.docker("network", "rm", self.lan, self.tailnet, check=False)
+
+    def run_agent(self, answer):
+        self.agent("pkill -x oshioki-agent && sleep 0.5 || true")
+        self.agent(f"""
+            RUST_LOG=info NATS_URL=nats://{self.nats}:4222 NATS_USER=oshioki NATS_PASS=test \\
+              OSHIOKI_ALLOW_PLAINTEXT_NATS=1 setsid {AGENT} run --auto {answer} \\
+              >>/home/approver/agent.log 2>&1 </dev/null &
+        """)
+
+    def log(self):
+        return self.agent("cat /home/approver/agent.log", check=False).stdout
+
+    def sudo(self):
+        started = time.monotonic()
+        done = self.on(self.host, "runuser -u caller -- sudo -n /usr/bin/id -u", check=False)
+        return done, time.monotonic() - started
+
+    def direct(self, command, **kwargs):
+        return self.on(self.host, f"/usr/local/sbin/oshioki direct {command}", **kwargs)
+
+
+def until(check, reason, seconds=15):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.25)
+    raise AssertionError(reason)
+
+
+def expect(condition, message, *details):
+    if not condition:
+        raise AssertionError("\n".join([message, *map(str, details)]))
+    print(f"  ok  {message}")
+
+
+def approved(fixture, route, message, seconds=4):
+    done, elapsed = fixture.sudo()
+    expect(done.returncode == 0 and done.stdout.strip() == "0"
+           and f"Answered over: {route}" in done.stderr and elapsed < seconds,
+           f"{message} ({elapsed:.1f}s)", done.returncode, done.stdout, done.stderr, fixture.log())
+    return done.stderr
+
+
+def install(fixture):
+    fixture.on(fixture.mac, "useradd -m approver")
+    fixture.agent(f"mkdir -m 700 {STATE}; {AGENT} init --signer software")
+    record = json.loads(fixture.agent(f"{AGENT} device-record --label 'Test Mac'").stdout)
+    registry = json.dumps({"version": 1, "devices": [record]})
+    fixture.on(fixture.host, f"""
+        install -d -m 0700 /etc/oshioki
+        umask 077
+        cat >/etc/oshioki/devices.json
+        umask 022
+        mkdir -p /run/release/target/release /run/release/scripts
+        cp /fixture/oshioki /fixture/liboshioki_plugin.so /run/release/target/release/
+        cp /fixture/install-oshioki-hook /run/release/scripts/
+        cd /run/release/target/release
+        sha256sum oshioki liboshioki_plugin.so >SHA256SUMS
+        NATS_URL=nats://{fixture.nats}:4222 NATS_USER=oshioki NATS_PASS=test \\
+          OSHIOKI_ALLOW_PLAINTEXT_NATS=1 OSHIOKI_ORIGIN=https://sudo.test OSHIOKI_RP_ID=sudo.test \\
+          /run/release/scripts/install-oshioki-hook --standalone-e2e
+        useradd -m caller
+        echo 'caller ALL=(root) NOPASSWD: /usr/bin/id -u' >/etc/sudoers.d/fixture
+        chmod 0440 /etc/sudoers.d/fixture
+    """, input=registry)
+
+
+def exercise(fixture):
+    install(fixture)
+    fixture.run_agent("approve")
+    until(lambda: "watching for requests" in fixture.log(), "the agent did not start")
+    done, _ = fixture.sudo()
+    expect(done.returncode == 0 and "Answered over" not in done.stderr,
+           "without the direct route nothing changes", done.stderr, fixture.log())
+
+    # What an operator does.
+    record = fixture.direct(f"setup {MAC[0]}").stdout
+    expect(record.count("\n") == 1 and "requester_key" in record, "setup prints one record")
+    done = fixture.direct("check", check=False)
+    expect(done.returncode != 0 and "not listening" in done.stderr,
+           "a check names an agent that is not listening", done.stderr)
+    stderr = approved(fixture, "NATS", "NATS answers when the direct route is not ready")
+    expect(f"direct Mac {MAC[0]}:{PORT}: " in stderr, "sudo says why the direct route was skipped")
+    fixture.agent(f"{AGENT} direct on")
+    until(lambda: "direct listener ready" in fixture.log(), "the agent does not listen")
+    done = fixture.direct("check", check=False)
+    expect(done.returncode != 0 and "does not allow this host" in done.stderr,
+           "a host that is not allowed yet is refused", done.stderr)
+    fixture.agent(f"{AGENT} direct allow -", input=record)
+    fixture.direct("check")
+    status = fixture.on(fixture.host, "/usr/local/sbin/oshioki status").stdout
+    expect("(Test Mac): ready" in status and status.index("direct Mac") < status.index("NATS"),
+           "status lists both routes in order", status)
+
+    direct = f"direct Mac {MAC[0]}:{PORT}"
+    approved(fixture, direct, "the direct route answers first")
+    fixture.docker("stop", "-t", "1", fixture.nats)
+    approved(fixture, direct, "sudo works with the broker stopped")
+    fixture.direct(f"setup {MAC[1]}")
+    approved(fixture, f"direct Mac [{MAC[1]}]:{PORT}", "sudo works over IPv6")
+    fixture.on(fixture.host, f"echo '{MAC[0]} mac.example.ts.net' >>/etc/hosts")
+    fixture.direct("setup mac.example.ts.net")
+    approved(fixture, f"direct Mac mac.example.ts.net:{PORT}", "sudo works by name")
+
+    lan = fixture.on(fixture.mac, "hostname -I").stdout.split()[0]
+    probe = ("import socket,sys\ntry: socket.create_connection((sys.argv[1], %d), 2)\n"
+             "except ConnectionRefusedError: sys.exit(7)" % PORT)
+    for address, container in ((lan, fixture.host), ("127.0.0.1", fixture.mac)):
+        done = fixture.on(container, f"python3 -c '{probe}' {address}", check=False)
+        expect(done.returncode == 7, f"nothing listens on {address}", done.stderr)
+
+    # A Tailscale restart: the same address comes back on a new interface.
+    # Docker does not find the renamed interface, so delete it first.
+    fixture.on(fixture.mac, "ip link del tailscale0")
+    fixture.docker("network", "disconnect", fixture.tailnet, fixture.mac)
+    done, elapsed = fixture.sudo()
+    expect(done.returncode != 0 and elapsed < 12, f"no route fails in time ({elapsed:.1f}s)",
+           done.stderr)
+    expect("no answer within 2s" in done.stderr or "could not connect" in done.stderr,
+           "sudo names the unreachable Mac", done.stderr)
+    fixture.connect(fixture.mac, MAC)
+    # A real tunnel has no link addresses for the host to remember.
+    fixture.on(fixture.host, "ip neigh flush dev tailscale0")
+    until(lambda: fixture.direct("check", check=False).returncode == 0,
+          "the listener did not come back")
+    approved(fixture, "direct Mac", "the listener follows a new interface")
+
+    # An address that swallows packets is what a sleeping Mac looks like.
+    fixture.docker("start", fixture.nats)
+    seen = fixture.log().count("watching for requests")
+    fixture.run_agent("approve")
+    until(lambda: fixture.log().count("watching for requests") > seen, "the agent did not restart")
+    fixture.on(fixture.host, "ip neigh replace 100.64.0.9 lladdr 02:00:00:00:00:01 "
+               "dev tailscale0 nud permanent")
+    stderr = approved(fixture, "NATS", "a silent Mac costs two seconds, then NATS answers", 6)
+    expect("no answer within 2s" in stderr, "sudo names the silent Mac", stderr)
+    fixture.on(fixture.host, "ip neigh del 100.64.0.9 dev tailscale0")
+    approved(fixture, "direct Mac", "the direct route is back")
+
+    fixture.agent("pkill -x oshioki-agent; sleep 0.5; : >/home/approver/agent.log")
+    fixture.run_agent("deny")
+    until(lambda: "direct listener ready" in fixture.log(), "the agent does not listen")
+    done, _ = fixture.sudo()
+    expect(done.returncode != 0 and "Answered over: direct Mac" in done.stderr,
+           "a signed denial denies", done.stderr)
+
+    fixture.agent(f"{AGENT} direct remove host")
+    done = fixture.direct("check", check=False)
+    expect(done.returncode != 0 and "does not allow this host" in done.stderr,
+           "a removed host is refused at once", done.stderr)
+    fixture.agent(f"{AGENT} direct off")
+    until(lambda: "not listening" in fixture.direct("check", check=False).stderr,
+          "the agent still listens")
+    fixture.direct("remove")
+    status = fixture.on(fixture.host, "/usr/local/sbin/oshioki status").stdout
+    expect("direct Mac" not in status, "the route can be removed", status)
+
+
+if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    fixture = Fixture()
+    try:
+        fixture.start()
+        exercise(fixture)
+    except Exception:
+        print(fixture.log())
+        raise
+    finally:
+        fixture.stop()
+    print("Direct Mac approvals passed.")

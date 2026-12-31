@@ -78,8 +78,8 @@ sudo oshioki status
 
 The record contains public material only. Offline pinning removes the server
 dependency from pairing; it does not create a network transport between two
-machines. Same-host approval can use the Unix socket. Remote approval still
-needs NATS. Later server pairing preserves this fingerprint.
+machines. Same-host approval can use the Unix socket. Remote approval needs
+NATS or a [direct connection over Tailscale](direct-mac.md). Later server pairing preserves this fingerprint.
 
 ## Run the agent
 

@@ -31,6 +31,7 @@ Choose additional checks for the behavior changed:
 | `scripts/test-oshioki-phone-setup` | Phone setup with service and privilege boundaries replaced |
 | `scripts/test-browser-local` | Browser enrollment, Web Push handling and passkey decisions on a private loopback broker |
 | `scripts/test-tailscale-direct` | [Isolated direct HTTPS tests](docs/tailscale.md#test-without-a-tailnet) with a simulated Tailscale daemon and real requesters |
+| `scripts/test-direct-mac` | [Direct Mac approvals](docs/direct-mac.md) with real sudo, the broker stopped and the Mac unreachable, in disposable containers. Needs release builds of the hook and plugin, and the `unattended` agent in `target/unattended` |
 | `scripts/test-phone-broker` | Check sudo, tool and server permissions with an isolated loopback `nats-server` |
 | `scripts/test-prototype` | The terminal prototype in a pseudo-terminal (needs `cargo build -p oshioki-agent --examples`) |
 

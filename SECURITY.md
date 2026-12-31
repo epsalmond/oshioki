@@ -92,6 +92,17 @@ Even with same-user access, signing any approval still requires a genuine
 Touch ID touch. See [native identities and pairing](docs/native-agent.md#same-user-boundary-on-macos)
 and [Mac approvals](docs/mac-approvals.md).
 
+## Who can reach the approval Mac
+
+The [direct Mac listener](docs/direct-mac.md) is off by default and opens only
+on the Tailscale interface. Reaching the port gives no authority. The agent
+answers only peers that prove one of the keys its operator allowed, and shows a
+request only under the host name that key was allowed for. A host sends a
+request only after the peer proves the paired device's key, and accepts only a
+signature it can verify. An allowed host, or anyone who copies its private
+`/etc/oshioki/direct.json`, can raise prompts in that host's name within the
+agent's limits. It cannot approve anything or read other hosts' requests.
+
 ## Windows elevation
 
 ### CLI elevation (`osudo`)

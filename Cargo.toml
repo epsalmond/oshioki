@@ -92,6 +92,15 @@ x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 rand = { version = "0.8" }
 chacha20poly1305 = { version = "0.10" }
 zeroize = { version = "1", features = ["derive"] }
+# Noise handshake for the direct Mac route. Only the primitives of the one
+# pattern Oshioki uses.
+snow = { version = "0.10.3", default-features = false, features = [
+    "std",
+    "use-chacha20poly1305",
+    "use-curve25519",
+    "use-getrandom",
+    "use-sha2",
+] }
 # coset = { version = "0.3" } # unused, we parse CBOR directly
 
 # Serde
@@ -128,6 +137,7 @@ anyhow = { version = "1" }
 # FFI / plugin
 libc = { version = "0.2" }
 nix = { version = "0.29", features = ["process", "fs", "user"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 # Misc
 base64 = { version = "0.22" }

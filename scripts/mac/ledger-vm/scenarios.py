@@ -78,9 +78,13 @@ def spawn(*args, name, env=None):
 
 
 @contextmanager
-def agent(*, sheet_only=False):
+def agent(*, sheet_only=False, agent_socket=None):
     global ACTIVE_AGENT
-    env = dict(os.environ, OSHIOKI_APPROVAL_UI="sheet") if sheet_only else None
+    env = dict(os.environ)
+    if sheet_only:
+        env["OSHIOKI_APPROVAL_UI"] = "sheet"
+    if agent_socket:
+        env["OSHIOKI_AGENT_SOCKET"] = str(agent_socket)
     process = spawn(AGENT, "--state", STATE, "run", name="agent", env=env)
     ACTIVE_AGENT = process.pid
     try:
@@ -1008,6 +1012,116 @@ def scenario_15():
             "approval did not succeed after removing cursor-level overlay"
 
 
+def as_root(step, seconds=15):
+    """Runs one of the fixed steps in the root half of `run`."""
+    done = WORK / f"{step}-done"
+    done.unlink(missing_ok=True)
+    (WORK / step).touch()
+    until(done.exists, f"{step} did not finish", seconds)
+
+
+def scenario_16():
+    """Direct approvals from a peer on a Tailscale-like interface."""
+    def tailnet_up():
+        as_root("tailnet-up")
+        return until(lambda: (WORK / "tailnet").exists() and (WORK / "tailnet").read_text(),
+                     "the fake Tailscale interface did not come up", 10)
+
+    def index(name):
+        return f"{name} with index {socket.if_nametoindex(name)}"
+
+    def direct(*args):
+        return command(AGENT, "--state", STATE, "direct", *args)
+
+    def log(name):
+        return (RESULTS / f"{name}.log").read_text()
+
+    def listening():
+        until(lambda: direct("status").count(": listening") == 2, "the agent does not listen", 15)
+
+    route = "Answered over: direct Mac 100.64.0.10:18445"
+    first = tailnet_up()
+    as_root("firewall-on")
+    as_root("direct-setup")
+    assert "Direct connections: off" in direct("status")
+    direct("allow", WORK / "requester.json")
+    print(direct("on"), flush=True)
+    # sudo is configured for the usual socket, so nobody answers there.
+    with agent(agent_socket=WORK / "elsewhere.sock") as pid:
+        listening()
+        print(direct("status"), flush=True)
+        unlock_window(pid, opening=True)
+        record(pid)
+        if any(item.get("AXIdentifier") == "setting-2" and item.get("AXValue") != "1"
+               for item in elements(pid)):
+            switch(pid, 2)
+        close_window(pid)
+        # The firewall holds back the agent until somebody answers its question.
+        blocked, marker = request("16-firewall")
+        assert blocked.wait(timeout=12) != 0 and not marker.exists()
+        assert "no answer within 2s" in log("16-firewall"), log("16-firewall")
+        screen("16-firewall")
+        press(int(command("pgrep", "-x", "UserNotificationCenter").split()[0]), "Allow", "AXButton")
+
+        approve(pid, "16-direct", prompt_within=10)
+        assert route in log("16-direct"), log("16-direct")
+        unlock_window(pid, opening=True)
+        check_receipt(pid, "16-direct", "Signed here")
+        showing(pid, "Direct (Tailscale)")
+        close_window(pid)
+
+        refused, marker = request("16-denied")
+        showing(pid, "Oshioki approval")
+        press(pid, "Deny", "AXButton")
+        assert refused.wait(timeout=8) != 0 and not marker.exists()
+
+        (WORK / "pam.json").write_text(json.dumps({
+            "pam_protocol_version": 2, "principal": {"name": "root"},
+            "invoking": {"name": USER}, "service": "sudo", "process_pid": os.getpid(),
+            "submitted_argv": {"available": False, "truncated": False, "values": []}}))
+        after = len(ui_events())
+        (WORK / "direct-authenticate").touch()
+        touch = prompt("signature", after, seconds=10)
+        screen("16-authenticate")
+        answer(touch, "yes")
+        touch_result(touch, "yes")
+        until((WORK / "pam.status").exists, "the PAM operation did not finish")
+        assert (WORK / "pam.status").read_text() == "0\n", (WORK / "pam.log").read_text()
+        assert route in (WORK / "pam.log").read_text()
+
+        # A Tailscale restart brings the same address back on another interface.
+        (WORK / "tailnet").unlink()
+        until(lambda: first not in command("ifconfig", "-l").split(), "the interface did not go away")
+        gone, marker = request("16-tailnet-down")
+        assert gone.wait(timeout=12) != 0 and not marker.exists()
+        assert route not in log("16-tailnet-down")
+        time.sleep(3)  # Longer than the agent waits between two looks.
+        second = tailnet_up()
+        listening()
+        print(f"the interface came back as {index(second)}", flush=True)
+        approve(pid, "16-after-restart", prompt_within=10)
+        assert route in log("16-after-restart")
+
+        # Quicker than the agent looks. Paused, it never sees the interface
+        # missing, and macOS gives the new one the same name and index.
+        os.kill(pid, signal.SIGSTOP)
+        (WORK / "tailnet").unlink()
+        until(lambda: second not in command("ifconfig", "-l").split(), "the interface did not go away")
+        print(f"the interface came back at once as {index(tailnet_up())}", flush=True)
+        os.kill(pid, signal.SIGCONT)
+        time.sleep(3)
+        approve(pid, "16-after-flicker", prompt_within=10)
+        assert route in log("16-after-flicker")
+
+        direct("off")
+        time.sleep(3)
+        off, marker = request("16-off")
+        assert off.wait(timeout=12) != 0 and not marker.exists()
+        assert "connection refused" in log("16-off"), log("16-off")
+    (WORK / "tailnet").unlink()
+    direct("remove", json.loads((WORK / "requester.json").read_text())["host"])
+
+
 def seed_history(pid, label):
     unlock_window(pid, opening=True)
     record(pid)
@@ -1352,10 +1466,10 @@ if __name__ == "__main__":
     scenarios = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4,
                  5: scenario_5, 6: scenario_6, 7: scenario_7, 8: scenario_8,
                  9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12, 13: scenario_13,
-                 14: scenario_14, 15: scenario_15,
+                 14: scenario_14, 15: scenario_15, 16: scenario_16,
                  "7-lock": scenario_7_lock}
     selected = [int(value) if value.isdecimal() else value for value in sys.argv[4:]]
-    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 7]
+    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 7]  # 7 ends on a locked screen.
     failed = False
     for number in selected:
         prepare_desktop(0)

@@ -105,6 +105,11 @@ jobs:
           fi
         env:
           OSHIOKI_COMPAT_PREV_TARGET: ${{ runner.temp }}/compat-prev-target
+      - name: Direct Mac approvals
+        run: |
+          cargo build --locked --release -p oshioki-hook -p oshioki-plugin
+          cargo build --locked --release -p oshioki-agent --features unattended --target-dir target/unattended
+          scripts/test-direct-mac
       - name: Browser approvals over NATS and direct Tailscale HTTPS
         run: |
           OSHIOKI_HOOK="$PWD/target/release/oshioki" \
