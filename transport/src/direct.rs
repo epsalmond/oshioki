@@ -337,8 +337,10 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     })
 }
 
-/// A connection whose peer proved it holds [`Self::requester`]. Nothing was
-/// sent back yet, so a caller can drop a stranger without a trace.
+/// A connection that opened with a handshake made by the holder of
+/// [`Self::requester`]. It can be a replayed copy: only the first message on
+/// the admitted [`Channel`] proves the holder is there now. Nothing was sent
+/// back yet, so a caller can drop a stranger without a trace.
 pub struct Offer<S> {
     stream: S,
     state: HandshakeState,

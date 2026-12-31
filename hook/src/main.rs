@@ -1273,12 +1273,20 @@ async fn ask_native_agent(
         }
         direct::Outcome::Skipped { to, reason } => {
             let detail = format!("direct Mac {to}: {reason}");
-            eprintln!("Transport failed: {}", sanitize_terminal_text(&detail));
+            let _ = writeln!(
+                io::stderr(),
+                "Transport failed: {}",
+                sanitize_terminal_text(&detail)
+            );
             skipped.push(detail);
         }
         direct::Outcome::Dropped { to, error } => {
             let detail = format!("direct Mac {to}: {error}");
-            eprintln!("Transport failed: {}", sanitize_terminal_text(&detail));
+            let _ = writeln!(
+                io::stderr(),
+                "Transport failed: {}",
+                sanitize_terminal_text(&detail)
+            );
             return Err(approval_unavailable(detail));
         }
     }
@@ -1304,7 +1312,13 @@ fn report_route(directory: &Path, request_id: &str, route: &str, result: &Result
         Err(error) => check_error_exit_code(error) == CHECK_RC_DENIED,
     };
     if answered && direct::configured(directory) {
-        eprintln!("Answered over: {}", sanitize_terminal_text(route));
+        // `eprintln!` would abort here if the terminal went away, and lose an
+        // answer that was already verified.
+        let _ = writeln!(
+            io::stderr(),
+            "Answered over: {}",
+            sanitize_terminal_text(route)
+        );
         info!(target: "audit", request_id = %request_id, route = %route, "sudo request answered");
     }
 }

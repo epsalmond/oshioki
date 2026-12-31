@@ -18,6 +18,10 @@ Once the Mac takes a request, no other route is tried, so one request never
 raises two prompts. If the Mac then goes away, approval is unavailable and
 the [password path](local-sudo.md) stays open.
 
+**Other approvers are asked only when the Mac does not take the request.** If a
+host also has a phone or a second Mac, they stay silent while the direct Mac is
+awake, even if nobody is in front of it. The request then ends at its deadline.
+
 ## Before you start
 
 - Pair the Mac with the host first, over [a server](remote-sudo.md) or
