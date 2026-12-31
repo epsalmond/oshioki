@@ -123,13 +123,13 @@ async fn acknowledged(hook: &mut UnixStream, request: &RequestV1) {
 }
 
 /// A prompt that is up until the returned sender answers or is dropped.
-fn prompt() -> (Decider, mpsc::Sender<String>) {
+pub(super) fn prompt() -> (Decider, mpsc::Sender<String>) {
     let (answers, lines) = mpsc::channel(1);
     (Decider::Prompt(Prompter::new(lines)), answers)
 }
 
 /// The prompt discards lines typed before it appeared.
-async fn answer(answers: &mpsc::Sender<String>, line: &str) {
+pub(super) async fn answer(answers: &mpsc::Sender<String>, line: &str) {
     tokio::time::sleep(Duration::from_millis(100)).await;
     answers.send(line.to_owned()).await.unwrap();
 }

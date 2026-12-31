@@ -1,0 +1,26 @@
+{
+  "check": {
+    "type": "direct_check",
+    "version": 1
+  },
+  "commit": {
+    "request_id": "req-1",
+    "type": "direct_commit",
+    "version": 1
+  },
+  "ready": {
+    "host": "host.example",
+    "type": "direct_ready",
+    "version": 1
+  },
+  "refused": {
+    "reason": "busy",
+    "type": "direct_refused",
+    "version": 1
+  },
+  "requester_record": {
+    "host": "host.example",
+    "requester_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+    "version": 1
+  }
+}

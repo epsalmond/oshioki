@@ -27,6 +27,15 @@ claims again and requires the bytes recorded from `jwt-compact` 0.9.0-beta.1.
 a user and password, and `nkeys` still needs a `curve25519-dalek` version with
 RUSTSEC-2026-0620.
 
+The [direct Mac connection](transports.md#direct-mac-over-tailscale) uses
+`snow`, an implementation of the Noise protocol framework, instead of a
+handshake of our own. The locked version uses a `curve25519-dalek` that has
+the fix for RUSTSEC-2026-0620. Only the pure-Rust X25519,
+ChaCha20-Poly1305 and SHA-256 primitives are enabled. `snow` 0.10 needs newer
+releases of the ChaCha20-Poly1305 crates than the request sealing uses, so
+both are in the lockfile. Requests are still sealed as before inside the
+connection.
+
 Oshioki maintainers own the vendored source. Replace it with a reviewed
 compatible upstream release, preserving the source provenance and
 compatibility tests during that transition.

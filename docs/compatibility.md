@@ -80,7 +80,7 @@ devices and a request in flight. Update these components together when
 they share a private or control protocol:
 
 - hook + sudo plugin + PAM module (private plugin/hook protocol; currently 2)
-- hook + agent (socket `AliveV1` / decision frames)
+- hook + agent (socket `AliveV1` / decision frames, direct Mac messages)
 - server + browser bundle + hook (NATS `DeliveryV1` / ack subjects)
 - server + SQLite file + NATS stream/consumer config
 
@@ -121,6 +121,24 @@ direct mode or to start in broker mode against direct state. Restore the
 original configuration and its matching state together when rolling back.
 Native Mac agents and Windows SYSTEM requests continue to use their
 existing transports.
+
+## Direct Mac connections
+
+The [direct Mac](direct-mac.md) route is off until an operator turns it on at
+both ends, and it uses the existing pairing. It changes no existing message.
+Its own messages are in `direct-v1.json`, and the first byte of a connection
+is a version number.
+
+| Host | Mac | Result |
+| --- | --- | --- |
+| Previous | Updated | The host uses its socket or NATS. The Mac answers there as before, with or without its listener. |
+| Updated, route set up | Previous, or listener off | The connection is refused and the host uses NATS. |
+| Updated | Updated | The Mac takes the request directly. NATS is used when it does not. |
+| Rolled back | Any | The previous hook ignores `/etc/oshioki/direct.json`. Keep the socket or NATS configured, because a host with only the direct route has none left. |
+| Any | Rolled back | The previous agent ignores `direct.json` and does not listen. Its history counts receipts of direct requests under `unreadable` until retention prunes that day. |
+
+A reader ignores unknown fields and unknown message types. A new required
+message or a different handshake needs a new version byte.
 
 ## Managed phone server migration
 

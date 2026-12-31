@@ -10,6 +10,7 @@
 use sha2::{Digest as _, Sha256};
 
 pub mod auth_v1;
+pub mod direct_v1;
 pub mod enrollment_v1;
 pub mod error;
 pub mod native_v1;
@@ -30,6 +31,7 @@ pub use auth_v1::{
     verify_native_authentication_v1, verify_webauthn_auth_assertion_v1,
     verify_webauthn_authentication_v1,
 };
+pub use direct_v1::{DirectControlV1, RequesterRecordV1};
 pub use enrollment_v1::{
     enrollment_hmac, parse_attestation, parse_authenticator_data_sign_count,
     verify_enrollment_proof_assertion, verify_enrollment_v1,

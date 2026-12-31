@@ -13,9 +13,14 @@ publish = { workspace = true }
 
 [features]
 tailscale = ["dep:reqwest"]
+direct = ["dep:rand", "dep:snow", "dep:x25519-dalek", "dep:zeroize"]
 
 [dependencies]
+rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+snow = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 oshioki-protocol = { path = "../protocol" }
 tokio = { workspace = true }
 async-nats = { workspace = true }

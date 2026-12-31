@@ -42,7 +42,7 @@ nix = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-socket2 = { version = "0.6", features = ["all"] }
+socket2 = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]

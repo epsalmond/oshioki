@@ -20,6 +20,7 @@ simulated-touch = ["oshioki-enclave/simulated-touch"]
 
 [dependencies]
 oshioki-protocol = { path = "../protocol" }
+oshioki-transport = { path = "../transport", features = ["direct"] }
 tokio = { workspace = true }
 async-nats = { workspace = true }
 serde = { workspace = true }
@@ -44,8 +45,10 @@ futures = { workspace = true }
 time = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
-nix = { workspace = true, features = ["poll", "signal"] }
+nix = { workspace = true, features = ["net", "poll", "signal"] }
 signal-hook = { workspace = true }
+# Pins the direct listener to the Tailscale interface.
+socket2 = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 

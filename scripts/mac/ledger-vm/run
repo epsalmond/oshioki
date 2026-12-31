@@ -28,7 +28,8 @@ if [[ "${1:-}" == --setup-plugin && "$(id -u)" == 0 ]]; then
   cleanup_plugin() {
     /bin/bash "$kit/install-oshioki-hook" --disable-prelaunch
     rm -f /usr/local/sbin/oshioki /usr/local/libexec/sudo/oshioki.dylib
-    rm -f /etc/oshioki/devices.json /etc/oshioki/config.env /etc/oshioki/hook.json "$marker"
+    rm -f /etc/oshioki/devices.json /etc/oshioki/config.env /etc/oshioki/hook.json /etc/oshioki/direct.json "$marker"
+    rm -f "$run/tailnet"
     rmdir /etc/oshioki 2>/dev/null || true
     touch "$run/plugin-removed"
   }
@@ -39,7 +40,26 @@ if [[ "${1:-}" == --setup-plugin && "$(id -u)" == 0 ]]; then
   OSHIOKI_AGENT_SOCKET="$run/state/agent.sock" OSHIOKI_ORIGIN=https://ledger.test OSHIOKI_RP_ID=ledger.test \
     /bin/bash "$kit/install-oshioki-hook" --standalone-e2e
   touch "$run/plugin-installed"
-  until [[ -e "$run/stop-plugin" ]] || ! kill -0 "$owner" 2>/dev/null; do sleep 0.2; done
+  until [[ -e "$run/stop-plugin" ]] || ! kill -0 "$owner" 2>/dev/null; do
+    # The direct route scenario asks for these. sudo itself is under test, so
+    # the scenario cannot use it to prepare them.
+    for step in tailnet-up firewall-on direct-setup direct-authenticate; do
+      [[ -e "$run/$step" ]] || continue
+      rm "$run/$step"
+      case "$step" in
+        tailnet-up) python3 "$kit/tailnet.py" "$run/tailnet" & ;;
+        firewall-on) /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on ;;
+        direct-setup) /usr/local/sbin/oshioki direct setup 100.64.0.10 > "$run/requester.json" ;;
+        direct-authenticate)
+          status=0
+          /usr/local/sbin/oshioki authenticate --pam-protocol-version 2 \
+            < "$run/pam.json" 2> "$run/pam.log" || status=$?
+          printf '%s\n' "$status" > "$run/pam.status" ;;
+      esac || true
+      touch "$run/$step-done"
+    done
+    sleep 0.2
+  done
   exit
 fi
 

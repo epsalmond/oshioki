@@ -49,6 +49,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 mod cli_config;
+mod direct;
 mod preferences_ui;
 #[path = "../../cli/terminal_logo.rs"]
 mod terminal_logo;
@@ -518,6 +519,11 @@ enum Verb {
         #[command(subcommand)]
         command: cli_config::OpenersCommand,
     },
+    /// Answer paired hosts directly over Tailscale, without a broker.
+    Direct {
+        #[command(subcommand)]
+        command: direct::DirectCommand,
+    },
     /// Open the Safety Filter & Session Openers preferences window (macOS) or print config paths.
     Preferences,
 }
@@ -662,6 +668,12 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 .parent()
                 .context("identity path has no parent")?;
             cli_config::run_openers(&identity_path, dir, command).await
+        }
+        Verb::Direct { command } => {
+            let dir = identity_path
+                .parent()
+                .context("identity path has no parent")?;
+            direct::run(dir, command)
         }
         Verb::Preferences => {
             let dir = identity_path
@@ -922,6 +934,7 @@ async fn cmd_pair(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cmd_run(
     identity_path: &std::path::Path,
     #[cfg(feature = "unattended")] auto: Option<Auto>,
@@ -1011,6 +1024,14 @@ async fn cmd_run(
         Arc::clone(&decider),
         Arc::clone(&admission),
     ));
+    if let Some(dir) = identity_path.parent() {
+        tokio::spawn(direct::supervise(direct::Service::new(
+            dir,
+            Arc::clone(&identity),
+            Arc::clone(&decider),
+            Arc::clone(&admission),
+        )));
+    }
     loop {
         let message = tokio::select! {
             () = &mut stdin_closed => bail!(
@@ -4176,6 +4197,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     mod biometric_fixture_socket;
+    mod direct_lane;
     mod ledger_lanes;
 
     /// One test decision, distinct per request id so a relayed answer can be
@@ -6054,7 +6076,7 @@ mod tests {
         drop(sender);
     }
 
-    fn socket_test_dir(name: &str) -> std::path::PathBuf {
+    pub(crate) fn socket_test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "oshioki-agent-socket-{name}-{}",
             std::process::id()

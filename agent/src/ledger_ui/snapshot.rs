@@ -153,6 +153,7 @@ fn receipt(entry: &ledger::ActivityEntry) -> view::ReceiptFacts {
         transport: match receipt.transport {
             ledger::Transport::Socket => view::Transport::Socket,
             ledger::Transport::Nats => view::Transport::Nats,
+            ledger::Transport::Direct => view::Transport::Direct,
         },
         executable: match &receipt.executable {
             ledger::Executable::Resolved(path) => view::Executable::Resolved(path.clone()),

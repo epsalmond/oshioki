@@ -810,6 +810,11 @@ impl Identity {
     pub fn box_public_key(&self) -> [u8; 32] {
         PublicKey::from(&self.box_secret).to_bytes()
     }
+    /// The key every paired host already pins, for the direct listener. Using
+    /// it there is what makes a host's existing pairing enough.
+    pub fn direct_secret(&self) -> oshioki_transport::direct::Secret {
+        oshioki_transport::direct::Secret::from_bytes(self.box_secret.to_bytes())
+    }
     pub fn credential_id(&self) -> Vec<u8> {
         native_credential_id(&self.public_key_sec1())
     }
@@ -1240,7 +1245,8 @@ fn read_optional_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn write_private_settings_file(state_dir: &Path, file_name: &str, bytes: &[u8]) -> Result<()> {
+/// Replaces one owner-only file in the state directory.
+pub fn write_private_settings_file(state_dir: &Path, file_name: &str, bytes: &[u8]) -> Result<()> {
     let path = state_dir.join(file_name);
     if let Ok(meta) = fs::symlink_metadata(&path)
         && meta.file_type().is_symlink()

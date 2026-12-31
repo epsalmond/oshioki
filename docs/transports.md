@@ -2,7 +2,8 @@
 
 The default remote transport is NATS with JetStream. Browser approvals
 require the Oshioki server and can also use [direct HTTPS over Tailscale](tailscale.md).
-The native agent can receive requests locally over a Unix socket.
+The native agent can receive requests locally over a Unix socket, or from
+remote hosts through a [direct connection over Tailscale](#direct-mac-over-tailscale).
 
 ## Delivery and decisions
 
@@ -53,6 +54,41 @@ local socket.
 
 The authentication operation follows the same rule.
 See [PAM results](../pam/README.md#results-and-cancellation).
+
+## Direct Mac over Tailscale
+
+After the socket and before the remote transport, the hook tries a
+[direct Mac](direct-mac.md) if one is set up. It is a TCP connection to the
+agent with a `Noise_IK_25519_ChaChaPoly_SHA256` handshake. The agent's static
+key is the encryption key in the pinned device record. The host's static key
+is the one the operator allowed on the Mac. The prologue is
+`oshioki/direct/v1` followed by a zero byte.
+
+| Step | From | Message |
+| --- | --- | --- |
+| 1 | Host | Handshake, after a version byte of 1. Carries nothing else. |
+| 2 | Mac | Handshake, only if the host's key is allowed. Otherwise the connection closes. |
+| 3 | Host | The same envelope it would publish on NATS, or `direct_check` |
+| 4 | Mac | `AliveV1`, `direct_refused` with a reason, or `direct_ready` for a check |
+| 5 | Host | `direct_commit` with the request ID |
+| 6 | Mac | Raises the prompt, then sends the signed decision or closes |
+
+| Direct outcome | Hook behavior |
+| --- | --- |
+| Steps 1 and 2 not finished within two seconds, or step 4 within three more | Try the remote transport within the same deadline. |
+| `direct_refused`, a close or a wrong message before step 5 | Try the remote transport within the same deadline. |
+| Verified decision | Finish with that result. |
+| Anything else after step 5 | Unavailable. Password fallback stays eligible and no other route is tried. |
+
+Step 5 is what keeps one request to one prompt. An acknowledgement that
+arrives after the hook has moved on raises nothing, because the confirmation
+never follows. The Mac then releases the request ID, so the same request can
+be answered over NATS.
+
+Records have a two-byte big-endian length and hold at most 65,535 bytes.
+Longer messages are split. The first plaintext byte of a record is 1 when more
+records follow and 0 on the last one. The hook refuses addresses outside
+Tailscale's ranges.
 
 ## Reply subjects on NATS
 

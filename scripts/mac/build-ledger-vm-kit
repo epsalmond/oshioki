@@ -23,7 +23,7 @@ scripts/mac/bundle-agent --binary "$simulated/debug/oshioki-agent" --output "$ou
 codesign --force --sign - "$out/Oshioki.app"
 xcrun swiftc -swift-version 5 scripts/mac/ledger-vm/ui.swift -o "$out/vm-ui"
 install -m 0755 scripts/mac/ledger-vm/run "$out/run"
-install -m 0644 scripts/mac/ledger-vm/scenarios.py "$out/scenarios.py"
+install -m 0644 scripts/mac/ledger-vm/scenarios.py scripts/mac/ledger-vm/tailnet.py "$out/"
 packaging/render-darwin-installer > "$out/install-oshioki-hook"
 chmod 0755 "$out/install-oshioki-hook"
 (cd "$out" && shasum -a 256 oshioki oshioki.dylib > SHA256SUMS)
