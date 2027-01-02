@@ -10,15 +10,14 @@
 #
 # Upgrades after initial installation can run the installed verifier directly:
 #   & "$env:ProgramFiles\Oshioki\verify-msi.ps1" -Version X.Y.Z -Install
-[CmdletBinding()]
-param(
-    [string]$Version,
-    [string]$Directory,
-    [string]$ExpectedVerifierSha256,
-    [string]$GpgvPath
-)
-
 & {
+    [CmdletBinding()]
+    param(
+        [string]$Version,
+        [string]$Directory,
+        [string]$ExpectedVerifierSha256,
+        [string]$GpgvPath
+    )
     $ErrorActionPreference = 'Stop'
 
     $systemSid = 'S-1-5-18'
@@ -164,4 +163,4 @@ param(
             Remove-Item -LiteralPath $stage -Recurse -Force
         }
     }
-}
+} @args
