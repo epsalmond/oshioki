@@ -765,6 +765,39 @@ pub fn store_api_key_in_keychain(_account: &str, _secret: &str) -> Result<()> {
     bail!("macOS Keychain is unavailable on this platform; use api_key_ref = \"env:VAR\"")
 }
 
+/// Checks whether the referenced API key exists without reading or revealing
+/// the secret (and without triggering a macOS Keychain access prompt).
+pub fn api_key_is_configured(key_ref: Option<&str>) -> bool {
+    let Some(key_ref) = key_ref else {
+        return false;
+    };
+    if validate_api_key_ref(key_ref).is_err() {
+        return false;
+    }
+    if let Some(var) = key_ref.strip_prefix("env:") {
+        return std::env::var(var).is_ok_and(|value| !value.is_empty());
+    }
+    if let Some(account) = key_ref.strip_prefix("keychain:") {
+        #[cfg(target_os = "macos")]
+        {
+            use security_framework::item::{ItemClass, ItemSearchOptions};
+            return ItemSearchOptions::new()
+                .class(ItemClass::generic_password())
+                .service(FILTER_KEYCHAIN_SERVICE)
+                .account(account)
+                .load_attributes(true)
+                .search()
+                .is_ok_and(|results| !results.is_empty());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = account;
+            return false;
+        }
+    }
+    false
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_async))]
 async fn resolve_api_key(
     key_ref: Option<&str>,

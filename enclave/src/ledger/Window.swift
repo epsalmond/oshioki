@@ -134,6 +134,8 @@ final class RootView: FlippedView {
     private(set) var section = 0
     private(set) var search = Search()
     private(set) var selected: UInt64?
+    private(set) var editingSafetyFilter = false
+    private var safetyFilterView: SafetyFilterView?
     private var confirmation: Confirmation?
     private var confirmed: (() -> Void)?
     private var cover: Message
@@ -270,6 +272,11 @@ final class RootView: FlippedView {
     }
 
     func readyAfterOpening() {
+        guard !editingSafetyFilter else {
+            openingPending = false
+            deferredOpenActivation = false
+            return
+        }
         openingPending = isOpen && mayTakeKeyboard && retryAvailable
         let activate = deferredOpenActivation && openingPending
         deferredOpenActivation = false
@@ -415,9 +422,23 @@ final class RootView: FlippedView {
             guard phase == .unlocked || !needsKeyboard || window.isKeyWindow else { return hold(Contents(new.pointee)) }
             held = nil
             contents = Contents(new.pointee)
-            if previous != .unlocked { section = 0 }
+            if previous != .unlocked {
+                section = 0
+                discardSafetyFilter()
+            }
             confirmation = nil
             confirmed = nil
+        } else if next == .locked && editingSafetyFilter && !panelVisible {
+            // Private history locked in the background (for example when the
+            // user switched to a password manager to copy an API key or Touch
+            // ID signed Save). Keep the non-private Safety Filter form open.
+            clearPrivateLedgerState()
+            cover = raw.message.title == nil ? copy.lockedMessage : Message(raw.message)
+            action = optionalText(raw.action)
+            phase = .locked
+            openingPending = false
+            updateSafetyFilterChrome()
+            return
         } else {
             clear()
             cover = raw.message.title == nil ? copy.lockedMessage : Message(raw.message)
@@ -463,9 +484,9 @@ final class RootView: FlippedView {
         announce()
     }
 
-    /// Removes every receipt, search and selection from the views and from
-    /// this object. It runs before any state but unlocked is shown.
-    private func clear() {
+    /// Clears private Ledger state (receipts, connections, search) while
+    /// leaving an active Safety Filter editor mounted when focus moves away.
+    private func clearPrivateLedgerState() {
         (root.body as? HistoryTouchView)?.stopSensor?()
         embeddedUnlock = false
         handoff = nil
@@ -475,14 +496,27 @@ final class RootView: FlippedView {
         selected = nil
         confirmation = nil
         confirmed = nil
+        editor?.inputContext?.discardMarkedText()
+        editor?.string = ""
+        editor = nil
+    }
+
+    private func discardSafetyFilter() {
+        safetyFilterView?.clearSecrets()
+        safetyFilterView = nil
+        editingSafetyFilter = false
+    }
+
+    /// Removes every receipt, search and selection from the views and from
+    /// this object. It runs before any state but unlocked is shown.
+    private func clear() {
+        clearPrivateLedgerState()
+        discardSafetyFilter()
         section = 0
         (root.body as? ActivityPane)?.clear()
         settingsMenus().forEach { $0.menu?.cancelTrackingWithoutAnimation() }
         // Ends editing, so the shared editor lets go of the search field.
         window.makeFirstResponder(nil)
-        editor?.inputContext?.discardMarkedText()
-        editor?.string = ""
-        editor = nil
         let old = root.body
         root.body = nil
         clearPrivateText(old)
@@ -500,8 +534,23 @@ final class RootView: FlippedView {
         if needsKeyboard && reason != OSHIOKI_LEDGER_LOCK_BUTTON {
             ask(OSHIOKI_LEDGER_FOCUS, 0)
         }
+        if editingSafetyFilter && reason == OSHIOKI_LEDGER_LOCK_FOCUS {
+            let sensitive = phase == .unlocked || phase == .unlocking || hasAsked || held != nil
+            if sensitive {
+                clearPrivateLedgerState()
+                phase = .locked
+                hasAsked = false
+                cover = copy.lockedMessage
+                action = copy.unlock
+                updateSafetyFilterChrome()
+            }
+            if sensitive || isOpen {
+                ask(OSHIOKI_LEDGER_REQUEST_LOCK, reason)
+            }
+            return
+        }
         let sensitive = phase == .unlocked || phase == .unlocking || hasAsked || held != nil
-        if sensitive {
+        if sensitive || editingSafetyFilter {
             clear()
             phase = .locked
             hasAsked = false
@@ -598,11 +647,19 @@ final class RootView: FlippedView {
             ask(OSHIOKI_LEDGER_REQUEST_OPEN)
             return
         }
+        if editingSafetyFilter {
+            // Reopening from the menu bar while configuring Safety Filters
+            // returns directly to the editor without triggering a Touch ID
+            // unlock that would discard unsaved fields.
+            bringForward()
+            return
+        }
         bringForward()
         ask(OSHIOKI_LEDGER_REQUEST_OPEN)
     }
 
     func askAfterOpening() {
+        guard !editingSafetyFilter else { return }
         if mayTakeKeyboard && retryAvailable { askToUnlock() }
     }
 
@@ -634,6 +691,9 @@ final class RootView: FlippedView {
     // MARK: Keyboard
 
     func shortcut(_ event: NSEvent) -> Bool {
+        if editingSafetyFilter && handleEditableShortcut(event, in: window) {
+            return true
+        }
         guard event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else { return false }
         switch event.charactersIgnoringModifiers {
         case "w": window.performClose(nil)
@@ -669,6 +729,12 @@ final class RootView: FlippedView {
         case .unlocking: lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
         case _ where hasAsked || held != nil: lockNow(OSHIOKI_LEDGER_LOCK_BUTTON)
         case _ where confirmation != nil: dismissConfirmation()
+        case _ where editingSafetyFilter:
+            if window.firstResponder is NSText {
+                window.makeFirstResponder(safetyFilterView)
+            } else {
+                closeSafetyFilter()
+            }
         default:
             guard let pane = root.body as? ActivityPane else { return }
             if !pane.stopReading() { _ = pane.clearSearch() }
@@ -684,16 +750,72 @@ final class RootView: FlippedView {
 
     // MARK: Panes
 
+    func openSafetyFilter(preview: Int32 = 0) {
+        guard !panelVisible && phase != .approval else { return }
+        confirmation = nil
+        confirmed = nil
+        section = 2
+        editingSafetyFilter = true
+        let editorView = safetyFilterView ?? SafetyFilterView(showsBackButton: true, backTitle: phase == .unlocked ? copy.sections[2] : "Back")
+        editorView.onBack = { [weak self] in self?.closeSafetyFilter() }
+        editorView.onSaveFinished = { [weak self] touched in
+            guard let self = self, self.editingSafetyFilter, !self.panelVisible, !approvalIsOnScreen() else { return }
+            if self.needsKeyboard && self.window.isVisible {
+                self.sheetEnded(touched: touched)
+            }
+        }
+        safetyFilterView = editorView
+        if preview != 0 {
+            editorView.applyPreview(preview)
+        } else {
+            editorView.reloadFromHost()
+        }
+        rebuild()
+    }
+
+    func closeSafetyFilter() {
+        guard editingSafetyFilter else { return }
+        discardSafetyFilter()
+        rebuild()
+    }
+
+    private func updateSafetyFilterChrome() {
+        let unlocked = phase == .unlocked
+        root.heading.stringValue = "Safety filter & openers"
+        root.lock.title = unlocked ? copy.lock : copy.locked
+        root.lock.setAccessibilityLabel(root.lock.title)
+        root.lock.isEnabled = unlocked
+        for (index, button) in root.tabButtons.enumerated() {
+            button.isEnabled = unlocked
+            button.isCurrent = index == 2
+        }
+        safetyFilterView?.setBackTitle(unlocked ? copy.sections[2] : "Back")
+        root.needsLayout = true
+    }
+
     func show(section index: Int, keyboard: Bool = false) {
         guard phase == .unlocked, copy.sections.indices.contains(index) else { return }
         confirmation = nil
         confirmed = nil
+        discardSafetyFilter()
         section = index
         if keyboard { window.withKeyboardNavigation { rebuild() } }
         else { rebuild() }
     }
 
     private func rebuild() {
+        if editingSafetyFilter, let safetyView = safetyFilterView {
+            let old = root.body
+            (old as? ActivityPane)?.clear()
+            updateSafetyFilterChrome()
+            if root.body !== safetyView {
+                root.body = safetyView
+                clearPrivateText(old)
+            }
+            root.layoutSubtreeIfNeeded()
+            window.recalculateKeyViewLoop()
+            return
+        }
         let unlocked = phase == .unlocked
         let focused = (window.firstResponder as? NSView)?.identifier
         let editing = (window.firstResponder as? NSText)?.isFieldEditor == true
@@ -841,14 +963,16 @@ final class RootView: FlippedView {
             column.add(SettingRow(label: setting.label, help: setting.help, control: control))
         }
         column.add(Rule())
-        let prefs = Button("Safety filter & openers…", symbol: "slider.horizontal.3") { [weak self] in
-            self?.ask(OSHIOKI_LEDGER_REQUEST_PREFERENCES)
+        let prefs = Button("Configure", symbol: "slider.horizontal.3") { [weak self] in
+            self?.openSafetyFilter()
         }
         prefs.identifier = .init("preferences")
-        column.add(ButtonRow([prefs]), gap: 16)
-        column.add(Label("Configure safety filters, per-host auto-deny rules, Keychain API keys, and session openers in a separate window.",
-                         .systemFont(ofSize: 12), Palette.muted, wraps: true), gap: 8)
-        column.add(Rule(), gap: 16)
+        column.add(SettingRow(
+            label: "Safety filter & openers",
+            help: "Configure Jev or CLI safety filters, per-host policies, and session openers.",
+            control: prefs
+        ))
+        column.add(Rule())
         if let confirmation = confirmation {
             column.add(box(confirmation), gap: 16)
         } else {
@@ -961,6 +1085,10 @@ final class RootView: FlippedView {
         }
         search = Search(text: text(options.search), outcome: options.outcome, service: 0)
         section = phase == .unlocked && copy.sections.indices.contains(Int(options.section)) ? Int(options.section) : 0
+        if options.preferences_preview != 0 {
+            openSafetyFilter(preview: options.preferences_preview)
+            return
+        }
         rebuild()
         if options.confirming { openFirstConfirmation() }
         if options.reading { (root.body as? ActivityPane)?.startReading() }

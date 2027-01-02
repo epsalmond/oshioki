@@ -949,6 +949,245 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
     oshioki_test_approval_after_ledger_failure()
 }
 
+private final class RecordingTextView: NSTextView {
+    var actions: [String] = []
+    override func selectAll(_ sender: Any?) { actions.append("selectAll"); super.selectAll(sender) }
+    override func copy(_ sender: Any?) { actions.append("copy") }
+    override func cut(_ sender: Any?) { actions.append("cut") }
+    override func paste(_ sender: Any?) { actions.append("paste") }
+    override func pasteAsPlainText(_ sender: Any?) { actions.append("pasteAsPlainText") }
+}
+
+private var mockSaveResult = "Saved and signed safety filter & openers configuration."
+private var mockTestResult = "Routine (120 ms): Scoped command consistent with stated intent."
+private var mockLoadedKeyRef = "keychain:oshioki-filter-jev"
+private var mockLoadedKeyStored = false
+
+private let mockPrefsLoad: OshiokiPrefsLoad = {
+    let json = #"{"provider_code":0,"default_policy_code":2,"name":"jev","endpoint":"https://api.typesafe.ai/v1/systemone","model":"jev-latest","api_key_ref":""# + mockLoadedKeyRef + #"","api_key_stored":"# + (mockLoadedKeyStored ? "true" : "false") + #","command_line":"","timeout_ms_text":"4000","block_deny_text":"0.75","injection_deny_text":"0.70","reason_mismatch_deny_text":"0.20","prompt":"","hosts_text":"prod-api = auto_deny, prod-api-ssh","openers_enabled":true,"rex_status":"Built-in Rex opener: detected (/opt/homebrew/bin/rex)","openers_json":"{}"}"#
+    return strdup(json)!
+}
+
+private let mockPrefsSave: OshiokiPrefsSave = { _, apiKey in
+    if mockSaveResult.hasPrefix("Saved"), let apiKey = apiKey, strlen(apiKey) > 0 {
+        mockLoadedKeyRef = "keychain:oshioki-filter-auto"
+        mockLoadedKeyStored = true
+    }
+    return strdup(mockSaveResult)!
+}
+
+private let mockPrefsTest: OshiokiPrefsTest = { _, _ in
+    strdup(mockTestResult)!
+}
+
+private let mockPrefsFree: OshiokiPrefsFree = { ptr in
+    if let ptr = ptr { free(ptr) }
+}
+
+@MainActor private func pumpMainRunLoop(until condition: () -> Bool) {
+    let deadline = Date(timeIntervalSinceNow: 2.0)
+    while !condition() && Date() < deadline {
+        _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+    }
+}
+
+@MainActor private func safetyFilterStaysNativeAndWorks() {
+    mockLoadedKeyRef = "keychain:oshioki-filter-jev"
+    mockLoadedKeyStored = false
+    oshiokiPreferencesInstall(mockPrefsLoad, mockPrefsSave, mockPrefsTest, mockPrefsFree)
+    let controller = makeController()
+    let window = controller.window
+    window.setContentSize(NSSize(width: 940, height: 700))
+
+    // 1. Clicking Configure inside Settings opens natively without locking.
+    unlock(controller)
+    controller.show(section: 2)
+    requests = []
+    press(controller, "Configure")
+    require(controller.phase == .unlocked, "opening Safety filter & openers locked Oshioki")
+    require(requests.isEmpty, "opening Safety filter & openers sent an unexpected request: \(requests)")
+    require(controller.editingSafetyFilter, "editingSafetyFilter was not set")
+    guard let editor = controller.root.body as? SafetyFilterView else {
+        require(false, "root.body is not SafetyFilterView")
+        return
+    }
+    require(editor.hostsArea.text.contains("prod-api = auto_deny"), "hosts text did not load")
+    require(editor.openersEnabled, "openers_enabled did not load")
+
+    // 2. Focus loss locks private Ledger history cleanly while keeping the form & unsaved edits open.
+    editor.apiKeyInput.secret = "ts_live_unsaved_key"
+    editor.hostsArea.text = "prod-api = auto_deny, prod-api-ssh\ndb-01 = annotate"
+    requests = []
+    controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+    require(controller.phase == .locked && controller.contents == nil,
+            "focus loss while editing did not lock private Ledger contents")
+    require(!words(controller).contains(canary), "focus loss while editing leaked private Ledger text")
+    require(requests == [[lockRequest, Int32(OSHIOKI_LEDGER_LOCK_FOCUS), 0]],
+            "focus loss while editing did not notify Rust to lock history")
+    require(controller.editingSafetyFilter && controller.root.body === editor,
+            "focus loss tore down the Safety Filter editor")
+    require(editor.apiKeyInput.secret == "ts_live_unsaved_key", "focus loss wiped unsaved API key")
+    // Rust sending Screen::Locked back must also keep the editor mounted.
+    cover(controller, OSHIOKI_LEDGER_LOCKED)
+    require(controller.editingSafetyFilter && controller.root.body === editor,
+            "Screen::Locked tore down the Safety Filter editor")
+    // Reopening via menu bar while editing must NOT trigger an unlock that wipes unsaved edits.
+    requests = []
+    controller.readyAfterOpening()
+    controller.askAfterOpening()
+    require(requests.isEmpty, "reopening while editing requested an unlock: \(requests)")
+    require(controller.editingSafetyFilter && editor.apiKeyInput.secret == "ts_live_unsaved_key",
+            "reopening while editing lost the unsaved API key")
+
+    // 3. Clipboard, editing, and local undo shortcuts work in Safety Filter inputs.
+    let recorder = RecordingTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+    recorder.string = "hello"
+    editor.addSubview(recorder)
+    require(window.makeFirstResponder(recorder), "recorder refused first responder")
+    require(controller.shortcut(key("a", flags: .command, window)), "Cmd+A failed in safety filter")
+    require(controller.shortcut(key("c", flags: .command, window)), "Cmd+C failed in safety filter")
+    require(controller.shortcut(key("x", flags: .command, window)), "Cmd+X failed in safety filter")
+    require(controller.shortcut(key("v", flags: .command, window)), "Cmd+V failed in safety filter")
+    require(recorder.actions == ["selectAll", "copy", "cut", "pasteAsPlainText"],
+            "unexpected shortcut dispatch: \(recorder.actions)")
+    recorder.removeFromSuperview()
+
+    // Local undo/redo works inside TextArea while LedgerWindow.undoManager stays nil.
+    require(window.undoManager == nil, "LedgerWindow gained a window undo manager")
+    require(window.makeFirstResponder(editor.hostsArea.textView), "hosts TextArea refused focus")
+    let beforeUndo = editor.hostsArea.text
+    editor.hostsArea.textView.insertText("\nadded-host = off", replacementRange: NSRange(location: (beforeUndo as NSString).length, length: 0))
+    require(editor.hostsArea.text.contains("added-host"), "insertText did not modify hosts TextArea")
+    require(controller.shortcut(key("z", flags: .command, window)), "Cmd+Z failed in hosts TextArea")
+    require(editor.hostsArea.text == beforeUndo, "Cmd+Z did not undo in hosts TextArea")
+    require(controller.shortcut(key("z", flags: [.command, .shift], window)), "Shift+Cmd+Z failed in hosts TextArea")
+    require(editor.hostsArea.text.contains("added-host"), "Shift+Cmd+Z did not redo in hosts TextArea")
+
+    require(window.makeFirstResponder(editor.apiKeyInput.field), "API key field refused first responder")
+    require(controller.shortcut(key("a", flags: .command, window)), "Cmd+A failed in API key field")
+    if let fieldEditor = editor.apiKeyInput.field.currentEditor() {
+        require(fieldEditor.selectedRange.length == "ts_live_unsaved_key".count,
+                "Cmd+A did not select all in API key field")
+    }
+
+    // 4. Progressive disclosure shows only provider-relevant fields and never leaks credentials or endpoints across switches.
+    require(editor.endpointInput.superview != nil && editor.promptArea.superview == nil && editor.commandInput.superview == nil,
+            "Jev mode showed CLI-only fields")
+    // Jev with env: ref + unsaved typed key -> Custom HTTP must clear both key, ref, and Jev endpoint.
+    editor.apiKeyRefInput.text = "env:TYPESAFE_API_KEY"
+    editor.apiKeyInput.secret = "ts_live_unsaved_key"
+    editor.selectProvider(3)
+    require(editor.endpointInput.superview != nil && editor.commandInput.superview == nil && editor.promptArea.superview == nil,
+            "Custom HTTP mode did not swap fields")
+    require(editor.apiKeyInput.secret.isEmpty, "switching provider carried over unsaved typed API key")
+    require(editor.apiKeyRefInput.text.isEmpty, "switching from Jev (env:) to Custom HTTP leaked key ref")
+    require(editor.endpointInput.text.isEmpty, "switching from Jev to Custom HTTP leaked Jev endpoint")
+    // Custom HTTP with saved key + custom endpoint -> Claude -> Jev must not leak HTTP key or custom endpoint.
+    editor.endpointInput.text = "https://custom.example/filter"
+    editor.apiKeyRefInput.text = "keychain:oshioki-filter-http"
+    editor.selectProvider(1)
+    require(editor.promptArea.superview != nil && editor.commandInput.superview != nil && editor.endpointInput.superview == nil,
+            "Claude CLI mode did not swap fields")
+    require(editor.apiKeyRefInput.text.isEmpty, "switching from Custom HTTP to Claude leaked HTTP key ref")
+    // Claude with saved key -> Custom HTTP must not leak Claude key ref.
+    editor.apiKeyRefInput.text = "keychain:oshioki-filter-claude"
+    editor.selectProvider(3)
+    require(editor.apiKeyRefInput.text.isEmpty, "switching from Claude to Custom HTTP leaked Claude key ref")
+    // Custom HTTP -> Claude -> Jev must reset endpoint to Jev default and ref to Jev default.
+    editor.endpointInput.text = "https://custom.example/filter"
+    editor.selectProvider(1)
+    // Blank hidden Jev threshold must not break Claude payload.
+    editor.blockThresholdInput.text = ""
+    require(editor.collectFormJson().contains("\"block_deny_text\":\"0.75\""),
+            "blank hidden Jev threshold leaked into Claude form payload")
+    editor.blockThresholdInput.text = "0.75"
+    editor.selectProvider(0)
+    require(editor.endpointInput.text == "https://api.typesafe.ai/v1/systemone",
+            "switching Custom HTTP -> Claude -> Jev leaked custom endpoint")
+    require(editor.apiKeyRefInput.text == "keychain:oshioki-filter-jev",
+            "switching back to Jev did not restore Jev key ref")
+    // Custom HTTP with saved key -> direct Jev must not send HTTP key to Jev.
+    editor.selectProvider(3)
+    editor.apiKeyRefInput.text = "keychain:oshioki-filter-http"
+    editor.selectProvider(0)
+    require(editor.apiKeyRefInput.text == "keychain:oshioki-filter-jev",
+            "switching Custom HTTP -> Jev kept HTTP key ref")
+    editor.selectProvider(2)
+    require(editor.commandInput.superview != nil && editor.promptArea.superview == nil && editor.endpointInput.superview == nil,
+            "Custom command mode did not swap fields")
+    require(editor.apiKeyRefInput.text.isEmpty, "switching to Custom command leaked key ref")
+    editor.selectProvider(0)
+    editor.apiKeyInput.secret = "ts_live_unsaved_key"
+
+    // 5. Failed Save keeps typed API key; successful Save clears it and reloads generated key ref.
+    mockSaveResult = "Save failed: Touch ID cancelled"
+    editor.runSave()
+    pumpMainRunLoop { editor.saveButton.isEnabled }
+    require(editor.statusBanner.text.contains("Touch ID cancelled") && editor.statusBanner.kind == .error,
+            "failed Save status not shown as error")
+    require(editor.apiKeyInput.secret == "ts_live_unsaved_key", "failed Save wiped the user's API key")
+    require(!editor.apiKeyStored, "failed Save marked API key as stored")
+
+    mockSaveResult = "Saved and signed safety filter & openers configuration."
+    editor.apiKeyRefInput.text = ""
+    editor.runSave()
+    pumpMainRunLoop { editor.saveButton.isEnabled }
+    require(editor.statusBanner.text.contains("Saved and signed") && editor.statusBanner.kind == .good,
+            "successful Save status not shown as good")
+    require(editor.apiKeyInput.secret.isEmpty, "successful Save did not clear API key field")
+    require(editor.apiKeyStored, "successful Save did not mark API key as stored")
+    require(editor.apiKeyRefInput.text == "keychain:oshioki-filter-auto",
+            "successful Save did not reload auto-created api_key_ref")
+
+    // Verify status banner classification for real FilterVerdict::label() and unsigned saves.
+    require(SafetyFilterView.classifyReply("Routine (120 ms): ok") == .good, "Routine verdict not classified as good")
+    require(SafetyFilterView.classifyReply("Caution (120 ms): warn") == .caution, "Caution verdict not classified as caution")
+    require(SafetyFilterView.classifyReply("Denied (120 ms): block") == .error, "Denied verdict not classified as error")
+    require(SafetyFilterView.classifyReply("Saved configuration (unsigned — pair this device first).") == .caution,
+            "unsigned save not classified as caution")
+
+    // Test sample shows full wrapped verdict with good tone.
+    editor.runTest()
+    pumpMainRunLoop { editor.testButton.isEnabled }
+    require(editor.statusBanner.text.contains("Routine (120 ms)") && editor.statusBanner.kind == .good,
+            "Test sample status not shown as good")
+
+    // 6. Responsive layout fits every window size and preview mode without clipping.
+    for mode: Int32 in [1, 2, 3, 4] {
+        editor.applyPreview(mode)
+        for size in [(460, 380), (560, 500), (940, 720), (1600, 1000)] {
+            window.setContentSize(NSSize(width: size.0, height: size.1))
+            controller.root.layoutSubtreeIfNeeded()
+            for view in views(controller.root.body) where view is Label || view is Button || view is Popup || view is Switch {
+                guard !view.isHiddenOrHasHiddenAncestor, let parent = view.superview, view.frame.width > 1 else { continue }
+                require(view.frame.minX >= -0.5 && view.frame.maxX <= parent.bounds.width + 0.5,
+                        "safety filter \(type(of: view)) overflowed at \(size), mode \(mode)")
+            }
+        }
+    }
+
+    // 7. Live approvals and sleep/button locks close the editor and wipe secrets.
+    editor.apiKeyInput.secret = "secret_before_approval"
+    controller.approvalWillShow()
+    require(!controller.editingSafetyFilter && controller.phase == .approval && !window.canBecomeKey,
+            "approval did not cover Safety Filter editor")
+    require(editor.apiKeyInput.secret.isEmpty, "approval did not wipe unsaved API key")
+    controller.approvalDidClose()
+
+    unlock(controller)
+    controller.show(section: 2)
+    press(controller, "Configure")
+    let editor2 = controller.root.body as! SafetyFilterView
+    editor2.apiKeyInput.secret = "secret_before_sleep"
+    controller.sleep(Notification(name: NSWorkspace.willSleepNotification))
+    require(!controller.editingSafetyFilter && controller.phase == .locked,
+            "sleep did not close Safety Filter editor")
+    require(editor2.apiKeyInput.secret.isEmpty, "sleep did not wipe unsaved API key")
+
+    controller.remove()
+    oshiokiPreferencesInstall(nil, nil, nil, nil)
+}
+
 @main struct LedgerWindowTest {
     @MainActor static func main() {
         // Never activated and never given a Dock icon or a visible window.
@@ -973,6 +1212,7 @@ private let lockRequest = Int32(OSHIOKI_LEDGER_REQUEST_LOCK)
         hostileTextFitsEverySize()
         historyTouchFitsAndCancels()
         menuBarMarkIsALeaningHash()
+        safetyFilterStaysNativeAndWorks()
         require(!NSApp.windows.contains { $0.isVisible }, "a window reached the screen")
         let timings = measureReceiptUpdates()
         aBrokenLedgerStaysGoneDuringApproval()

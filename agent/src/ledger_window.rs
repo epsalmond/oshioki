@@ -156,6 +156,7 @@ pub struct Picture<'a> {
     pub height: f64,
     pub dark: bool,
     pub section: Section,
+    pub preferences_preview: i32,
     pub selected: usize,
     pub search: &'a str,
     pub outcome: Option<OutcomeFilter>,
@@ -180,6 +181,7 @@ pub fn render(view: LedgerView, picture: &Picture<'_>, path: &Path) -> Result<()
                 Section::Connections => 1,
                 Section::Settings => 2,
             },
+            preferences_preview: picture.preferences_preview,
             selected: picture.selected,
             search: picture.search,
             outcome: picture

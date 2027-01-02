@@ -191,9 +191,26 @@ mod interactive {
         Pressed(Option<usize>),
     }
 
+    struct PrototypePreferencesHost;
+
+    impl oshioki_enclave::PreferencesHost for PrototypePreferencesHost {
+        fn load_json(&self) -> String {
+            r#"{"provider_code":0,"default_policy_code":2,"name":"jev","endpoint":"https://api.typesafe.ai/v1/systemone","model":"jev-latest","api_key_ref":"keychain:oshioki-filter-jev","api_key_stored":true,"command_line":"","timeout_ms_text":"4000","block_deny_text":"0.75","injection_deny_text":"0.70","reason_mismatch_deny_text":"0.20","prompt":"","hosts_text":"prod-api = auto_deny, prod-api-ssh\nbuild-01 = annotate, build-01","openers_enabled":true,"rex_status":"Built-in Rex opener: detected (/opt/homebrew/bin/rex); remote hosts require an opener_host above","openers_json":"{}"}"#.to_owned()
+        }
+
+        fn save_json(&self, _form_json: &str, _api_key: &str) -> String {
+            "Saved and signed safety filter & openers configuration (simulated).".to_owned()
+        }
+
+        fn test_json(&self, _form_json: &str, _api_key: &str) -> String {
+            "Routine (142 ms): Scoped command consistent with stated intent. Risk: routine (97%), Matches reason: 99%.".to_owned()
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn run(scenario: Scenario) -> Result<()> {
         ensure!(oshioki_enclave::app_running(), "AppKit could not start");
+        oshioki_enclave::install_preferences(PrototypePreferencesHost);
         let (send, inputs) = mpsc::channel();
         let pressed = send.clone();
         // Neither handler waits: approvals would share this thread.
@@ -322,6 +339,7 @@ mod pictures {
         height: 600.0,
         dark: false,
         section: Section::Activity,
+        preferences_preview: 0,
         selected: 0,
         search: "",
         outcome: None,
@@ -535,6 +553,52 @@ mod pictures {
                 open(Scenario::Everyday),
                 Picture {
                     confirming: true,
+                    ..settings
+                },
+            ),
+            (
+                "12-safety-filter-jev",
+                open(Scenario::Everyday),
+                Picture {
+                    height: 980.0,
+                    preferences_preview: 1,
+                    ..settings
+                },
+            ),
+            (
+                "12-safety-filter-jev-advanced",
+                open(Scenario::Everyday),
+                Picture {
+                    height: 920.0,
+                    preferences_preview: 2,
+                    ..settings
+                },
+            ),
+            (
+                "12-safety-filter-claude",
+                open(Scenario::Everyday),
+                Picture {
+                    height: 760.0,
+                    preferences_preview: 3,
+                    ..settings
+                },
+            ),
+            (
+                "12-safety-filter-error",
+                open(Scenario::Everyday),
+                Picture {
+                    height: 760.0,
+                    preferences_preview: 4,
+                    ..settings
+                },
+            ),
+            (
+                "12-safety-filter-narrow",
+                open(Scenario::Everyday),
+                Picture {
+                    width: 460.0,
+                    height: 620.0,
+                    preferences_preview: 1,
                     ..settings
                 },
             ),

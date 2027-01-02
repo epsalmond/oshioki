@@ -19,11 +19,16 @@ build=(xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -warnings-as
   -target "$(uname -m)-apple-macosx11.0" -import-objc-header enclave/src/ledger/boundary.h
   -module-cache-path "$out/modules")
 
-# The interface must not be able to authenticate, sign or read a key.
+# The interface must not be able to authenticate, sign or read a key, and must
+# not pull in libswift_Concurrency (Cargo binaries have no LC_RPATH for it).
 "${build[@]}" -emit-object -whole-module-optimization -module-name OshiokiLedger \
   enclave/src/ledger/*.swift -o "$out/ledger.o"
 if nm -u "$out/ledger.o" | grep -E '_OBJC_CLASS_\$_LA|_SecKey|_SecItem|_LAContext'; then
   echo "the Ledger interface refers to an authentication or key API" >&2
+  exit 1
+fi
+if nm -u "$out/ledger.o" | grep -E 'swift_task|\$sScM'; then
+  echo "the Ledger interface refers to the Swift concurrency runtime" >&2
   exit 1
 fi
 

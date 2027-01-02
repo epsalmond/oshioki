@@ -228,6 +228,10 @@ final class SettingRow: FlippedView, Block {
             size = button.naturalSize
         } else if control is Switch {
             size = NSSize(width: 38, height: 22)
+        } else if let popup = control as? Popup {
+            let natural = ceil(popup.fittingSize.width)
+            let capped = min(max(natural, 104), max(width * 0.52, 104))
+            size = NSSize(width: capped, height: 26)
         } else {
             size = NSSize(width: 104, height: 26)
         }

@@ -1,5 +1,5 @@
-//! Safe Rust boundary for the non-locking macOS Filter & Openers Preferences
-//! window (`enclave/src/preferences.m`).
+//! Safe Rust boundary for the native macOS Safety Filter & Session Openers UI
+//! (`enclave/src/ledger/SafetyFilter.swift`).
 
 #![allow(unsafe_code)]
 
@@ -40,7 +40,7 @@ extern "C" fn on_load() -> *mut c_char {
 }
 
 extern "C" fn on_save(json: *const c_char, api_key: *const c_char) -> *mut c_char {
-    // SAFETY: ObjC passes valid NUL-terminated UTF-8 pointers during the call.
+    // SAFETY: Swift passes valid NUL-terminated UTF-8 pointers during the call.
     let (json_str, key_str) = unsafe {
         (
             if json.is_null() {

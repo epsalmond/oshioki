@@ -211,3 +211,10 @@ separately. If you installed a real host plugin during the session,
 Use the [phone](docs/phone-enrollment.md) and
 [Google login](docs/browser-ceremony-relay.md) guides for those acceptance
 journeys. Record the build, what the person observed, and any untested path.
+
+## License
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in Oshioki, as defined in the Apache-2.0 license, is dual
+licensed under the [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE)
+licenses, without any additional terms or conditions.

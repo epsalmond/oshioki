@@ -487,6 +487,7 @@ pub struct LedgerRender<'a> {
     pub height: f64,
     pub dark: bool,
     pub section: i32,
+    pub preferences_preview: i32,
     pub selected: usize,
     pub search: &'a str,
     /// Counted from "any" at 0.
@@ -518,6 +519,7 @@ pub fn render_ledger(
         selected: options.selected,
         outcome: options.outcome,
         section: options.section,
+        preferences_preview: options.preferences_preview,
         dark: options.dark,
         confirming: options.confirming,
         reading: options.reading,
@@ -1017,6 +1019,7 @@ struct RawRender {
     selected: usize,
     outcome: usize,
     section: i32,
+    preferences_preview: i32,
     dark: bool,
     confirming: bool,
     reading: bool,
@@ -1035,7 +1038,7 @@ const _: () = {
     assert!(size_of::<RawContents>() == 104);
     assert!(size_of::<RawScreen>() == 48);
     assert!(size_of::<RawCopy>() == 232);
-    assert!(size_of::<RawRender>() == 48);
+    assert!(size_of::<RawRender>() == 56);
 };
 
 unsafe extern "C" {
