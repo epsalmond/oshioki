@@ -74,8 +74,13 @@ sudo install-oshioki-hook --disable-prelaunch
 sudo oshioki revoke <fingerprint>
 ```
 
-See [device revocation](docs/configuration.md#device-revocation) for ownership
-and retry behavior.
+If a paired device was lost or stolen, disconnect the Mac from the network
+before letting the approval time out to password fallback (otherwise someone
+holding the device could sign a denial and block fallback). On Macs enforcing
+smart cards (no password fallback), run both commands from a retained or
+recovery root shell without `sudo`. See
+[device revocation](docs/configuration.md#device-revocation) for ownership and
+retry behavior.
 
 ## Restore ordinary sudo
 

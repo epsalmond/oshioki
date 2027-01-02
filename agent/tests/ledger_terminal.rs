@@ -206,7 +206,7 @@ fn locking_clears_content_search_selection_and_section() {
     ));
     let locked = text(&mut screen, STANDARD);
     assert!(locked.contains("Oshioki is locked"));
-    for private in ["docker", "nas", "codex", "Activity", "sample-mac"] {
+    for private in ["docker", "nerv-magi-01", "codex", "Activity", "sample-mac"] {
         assert!(!locked.contains(private), "{private} survived the lock");
     }
 

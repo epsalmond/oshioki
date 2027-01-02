@@ -43,17 +43,17 @@ The installer fetches the latest MSI, `SHA256SUMS`, and
 [archive key](apt-repository.md), and runs `msiexec.exe`. The MSI has no
 Authenticode signature, so Windows may show **Unknown publisher**.
 
-To install a specific release from a local download folder instead (or pin the
-SHA-256 of `verify-msi.ps1`), run [windows/install-msi.ps1](../windows/install-msi.ps1)
-in that folder:
+To install a specific release or use a pre-downloaded release folder (do not
+execute a user-writable checkout script elevated):
 
 ```powershell
-& C:\src\oshioki\windows\install-msi.ps1 -Version X.Y.Z
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/epsalmond/oshioki/main/windows/install-msi.ps1))) -Version X.Y.Z
 ```
 
-Pass `-ExpectedVerifierSha256 <SHA256>` to pin `verify-msi.ps1`, or run
-`windows\verify-msi.ps1 -Version X.Y.Z` as a regular user to verify without
-installing.
+Pass `-Directory C:\path\to\release` to verify a local download folder, or
+`-ExpectedVerifierSha256 <SHA256>` to pin `verify-msi.ps1`. To check a download
+without elevating or installing, run `windows\verify-msi.ps1 -Version X.Y.Z`
+in a regular PowerShell session.
 
 The MSI installs `osudo.exe`, `OshiokiElevation`, `oshioki_uac_cp.dll`,
 `setup.ps1`, and `verify-msi.ps1` into `%ProgramFiles%\Oshioki` and adds that
@@ -106,7 +106,8 @@ directly. Open a new terminal to pick up `PATH`.
    as the allowed standard user.
 
 For offline Mac pinning without an HTTP enrollment server, export the public
-record with `oshioki-agent device-record` and run
+record with `oshioki-agent device-record`, confirm the fingerprint from
+`oshioki-agent show` over an independent trusted channel, and run
 `& "$bin\oshioki-elevation-service.exe" pin-record .\mac.json`.
 
 ## Desktop UAC behavior

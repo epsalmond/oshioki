@@ -1059,7 +1059,9 @@ static NSTimeInterval NextVisibilityPollDelay(void) {
     self.surface.needsDisplay = YES;
     [self layoutFooter];
     if (changed && self.window.keyWindow && !self.reflowingDisplay) {
-        NSString *message = [NSString stringWithFormat:@"%@. %@", self.status.stringValue, self.instructions.stringValue];
+        NSString *message = self.instructions.stringValue.length > 0
+            ? [NSString stringWithFormat:@"%@. %@", self.status.stringValue, self.instructions.stringValue]
+            : self.status.stringValue;
         NSAccessibilityPostNotificationWithUserInfo(self.surface, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: message, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
     }
@@ -1104,6 +1106,9 @@ static NSTimeInterval NextVisibilityPollDelay(void) {
     CGFloat statusHeight = WrappedLabel(self.status, status, textWidth);
     BOOL hasInstructions = instructions.length > 0;
     self.instructions.hidden = !hasInstructions;
+    if (!hasInstructions) {
+        self.instructions.stringValue = @"";
+    }
     CGFloat instructionsHeight = hasInstructions ? WrappedLabel(self.instructions, instructions, textWidth) : 0;
     CGFloat totalHeight = hasInstructions ? (statusHeight + 3 + instructionsHeight) : statusHeight;
     CGFloat textTop = midY - totalHeight / 2;

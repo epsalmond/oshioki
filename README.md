@@ -68,13 +68,16 @@ echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/oshioki-archive-keyring.gpg] h
 sudo apt update && sudo apt install -y oshioki
 ```
 
-To use a paired Mac's Touch ID for `sudo` on that Linux host (after creating
+To use a paired Mac's Touch ID for `sudo` on that Linux host (keep a second
+root shell open until `sudo -k && sudo true` succeeds; create
 `/etc/oshioki/install.env` per [remote sudo](docs/remote-sudo.md)):
 
 ```sh
 sudo /usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env
 sudo /usr/share/oshioki/oshioki enroll   # then run `oshioki-agent pair - --label my-mac` on the Mac
+sudo /usr/share/oshioki/oshioki test
 sudo /usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env
+sudo -k && sudo true
 ```
 
 Archive key fingerprint: `AA93668ABF0040387C7EB51C1632F50E2226409D`
@@ -89,7 +92,8 @@ irm https://raw.githubusercontent.com/epsalmond/oshioki/main/windows/install-msi
 
 Downloads the latest MSI, verifies its signed provenance (`gpgv.exe` from Git
 for Windows or GnuPG), and installs `osudo`, `OshiokiElevation`, and Desktop
-UAC. Then pair a Mac or phone via the [Windows guide](docs/windows.md#configure-and-pair).
+UAC. Keep an independent local administrator account for recovery, then pair a
+Mac or phone via the [Windows guide](docs/windows.md#configure-and-pair).
 
 **Coding agent skill (optional):** teach Codex / Claude Code to attach
 `OSHIOKI_REASON` and handle safety-filter feedback:

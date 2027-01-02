@@ -76,8 +76,8 @@ Unix workspace includes platform-specific sudo, PAM and agent binaries.
 Run these commands in elevated PowerShell on a disposable test machine.
 
 ```powershell
-cargo test --locked -p oshioki-windows -p oshioki-uac-cp
-cargo clippy --locked -p oshioki-windows -p oshioki-uac-cp --all-targets -- -D warnings
+cargo test --locked -p oshioki-windows -p oshioki-windows-uac-cp
+cargo clippy --locked -p oshioki-windows -p oshioki-windows-uac-cp --all-targets -- -D warnings
 .\windows\test-msi.ps1
 .\windows\build-msi.ps1
 .\windows\test-release.ps1

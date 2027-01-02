@@ -988,7 +988,6 @@ function presentCommand(request, acknowledgement) {
     }
     review("runas", effective == null ? (request.runas_uid === 0 ? "UID 0 · root" : `UID ${request.runas_uid}`)
       : `Real UID ${request.runas_uid} · effective UID ${effective}`);
-    void count;
   } else {
     const title = effective == null && request.runas_uid === 0 ? "Run as administrator" :
       "Run as UID " + (effective ?? request.runas_uid);

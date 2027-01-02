@@ -50,11 +50,16 @@ Keep a second root shell open while rotating:
 1. Back up `/etc/oshioki/{config.env,install.env}` (and for managed brokers,
    `/etc/oshioki-phone-server/{credentials.json,nats.conf}` on Linux or
    `/Library/Application Support/Oshioki/phone-server/etc/` on macOS).
-2. Update the broker password and restart NATS (`sudo systemctl restart oshioki-phone-server-nats.service`
-   or `sudo launchctl kickstart -k system/com.oshioki.phone-server.nats`).
-3. Update `NATS_PASS` in `/etc/oshioki/config.env` and `/etc/oshioki/install.env`
-   (keeping `0600` root ownership).
-4. Verify with `sudo oshioki test` and `sudo -k && sudo true`.
+2. For a **managed broker**, update both `hook_pass` in `credentials.json`
+   (`0600`) and the `oshioki-hook` password in `nats.conf` (`0640`), then
+   restart NATS (`sudo systemctl restart oshioki-phone-server-nats.service` or
+   `sudo launchctl kickstart -k system/com.oshioki.phone-server.nats`). For an
+   **external broker**, create the new hook user and keep the old account
+   active until the replacement is verified.
+3. Update `NATS_USER` / `NATS_PASS` in `/etc/oshioki/config.env` and
+   `/etc/oshioki/install.env` (keeping `0600` root ownership).
+4. Verify with `sudo oshioki test` and `sudo -k && sudo true` before retiring
+   the old account.
 
 ## 2. Enroll
 

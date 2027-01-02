@@ -33,6 +33,33 @@ if (!$SkipPayloadMatch) {
             (Get-FileHash -LiteralPath $expected).Hash) { throw "Wrong MSI contents for $name" }
     }
     Write-Host "Verified release MSI payload at $msi"
+    # Verify windows/install-msi.ps1 parses cleanly under iex/scriptblock execution,
+    # validates arguments in body (PowerShell #8778), does not leak ErrorActionPreference,
+    # and refuses missing files when -Directory is passed explicitly.
+    $installSrc = Get-Content -LiteralPath 'windows\install-msi.ps1' -Raw
+    $installSb = [scriptblock]::Create($installSrc)
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $badErr = $null
+        try { & $installSb -Version 'not-a-version' } catch { $badErr = $_.Exception.Message }
+        if ($badErr -notlike 'Invalid -Version*') { throw "install-msi.ps1 bad -Version check failed: $badErr" }
+        if ($ErrorActionPreference -ne 'Continue') { throw 'install-msi.ps1 leaked ErrorActionPreference' }
+        $emptyDir = Join-Path $out ("empty-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $emptyDir -Force | Out-Null
+        try {
+            $dirErr = $null
+            try { & $installSb -Version '0.10.2' -Directory $emptyDir } catch { $dirErr = $_.Exception.Message }
+            if ($dirErr -notlike '*Missing required release file*') {
+                throw "install-msi.ps1 explicit -Directory check failed: $dirErr"
+            }
+        } finally {
+            Remove-Item -LiteralPath $emptyDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Write-Host 'Verified windows/install-msi.ps1 scriptblock execution and argument guards'
 }
 if (!$HostedRunner) { return }
 $bin = Join-Path $env:ProgramFiles 'Oshioki'

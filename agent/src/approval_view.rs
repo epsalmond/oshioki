@@ -713,7 +713,6 @@ impl ApprovalView {
             .map(|value| display.text(value))
             .unwrap_or_default();
         let signature_scope = Cow::Borrowed("");
-        let _ = count;
         Self {
             title,
             command_label,

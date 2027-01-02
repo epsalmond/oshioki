@@ -240,7 +240,10 @@ static void TestFooterOrder(CGFloat width) {
             CGFloat sealLeft = width - review.surface.inset - review.surface.sealSize;
             Require(NSMinX(deny) == review.surface.inset, "Deny must be on the Escape side");
             for (NSTextField *label in @[review.status, review.instructions]) {
-                if (label.hidden) continue;
+                if (label.hidden) {
+                    Require(label.stringValue.length == 0, "hidden footer label must clear stale text");
+                    continue;
+                }
                 NSParagraphStyle *style = [label.attributedStringValue attribute:NSParagraphStyleAttributeName
                                                                          atIndex:0 effectiveRange:NULL];
                 Require(style.alignment == NSTextAlignmentRight, "instructions must sit next to the seal");

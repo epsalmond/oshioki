@@ -65,9 +65,9 @@ sudo /usr/share/oshioki/oshioki status
 sudo /usr/share/oshioki/oshioki test
 ```
 
-Once the test approval succeeds on your Mac,
-[activate sudo](install.md#activate-a-manually-configured-sudo-host) and run a
-cold `sudo -k && sudo true`.
+Once the test approval succeeds on your Mac, keep a second root shell open,
+[activate sudo](install.md#activate-a-manually-configured-sudo-host), and run a
+cold `sudo -k && sudo true` before closing the recovery shell.
 
 ## Local and remote together
 

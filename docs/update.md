@@ -5,8 +5,9 @@ server/browser, and browser relay peers). Routine updates preserve enrolled
 devices and fingerprints—do not re-enroll.
 
 Keep a second root/administrator shell open and back up `/etc/oshioki` (or
-`%ProgramData%\Oshioki` on Windows), agent state, and server SQLite +
-`vapid-private.pem` before upgrading.
+`%ProgramData%\Oshioki` on Windows), agent state, and server state before
+upgrading. Stop `oshioki-server` before copying `state.sqlite3` so the backup
+doesn't miss WAL contents, and keep `vapid-private.pem` beside it.
 
 ## Check for a newer release
 
@@ -18,8 +19,9 @@ Contacts GitHub only on demand and changes nothing.
 ## Windows
 
 From an administrator PowerShell 7 session in the target release's download
-folder, run the installed verifier (or `windows\install-msi.ps1` if upgrading
-from a release before `verify-msi.ps1` was bundled):
+folder, run the installed verifier (if upgrading from a release before
+`verify-msi.ps1` was bundled, use the one-liner in [Windows install](windows.md#install)
+instead of running a user-writable checkout script elevated):
 
 ```powershell
 $version = 'X.Y.Z'
