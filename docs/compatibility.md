@@ -22,9 +22,8 @@ existing test vectors do not change.
 The supported unit is the Windows x64 MSI, including `osudo.exe`, the
 `OshiokiElevation` LocalSystem service, and `oshioki_uac_cp.dll` (the Desktop
 UAC Credential Provider). Only versions with a published MSI are installation
-targets. The experimental 0.5.2 branch requires
-[one-time migration](windows.md#prototype-migration). No release through
-0.6.3 included Windows.
+targets (the earlier experimental 0.5.2 PowerShell service must be uninstalled
+before installing the MSI).
 
 Both ends of a version change must allow the move. Each package takes its
 floor from `packaging/oldest-direct-upgrade`. The installed version and its
@@ -130,9 +129,10 @@ root-managed system services under a dedicated unprivileged account
 `/etc/oshioki-phone-server` (Linux) or
 `/Library/Application Support/Oshioki/phone-server/etc` (macOS) and runtime
 state under `/var/lib/oshioki/phone-server` (Linux) or
-`/Library/Application Support/Oshioki/phone-server/state` (macOS). The SQLite
-schema (`user_version` 5), wire formats, cryptographic domains, browser origin,
-RP ID, and ports do not change.
+`/Library/Application Support/Oshioki/phone-server/state` (macOS). Wire
+formats, cryptographic domains, browser origin, RP ID, and ports do not
+change across this service-layout migration (SQLite schema migrations follow
+the [SQLite rule](#sqlite-rule) below, currently `user_version` 6).
 
 Re-running `oshioki-phone-setup` on a host with a `0.8.0` user-level setup
 under `~/.local/share/oshioki/phone-server` migrates in place:

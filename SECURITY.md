@@ -177,9 +177,9 @@ desktop session.
 
 Windows administrators and SYSTEM control the installation, pipe policy
 and private state. Protect backups of `%ProgramData%\Oshioki` the same way.
-Check the [signed release provenance](docs/windows.md#get-and-verify-the-installer)
+Check the [signed release provenance](docs/windows.md#install)
 before installation. The MSI lacks an Authenticode publisher signature.
-See [Windows recovery and revocation](docs/windows.md#revoke-and-recover).
+See [Windows recovery and revocation](docs/windows.md#troubleshooting-revocation-and-removal).
 
 ## Scope notes for reviewers
 

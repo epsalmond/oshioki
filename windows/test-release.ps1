@@ -33,6 +33,42 @@ if (!$SkipPayloadMatch) {
             (Get-FileHash -LiteralPath $expected).Hash) { throw "Wrong MSI contents for $name" }
     }
     Write-Host "Verified release MSI payload at $msi"
+    # Verify windows/install-msi.ps1 parses and runs cleanly under real Invoke-Expression
+    # (catching PowerShell #8778 ValidatePattern and ErrorActionPreference leaks), and
+    # refuses missing files when -Directory is passed explicitly.
+    $installSrc = Get-Content -LiteralPath 'windows\install-msi.ps1' -Raw
+    $installSb = [scriptblock]::Create($installSrc)
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $iexSentinel = 'OSHIOKI-IEX-TEST-SENTINEL'
+        function Invoke-RestMethod { throw $iexSentinel }
+        try {
+            $iexErr = $null
+            try { Invoke-Expression $installSrc } catch { $iexErr = $_.Exception.Message }
+            if ($iexErr -cne $iexSentinel) { throw "install-msi.ps1 Invoke-Expression check failed: $iexErr" }
+            if ($ErrorActionPreference -ne 'Continue') { throw 'install-msi.ps1 leaked ErrorActionPreference under Invoke-Expression' }
+        } finally {
+            Remove-Item -Path Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
+        }
+        $badErr = $null
+        try { & $installSb -Version 'not-a-version' } catch { $badErr = $_.Exception.Message }
+        if ($badErr -notlike 'Invalid -Version*') { throw "install-msi.ps1 bad -Version check failed: $badErr" }
+        $emptyDir = Join-Path $out ("empty-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $emptyDir -Force | Out-Null
+        try {
+            $dirErr = $null
+            try { & $installSb -Version '0.10.2' -Directory $emptyDir } catch { $dirErr = $_.Exception.Message }
+            if ($dirErr -notlike '*Missing required release file*') {
+                throw "install-msi.ps1 explicit -Directory check failed: $dirErr"
+            }
+        } finally {
+            Remove-Item -LiteralPath $emptyDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Write-Host 'Verified windows/install-msi.ps1 Invoke-Expression execution and argument guards'
 }
 if (!$HostedRunner) { return }
 $bin = Join-Path $env:ProgramFiles 'Oshioki'

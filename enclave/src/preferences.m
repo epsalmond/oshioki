@@ -196,7 +196,7 @@ static NSScrollView *PrefsTextArea(NSView *parent, NSRect frame, NSTextView **ou
 
     PrefsLabel(doc, @"Session openers (opt-in; remote hosts require opener_host above)", NSMakeRect(x, y, 580, 20), YES);
     y += 24;
-    self.openersEnabledCheck = [NSButton checkboxWithTitle:@"Enable session opener pill in approval window (Touch ID signs on Save)" target:nil action:nil];
+    self.openersEnabledCheck = [NSButton checkboxWithTitle:@"Enable session opener pill (host reports pane ID; Touch ID signs on Save)" target:nil action:nil];
     self.openersEnabledCheck.frame = NSMakeRect(x, y, 560, 20);
     [doc addSubview:self.openersEnabledCheck];
     y += 26;

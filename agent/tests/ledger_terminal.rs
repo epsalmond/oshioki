@@ -206,7 +206,7 @@ fn locking_clears_content_search_selection_and_section() {
     ));
     let locked = text(&mut screen, STANDARD);
     assert!(locked.contains("Oshioki is locked"));
-    for private in ["docker", "nas", "codex", "Activity", "sample-mac"] {
+    for private in ["docker", "nerv-magi-01", "codex", "Activity", "sample-mac"] {
         assert!(!locked.contains(private), "{private} survived the lock");
     }
 
@@ -497,19 +497,19 @@ fn search_and_filters_narrow_the_list_and_keep_letters_out_of_commands() {
     screen.paste("build-vm\ndocker\x1b", Instant::now());
     press(&mut screen, KeyCode::Enter);
     let shown = text(&mut screen, STANDARD);
-    assert!(shown.contains("build-vm · docker") && !shown.contains("nas · systemctl"));
+    assert!(shown.contains("build-vm · docker") && !shown.contains("nerv-magi-01 · systemctl"));
 
     press(&mut screen, KeyCode::Esc);
     press(&mut screen, KeyCode::Char('o'));
     press(&mut screen, KeyCode::Char('o'));
     let shown = text(&mut screen, STANDARD);
-    assert!(shown.contains("nas · reboot") && !shown.contains("nas · systemctl"));
+    assert!(shown.contains("nerv-magi-01 · reboot") && !shown.contains("nerv-magi-01 · systemctl"));
     press(&mut screen, KeyCode::Esc);
-    assert!(text(&mut screen, STANDARD).contains("nas · systemctl"));
+    assert!(text(&mut screen, STANDARD).contains("nerv-magi-01 · systemctl"));
 
     // A paste anywhere else presses nothing.
     screen.paste("3\n\n", Instant::now());
-    assert!(text(&mut screen, STANDARD).contains("nas · systemctl"));
+    assert!(text(&mut screen, STANDARD).contains("nerv-magi-01 · systemctl"));
 }
 
 #[test]

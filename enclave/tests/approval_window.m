@@ -123,7 +123,7 @@ static OshiokiReview *FixtureWithContext(NSString *command, NSSize available,
     NSData *logo = [NSData dataWithContentsOfFile:@"assets/oshioki-cli.png"];
     NSArray *fields = @[
         @"Run as administrator on WWWWWWWWWWWWWWWW", @"", command, @"", @"Environment (2)",
-        @"PATH=one\nPATH=two", @"Signs only this command.", @"",
+        @"PATH=one\nPATH=two", @"", @"",
         @"", @"", @"Requested by", @"demo (UID 501)", @"Target account", @"UID 0",
         @"Working folder", @"/srv", @"Caller chain", @"sudo (123) → shell (122)",
         @"Requester’s label", @"Example", @"", @"",
@@ -240,6 +240,10 @@ static void TestFooterOrder(CGFloat width) {
             CGFloat sealLeft = width - review.surface.inset - review.surface.sealSize;
             Require(NSMinX(deny) == review.surface.inset, "Deny must be on the Escape side");
             for (NSTextField *label in @[review.status, review.instructions]) {
+                if (label.hidden) {
+                    Require(label.stringValue.length == 0, "hidden footer label must clear stale text");
+                    continue;
+                }
                 NSParagraphStyle *style = [label.attributedStringValue attribute:NSParagraphStyleAttributeName
                                                                          atIndex:0 effectiveRange:NULL];
                 Require(style.alignment == NSTextAlignmentRight, "instructions must sit next to the seal");
@@ -552,10 +556,8 @@ static void TestAgentContextFilterAndOpener(void) {
     Require(review.agentCard != nil && !review.agentCard.hidden, "agent card missing");
     Require(!review.agentHeader.hidden && !review.agentBadge.hidden, "unverified header hidden");
     Require(review.filterCard != nil && !review.filterCard.hidden, "filter card missing");
-    Require(review.openerButton != nil && [review.openerButton.title containsString:@"Rex"],
-            "header pill opener missing");
-    Require([review.openerButton.title containsString:@"unverified"],
-            "opener pill title must visibly mark locator as unverified");
+    Require(review.openerButton != nil && [review.openerButton.title isEqualToString:@"Open in Rex ↗"],
+            "header pill opener missing or unexpected title");
     Require([review.openerButton.toolTip containsString:@"unverified"],
             "opener pill tooltip must warn locator is unverified");
     openerClicked = NO;
@@ -609,7 +611,7 @@ static OverlayTestReview *MakeOverlayReview(void) {
     NSData *logo = [NSData dataWithContentsOfFile:@"assets/oshioki-cli.png"];
     NSArray *fields = @[
         @"Run as administrator on build", @"", @"/usr/bin/id -u", @"", @"Environment (2)",
-        @"PATH=one\nPATH=two", @"Signs only this command.", @"",
+        @"PATH=one\nPATH=two", @"", @"",
         @"", @"", @"Requested by", @"demo (UID 501)", @"Target account", @"UID 0",
         @"Working folder", @"/srv", @"Caller chain", @"sudo (123) → shell (122)",
         @"Requester’s label", @"Overlay test", @"", @"",

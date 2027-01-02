@@ -948,7 +948,6 @@ function presentCommand(request, acknowledgement) {
   const editorLabel = document.getElementById("editor-label");
   const editorValue = document.getElementById("editor");
   const executionElement = document.getElementById("execution");
-  const scopeElement = document.getElementById("signature-scope");
   const details = request.execution ? executionDetails(request.execution, request.cwd) : "";
   let warning = "";
 
@@ -989,9 +988,6 @@ function presentCommand(request, acknowledgement) {
     }
     review("runas", effective == null ? (request.runas_uid === 0 ? "UID 0 · root" : `UID ${request.runas_uid}`)
       : `Real UID ${request.runas_uid} · effective UID ${effective}`);
-    if (scopeElement) {
-      scopeElement.textContent = count === 1 ? "Signs only this file edit." : `Signs only editing these ${count} files.`;
-    }
   } else {
     const title = effective == null && request.runas_uid === 0 ? "Run as administrator" :
       "Run as UID " + (effective ?? request.runas_uid);
@@ -1006,7 +1002,6 @@ function presentCommand(request, acknowledgement) {
     review("command", request.command, quoteArgument);
     document.getElementById("executable").hidden = request.command === request.argv[0];
     reviewLines("argv", request.argv.map(quoteArgument).join("\n"), " ");
-    if (scopeElement) scopeElement.textContent = "Signs only this command.";
   }
 
   reviewAccount("user", request.user, request.uid);

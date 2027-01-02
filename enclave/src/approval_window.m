@@ -604,7 +604,7 @@ static NSTimeInterval NextVisibilityPollDelay(void) {
 
     self.openerButton = nil;
     if (copy[FieldOpenerLabel].length > 0) {
-        NSString *pillTitle = [NSString stringWithFormat:@"Open in %@ (unverified) ↗", copy[FieldOpenerLabel]];
+        NSString *pillTitle = [NSString stringWithFormat:@"Open in %@ ↗", copy[FieldOpenerLabel]];
         NSDictionary *pillAttrs = @{
             NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
             NSForegroundColorAttributeName: Ink(),
@@ -614,7 +614,7 @@ static NSTimeInterval NextVisibilityPollDelay(void) {
         NSSize textSize = [pillTitle sizeWithAttributes:pillAttrs];
         CGFloat pillWidth = ceil(textSize.width) + 18;
         if (pillWidth > maxPillWidth) {
-            pillTitle = [NSString stringWithFormat:@"%@ (unverified) ↗", copy[FieldOpenerLabel]];
+            pillTitle = [NSString stringWithFormat:@"%@ ↗", copy[FieldOpenerLabel]];
             textSize = [pillTitle sizeWithAttributes:pillAttrs];
             pillWidth = ceil(textSize.width) + 18;
         }
@@ -627,7 +627,7 @@ static NSTimeInterval NextVisibilityPollDelay(void) {
             pill.bordered = NO;
             pill.attributedTitle = [[NSAttributedString alloc] initWithString:pillTitle attributes:pillAttrs];
             pill.accessibilityLabel = pillTitle;
-            pill.toolTip = @"Agent-reported session locator (unverified)";
+            pill.toolTip = @"Jump to agent-reported session (unverified locator)";
             pill.accessibilityHelp = @"Opens the session locator reported by the requesting agent (unverified).";
             pill.frame = NSMakeRect(pillX, logoTop + (logoSize - 24) / 2, pillWidth, 24);
             [self.surface addSubview:pill];
@@ -1059,7 +1059,9 @@ static NSTimeInterval NextVisibilityPollDelay(void) {
     self.surface.needsDisplay = YES;
     [self layoutFooter];
     if (changed && self.window.keyWindow && !self.reflowingDisplay) {
-        NSString *message = [NSString stringWithFormat:@"%@. %@", self.status.stringValue, self.instructions.stringValue];
+        NSString *message = self.instructions.stringValue.length > 0
+            ? [NSString stringWithFormat:@"%@. %@", self.status.stringValue, self.instructions.stringValue]
+            : self.status.stringValue;
         NSAccessibilityPostNotificationWithUserInfo(self.surface, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: message, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
     }
@@ -1102,10 +1104,16 @@ static NSTimeInterval NextVisibilityPollDelay(void) {
     CGFloat x = NSMaxX(self.denyButton.frame) + 9;
     CGFloat textWidth = NSMinX(seal) - x - SealTraceLength - 4;
     CGFloat statusHeight = WrappedLabel(self.status, status, textWidth);
-    CGFloat instructionsHeight = WrappedLabel(self.instructions, instructions, textWidth);
-    CGFloat textTop = midY - (statusHeight + 3 + instructionsHeight) / 2;
+    BOOL hasInstructions = instructions.length > 0;
+    self.instructions.hidden = !hasInstructions;
+    if (!hasInstructions) {
+        self.instructions.stringValue = @"";
+    }
+    CGFloat instructionsHeight = hasInstructions ? WrappedLabel(self.instructions, instructions, textWidth) : 0;
+    CGFloat totalHeight = hasInstructions ? (statusHeight + 3 + instructionsHeight) : statusHeight;
+    CGFloat textTop = midY - totalHeight / 2;
     self.status.frame = NSMakeRect(x, textTop, textWidth, statusHeight);
-    self.instructions.frame = NSMakeRect(x, textTop + statusHeight + 3, textWidth, instructionsHeight);
+    self.instructions.frame = NSMakeRect(x, textTop + statusHeight + (hasInstructions ? 3 : 0), textWidth, instructionsHeight);
     CGFloat iconSize = sealSize == 64 ? 38 : 29;
     NSRect iconFrame = NSMakeRect(NSMidX(seal) - iconSize / 2, midY - iconSize / 2, iconSize, iconSize);
     NSSize nativeSize = self.authView.fittingSize;

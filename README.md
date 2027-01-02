@@ -1,97 +1,133 @@
 # Oshioki
 
-<p align="center"><img src="assets/oshioki.svg" alt="Oshioki logo" width="160"></p>
-
 Oshioki (お仕置き) means punishment.
 
-Approve a `sudo` command from a phone, a desktop browser or a Mac.
-Oshioki encrypts the command and environment for your enrolled devices.
-The requesting host verifies your signature before it runs the command.
+<p align="left"><img src="assets/oshioki.svg" alt="Oshioki logo" width="120"></p>
+
+Approve sudo, UAC, and agent requests remotely with Touch ID or Passkeys.
+
+Requests are encrypted, approvals are signed.
+
+Transport over Tailscale or NATS.
 
 <p align="center">
-  <img src="docs/images/browser-requests.png" width="29%" alt="Phone inbox with three pending requests and notification status">
-  <img src="docs/images/browser-sudo.png" width="59%" alt="Browser approval for restarting Caddy, with the caller, target account, working folder and environment disclosure">
+  <img src="docs/images/mac-approval-prompt.png" width="46%" alt="Mac Touch ID approval prompt showing a command, unverified agent claim, safety filter banner, session opener button, and Touch ID sensor">
+  <img src="docs/images/windows-uac-browser.png" width="46%" alt="Browser passkey approval for a Windows Desktop UAC prompt showing verified publisher, target executable, dedicated local administrator account, and Zone 0 origin">
 </p>
 
-## Approve in a browser
+## Mac Touch ID & Ledger
 
-[Enroll a browser](docs/phone-enrollment.md), open a notification or
-choose a request from the inbox, then review the details and use your
-passkey. On a compatible iPhone you can use Face ID. Your device chooses
-the verification method. Web Push is optional. If you miss a notification,
-open `/setup` and tap **Refresh** before the request expires.
+Approve local or remote `sudo`, `sudoedit`, Windows `osudo`, and Windows
+Desktop UAC prompts from a native macOS window with Touch ID. Approval prompts
+can include an agent's unverified explanation (`OSHIOKI_REASON`), opt-in
+session jump links (`Open in Rex ↗`), and approver-side safety filter checks
+(`annotate` or `auto_deny`).
 
-- **One host on Tailscale** — [Start a private approval server](docs/phone-enrollment.md#1-make-the-server-reachable)
-  with Tailscale Serve and a local broker.
-- **Several hosts on a tailnet** — [Connect directly over HTTPS](docs/tailscale.md)
-  to a separate Linux server. Assign each requester a sudo or tool grant.
-- **Codex or Claude Code** — [Approve one tool invocation](docs/harness-approvals.md)
-  from your browser without changing sudo.
+Click the Oshioki menu bar icon (or run `oshioki-agent ui`) to unlock the
+Touch-ID-gated **Ledger** for recorded approvals, denials, filter auto-denials,
+and connected hosts.
 
-Native Mac approvals use Touch ID and work locally through a Unix socket
-or remotely over NATS with JetStream. Windows `osudo` requests for SYSTEM
-commands require a paired Mac.
+<p align="center">
+  <img src="docs/images/mac-ledger.png" width="88%" alt="Mac Oshioki Ledger Activity view showing approved requests, signed denials, and a safety filter auto-denied shell command">
+</p>
+
+## Phone & browser passkeys
+
+[Enroll a browser](docs/phone-enrollment.md), tap a notification or open the
+inbox at `/setup`, review the request, and approve with your passkey (such as
+Face ID on iPhone).
+
+<p align="center">
+  <img src="docs/images/browser-requests.png" width="29%" alt="Browser inbox showing pending sudo, authentication, tool permission, and Windows UAC requests">
+  <img src="docs/images/browser-sudo.png" width="59%" alt="Browser sudo approval showing command, unverified agent claim, caller chain, working folder, and environment disclosure">
+</p>
+
+- **Single host on Tailscale** — [Managed Tailscale Serve](docs/phone-enrollment.md#1-make-the-server-reachable) with a local broker.
+- **Multiple hosts on a tailnet** — [Direct HTTPS over Tailscale](docs/tailscale.md) to a Linux approval server.
+- **Codex or Claude Code** — [Approve individual tool calls](docs/harness-approvals.md) from a browser without changing sudo.
+- **Windows 11 x64** — [Desktop UAC](docs/windows.md) with Mac Touch ID or browser passkeys (local password fallback under **More choices**), and `osudo` for noninteractive `SYSTEM` commands with a paired Mac.
 
 ## Install
 
-macOS (Apple Silicon):
+**macOS (Apple Silicon):**
 
 ```sh
 brew install epsalmond/oshioki/oshioki
 oshioki-laptop-setup --local
 ```
 
-On Debian or Ubuntu (amd64), follow the [signed apt repository
-guide](docs/apt-repository.md) to install the prerequisites, verify the
-archive key, and install Oshioki.
+**Debian / Ubuntu (amd64):**
 
-For a one-time install without configuring the repository, download the amd64
-`.deb` from the [latest release](https://github.com/epsalmond/oshioki/releases)
-and run `sudo apt install ./oshioki_X.Y.Z_amd64.deb`.
+```sh
+# Add the signed apt repository so apt update/upgrade keeps Oshioki current
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://epsalmond.github.io/oshioki/oshioki-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/oshioki-archive-keyring.gpg >/dev/null
+echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/oshioki-archive-keyring.gpg] https://epsalmond.github.io/oshioki stable main' \
+  | sudo tee /etc/apt/sources.list.d/oshioki.list >/dev/null
+sudo apt update && sudo apt install -y oshioki
+```
 
-On Windows 11 x64, use the [MSI and Mac pairing guide](docs/windows.md).
-To check for a newer release, run `osudo --check-update` on Windows or
-`/usr/share/oshioki/oshioki check-update` on Debian or Ubuntu. The check
-contacts GitHub only on request.
+To use a paired Mac's Touch ID for `sudo` on that Linux host (keep a second
+root shell open until `sudo -k && sudo true` succeeds; create
+`/etc/oshioki/install.env` per [remote sudo](docs/remote-sudo.md)):
 
-The Mac setup creates a Touch ID identity and starts the agent; no server is
-needed. On Linux, install the package, then choose an approval device below.
-See [installation](docs/install.md) for source builds and host activation.
+```sh
+sudo /usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env
+sudo /usr/share/oshioki/oshioki enroll   # then run `oshioki-agent pair - --label my-mac` on the Mac
+sudo /usr/share/oshioki/oshioki test
+sudo /usr/share/oshioki/install-oshioki-hook --prelaunch --config-file /etc/oshioki/install.env
+sudo -k && sudo true
+```
 
-## Choose your task
+Archive key fingerprint: `AA93668ABF0040387C7EB51C1632F50E2226409D`
+([strict fingerprint verification](docs/apt-repository.md), or download a
+one-time `.deb` from [releases](https://github.com/epsalmond/oshioki/releases)).
 
-| I want to… | Guide |
+**Windows 11 x64 (Administrator PowerShell 7):**
+
+```powershell
+irm https://raw.githubusercontent.com/epsalmond/oshioki/main/windows/install-msi.ps1 | iex
+```
+
+Downloads the latest MSI, verifies its signed provenance (`gpgv.exe` from Git
+for Windows or GnuPG), and installs `osudo`, `OshiokiElevation`, and Desktop
+UAC. Keep an independent local administrator account for recovery, then pair a
+Mac or phone via the [Windows guide](docs/windows.md#configure-and-pair).
+
+**Coding agent skill (optional):** teach Codex / Claude Code to attach
+`OSHIOKI_REASON` and handle safety-filter feedback:
+
+```sh
+oshioki skill setup   # on Debian/Ubuntu: /usr/share/oshioki/oshioki skill setup
+```
+
+Check for newer releases on demand with `osudo --check-update` (Windows) or
+`/usr/share/oshioki/oshioki check-update` (Debian/Ubuntu). See
+[installation](docs/install.md) for source builds.
+
+## Guides
+
+| Task | Guide |
 | --- | --- |
 | Approve sudo on this Mac | [Local sudo](docs/local-sudo.md) |
-| Approve a server or VM's sudo from my Mac | [Remote sudo](docs/remote-sudo.md) |
-| Approve a Windows command from my Mac | [Windows](docs/windows.md) |
+| Approve a server or VM's sudo from a Mac | [Remote sudo](docs/remote-sudo.md) |
+| Approve Windows `osudo` or Desktop UAC from a Mac or phone | [Windows](docs/windows.md) |
 | Approve sudo from a phone or desktop browser | [Browser enrollment](docs/phone-enrollment.md) |
-| Connect my machines over Tailscale | [Tailscale setup](docs/tailscale.md) |
-| Approve Codex or Claude Code permission prompts from a browser | [Harness approvals](docs/harness-approvals.md) |
-| Add agent context, session jump links, or a safety filter to sudo approvals | [Agent context & safety filters](docs/agent-context.md) |
-| Approve a Google CLI login with Touch ID, locally or remotely | [Browser ceremonies](docs/browser-ceremony-relay.md) |
-| Update an existing installation | [Update and restore](docs/update.md) |
-| Build, change, or test Oshioki | [Contributing](CONTRIBUTING.md) |
-| Propose a change to how Oshioki looks or reads | [Design prototypes](docs/design-prototypes.md) |
+| Connect hosts over Tailscale | [Tailscale setup](docs/tailscale.md) |
+| Approve Codex or Claude Code permission prompts | [Harness approvals](docs/harness-approvals.md) |
+| Add agent context, session openers, or a safety filter | [Agent context & safety filters](docs/agent-context.md) |
+| Approve `gcloud auth login` with Touch ID | [Browser ceremonies](docs/browser-ceremony-relay.md) |
+| Update or restore an installation | [Update and restore](docs/update.md) |
+| Build, test, or contribute | [Contributing](CONTRIBUTING.md) |
+| Propose a visual or wording change | [Design prototypes](docs/design-prototypes.md) |
 | Diagnose an approval or recover sudo | [Runbook](RUNBOOK.md) |
-
-Contextual PAM follows sudo's own non-interactive policy. If you choose that
-lane, `sudo -n` exits before PAM by default when authentication is required.
-Classic sudo 1.9.10 and newer can opt the agent account into Oshioki-backed
-non-interactive authentication with `Defaults:<agent-user> noninteractive_auth`.
-See [non-interactive sudo](docs/local-sudo.md#non-interactive-sudo) for the
-scoped configuration, validation, and failure behavior.
-
-An opt-in setup helper can route the exact `gcloud auth login` command through
-the browser relay; other gcloud commands and login forms with flags pass
-through unchanged. Vercel login is not supported yet. See the
-[Google Cloud CLI login guide](docs/browser-ceremony-relay.md).
 
 ## Reference
 
 [Configuration](docs/configuration.md) ·
 [Native identity and pairing](docs/native-agent.md) ·
-[Mac approval behavior](docs/mac-approvals.md) ·
+[Mac approvals](docs/mac-approvals.md) ·
 [Server requirements](docs/requirements.md) ·
 [Architecture](docs/architecture.md) ·
 [Transport contract](docs/transports.md) ·

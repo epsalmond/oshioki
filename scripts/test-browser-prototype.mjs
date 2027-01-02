@@ -49,16 +49,16 @@ try {
         assert(await page.locator("#edit-icon").isHidden());
         await page.locator("summary").click();
         assert.match(await page.locator("#env").innerText(), /C.UTF-8/);
-        assert.match(await page.locator("#title").innerText(), /Run as administrator on build/);
+        assert.match(await page.locator("#title").innerText(), /Run as administrator on shinra-mako-07/);
       }
       if (name === "auth") assert.match(await page.locator("#warning").innerText(), /partial command/);
       if (name === "uac") {
         assert(await page.locator("#shield-icon").isVisible());
         assert(await page.locator("#warn-shield-icon").isHidden());
-        assert.match(await page.locator("#title").innerText(), /Approve Windows UAC on workstation-01/);
-        assert.match(await page.locator("#uac-publisher").innerText(), /Verified: Example Software Corp\./);
-        assert.match(await page.locator("#uac-target").innerText(), /Executable: C:\\Program Files\\Example\\ExampleSetup-2\.4\.exe/);
-        assert.match(await page.locator("#uac-target").innerText(), /Command line: "C:\\Program Files\\Example\\ExampleSetup-2\.4\.exe" \/install \/norestart/);
+        assert.match(await page.locator("#title").innerText(), /Approve Windows UAC on arasaka-ws01/);
+        assert.match(await page.locator("#uac-publisher").innerText(), /Verified: Arasaka Corporation/);
+        assert.match(await page.locator("#uac-target").innerText(), /Executable: C:\\Program Files\\Arasaka\\SoulkillerSetup-2\.4\.exe/);
+        assert.match(await page.locator("#uac-target").innerText(), /Command line: "C:\\Program Files\\Arasaka\\SoulkillerSetup-2\.4\.exe" \/install \/norestart/);
         await page.locator("summary").click();
         assert.match(await page.locator("#uac-technical").innerText(), /UAC trust state: Trusted/);
         assert.match(await page.locator("#uac-technical").innerText(), /SHA-256:/);
@@ -76,13 +76,12 @@ try {
     await shot("sudoedit");
     assert(await page.locator("#edit-icon").isVisible());
     assert(await page.locator("#command-icon").isHidden());
-    assert.match(await page.locator("#title").innerText(), /Edit file as root on build/);
+    assert.match(await page.locator("#title").innerText(), /Edit file as root on seele-monolith/);
     assert.match(await page.locator("#warning").innerText(), /read-only viewer grants full write access/);
     assert.match(await page.locator("#command-label").innerText(), /File to write as root/);
-    assert.match(await page.locator("#argv").innerText(), /\/etc\/sudoers/);
-    assert.match(await page.locator("#editor-label").innerText(), /Editor \(as alex\)/);
+    assert.match(await page.locator("#argv").innerText(), /\/etc\/seele\/third-impact\.conf/);
+    assert.match(await page.locator("#editor-label").innerText(), /Editor \(as claude\)/);
     assert.match(await page.locator("#editor").innerText(), /\/usr\/bin\/less/);
-    assert.match(await page.locator("#signature-scope").innerText(), /Signs only this file edit\./);
     await scenario.selectOption("sudoedit-multi");
     await shot("sudoedit-multi");
     assert(await page.locator("#edit-icon").isVisible());
@@ -95,7 +94,6 @@ try {
     assert.match(await page.locator("#execution").innerText(), /GID: 33/);
     assert.match(await page.locator("#execution").innerText(), /Follows symbolic links/);
     assert.match(await page.locator("#editor").innerText(), /\/usr\/bin\/vim -u NONE/);
-    assert.match(await page.locator("#signature-scope").innerText(), /Signs only editing these 2 files\./);
     await scenario.selectOption("uac-unsigned-internet");
     await shot("uac-unsigned-internet");
     assert(await page.locator("#warn-shield-icon").isVisible());
@@ -105,11 +103,11 @@ try {
     assert.match(await page.locator("#warning").innerText(), /Downloaded from the Internet/);
     assert.match(await page.locator("#uac-publisher").innerText(), /Unsigned/);
     assert.match(await page.locator("#uac-origin").innerText(), /Internet \(Zone 3\)/);
-    assert.match(await page.locator("#uac-target").innerText(), /Executable: C:\\Users\\alex\\Downloads\\helper-setup\.exe/);
-    assert.match(await page.locator("#uac-target").innerText(), /Command line: "C:\\Users\\alex\\Downloads\\helper-setup\.exe" --elevate/);
+    assert.match(await page.locator("#uac-target").innerText(), /Executable: C:\\Users\\motoko\\Downloads\\laughing-man-patch\.exe/);
+    assert.match(await page.locator("#uac-target").innerText(), /Command line: "C:\\Users\\motoko\\Downloads\\laughing-man-patch\.exe" --elevate/);
     await page.locator("summary").click();
     assert.match(await page.locator("#uac-technical").innerText(), /UAC trust state: Untrusted/);
-    assert.match(await page.locator("#uac-technical").innerText(), /https:\/\/downloads\.example\/releases\/helper-setup\.exe/);
+    assert.match(await page.locator("#uac-technical").innerText(), /https:\/\/downloads\.megatech-body\.example\/laughing-man-patch\.exe/);
     await scenario.selectOption("uac-com");
     await shot("uac-com");
     assert(await page.locator("#shield-icon").isVisible());
