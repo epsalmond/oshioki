@@ -97,9 +97,10 @@ param(
     $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
         ([System.Security.Principal.SecurityIdentifier]$adminsSid), $full, $inherit, $none, $allow)))
 
-    if (([Type]'System.IO.FileSystemAclExtensions') -and
-        [System.IO.FileSystemAclExtensions].GetMethod('CreateDirectory', [Type[]]@([System.Security.AccessControl.DirectorySecurity], [string]))) {
-        [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $stage) | Out-Null
+    $aclExtType = 'System.IO.FileSystemAclExtensions' -as [Type]
+    if ($aclExtType -and
+        $aclExtType.GetMethod('CreateDirectory', [Type[]]@([System.Security.AccessControl.DirectorySecurity], [string]))) {
+        $aclExtType::CreateDirectory($acl, $stage) | Out-Null
     } else {
         New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
         Set-Acl -LiteralPath $stage -AclObject $acl
