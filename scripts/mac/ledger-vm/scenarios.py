@@ -1345,6 +1345,49 @@ def scenario_11():
         terminal_key(12)
 
 
+def scenario_16():
+    """Safety filter & openers stays native, survives focus loss, and saves with Touch ID."""
+    for name in ("safety-filter.json", "openers.json", "agent-settings.sig"):
+        (STATE / name).unlink(missing_ok=True)
+    with agent() as pid:
+        unlock_window(pid, opening=True)
+        press(pid, "Settings", "AXRadioButton")
+        showing(pid, "Safety filter & openers")
+        confirm(pid, "Configure")
+        showing(pid, "Jev (System One API)")
+        assert "Oshioki is locked" not in text(pid), "opening Safety filter locked Oshioki"
+        screen("16-safety-filter-inline")
+
+        # Switching to another app locks private history in the background
+        # while keeping the Safety Filter editor mounted, and clicking the
+        # menu bar icon returns straight to the editor without unlocking.
+        command("osascript", "-e", 'tell application "Finder" to activate')
+        until(lambda: front_pid() != pid, "Finder did not take focus")
+        menu(pid)
+        until(lambda: front_pid() == pid, "menu bar click did not return to Safety filter editor")
+        showing(pid, "Jev (System One API)")
+        until(lambda: any(item.get("AXTitle") == "Locked" for item in elements(pid)),
+              "private history did not lock on focus loss while editing")
+
+        # Saving twice signs with Touch ID both times and keeps the form intact.
+        for attempt in range(2):
+            after = len(ui_events())
+            press(pid, "Save", "AXButton")
+            touch = prompt("signature", after)
+            answer(touch, "yes")
+            touch_result(touch, "yes")
+            showing(pid, "Saved and signed")
+            if attempt == 0:
+                screen("16-safety-filter-saved")
+        for name in ("safety-filter.json", "openers.json", "agent-settings.sig"):
+            assert (STATE / name).is_file(), f"{name} was not written by Save"
+
+        # Leaving the editor returns cleanly to the locked screen.
+        confirm(pid, "Back")
+        showing(pid, "Oshioki is locked")
+        close_window(pid)
+
+
 if __name__ == "__main__":
     # Tart can ask shortly after desktop startup. Handle it before any Ledger
     # unlock so clicking Allow cannot take focus from the touch panel.
@@ -1352,10 +1395,10 @@ if __name__ == "__main__":
     scenarios = {1: scenario_1, 2: scenario_2, 3: scenario_3, 4: scenario_4,
                  5: scenario_5, 6: scenario_6, 7: scenario_7, 8: scenario_8,
                  9: scenario_9, 10: scenario_10, 11: scenario_11, 12: scenario_12, 13: scenario_13,
-                 14: scenario_14, 15: scenario_15,
+                 14: scenario_14, 15: scenario_15, 16: scenario_16,
                  "7-lock": scenario_7_lock}
     selected = [int(value) if value.isdecimal() else value for value in sys.argv[4:]]
-    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 7]
+    selected = selected or [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 7]
     failed = False
     for number in selected:
         prepare_desktop(0)

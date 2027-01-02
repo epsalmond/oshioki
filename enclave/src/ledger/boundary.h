@@ -187,6 +187,10 @@ typedef struct {
     size_t selected;
     size_t outcome;
     int32_t section;
+    // Non-zero opens the native Safety filter & openers subview in a preview
+    // state for offscreen renders (1: Jev, 2: Jev advanced + test ok,
+    // 3: Claude CLI, 4: error banner).
+    int32_t preferences_preview;
     bool dark;
     // The first confirmation the section offers is open.
     bool confirming;
@@ -206,7 +210,7 @@ _Static_assert(sizeof(OshiokiLedgerSetting) == 40, "setting layout");
 _Static_assert(sizeof(OshiokiLedgerContents) == 104, "contents layout");
 _Static_assert(sizeof(OshiokiLedgerScreen) == 48, "screen layout");
 _Static_assert(sizeof(OshiokiLedgerCopy) == 232, "copy layout");
-_Static_assert(sizeof(OshiokiLedgerRender) == 48, "render layout");
+_Static_assert(sizeof(OshiokiLedgerRender) == 56, "render layout");
 
 // Without `on_screen` there is no menu bar item and the window stays hidden,
 // for tests.
@@ -242,6 +246,17 @@ void oshioki_history_detach(void *sensor);
 
 // Implemented only in the offscreen test build.
 void oshioki_test_approval_after_ledger_failure(void);
+
+// Safety filter & session openers callbacks implemented in Rust (Keychain and
+// Touch ID signing stay strictly on the Rust side).
+typedef char *(*OshiokiPrefsLoad)(void);
+typedef char *(*OshiokiPrefsSave)(const char *json, const char *api_key);
+typedef char *(*OshiokiPrefsTest)(const char *json, const char *api_key);
+typedef void (*OshiokiPrefsFree)(char *ptr);
+
+void oshioki_preferences_install(OshiokiPrefsLoad on_load, OshiokiPrefsSave on_save,
+                                 OshiokiPrefsTest on_test, OshiokiPrefsFree on_free);
+void oshioki_preferences_show(bool stop_on_close);
 
 bool oshioki_ledger_render(const OshiokiLedgerCopy *copy, OshiokiLedgerCallbacks callbacks,
                            const OshiokiLedgerScreen *screen, OshiokiLedgerRender options, const char *path);

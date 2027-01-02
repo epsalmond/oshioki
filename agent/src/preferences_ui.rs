@@ -1,5 +1,5 @@
 //! Cross-platform form translation and macOS [`PreferencesHost`] backing the
-//! dedicated non-locking Safety Filter & Session Openers Preferences window.
+//! native macOS Safety Filter & Session Openers editor.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -16,7 +16,7 @@ use oshioki_agent::approval_view::quote_argv;
 use oshioki_agent::openers::{OpenerEntry, OpenersConfig, find_rex_binary};
 use oshioki_agent::safety_filter::{
     FilterPolicy, FilterProvider, HostFilterConfig, HostPolicyOverride, JevThresholds,
-    SafetyFilterConfig, store_api_key_in_keychain,
+    SafetyFilterConfig, api_key_is_configured, store_api_key_in_keychain,
 };
 use oshioki_agent::{Identity, LoadedSettings};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ pub struct PreferencesForm {
     pub endpoint: String,
     pub model: String,
     pub api_key_ref: String,
+    #[serde(default)]
+    pub api_key_stored: bool,
     pub command_line: String,
     pub timeout_ms_text: String,
     pub block_deny_text: String,
@@ -106,7 +108,7 @@ pub fn load_form_json(
     };
     let rex_status = match find_rex_binary() {
         Some(path) => format!(
-            "Built-in Rex opener: detected ({}); remote hosts require an opener_host below",
+            "Built-in Rex opener: detected ({}); remote hosts require an opener_host above",
             path.display()
         ),
         None => "Built-in Rex opener: not detected on PATH".to_owned(),
@@ -118,6 +120,7 @@ pub fn load_form_json(
         endpoint: filter_cfg.filter.endpoint.clone(),
         model: filter_cfg.filter.model.clone(),
         api_key_ref: filter_cfg.filter.api_key_ref.clone().unwrap_or_default(),
+        api_key_stored: api_key_is_configured(filter_cfg.filter.api_key_ref.as_deref()),
         command_line: format_command_argv(&filter_cfg.filter.command),
         timeout_ms_text: filter_cfg.filter.timeout_ms.to_string(),
         block_deny_text: format!("{:.2}", filter_cfg.filter.thresholds.block_deny),
