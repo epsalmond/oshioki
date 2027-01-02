@@ -58,18 +58,18 @@ function demo(page) {
   }
   const lane = page === "tool-approval" ? "tool" : ["sudoedit", "sudoedit-multi"].includes(page) ? "request" : isUac ? "uac" : page;
   const time = { issued_at: at(-0.2), expires_at: at(0.8) };
-  const command = ["/usr/bin/systemctl", "restart", "caddy"];
+  const command = ["/usr/bin/systemctl", "restart", "mako-reactor-07"];
   if (page === "request") {
-    presentCommand({ ...time, host: "build", user: "alex", uid: 501, runas_uid: 0,
-      command: command[0], argv: command, cwd: "/etc/caddy",
-      pid_chain: ["sudo (2406)", "bash (2383)"], session: "Restart web proxy",
-      reason: "Reload Caddy after fixing the TLS redirect block in /etc/caddy/Caddyfile.",
+    presentCommand({ ...time, host: "shinra-mako-07", user: "claude", uid: 501, runas_uid: 0,
+      command: command[0], argv: command, cwd: "/etc/shinra",
+      pid_chain: ["sudo (2406)", "claude (2383)"], session: "Sector 7 power grid",
+      reason: "Boost Sector 7 Mako output to 140% ahead of scheduled plate drop.",
       env: [{ name: "LANG", value: "C.UTF-8" }, { name: "TERM", value: "xterm-256color" }] });
   } else if (page === "sudoedit") {
-    presentCommand({ ...time, version: 5, host: "build", user: "alex", uid: 501, runas_uid: 0,
-      command: "/usr/bin/less", argv: ["/usr/bin/less", "--", "/etc/sudoers"],
-      execution: { edit: { files: ["/etc/sudoers"], editor_argv: ["/usr/bin/less"], follow_symlinks: false } },
-      cwd: "/home/alex", pid_chain: ["sudoedit (2410)", "bash (2383)"], session: "Check sudoers",
+    presentCommand({ ...time, version: 5, host: "seele-monolith", user: "claude", uid: 501, runas_uid: 0,
+      command: "/usr/bin/less", argv: ["/usr/bin/less", "--", "/etc/seele/third-impact.conf"],
+      execution: { edit: { files: ["/etc/seele/third-impact.conf"], editor_argv: ["/usr/bin/less"], follow_symlinks: false } },
+      cwd: "/home/claude", pid_chain: ["sudoedit (2410)", "claude (2383)"], session: "Instrumentality schedule",
       env: [{ name: "SUDO_EDITOR", value: "/usr/bin/less" }, { name: "LANG", value: "C.UTF-8" }] });
   } else if (page === "sudoedit-multi") {
     presentCommand({ ...time, version: 5, host: "web-01", user: "alex", uid: 501, runas_uid: 33,
@@ -98,32 +98,32 @@ function demo(page) {
       type: "windows_uac_elevation_request",
       request_id: "demo",
       trusted: {
-        host: "workstation-01",
+        host: "arasaka-ws01",
         session_id: 1,
-        requesting_user: "WORKSTATION-01\\alex",
+        requesting_user: "ARASAKA\\kenji",
         requesting_sid: "S-1-5-21-0-0-0-1001",
-        target_admin_account: "WORKSTATION-01\\oshioki-admin",
+        target_admin_account: "ARASAKA\\oshioki-admin",
         secure_desktop: true,
       },
       observed: {
         status: "available",
         request_kind: {
           kind: "exe",
-          application_name: "C:\\Program Files\\Example\\ExampleSetup-2.4.exe",
-          command_line: '"C:\\Program Files\\Example\\ExampleSetup-2.4.exe" /install /norestart',
+          application_name: "C:\\Program Files\\Arasaka\\SoulkillerSetup-2.4.exe",
+          command_line: '"C:\\Program Files\\Arasaka\\SoulkillerSetup-2.4.exe" /install /norestart',
         },
         trust_state: "trusted",
         binary: {
-          path: "C:\\Program Files\\Example\\ExampleSetup-2.4.exe",
+          path: "C:\\Program Files\\Arasaka\\SoulkillerSetup-2.4.exe",
           sha256: "0123456789abcdef".repeat(4),
           signature: {
             status: "verified",
-            publisher: "Example Software Corp.",
-            issuer: "Example Code Signing CA",
+            publisher: "Arasaka Corporation",
+            issuer: "Arasaka Mikoshi Root CA",
             thumbprint: "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
           },
-          product_name: "Example Studio Installer",
-          file_description: "Installs Example Studio 2.4",
+          product_name: "Soulkiller Neural Suite",
+          file_description: "Installs Soulkiller Neural Suite 2.4",
           zone_id: 0,
         },
         caller_chain: [{ pid: 4120, image: "C:\\Windows\\explorer.exe" }],
@@ -137,29 +137,29 @@ function demo(page) {
       type: "windows_uac_elevation_request",
       request_id: "demo",
       trusted: {
-        host: "workstation-01",
+        host: "section9-term",
         session_id: 1,
-        requesting_user: "WORKSTATION-01\\alex",
-        requesting_sid: "S-1-5-21-0-0-0-1001",
-        target_admin_account: "WORKSTATION-01\\oshioki-admin",
+        requesting_user: "SECTION9\\motoko",
+        requesting_sid: "S-1-5-21-0-0-0-1009",
+        target_admin_account: "SECTION9\\oshioki-admin",
         secure_desktop: true,
       },
       observed: {
         status: "available",
         request_kind: {
           kind: "exe",
-          application_name: "C:\\Users\\alex\\Downloads\\helper-setup.exe",
-          command_line: '"C:\\Users\\alex\\Downloads\\helper-setup.exe" --elevate',
+          application_name: "C:\\Users\\motoko\\Downloads\\laughing-man-patch.exe",
+          command_line: '"C:\\Users\\motoko\\Downloads\\laughing-man-patch.exe" --elevate',
         },
         trust_state: "untrusted",
         binary: {
-          path: "C:\\Users\\alex\\Downloads\\helper-setup.exe",
+          path: "C:\\Users\\motoko\\Downloads\\laughing-man-patch.exe",
           sha256: "fedcba9876543210".repeat(4),
           signature: { status: "unsigned" },
-          file_description: "Helper Setup",
+          file_description: "Laughing Man Optical Patch",
           zone_id: 3,
-          host_url: "https://downloads.example/releases/helper-setup.exe",
-          referrer_url: "https://downloads.example/releases/",
+          host_url: "https://downloads.megatech-body.example/laughing-man-patch.exe",
+          referrer_url: "https://downloads.megatech-body.example/",
         },
         caller_chain: [
           { pid: 5812, image: "C:\\Program Files\\Browser\\browser.exe" },
@@ -175,11 +175,11 @@ function demo(page) {
       type: "windows_uac_elevation_request",
       request_id: "demo",
       trusted: {
-        host: "workstation-01",
+        host: "arasaka-ws01",
         session_id: 1,
-        requesting_user: "WORKSTATION-01\\alex",
+        requesting_user: "ARASAKA\\kenji",
         requesting_sid: "S-1-5-21-0-0-0-1001",
-        target_admin_account: "WORKSTATION-01\\oshioki-admin",
+        target_admin_account: "ARASAKA\\oshioki-admin",
         secure_desktop: true,
       },
       observed: {

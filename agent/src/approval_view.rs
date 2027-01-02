@@ -619,7 +619,7 @@ impl ApprovalView {
             details,
             environment_label,
             environment,
-            signature_scope: Cow::Borrowed("Signs only this command."),
+            signature_scope: Cow::Borrowed(""),
             prompt_kind: PromptKind::Command,
             agent_reason,
             filter_tone: String::new(),
@@ -712,11 +712,8 @@ impl ApprovalView {
             .filter(|value| !value.is_empty())
             .map(|value| display.text(value))
             .unwrap_or_default();
-        let signature_scope = if count == 1 {
-            Cow::Borrowed("Signs only this file edit.")
-        } else {
-            Cow::Owned(format!("Signs only editing these {count} files."))
-        };
+        let signature_scope = Cow::Borrowed("");
+        let _ = count;
         Self {
             title,
             command_label,
@@ -801,7 +798,7 @@ impl ApprovalView {
             details,
             environment_label: String::new(),
             environment: String::new(),
-            signature_scope: Cow::Borrowed("Authenticates only this sudo session."),
+            signature_scope: Cow::Borrowed(""),
             prompt_kind: PromptKind::Command,
             agent_reason,
             filter_tone: String::new(),
@@ -1127,9 +1124,7 @@ impl ApprovalView {
             details,
             environment_label: String::new(),
             environment: String::new(),
-            signature_scope: Cow::Borrowed(
-                "Authenticates this Windows UAC prompt as an administrator. Windows AppInfo launches the program.",
-            ),
+            signature_scope: Cow::Borrowed(""),
             prompt_kind: PromptKind::WindowsUac,
             agent_reason: String::new(),
             filter_tone: String::new(),

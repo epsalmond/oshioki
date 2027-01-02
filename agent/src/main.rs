@@ -4767,10 +4767,7 @@ mod tests {
         assert_eq!(view.command_label, "Command from host (context only)");
         assert_eq!(view.command, "truncated: apt upgrade (+2 more arguments)");
         assert_eq!(view.warning, "Host supplied a partial command.");
-        assert_eq!(
-            view.signature_scope,
-            "Authenticates only this sudo session."
-        );
+        assert_eq!(view.signature_scope, "");
         assert!(
             view.details
                 .contains(&("Sudo account".into(), "root (UID 0)".into()))
@@ -4815,7 +4812,7 @@ mod tests {
             view.warning
                 .contains("even a read-only viewer grants full write access to this path")
         );
-        assert_eq!(view.signature_scope, "Signs only this file edit.");
+        assert_eq!(view.signature_scope, "");
         assert!(
             view.details
                 .contains(&("Editor (as eric)".into(), "/usr/bin/less".into()))
@@ -4865,7 +4862,7 @@ mod tests {
                 .command
                 .contains("Follows symbolic links when opening target files")
         );
-        assert_eq!(multi.signature_scope, "Signs only editing these 2 files.");
+        assert_eq!(multi.signature_scope, "");
     }
 
     #[test]

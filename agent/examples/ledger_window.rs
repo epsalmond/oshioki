@@ -414,7 +414,7 @@ mod pictures {
                 "05-activity-sudoedit",
                 open(Scenario::Everyday),
                 Picture {
-                    selected: 1,
+                    selected: 2,
                     ..PLAIN
                 },
             ),
@@ -422,7 +422,7 @@ mod pictures {
                 "05-activity-signed-denial",
                 open(Scenario::Everyday),
                 Picture {
-                    selected: 2,
+                    selected: 3,
                     ..PLAIN
                 },
             ),
@@ -430,7 +430,7 @@ mod pictures {
                 "05-activity-auto-denied",
                 open(Scenario::Everyday),
                 Picture {
-                    selected: 3,
+                    selected: 4,
                     ..PLAIN
                 },
             ),
@@ -438,7 +438,7 @@ mod pictures {
                 "05-activity-sudo-login",
                 open(Scenario::Everyday),
                 Picture {
-                    selected: 4,
+                    selected: 7,
                     ..PLAIN
                 },
             ),
@@ -446,7 +446,7 @@ mod pictures {
                 "05-activity-search",
                 open(Scenario::Everyday),
                 Picture {
-                    search: "nas",
+                    search: "nerv",
                     outcome: Some(OutcomeFilter::Signed),
                     ..PLAIN
                 },

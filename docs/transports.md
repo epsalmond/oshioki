@@ -69,6 +69,11 @@ stream of candidates:
 | Unsigned denial | Ends the wait as unavailable (keeping password fallback) for a pinned browser device; ignored for native or unpinned devices. |
 | First decision that verifies | Final. A verified signed denial still beats a password. |
 
+Windows Desktop UAC requests publish on `oshioki.uac.<host>` over NATS
+(never direct Tailscale HTTPS) and use a per-request ECDH-MAC for fast-fail
+**Deny** from either a Mac or an enrolled browser, while keeping local
+administrator password entry open under **More choices**.
+
 Running out the deadline, with or without ignored candidates, is unavailable.
 
 ## Control messages and upgrades

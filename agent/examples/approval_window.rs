@@ -237,23 +237,27 @@ mod demo {
             version: EDIT_VERSION,
             request_id: "sample-sudoedit".into(),
             nonce,
-            host: "nas".into(),
-            user: "codex".into(),
+            host: "seele-monolith".into(),
+            user: "claude".into(),
             uid: 501,
             runas_uid: 0,
             execution: Some(ExecutionContext {
                 edit: Some(EditContext {
-                    files: vec!["/etc/sudoers".into()],
+                    files: vec!["/etc/seele/third-impact.conf".into()],
                     editor_argv: vec!["/usr/bin/less".into()],
                     follow_symlinks: false,
                 }),
                 ..ExecutionContext::default()
             }),
-            cwd: "/home/codex".into(),
+            cwd: "/home/claude".into(),
             tty: None,
             command: "/usr/bin/less".into(),
-            argv: vec!["/usr/bin/less".into(), "--".into(), "/etc/sudoers".into()],
-            pid_chain: vec!["sudoedit (2410)".into(), "codex (2383)".into()],
+            argv: vec![
+                "/usr/bin/less".into(),
+                "--".into(),
+                "/etc/seele/third-impact.conf".into(),
+            ],
+            pid_chain: vec!["sudoedit (2410)".into(), "claude (2383)".into()],
             env: vec![
                 EnvEntryV1 {
                     name: "SUDO_EDITOR".into(),
@@ -264,7 +268,7 @@ mod demo {
                     value: "en_US.UTF-8".into(),
                 },
             ],
-            session: Some("Check sudoers".into()),
+            session: Some("Instrumentality schedule".into()),
             reason: None,
             origin: None,
             supports_filter_deny: false,
@@ -360,7 +364,7 @@ mod demo {
                 request_id: id.into(),
                 nonce: nonce.to_owned(),
                 host: host.into(),
-                user: "codex".into(),
+                user: "claude".into(),
                 uid: 501,
                 runas_uid: 0,
                 execution: None,
@@ -370,12 +374,12 @@ mod demo {
                 argv: std::iter::once(command.to_owned())
                     .chain(args.iter().map(|s| (*s).to_owned()))
                     .collect(),
-                pid_chain: vec!["sudo (2406)".into(), "codex (2383)".into()],
+                pid_chain: vec!["sudo (2406)".into(), "claude (2383)".into()],
                 env: vec![EnvEntryV1 {
                     name: "PATH".into(),
                     value: "/usr/bin:/bin".into(),
                 }],
-                session: Some("Deploy helper".into()),
+                session: Some("GeoFront ops".into()),
                 reason: Some(reason.into()),
                 origin: Some(OriginRefV1 {
                     kind: origin_kind.into(),
@@ -391,19 +395,18 @@ mod demo {
 
         let caution_req = make_req(
             "sample-agent-caution",
-            "web-01",
-            "/etc/caddy",
-            "/usr/bin/systemctl",
-            &["restart", "caddy"],
-            "Restart caddy after renewing the internal TLS certificate and validating Caddyfile syntax.",
+            "nerv-magi-01",
+            "/etc/nerv",
+            "/usr/local/sbin/eva-restraint",
+            &["--release", "unit-01"],
+            "Disable AT-Field limiter and pressurize LCL tank for Unit-01 launch.",
             "rex",
             "block:01a2ba93-8f93-77e0-8247-54575521644e",
         )?;
         let caution_eval = FilterEvaluation {
             filter_name: "jev".into(),
             verdict: FilterVerdict::Warn,
-            summary: "Restarts a live network service; verify the unit name before approving."
-                .into(),
+            summary: "Overrides biological containment interlock; verify before approving.".into(),
             feedback: None,
             signals: vec![
                 FilterSignal {
@@ -531,11 +534,11 @@ mod demo {
     #[allow(clippy::too_many_lines)]
     fn uac_samples(now: i64, nonce: &str) -> Result<Vec<Sample>> {
         let trusted = TrustedUacContextV1 {
-            host: "workstation-01".into(),
+            host: "arasaka-ws01".into(),
             session_id: 1,
-            requesting_user: Some(r"WORKSTATION-01\alex".into()),
+            requesting_user: Some(r"ARASAKA\kenji".into()),
             requesting_sid: Some("S-1-5-21-0-0-0-1001".into()),
-            target_admin_account: r"WORKSTATION-01\oshioki-admin".into(),
+            target_admin_account: r"ARASAKA\oshioki-admin".into(),
             secure_desktop: true,
         };
 
@@ -547,25 +550,25 @@ mod demo {
             trusted: trusted.clone(),
             observed: ObservedUacTargetV1::Available(UacTargetV1 {
                 request_kind: UacRequestKindV1::Exe {
-                    application_name: r"C:\Program Files\Example\ExampleSetup-2.4.exe".into(),
+                    application_name: r"C:\Program Files\Arasaka\SoulkillerSetup-2.4.exe".into(),
                     command_line: Some(
-                        r#""C:\Program Files\Example\ExampleSetup-2.4.exe" /install /norestart"#
+                        r#""C:\Program Files\Arasaka\SoulkillerSetup-2.4.exe" /install /norestart"#
                             .into(),
                     ),
                     dll_param: None,
                 },
                 trust_state: UacTrustStateV1::Trusted,
                 binary: Some(UacBinaryInfoV1 {
-                    path: r"C:\Program Files\Example\ExampleSetup-2.4.exe".into(),
+                    path: r"C:\Program Files\Arasaka\SoulkillerSetup-2.4.exe".into(),
                     sha256: Some("0123456789abcdef".repeat(4)),
                     signature: UacSignatureStatusV1::Verified {
-                        publisher: "Example Software Corp.".into(),
-                        issuer: Some("Example Code Signing CA".into()),
+                        publisher: "Arasaka Corporation".into(),
+                        issuer: Some("Arasaka Mikoshi Root CA".into()),
                         thumbprint: Some("ABCDEF0123456789ABCDEF0123456789ABCDEF01".into()),
                     },
-                    product_name: Some("Example Studio Installer".into()),
-                    file_description: Some("Installs Example Studio 2.4".into()),
-                    company_name: Some("Example Software Corp.".into()),
+                    product_name: Some("Soulkiller Neural Suite".into()),
+                    file_description: Some("Installs Soulkiller Neural Suite 2.4".into()),
+                    company_name: Some("Arasaka Corporation".into()),
                     file_version: Some("2.4.0.0".into()),
                     zone_id: Some(0),
                     host_url: None,
@@ -583,32 +586,43 @@ mod demo {
             expires_at: now + 60,
         };
 
+        let section9_trusted = TrustedUacContextV1 {
+            host: "section9-term".into(),
+            session_id: 1,
+            requesting_user: Some(r"SECTION9\motoko".into()),
+            requesting_sid: Some("S-1-5-21-0-0-0-1009".into()),
+            target_admin_account: r"SECTION9\oshioki-admin".into(),
+            secure_desktop: true,
+        };
+
         let unsigned_internet = UacRequestV1 {
             version: UAC_WIRE_VERSION,
             request_type: UAC_REQUEST_TYPE.into(),
             request_id: "sample-uac-unsigned-internet".into(),
             nonce: nonce.to_owned(),
-            trusted: trusted.clone(),
+            trusted: section9_trusted,
             observed: ObservedUacTargetV1::Available(UacTargetV1 {
                 request_kind: UacRequestKindV1::Exe {
-                    application_name: r"C:\Users\alex\Downloads\helper-setup.exe".into(),
+                    application_name: r"C:\Users\motoko\Downloads\laughing-man-patch.exe".into(),
                     command_line: Some(
-                        r#""C:\Users\alex\Downloads\helper-setup.exe" --elevate"#.into(),
+                        r#""C:\Users\motoko\Downloads\laughing-man-patch.exe" --elevate"#.into(),
                     ),
                     dll_param: None,
                 },
                 trust_state: UacTrustStateV1::Untrusted,
                 binary: Some(UacBinaryInfoV1 {
-                    path: r"C:\Users\alex\Downloads\helper-setup.exe".into(),
+                    path: r"C:\Users\motoko\Downloads\laughing-man-patch.exe".into(),
                     sha256: Some("fedcba9876543210".repeat(4)),
                     signature: UacSignatureStatusV1::Unsigned,
                     product_name: None,
-                    file_description: Some("Helper Setup".into()),
+                    file_description: Some("Laughing Man Optical Patch".into()),
                     company_name: None,
                     file_version: None,
                     zone_id: Some(3),
-                    host_url: Some("https://downloads.example/releases/helper-setup.exe".into()),
-                    referrer_url: Some("https://downloads.example/releases/".into()),
+                    host_url: Some(
+                        "https://downloads.megatech-body.example/laughing-man-patch.exe".into(),
+                    ),
+                    referrer_url: Some("https://downloads.megatech-body.example/".into()),
                 }),
                 msi_package: None,
                 caller_pid: Some(5812),

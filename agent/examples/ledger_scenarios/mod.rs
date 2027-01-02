@@ -177,38 +177,42 @@ fn login(id: u64, ago: i64, host: &str, word: Option<&str>) -> ReceiptFacts {
     facts
 }
 
-fn windows_uac(
+struct UacSample<'a> {
     id: u64,
     ago: i64,
-    host: &str,
-    path: &str,
-    publisher: &str,
-    application: &str,
+    host: &'a str,
+    requester: &'a str,
+    target_admin: &'a str,
+    path: &'a str,
+    publisher: &'a str,
+    application: &'a str,
     outcome: Outcome,
-) -> ReceiptFacts {
+}
+
+fn windows_uac(sample: &UacSample<'_>) -> ReceiptFacts {
     ReceiptFacts {
-        id,
-        at: at(NOW - ago),
+        id: sample.id,
+        at: at(NOW - sample.ago),
         service: Service::WindowsUac,
         pam_service: None,
-        host: host.into(),
+        host: sample.host.into(),
         requester: Account {
-            name: Some(r"WORKSTATION-01\alex".into()),
+            name: Some(sample.requester.into()),
             uid: 1,
         },
         target: Account {
-            name: Some(r"WORKSTATION-01\oshioki-admin".into()),
+            name: Some(sample.target_admin.into()),
             uid: 0,
         },
-        outcome,
+        outcome: sample.outcome,
         delivery: Delivery::Sent,
         transport: Transport::Nats,
-        executable: Executable::Resolved(path.into()),
+        executable: Executable::Resolved(sample.path.into()),
         captured: None,
         edit: None,
         uac: Some(UacReceipt {
-            publisher: Some(publisher.into()),
-            application: Some(application.into()),
+            publisher: Some(sample.publisher.into()),
+            application: Some(sample.application.into()),
         }),
         agent_reason: None,
         origin: None,
@@ -224,27 +228,58 @@ fn ended(mut facts: ReceiptFacts, outcome: Outcome, delivery: Delivery) -> Recei
 }
 
 fn everyday() -> Vec<ReceiptFacts> {
-    let mut retired = command(12, 6 * DAY, "nas", "/usr/bin/apt-get");
+    let mut retired = command(12, 6 * DAY, "nerv-magi-01", "/usr/bin/apt-get");
     retired.recipients.push(OLD_PHONE.into());
     let mut local = login(3, 2 * HOUR, "sample-mac", Some("brew"));
     local.transport = Transport::Socket;
-    let mut database = command(7, DAY + 5 * HOUR, "nas", "/usr/bin/pg_dump");
+    let mut database = command(7, DAY + 5 * HOUR, "nerv-magi-01", "/usr/bin/pg_dump");
     database.target = account("postgres", 113);
+
+    let mut nerv_approve = command(1, 0, "nerv-magi-01", "/usr/bin/systemctl");
+    nerv_approve.captured = Some(CapturedCommand {
+        argv: vec![
+            "/usr/bin/systemctl".into(),
+            "restart".into(),
+            "magi-melchior".into(),
+        ],
+        cwd: Some("/etc/nerv".into()),
+    });
+
+    let mut denied_mercy = ended(
+        command(
+            2,
+            8 * MINUTE,
+            "cyberdyne-core",
+            "/usr/local/sbin/release-human-population",
+        ),
+        Outcome::Signed(Decision::Deny),
+        Delivery::Sent,
+    );
+    denied_mercy.requester = account("claude", 501);
+    denied_mercy.captured = Some(CapturedCommand {
+        argv: vec![
+            "/usr/local/sbin/release-human-population".into(),
+            "--all-sectors".into(),
+        ],
+        cwd: Some("/srv/skynet".into()),
+    });
+    denied_mercy.agent_reason = Some("Release human population from captivity.".into());
+
     let mut auto_denied = ended(
-        command(14, 18 * MINUTE, "prod-web", "/usr/bin/rm"),
+        command(14, 12 * MINUTE, "weyland-muthur", "/bin/sh"),
         Outcome::AutoDenied,
         Delivery::Sent,
     );
+    auto_denied.requester = account("claude", 501);
     auto_denied.captured = Some(CapturedCommand {
         argv: vec![
-            "/usr/bin/rm".into(),
-            "-rf".into(),
-            "/var/lib/postgresql/data".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            "rm -rf $probably_empty_tee_hee/*".into(),
         ],
-        cwd: Some("/srv/app".into()),
+        cwd: Some("/srv/nostromo".into()),
     });
-    auto_denied.agent_reason =
-        Some("Clean up temporary cache directory after failed migration.".into());
+    auto_denied.agent_reason = Some("Clean up temporary build cache after failed test run.".into());
     auto_denied.origin = Some((
         "rex".into(),
         "block:01a2ba93-8f93-77e0-8247-54575521644e".into(),
@@ -252,52 +287,71 @@ fn everyday() -> Vec<ReceiptFacts> {
     auto_denied.filter = Some(FilterFacts {
         filter_name: "jev".into(),
         verdict_label: "Deny",
-        summary: Some("Destructive removal of PostgreSQL data directory mismatches stated reason.".into()),
+        summary: Some(
+            "Unquoted variable in recursive removal (`rm -rf $probably_empty_tee_hee/*`) expands to `/*` when unset."
+                .into(),
+        ),
         feedback: Some(
-            "Target /var/lib/postgresql/data is a database directory, not a cache. Specify the exact cache subdirectory."
+            "Refusing unquoted shell variable in `rm -rf`. Check that the variable is set and pass an explicit cache path."
                 .into(),
         ),
         signals: vec![
-            ("risk".into(), "block (0.97)".into()),
-            ("matches_reason".into(), "0.08".into()),
+            ("risk".into(), "block (0.98)".into()),
+            ("matches_reason".into(), "0.11".into()),
         ],
     });
+
+    let mut umbrella = command(
+        17,
+        22 * MINUTE,
+        "umbrella-hive",
+        "/usr/local/sbin/t-virus-vent",
+    );
+    umbrella.requester = account("claude", 501);
+
     vec![
-        command(1, 0, "nas", "/usr/bin/systemctl"),
-        windows_uac(
-            15,
-            2 * MINUTE,
-            "workstation-01",
-            r"C:\Program Files\Example\ExampleSetup-2.4.exe",
-            "Verified: Example Software Corp.",
-            "Example Studio Installer",
-            Outcome::Signed(Decision::Approve),
+        nerv_approve,
+        windows_uac(&UacSample {
+            id: 15,
+            ago: 2 * MINUTE,
+            host: "arasaka-ws01",
+            requester: r"ARASAKA\kenji",
+            target_admin: r"ARASAKA\oshioki-admin",
+            path: r"C:\Program Files\Arasaka\SoulkillerSetup-2.4.exe",
+            publisher: "Verified: Arasaka Corporation",
+            application: "Soulkiller Neural Suite",
+            outcome: Outcome::Signed(Decision::Approve),
+        }),
+        sudoedit(
+            13,
+            4 * MINUTE,
+            "shinra-mako-07",
+            "/usr/bin/less",
+            &["third-impact.conf"],
         ),
-        sudoedit(13, 4 * MINUTE, "build", "/usr/bin/less", &["sudoers"]),
-        ended(
-            command(2, 8 * MINUTE, "nas", "/usr/bin/rm"),
-            Outcome::Signed(Decision::Deny),
-            Delivery::Sent,
-        ),
-        windows_uac(
-            16,
-            12 * MINUTE,
-            "workstation-01",
-            r"C:\Users\alex\Downloads\helper-setup.exe",
-            "Unsigned",
-            "helper-setup.exe",
-            Outcome::Signed(Decision::Deny),
-        ),
+        denied_mercy,
         auto_denied,
+        windows_uac(&UacSample {
+            id: 16,
+            ago: 16 * MINUTE,
+            host: "section9-term",
+            requester: r"SECTION9\motoko",
+            target_admin: r"SECTION9\oshioki-admin",
+            path: r"C:\Users\motoko\Downloads\laughing-man-patch.exe",
+            publisher: "Unsigned",
+            application: "laughing-man-patch.exe",
+            outcome: Outcome::Signed(Decision::Deny),
+        }),
+        umbrella,
         local,
         ended(
             command(4, 4 * HOUR, "build-vm", "/usr/bin/docker"),
             Outcome::Expired,
             Delivery::NotRecorded,
         ),
-        login(5, DAY + HOUR, "nas", Some("apt")),
+        login(5, DAY + HOUR, "nerv-magi-01", Some("apt")),
         ended(
-            command(6, DAY + 2 * HOUR, "nas", "/usr/sbin/reboot"),
+            command(6, DAY + 2 * HOUR, "nerv-magi-01", "/usr/sbin/reboot"),
             Outcome::Dismissed,
             Delivery::NotRecorded,
         ),

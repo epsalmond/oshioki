@@ -63,8 +63,9 @@ Public protocol and persistence changes follow the
 golden and a matrix entry; incompatible semantics need a version and restore
 plan. Keep existing v1 cryptographic domains and test vectors unchanged.
 
-Unsafe code is limited to the enclave, sudo plugin, PAM and Win32
-(`windows/src/win.rs`) boundaries.
+Unsafe code is limited to the enclave, sudo plugin, PAM, and Windows
+(`windows/src/win.rs`, `windows/src/uac_*.rs`, and `windows-uac-cp/`)
+boundaries.
 Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
 
 ## Windows
@@ -75,8 +76,8 @@ Unix workspace includes platform-specific sudo, PAM and agent binaries.
 Run these commands in elevated PowerShell on a disposable test machine.
 
 ```powershell
-cargo test --locked -p oshioki-windows
-cargo clippy --locked -p oshioki-windows --all-targets -- -D warnings
+cargo test --locked -p oshioki-windows -p oshioki-uac-cp
+cargo clippy --locked -p oshioki-windows -p oshioki-uac-cp --all-targets -- -D warnings
 .\windows\test-msi.ps1
 .\windows\build-msi.ps1
 .\windows\test-release.ps1
@@ -94,8 +95,11 @@ removal. The Windows workflow runs for every PR and the release workflow.
 For manual standard-user verification on a test host, follow the
 [Windows guide](docs/windows.md) using a separate administrator and an
 allowed standard user. Confirm that the latter cannot read the private
-settings and that only an approved command returns the SYSTEM SID. Test
-denial, Ctrl+C, timeout and loss of the Mac before enabling routine use.
+settings, that only an approved `osudo` command returns the SYSTEM SID, and
+(with `-EnableUac`) that a UAC prompt auto-pushes to the Mac/browser,
+auto-submits on approval, fast-fails on **Deny**, and falls back to local
+password entry under **More choices** when offline. Test denial, Ctrl+C,
+timeout and loss of the approver before enabling routine use.
 
 ## Changing the direct upgrade range
 
