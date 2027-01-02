@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.3] - 2027-01-02
+
+### Added
+
+- Add `windows/install-msi.ps1` for one-liner (`irm ... | iex`) and local
+  verified Windows MSI installation, and document Homebrew, APT, and PowerShell
+  install paths directly in `README.md` (#238).
+- Add dark-theme screenshots of the macOS approval prompt, Ledger, sudoedit,
+  and Windows UAC views to `README.md` and the user guides (#238).
+- Add an explicit dual `MIT OR Apache-2.0` inbound contribution license note to
+  `CONTRIBUTING.md` (#239).
+
+### Changed
+
+- Streamline `README.md` and user guides across macOS, Linux, Windows, browser,
+  and Tailscale workflows, keeping protocol and implementation detail in
+  `docs/architecture.md`, scripts, and source (#238).
+- Remove redundant ready-state subtitles from the macOS and browser approval
+  prompts, unify the browser Windows UAC button label to "Use passkey to
+  approve", and simplify the session opener pill label to "Open in Rex ↗"
+  (moving the unverified pane-ID note into Session openers configuration)
+  (#238, #239).
+
+### Fixed
+
+- Replace the separate AppKit Safety Filter & Session Openers popup with a
+  native Swift view inline under **Settings → Safety filter & openers** inside
+  the Oshioki window (shared by `oshioki-agent preferences`). Opening it no
+  longer locks Oshioki, app switches and Touch ID saves lock private Ledger
+  history in the background while keeping unsaved edits open (including across
+  menu-bar reopens), `Cmd+A/C/V/X/Z` and non-trapping `Tab` work in editor
+  fields, provider switches isolate credentials and endpoints, Keychain key
+  presence is checked without prompting, Save reloads auto-created Keychain
+  references, and `Test sample` / `Save` results display in full-width wrapped
+  status banners matching `FilterVerdict` labels (#237, #239).
+
 ## [0.10.2] - 2026-12-29
 
 ### Security
